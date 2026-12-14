@@ -1,6 +1,14 @@
 # Making music with the Agent
 
-Choose a connection in **Agent → 选择模型**. Start with a copy of the [demo](getting-started.md). Select Hook, bars 5–8, and try “Vary the last two bars. Keep the downbeats, avoid the bass register and leave the mix alone.”
+Choose a connection in **Agent → Select model**. Start with a copy of the [demo](getting-started.md). Select Hook, bars 5–8, and try “Vary the last two bars. Keep the downbeats, avoid the bass register and leave the mix alone.”
+
+## Questions, notifications and suggested prompts
+
+Open **Settings → Agent** to select how the assistant interacts with you. A question normally pauses the turn. With asynchronous questions enabled, the assistant can continue independent read-only analysis while you decide. Choose an option or write your own response. Return to the original chat to answer. Cancelling the task also cancels its question.
+
+Windows notifications are on by default. They report questions, completed work and proposals ready for review without including chat text. Windows notification preferences can prevent them from appearing.
+
+Predictive input is off by default. When enabled, the current model can suggest your next request at the end of its answer. Only available project memory is used. The suggestion is removed from the conversation context. Tab fills the draft and Escape dismisses it. A suggestion does not authorize an edit.
 
 ## Review the result
 

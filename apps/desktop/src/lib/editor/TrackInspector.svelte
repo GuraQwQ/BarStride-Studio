@@ -12,7 +12,7 @@
   import Icon from '../ui/Icon.svelte';
   import { hint } from '../ui/hint.svelte';
 
-  let { track, tracks, trackNumber, plugins, pluginInfo, scanFailures, instrumentProfiles = [], parameters, tick, timeline, masterDb, busy, transport, onAct, onMixPreview, onInstrumentPreview, showMix = true }: {
+  let { track, tracks, trackNumber, plugins, pluginInfo, scanFailures, instrumentProfiles = [], parameters, tick, timeline, masterDb, busy, transport, onAct, onMixPreview, onInstrumentPreview, onResources, showMix = true }: {
     track: Track | null;
     tracks: Track[];
     trackNumber: number;
@@ -25,6 +25,7 @@
     timeline: Timeline;
     masterDb: number;
     showMix?: boolean;
+    onResources: () => void;
     busy: boolean;
     transport: Transport;
     onAct: (action: StudioAction) => Promise<boolean>;
@@ -291,7 +292,7 @@
           <p class="browser-status" role="status">缺少{builtinProfile.name}的采样，正在使用{track.instrumentFallback.name}。</p>
         {/if}
         {#if showInstruments}
-          <InstrumentBrowser {track} profiles={instrumentProfiles} plugins={instrumentPlugins} {busy} {transport} {onAct} onPreview={onInstrumentPreview} />
+          <InstrumentBrowser {track} {onResources} {presence} profiles={instrumentProfiles} plugins={instrumentPlugins} {busy} {transport} {onAct} onPreview={onInstrumentPreview} />
         {/if}
         {#if !track.instrument && !track.userSfz && track.builtinInstrument === 'custom_drums'}
           <DrumPads {track} {busy} {onAct} />
@@ -425,8 +426,8 @@
 </section>
 
 <style>
-  .inspector { display: grid; gap: 8px; padding: 12px; }
-  .inspection-group, .plugin-slot { display: grid; gap: 8px; min-width: 0; margin: 0; padding-block: 8px; border-top: 1px solid var(--line); }
+  .inspector { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 12px; }
+  .inspection-group, .plugin-slot { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 0; margin: 0; padding-block: 8px; border-top: 1px solid var(--line); }
   h2 { display: flex; gap: 6px; align-items: center; }
   h2 i { height: 15px; width: 4px; border-radius: 2px; background: var(--track-accent, var(--focus)); }
   label, .empty-inspector { color: var(--subtle); }

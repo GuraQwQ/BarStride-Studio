@@ -410,9 +410,10 @@ impl Conversations {
                 (target.length > 0).then(|| workbench.project.bar_span(target.start..target.start.saturating_add(target.length)))
             });
             let mut item = json!({
-                "id": meta.id, "title": meta.title, "pinned": meta.pinned, "updatedAt": meta.updated_at,
+                "id": meta.id, "title": meta.title, "autoTitle": meta.auto_title, "pinned": meta.pinned, "updatedAt": meta.updated_at,
                 "turnCount": thread.entries().iter().filter(|entry| entry.role == Role::User).count(),
                 "running": thread.is_running() || thread.goal_running(),
+                "questionId": thread.question.as_ref().map(|question| &question.id),
                 "hasPendingCandidate": candidate.is_some(),
             });
             if let Some(scope) = scope { item["scopeHint"] = json!(scope); }

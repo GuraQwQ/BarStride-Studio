@@ -464,3 +464,41 @@ input[type="range"].fader-range:hover:not(:disabled)::-webkit-slider-thumb {
     animation-iteration-count: 1 !important;
   }
 }
+
+.settings-nav {    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 10px 8px;
+    border-right: 1px solid var(--line);
+    background: var(--panel);
+  }
+  .settings-nav button {
+    position: relative;
+    text-align: left;
+    padding: 6px 10px;
+    border-color: transparent;
+    background: transparent;
+    color: var(--subtle);
+    font-weight: 500;
+  }
+  .settings-nav button:not(.active):hover:enabled {
+    background: var(--paper);
+    border-color: transparent;
+    color: var(--ink);
+  }
+  .settings-nav button.active {
+    background: var(--selection);
+    border-color: var(--selection-line);
+    color: var(--brand-text);
+    font-weight: 600;
+  }
+  .settings-nav button.active::before {
+    content: '';
+    position: absolute;
+    left: 2px;
+    top: 6px;
+    bottom: 6px;
+    width: 3px;
+    border-radius: 999px;
+    background: var(--focus);
+  }

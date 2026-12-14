@@ -19,6 +19,16 @@ Use a real existing project path if you want to inspect it. A new path can creat
 
 Replies have `version`, echoed `id`, `ok` and `data` or `error`. Check `error_info` when present. Query `capabilities` with `command` set to an operation, `dispatch.<kind>`, `agent_control.<op>` or `propose_batch.<tool>`. Check `available_only`, current budgets and the saved revision. `if_context` protects the whole context. For specific dependencies use `inspect_resources` and its `read_set` with `if_reads`.
 
+## Questions and suggestions
+
+The optional fields on `send` are `language` (`zh-CN` or `en`), `asyncQuestions` and `predictInput`. Both switches default to false. When `conversation.question` is present, supply its current ID in the same thread. For example, replace the placeholder below with that ID.
+
+~~~jsonl
+{"id":12,"op":"agent_control","operation":{"op":"answer","id":"<question-id>","answer":"Keep the drums unchanged."}}
+~~~
+
+A synchronous question waits for your reply. An asynchronous question permits independent read-only work. A pending question never grants approval. Check `questionId` in thread summaries when switching chats. The optional `conversation.prediction` is a draft suggestion, excluded from model history. It is never submitted automatically.
+
 ## Editing protocol
 
 | Step | Operations and constraints |

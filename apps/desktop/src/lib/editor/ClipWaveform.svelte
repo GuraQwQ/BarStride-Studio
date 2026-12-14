@@ -3,7 +3,9 @@
   import { millisecondsAt, studio } from '../studio';
   import type { AudioWaveform, Clip, Timeline } from '../studio';
 
-  let { clipId, audio, width, sourceStart, start, length, timeline }: {
+  let { clipId, audio, width, sourceStart, start, length, timeline, displayHeight = 18, onLoaded }: {
+    displayHeight?: number;
+    onLoaded?: (data: AudioWaveform) => void;
     clipId: number;
     audio: NonNullable<Clip['audio']>;
     width: number;
@@ -34,7 +36,7 @@
       try {
         const result = await studio.audioWaveform(id);
         if (cancelled) return;
-        if (result) waveform = result;
+        if (result) { waveform = result; onLoaded?.(result); }
         else if (performance.now() < deadline) timer = setTimeout(load, 180);
         else failed = true;
       } catch {
@@ -54,7 +56,7 @@
     if (!canvas || !waveform) return;
     const pixelRatio = window.devicePixelRatio || 1;
     const columns = Math.max(1, Math.min(4096, Math.round(width * pixelRatio)));
-    const height = Math.round(18 * pixelRatio);
+    const height = Math.max(1, Math.round(displayHeight * pixelRatio));
     canvas.width = columns;
     canvas.height = height;
     const context = canvas.getContext('2d');
@@ -88,7 +90,7 @@
 {#if failed}
   <small>波形不可用</small>
 {:else if waveform}
-  <canvas bind:this={canvas} aria-hidden="true"></canvas>
+  <canvas style:height={displayHeight + 'px'} bind:this={canvas} aria-hidden="true"></canvas>
 {/if}
 
 <style>

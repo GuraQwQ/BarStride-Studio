@@ -5,7 +5,8 @@
   import type { ConversationSummary, Conversations } from '../studio';
   import type { AgentControl } from './controls';
 
-  let { conversations, busy, onControl }: {
+  let { conversations, busy, onControl, newThreadShortcut }: {
+    newThreadShortcut: string;
     conversations: Conversations;
     busy: boolean;
     onControl: (operation: AgentControl) => Promise<boolean>;
@@ -94,7 +95,7 @@
           <strong>{item.title}</strong>
         </span>
         <span class="thread-meta">
-          {#if item.running}<span class="thread-state running">运行中</span>{/if}
+          {#if item.questionId}<span class="thread-state pending">待回复</span>{:else if item.running}<span class="thread-state running">运行中</span>{/if}
           {#if item.hasPendingCandidate}<span class="thread-state pending">待审查{item.pendingCandidateGroups == null ? '' : ` · ${item.pendingCandidateGroups} 组`}</span>{/if}
           <span class="thread-scope">{item.scopeHint || `${item.turnCount} 轮`}</span>
         </span>
@@ -134,9 +135,9 @@
 <aside class="thread-drawer panel" id="thread-drawer" aria-label="制作会话">
   <div class="drawer-controls">
     <div class="drawer-top">
-      <button type="button" class="thread-create" aria-keyshortcuts="Control+n" disabled={busy} onclick={() => void control({ op: 'thread_create' })}>
+      <button type="button" class="thread-create" aria-keyshortcuts={newThreadShortcut.replace("Ctrl","Control") || undefined} disabled={busy} onclick={() => void control({ op: 'thread_create' })}>
         <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" /></svg>
-        新建制作对话 <kbd class="mono">Ctrl+N</kbd>
+        新建制作对话 {#if newThreadShortcut}<kbd class="mono">{newThreadShortcut}</kbd>{/if}
       </button>
       {#if conversations.items.length < 4}
         <button type="button" class="search-toggle" aria-label="搜索本工程对话" aria-expanded={showSearch} title="搜索对话"

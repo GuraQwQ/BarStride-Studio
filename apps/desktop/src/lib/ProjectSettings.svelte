@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { settingsTabs } from './settingsTabs';
   import ProjectAssets from './ProjectAssets.svelte';
   import { tick } from 'svelte';
   import { barNumber, barStart, studio } from './studio';
@@ -17,6 +18,7 @@
     busy: boolean; cacheBusy: boolean; onAct: (action: StudioAction) => Promise<boolean>; error: string;
     hideTrigger?: boolean;
   } = $props();
+  let panel: HTMLDivElement;
   let dialog: HTMLDialogElement;
   let tab = $state<ProjectTab>('timing');
   let bpm = $state(120);
@@ -109,17 +111,17 @@
   </header>
 
   <div class="settings-layout">
-    <div class="settings-nav" role="tablist" aria-label="工程设置分类">
+    <div class="settings-nav" use:settingsTabs role="tablist" aria-orientation="vertical" aria-label="工程设置分类">
       {#each tabs as item (item.id)}
         <button type="button" role="tab" id={`proj-tab-${item.id}`}
-          aria-selected={tab === item.id} aria-controls={`proj-panel-${item.id}`}
-          class:active={tab === item.id} onclick={() => { tab = item.id; }}>
+          aria-selected={tab === item.id} tabindex={tab === item.id ? 0 : -1} aria-controls={`proj-panel-${item.id}`}
+          class:active={tab === item.id} onclick={() => { tab = item.id; panel.scrollTop = 0; }}>
           {item.label}
         </button>
       {/each}
     </div>
 
-    <div class="settings-body">
+    <div class="settings-body" bind:this={panel}>
       {#if tab === 'timing'}
         <div id="proj-panel-timing" role="tabpanel" aria-labelledby="proj-tab-timing" class="settings-panel">
           <form class="card-block" onsubmit={event => { event.preventDefault(); void saveTiming(); }}>
@@ -300,13 +302,9 @@
 <style>
   fieldset { display: grid; min-width: 0; gap: 7px; border-radius: 6px; border: 1px solid var(--line); }
   fieldset input[type=number] { width: 85px; }
-  .project-settings { width: min(680px, calc(100vw - 36px)); padding: 0; overflow: hidden; }
+  .project-settings { width: min(740px, calc(100vw - 40px)); padding: 0; overflow: hidden; }
   .settings-header { padding: 14px 18px; border-bottom: 1px solid var(--line-soft); }
-  .settings-layout { display: grid; grid-template-columns: 144px minmax(0, 1fr); min-height: 360px; max-height: min(74dvh, 560px); }
-  .settings-nav { display: flex; flex-direction: column; gap: 3px; padding: 12px 10px; background: var(--panel); border-right: 1px solid var(--line-soft); }
-  .settings-nav button { justify-content: flex-start; text-align: left; padding: 6px 10px; border-color: transparent; background: transparent; color: var(--subtle); font-size: 13px; border-radius: 6px; }
-  .settings-nav button:hover:enabled { background: var(--surface-hover); color: var(--ink); }
-  .settings-nav button.active { background: var(--selection); color: var(--brand-text); font-weight: 600; }
+  .settings-layout { display: grid; grid-template-columns: 148px minmax(0, 1fr); min-height: 360px; max-height: calc(100dvh - 120px); }
   .settings-body { padding: 14px 18px; overflow-y: auto; display: grid; align-content: start; gap: 12px; }
   .settings-panel { display: grid; gap: 12px; }
   .card-block { display: grid; gap: 9px; padding: 12px; border: 1px solid var(--line-soft); border-radius: 8px; background: var(--canvas); }

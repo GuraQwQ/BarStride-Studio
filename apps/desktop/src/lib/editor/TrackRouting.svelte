@@ -3,12 +3,13 @@
   import type { SendTap, StudioAction, Track } from '../studio';
   import { hint } from '../ui/hint.svelte';
 
-  let { track, tracks, busy, onAct, strip = false, companion }: {
+  let { track, tracks, busy, onAct, strip = false, showSends = true, companion }: {
     track: Track;
     tracks: Track[];
     busy: boolean;
     onAct: (action: StudioAction) => Promise<boolean>;
     strip?: boolean;
+    showSends?: boolean;
     companion?: Snippet;
   } = $props();
 
@@ -22,7 +23,7 @@
 </script>
 
 <div class="routing" class:strip>
-  {#if track.kind === 'bus'}<span class="bus-inputs">输入 {inputCount} 轨</span>{/if}
+  {#if track.kind === 'bus'}<span class="bus-inputs">输入轨道数 · {inputCount}</span>{/if}
   <div class="routing-row" class:paired={!strip && Boolean(companion)}>
     <label class="output" use:hint={strip ? { title: '轨道输出路由', detail: '选择该通道信号送往主输出或某个 Bus 编组总线' } : undefined}>
       <span class="field-caption">{strip ? '输出' : '轨道输出'}</span>
@@ -41,7 +42,7 @@
       {@render companion()}
     {/if}
   </div>
-    {#if buses.length}
+    {#if buses.length && showSends}
       <div class="sends">
         <h3>发送</h3>
         {#each track.sends as send (send.bus)}
@@ -53,7 +54,7 @@
                 onchange={(event) => {
                   const input = event.currentTarget;
                   if (input.validity.valid && Number.isInteger(input.valueAsNumber)) {
-                    void onAct({kind: 'set_track_send', track: track.id, bus: send.bus, db: input.valueAsNumber});
+                    void onAct({kind: 'set_track_send', track: track.id, bus: send.bus, db: input.valueAsNumber, tap: send.tap});
                   } else input.value = String(send.db);
                 }} />
               <span>dB</span>
@@ -104,6 +105,9 @@
   .strip { border-top: 1px solid var(--line); padding-top: 8px; }
   .strip .field-caption { font-size: 10.5px; }
   .strip .output select { min-height: 24px; padding: 1px 22px 1px 6px; font-size: 11.5px; }
+  .strip .send { flex-wrap: wrap; }
+  .strip .send select { flex-basis: 100%; }
+  .strip .sends select { min-width: 0; width: 100%; }
   .strip .send button { white-space: nowrap; padding-inline: 6px; }
   .strip .send:has(input) { align-items: end; }
   .strip .send label { display: grid; grid-template-columns: auto 1fr; }

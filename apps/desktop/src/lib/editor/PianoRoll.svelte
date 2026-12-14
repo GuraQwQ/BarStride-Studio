@@ -28,7 +28,7 @@
     tracks?: Track[];
     timeline?: Timeline;
     readOnly?: boolean;
-    comparison?: { start: number; end: number; pitchBottom: number };
+    comparison?: { start: number; end: number; pitchBottom: number; rows?: number };
     comparisonRole?: 'original' | 'candidate';
     loopRange?: LoopRange | null;
     onLoopRange?: (start: number, end: number) => void;
@@ -132,7 +132,7 @@
 
   const layout = $derived(clip && size.width > (drumMap ? 90 : 53) && size.height > 89
     ? layoutRoll(size.width, size.height, comparison
-      ? { start: comparison.start, span: comparison.end - comparison.start, bottom: comparison.pitchBottom, rows: VISIBLE_PITCHES }
+      ? { start: comparison.start, span: comparison.end - comparison.start, bottom: comparison.pitchBottom, rows: comparison.rows ?? VISIBLE_PITCHES }
       : view, clip.length, timeline, clip.start, drumRows)
     : null);
   const selected = $derived(new Set(selectedIds));
@@ -894,7 +894,7 @@
   {#if clip}
     {#if readOnly}
       <div class="canvas-frame" role="img" aria-label={drumMap ? '鼓件音符对照' : 'MIDI 音符对照'}
-        style:min-height={drumRows ? Math.max(180, 82 + drumRows.length * 12) + 'px' : undefined}>{@render rollCanvas()}</div>
+        style:min-height={drumRows ? Math.max(108, 82 + drumRows.length * 4) + 'px' : undefined}>{@render rollCanvas()}</div>
     {:else}
       {#if ramp && !controller}<p class="roll-status">在力度泳道拖动，沿直线调整范围内的力度。<button class="plain" type="button" onclick={() => { ramp = false; }}>退出直线力度</button></p>{/if}
       {#if noteStatus}<p class="roll-status" role="status">{noteStatus}</p>{/if}
@@ -985,7 +985,15 @@
   .view-check { justify-content: flex-start !important; gap: 7px !important; cursor: pointer; }
   .dock-inline { border-style: dashed; }
   .selection-count { color: var(--brand-text); font-size: 11.5px; font-weight: 600; }
-  .canvas-frame { position: relative; flex: 1 1 0; min-height: 180px; }
+  .canvas-frame { position: relative; flex: 1 1 0; min-height: 120px; }
+  .piano-roll { overflow: auto; }
+  .roll-tools, .control-editor { flex-shrink: 0; }
+  @media (max-height: 680px) {
+    .roll-tools { gap: 3px 6px; padding: 3px 6px; }
+    .roll-title .roll-legend { display: none; }
+    .roll-actions { gap: 3px; }
+    .roll-actions button, .roll-actions select { padding-inline: 4px; }
+  }
   canvas { display: block; position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; }
   .canvas-frame:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
   .control-editor { display: flex; align-items: center; flex: none; flex-wrap: wrap; gap: 4px 8px; padding: 4px 8px; border-top: 1px solid var(--line-soft); background: var(--panel); font-size: 11.5px; }

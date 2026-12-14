@@ -43,6 +43,11 @@ pub struct RunOptions {
     pub tool_catalog: Option<ToolCatalog>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub music_skills: Option<bool>,
+    #[serde(default)]
+    pub async_questions: bool,
+    #[serde(default)]
+    pub predict_input: bool,
+    pub language: Option<String>,
     #[serde(skip)]
     pub(super) review: Option<ReviewTarget>,
     #[serde(skip)]
@@ -263,6 +268,7 @@ pub struct Conversation {
     stopping: Option<(Worker, usize, Instant)>,
     recovery: Option<(&'static str, usize)>,
     question: Option<PendingQuestion>,
+    prediction: Option<String>,
 }
 
 fn memory_view(mut overview: Value, enabled: bool) -> Value {
@@ -369,6 +375,7 @@ impl Conversation {
             stopping: None,
             recovery,
             question: None,
+            prediction: None,
         }
     }
 
@@ -710,6 +717,8 @@ impl Conversation {
             "thinking": options.model.thinking, "compact": options.compact,
             "perception_assist": self.transcript.perception_assist, "review_window": options.review_windows.first(), "review_windows": options.review_windows, "review_pages":options.review_groups.1>16,
             "tool_catalog": options.tool_catalog, "music_skills": options.music_skills,
+            "async_questions": options.async_questions, "predict_input": options.predict_input,
+            "language": options.language,
             "remaining_tokens": remaining_tokens,
             "remaining_cost_usd": self.transcript.goal.as_ref().filter(|_| is_goal)
                 .and_then(|goal| goal.cost_budget_usd.map(|limit| limit - goal.cost_usd())),
@@ -818,6 +827,7 @@ impl Conversation {
         }
         self.interrupted = false;
         self.recovery = None;
+        self.prediction = None;
         self.error = None;
         if run.worker.input.send(request).is_err() {
             self.finish_trace(&run, StopReason::Error, project.map(|song| song.revision));
@@ -850,6 +860,7 @@ impl Conversation {
             .worker
             .input
             .send(json!({"rpc":"cancel","task_id":run.task}).to_string());
+        self.prediction = None;
         self.stopping = Some((
             run.worker,
             run.task,
@@ -1076,11 +1087,12 @@ impl Conversation {
                         });
                     }
                 }
-                Event::Context { mut state, compactions } => {
+                Event::Context { mut state, compactions, prediction } => {
                     if run.goal_candidate.is_none() && run.options.review.is_none() {
                         if state.is_object() { state["memory_id"] = json!(run.memory_id); }
                         self.transcript.context = state;
                         self.transcript.compactions = compactions;
+                        self.prediction = prediction.filter(|s| run.options.predict_input && valid_text(s, 300));
                     }
                 }
                 Event::Connection { .. } | Event::AuthPrompt { .. } => {}
@@ -1093,8 +1105,14 @@ impl Conversation {
                     let started = completed.as_ref().map_or_else(Instant::now,|c|c.0);
                     let revision = workbench.project.revision;
                     if name == "ask_user" && run.options.review.is_none() {
-                        let state = match PendingQuestion::new(run.task, call_id.clone(), args) {
-                            Ok(question) if self.question.is_none() => {
+                        let state = match PendingQuestion::new(&self.id, run.task, call_id.clone(), args) {
+                            Ok(mut question) if self.question.is_none() => {
+                                question.asynchronous = run.options.async_questions;
+                                if question.asynchronous && run.tool_reply(&call_id, json!({"ok":true,"data":{"pending":true}})).is_err() {
+                                    self.error = Some("Agent 与工作台连接中断，可以重试。".into());
+                                    stopped = Some(StopReason::Error);
+                                    break;
+                                }
                                 run.deadline = Instant::now() + Duration::from_secs(20 * 60);
                                 self.question = Some(question);
                                 ToolState::Waiting
@@ -1140,6 +1158,8 @@ impl Conversation {
                                 run.audio_listening, &call_id, &name, args),
                             None=>Err("超出已授权审查窗口".into()),
                         }
+                    } else if self.question.is_some() && name != "inspect_music_script" && !read_only_tool(&name) {
+                        Err("用户尚未回复，只可继续与问题无关的只读工作".into())
                     } else if budget_exhausted {
                         Err("已达到 Goal 渲染预算，请提高预算后继续。".into())
                     } else if name=="inspect_music_script" && matches!(run.options.mode,Mode::Ask|Mode::Edit) {

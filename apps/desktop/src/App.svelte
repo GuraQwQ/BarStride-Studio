@@ -1,4 +1,9 @@
 <script lang="ts">
+  import { invoke } from '@tauri-apps/api/core';
+  import { agentEvent } from './lib/notifications';
+  import { chord, commandIds } from './lib/shortcuts';
+  import { setLanguage } from './lib/i18n.svelte';
+  import AudioEditor from './lib/editor/AudioEditor.svelte';
   import { onMount, tick } from 'svelte';
   import { cubicOut } from 'svelte/easing';
   import { fade, fly, scale } from 'svelte/transition';
@@ -41,6 +46,7 @@
   type Selection = { track: number | null; clip: number | null; notes: number[] };
   const initialPreferences = loadPreferences();
   let preferences = $state<AppPreferences>(initialPreferences);
+  const keys = $derived(preferences.shortcuts);
   let mode = $state<{ view: View; editorPanel: EditorPanel }>({ view: initialPreferences.defaultView, editorPanel: 'inspector' });
   let appSettings = $state<AppSettings>();
   let projectSettings = $state<ProjectSettings>();
@@ -129,17 +135,19 @@
   let fadeOutMs = $state<number | undefined>();
   let crossfadeChoice = $state<number | undefined>();
   let sidebarOpen = $state(true);
+  let compactInspector = $state(false);
   let agentSidebarOpen = $state(false);
   let mixerInspectorOpen = $state(false);
   let windowWidth = $state(1180);
   let editorHeight = $state(600);
-  let arrangementHeight = $state(174);
+  let arrangementHeight = $state(282);
   let diffClip = $state<number | null>(null);
   let sidebarWidths = $state({ agent: 268, editor: 296, mixer: 296, diff: 272 });
-  const visibleSidebar = $derived(mode.view === 'mixer' ? mixerInspectorOpen : mode.view === 'agent' ? agentSidebarOpen : sidebarOpen);
+  const visibleSidebar = $derived(mode.view === 'mixer' ? mixerInspectorOpen : mode.view === 'agent' ? agentSidebarOpen : mode.view === 'editor' && windowWidth < 1000 ? compactInspector : sidebarOpen);
   const maxSidebar = $derived(Math.max(232, Math.min(460, windowWidth * 0.42)));
   const sidebarWidth = $derived(Math.min(sidebarWidths[mode.view], maxSidebar, windowWidth < 980 ? 268 : 460));
-  const arrangementLimit = $derived(Math.max(124, editorHeight - 228));
+  const arrangementMinimum = $derived(editorHeight < 500 ? 98 : 124);
+  const arrangementLimit = $derived(Math.max(arrangementMinimum, editorHeight - (snapshot?.candidate ? 306 : 268)));
 
   $effect(() => {
     const data = snapshot?.conversation.settings?.data;
@@ -289,6 +297,7 @@
   function dock() {
     showEditor('agent');
     sidebarOpen = true;
+    if (windowWidth < 1000) compactInspector = true;
   }
 
   function showDiff() {
@@ -412,6 +421,11 @@
       markPulse = next.candidate ? 'ready' : 'accepted';
       markTimer = setTimeout(() => { markPulse = null; }, 540);
     }
+    const notification = preferences.notifications && agentEvent(snapshot, next, action);
+    if (notification) {
+      void invoke('studio_notify', {event: notification, english: preferences.language === 'en'})
+        .catch(cause => { status = '系统通知未发送' + ' · ' + String(cause); });
+    }
     snapshot = next;
     transport = next.transport;
     if (first) {
@@ -519,7 +533,7 @@
   const threadCommands = $derived.by((): PaletteCommand[] => {
     if (!conversations) return [];
     return [
-      { id: 'thread-create', group: '制作会话', label: '新建制作对话', slash: '/new', shortcut: 'Ctrl+N', keywords: 'new 新建 对话', disabled: busy || recording, run: createThread },
+      { id: 'thread-create', group: '制作会话', label: '新建制作对话', slash: '/new', shortcut: keys.newThread, keywords: 'new 新建 对话', disabled: busy || recording, run: createThread },
       ...conversations.items.filter(item => item.id !== conversations?.activeId).map(item => ({
         id: `thread-select-${item.id}`, group: '制作会话', label: `切换到 ${item.title}`,
         keywords: `切换 会话 thread ${item.title}`, disabled: busy || recording, run: () => selectThread(item.id),
@@ -572,6 +586,9 @@
 
   function act(action: StudioAction): Promise<boolean> {
     if (!snapshot || projectSwitching) return Promise.resolve(false);
+    if (action.kind === 'send') {
+      action = { ...action, asyncQuestions: preferences.asyncQuestions, predictInput: preferences.predictInput, language: preferences.language };
+    }
     if (action.kind === 'preview_note') {
       actionQueue = actionQueue.then(() => studio.previewNote(action.track, action.pitch, action.velocity))
         .then(() => true, cause => {
@@ -774,6 +791,13 @@
     };
   });
 
+  function toggleSidebar() {
+    if (mode.view === 'mixer') mixerInspectorOpen = !mixerInspectorOpen;
+    else if (mode.view === 'agent') agentSidebarOpen = !agentSidebarOpen;
+    else if (mode.view === 'editor' && windowWidth < 1000) compactInspector = !compactInspector;
+    else sidebarOpen = !sidebarOpen;
+  }
+
   function shortcut(event: KeyboardEvent) {
     if (event.defaultPrevented || event.isComposing || event.repeat) return;
     const target = event.target instanceof HTMLElement ? event.target : null;
@@ -785,63 +809,66 @@
       recordMenuOpen = false;
       return;
     }
-    if ((event.ctrlKey || event.metaKey) && key === ',' && !event.shiftKey && !event.altKey) {
-      event.preventDefault();
-      openAppSettings();
-      return;
-    }
-    if (!snapshot) return;
-    const input = target?.closest('input, textarea, select, [contenteditable]');
-    if (recording) {
-      if (key === ' ' && !input && !target?.closest('button')) {
-        event.preventDefault();
-        if (!busy) void act({ kind: 'stop_recording' });
-      }
-      return;
-    }
-    if ((event.ctrlKey || event.metaKey) && key === 'k') {
-      event.preventDefault();
-      if (!recording) commandPalette?.show();
-      return;
-    }
-    if ((event.ctrlKey || event.metaKey) && key === 's') event.preventDefault();
-    if (target?.closest('dialog[open]')) return;
-    if ((event.ctrlKey || event.metaKey) && key === 'n' && !event.shiftKey && !event.altKey && conversations) {
-      event.preventDefault();
-      createThread();
-      return;
-    }
     if (key === 'escape' && drawerNarrowOpen) {
       event.preventDefault();
       void closeNarrowThreads();
       return;
     }
-    if (target?.closest('.thread-drawer, .dock-thread-bar') && key === ' ' && !input) return;
-    let action: StudioAction | null = null;
-    if (event.ctrlKey || event.metaKey) {
-      if (key === 's') action = { kind: 'save' };
-      if (!input && key === 'z' && !event.shiftKey && snapshot.canUndo) action = { kind: 'undo' };
-      if (!input && (key === 'y' || (key === 'z' && event.shiftKey)) && snapshot.canRedo) action = { kind: 'redo' };
-    } else if (key === 'home' && !input) {
-      action = { kind: 'rewind' };
-    } else if (key === 'tab' && target === document.body && !event.shiftKey && candidate && snapshot.audition && transport.playing) {
-      action = { kind: 'audition', candidate: auditionMode === 'original' };
-    } else if (key === 'l' && !input && (snapshot.project.end || candidate)) {
-      event.preventDefault();
-      if (!busy) toggleLoop();
+    const input = target?.closest('input, textarea, select, [contenteditable]');
+    if (key === 'escape' && mode.view === 'diff' && !input) { showEditor(); return; }
+    if (!snapshot) {
+      if (keys.settings && chord(event) === keys.settings) { event.preventDefault(); openAppSettings(); }
       return;
-    } else if (key === 'escape' && mode.view === 'diff' && !input && !document.querySelector('dialog[open]')) {
-      showEditor();
-    } else if (key === ' ' && !input && !(mode.view === 'mixer' && target?.closest('button, summary'))) {
+    }
+    if (key === 'tab' && target === document.body && !event.shiftKey && candidate && snapshot.audition && transport.playing) {
       event.preventDefault();
-      if (snapshot.audition) action = { kind: 'toggle_audition_playback' };
-      else if (transport.playing) action = { kind: 'stop' };
-      else if (canPlay()) action = { kind: 'play', resume: event.shiftKey };
-    } else if (key === 's' && !input && snapshot.audition && !event.altKey && !event.shiftKey) {
-      action = { kind: 'set_audition_solo', enabled: !auditionConfig?.solo };
-    } else if (!input && activeTrack && mode.view === 'editor' && !event.altKey && !event.shiftKey) {
-      if (key === 'm') action = { kind: 'mix', track: activeTrack.id, mix: { ...activeTrack.mix, muted: !activeTrack.mix.muted } };
-      if (key === 's') action = { kind: 'mix', track: activeTrack.id, mix: { ...activeTrack.mix, solo: !activeTrack.mix.solo } };
+      if (!busy) void act({ kind: 'audition', candidate: auditionMode === 'original' });
+      return;
+    }
+    const value = chord(event);
+    if (!value) return;
+    const id = commandIds.find(k => keys[k] === value);
+    if (!id || (input && (!event.ctrlKey && !event.metaKey && !event.altKey || ['undo','redo','redoAlt','record','play','resume','solo','mute'].includes(id)))) return;
+    if (key === ' ' && (target?.closest('button, summary, [role=option], .thread-drawer, .dock-thread-bar'))) return;
+    if (recording && id !== 'settings') {
+      if ((id === 'play' || id === 'record') && !busy) { event.preventDefault(); void act({ kind: 'stop_recording' }); }
+      return;
+    }
+    event.preventDefault();
+    let action: StudioAction | null = null;
+    switch (id) {
+      case 'settings': openAppSettings(); return;
+      case 'palette': commandPalette?.show(); return;
+      case 'newThread': if (conversations && !busy) createThread(); return;
+      case 'sidebar': toggleSidebar(); return;
+      case 'agent': mode.view = 'agent'; return;
+      case 'editor': showEditor(); return;
+      case 'mixer': mode.view = 'mixer'; return;
+      case 'search':
+        mode.view = 'agent';
+        if (!drawerOpen) void toggleThreadDrawer();
+        else void tick().then(() => threadDrawer?.focusSearch());
+        return;
+      case 'save': action = {kind:'save'}; break;
+      case 'undo': if (snapshot.canUndo) action = {kind:'undo'}; break;
+      case 'redo': case 'redoAlt': if (snapshot.canRedo) action = {kind:'redo'}; break;
+      case 'rewind': action = {kind:'rewind'}; break;
+      case 'record':
+        if (!busy && mode.view === 'editor' && (snapshot.recordingPending || canRecord && (activeTrack?.kind === 'audio' || activeTrack?.kind === 'midi' && currentMidiDevice))) void recordTrack();
+        return;
+      case 'loop': if (!busy && (snapshot.project.end || candidate)) toggleLoop(); return;
+      case 'play': case 'resume':
+        if (snapshot.audition) action = { kind: 'toggle_audition_playback' };
+        else if (transport.playing) action = { kind: 'stop' };
+        else if (canPlay()) action = { kind: 'play', resume: id === 'resume' };
+        break;
+      case 'solo': case 'mute':
+        if (id === 'solo' && snapshot.audition) action = {kind:'set_audition_solo', enabled: !auditionConfig?.solo};
+        else if (activeTrack && mode.view === 'editor') {
+          const flag = id === 'solo' ? 'solo' : 'muted';
+          action = { kind: 'mix', track: activeTrack.id, mix: { ...activeTrack.mix, [flag]: !activeTrack.mix[flag] } };
+        }
+        break;
     }
     if (action && !busy) {
       event.preventDefault();
@@ -868,6 +895,7 @@
     const octaveChanged = next.keyboardOctave !== preferences.keyboardOctave;
     const velocityChanged = next.keyboardVelocity !== preferences.keyboardVelocity;
     preferences = next;
+    setLanguage(next.language);
     applyAppearance(next);
     savePreferences(next);
     if (octaveChanged) keyboardOctave = next.keyboardOctave;
@@ -937,14 +965,14 @@
     }
     items.push(
       { id: 'dock-agent', group: '工作区与走带', label: mode.view === 'editor' && mode.editorPanel === 'agent' && sidebarOpen ? '展开 Agent 主工作区' : '在编辑器中停靠对话', keywords: 'dock agent 停靠 展开', run: () => { if (mode.view === 'editor' && mode.editorPanel === 'agent' && sidebarOpen) mode.view = 'agent'; else dock(); } },
-      { id: 'view-editor', group: '工作区与走带', label: '切到编辑器视图', keywords: 'editor 钢琴卷帘 编排', active: mode.view === 'editor', run: () => { showEditor(); } },
-      { id: 'view-mixer', group: '工作区与走带', label: '切到调音台视图', keywords: 'mixer 调音台 混音', active: mode.view === 'mixer', run: () => { mode.view = 'mixer'; } },
-      { id: 'play-toggle', group: '工作区与走带', label: transport.playing || playingAudition ? '停止播放' : '开始播放', shortcut: 'Space', keywords: 'play stop 播放 停止', disabled: busy || (!transport.playing && !playingAudition && !canPlay()), run: () => { void act({ kind: transport.playing || playingAudition ? 'stop' : 'play' }); } },
-      { id: 'loop-toggle', group: '工作区与走带', label: activeLoop ? '关闭循环' : '开启循环', shortcut: 'L', keywords: 'loop 循环', disabled: busy || (!current.project.end && !candidate), run: () => { toggleLoop(); } },
-      { id: 'save', group: '工作区与走带', label: '保存工程', shortcut: 'Ctrl+S', keywords: 'save 保存', disabled: busy, run: () => { void act({ kind: 'save' }); } },
+      { id: 'view-editor', group: '工作区与走带', label: '切到编辑器视图', shortcut: keys.editor, keywords: 'editor 钢琴卷帘 编排', active: mode.view === 'editor', run: () => { showEditor(); } },
+      { id: 'view-mixer', group: '工作区与走带', label: '切到调音台视图', shortcut: keys.mixer, keywords: 'mixer 调音台 混音', active: mode.view === 'mixer', run: () => { mode.view = 'mixer'; } },
+      { id: 'play-toggle', group: '工作区与走带', label: transport.playing || playingAudition ? '停止播放' : '开始播放', shortcut: keys.play, keywords: 'play stop 播放 停止', disabled: busy || (!transport.playing && !playingAudition && !canPlay()), run: () => { void act({ kind: transport.playing || playingAudition ? 'stop' : 'play' }); } },
+      { id: 'loop-toggle', group: '工作区与走带', label: activeLoop ? '关闭循环' : '开启循环', shortcut: keys.loop, keywords: 'loop 循环', disabled: busy || (!current.project.end && !candidate), run: () => { toggleLoop(); } },
+      { id: 'save', group: '工作区与走带', label: '保存工程', shortcut: keys.save, keywords: 'save 保存', disabled: busy, run: () => { void act({ kind: 'save' }); } },
       { id: 'project-settings', group: '工作区与走带', label: '打开工程设置（速度 / 拍号 / 段落 / 素材）', keywords: 'project settings bpm tempo 速度 拍号 工程设置 历史 素材', run: () => { projectSettings?.show(); } },
       { id: 'resources', group: '应用', label: '资源下载', keywords: '音色库 扩展包 Surge XT 采样 下载 安装', run: () => openAppSettings('resources') },
-      { id: 'app-settings', group: '应用', label: '打开应用设置（通用 / 外观 / 记忆 / 关于）', shortcut: 'Ctrl+,', keywords: 'settings preferences 通用 外观 关于 动效 密度 设置', run: () => openAppSettings() },
+      { id: 'app-settings', group: '应用', label: '打开应用设置', shortcut: keys.settings, keywords: 'settings preferences 通用 外观 关于 动效 密度 设置', run: () => openAppSettings() },
       { id: 'memory', group: '会话与模型', label: '管理工程记忆', slash: '/memory', description: '查看、编辑或遗忘当前工程的创作偏好', keywords: 'memory 记忆 偏好', run: () => openAppSettings('memory') },
       { id: 'app-data-dir', group: '应用', label: '打开数据目录', keywords: 'data dir folder 数据目录 缓存 文件夹', run: () => { void openDataDirectory().catch(() => {}); } },
     );
@@ -957,7 +985,7 @@
 {#snippet review(inline: boolean)}
   {#if candidate && snapshot}
     {@const multiClipCandidate = new Set(candidate.groups.map(g => g.clip).filter(Boolean)).size > 1}
-    <CandidateReview {candidate} tracks={snapshot.project.tracks} audition={snapshot.audition} {auditionConfig} {transport} {busy} {timeline}
+    <CandidateReview {agentSelection} {agentConnections} onSettings={() => agentSettings?.show()} {candidate} tracks={snapshot.project.tracks} audition={snapshot.audition} {auditionConfig} {transport} {busy} {timeline}
       scriptThread={foreignCandidate ? undefined : snapshot.conversation}
       modelReview={!foreignCandidate ? snapshot.conversation.candidate_review : null} agentRunning={snapshot.conversation.running || snapshot.conversation.goal?.status === 'running' || Boolean(otherRunning)}
       {inline} comparing={mode.view === 'diff'}
@@ -991,14 +1019,14 @@
     <div class="transport" aria-label="播放控制">
       <div class="transport-deck">
         <button class="icon-btn compact-icon" disabled={busy || !snapshot || recording} aria-label="回到开头"
-          use:hint={{ title: '回到开头', detail: '将播放头定位到第 1 小节起点', shortcut: 'Home' }}
+          use:hint={{ title: '回到开头', detail: '将播放头定位到第 1 小节起点', shortcut: keys.rewind }}
           onclick={() => void act({ kind: 'rewind' })}>
           <Icon name="rewind" size={14} />
         </button>
         <button class="icon-btn compact-icon play-btn" class:playing={transport.playing || Boolean(snapshot?.audition)}
           disabled={busy || recording || (!transport.playing && !snapshot?.audition && !canPlay())}
           aria-label={transport.playing || snapshot?.audition ? '停止' : '播放'}
-          use:hint={{ title: transport.playing || snapshot?.audition ? '停止播放' : '开始播放', detail: '播放或暂停当前工程与候选试听', shortcut: 'Space' }}
+          use:hint={{ title: transport.playing || snapshot?.audition ? '停止播放' : '开始播放', detail: '播放或暂停当前工程与候选试听', shortcut: keys.play }}
           onclick={() => void act({ kind: transport.playing || snapshot?.audition ? 'stop' : 'play' })}>
           <Icon name={transport.playing || snapshot?.audition ? 'stop' : 'play'} size={13} />
         </button>
@@ -1010,7 +1038,7 @@
               use:hint={{
                 title: activeTrack?.kind === 'midi' ? 'MIDI 录弹' : '音频录音',
                 detail: activeTrack?.kind === 'midi' && !currentMidiDevice && !recording ? '连接 MIDI 输入设备或开启电脑键盘试奏后开始录弹' : '在当前选中轨道上实时录制演奏或人声',
-                shortcut: 'R',
+                shortcut: keys.record,
               }}
               onclick={recordTrack}>
               {#if snapshot?.recordingPending}
@@ -1044,7 +1072,7 @@
                         <span>MIDI 录弹输入</span>
                         {#if snapshot.midiInputs.length}
                           <select aria-label="MIDI 录弹输入" value={currentMidiDevice} disabled={busy} onchange={selectMidiInput}>
-                            {#each snapshot.midiInputs as device (device.id)}<option value={device.id}>{device.name}</option>{/each}
+                            {#each snapshot.midiInputs as device (device.id)}<option value={device.id}>{device.id === computerMidiId ? '电脑键盘' : device.name}</option>{/each}
                           </select>
                         {:else}
                           <small>未连接 MIDI 输入设备</small>
@@ -1078,7 +1106,7 @@
         {#if mode.view !== 'agent' || activeLoop}
           <button class="icon-btn compact-icon" disabled={busy || recording || (!snapshot?.project.end && !candidate)}
             aria-label="循环" aria-pressed={activeLoop}
-            use:hint={{ title: '循环播放', detail: '在编排尺拖选的循环区间内往复播放', shortcut: 'L' }}
+            use:hint={{ title: '循环播放', detail: '在编排尺拖选的循环区间内往复播放', shortcut: keys.loop }}
             onclick={toggleLoop}>
             <Icon name="loop" size={14} />
           </button>
@@ -1110,18 +1138,18 @@
     </div>
     <div class="file-controls">
       <button class="icon-btn compact-icon" disabled={busy || !snapshot?.canUndo} aria-label="撤销"
-        use:hint={{ title: snapshot?.undoLabel ? `撤销${snapshot.undoLabel}` : '撤销', detail: '回退上一步工程编辑操作', shortcut: 'Ctrl+Z' }}
+        use:hint={{ title: snapshot?.undoLabel ? `撤销${snapshot.undoLabel}` : '撤销', detail: '回退上一步工程编辑操作', shortcut: keys.undo }}
         onclick={() => void act({ kind: 'undo' })}>
         <Icon name="undo" size={14} />
       </button>
       <button class="icon-btn compact-icon" disabled={busy || !snapshot?.canRedo} aria-label="重做"
-        use:hint={{ title: snapshot?.redoLabel ? `重做${snapshot.redoLabel}` : '重做', detail: '恢复刚才撤销的编辑操作', shortcut: 'Ctrl+Y' }}
+        use:hint={{ title: snapshot?.redoLabel ? `重做${snapshot.redoLabel}` : '重做', detail: '恢复刚才撤销的编辑操作', shortcut: keys.redo }}
         onclick={() => void act({ kind: 'redo' })}>
         <Icon name="redo" size={14} />
       </button>
       <span class="tool-sep" aria-hidden="true"></span>
       <button class="icon-btn compact-icon save-btn" disabled={busy || !snapshot} aria-label="保存"
-        use:hint={{ title: '保存工程', detail: snapshot?.project.dirty ? '当前有未保存修改，点击立即落盘' : '当前修订已保存', shortcut: 'Ctrl+S' }}
+        use:hint={{ title: '保存工程', detail: snapshot?.project.dirty ? '当前有未保存修改，点击立即落盘' : '当前修订已保存', shortcut: keys.save }}
         onclick={() => void act({ kind: 'save' })}>
         <Icon name="save" size={14} />
         {#if snapshot?.project.dirty}<i class="dirty-dot" transition:scale={{ duration: motionDuration(150), start: 0.35 }} aria-hidden="true"></i>{/if}
@@ -1135,11 +1163,7 @@
       <span class="tool-sep" aria-hidden="true"></span>
       <button class="icon-btn compact-icon" aria-expanded={visibleSidebar} aria-label={visibleSidebar ? '收起右栏' : '展开右栏'}
         use:hint={{ title: visibleSidebar ? '收起右侧边栏' : '展开右侧边栏', detail: '切换轨道检查器、插件链与停靠对话的显示' }}
-        onclick={() => {
-          if (mode.view === 'mixer') mixerInspectorOpen = !mixerInspectorOpen;
-          else if (mode.view === 'agent') agentSidebarOpen = !agentSidebarOpen;
-          else sidebarOpen = !sidebarOpen;
-        }}>
+        onclick={toggleSidebar}>
         <Icon name="sidebar" size={14} />
       </button>
       <div class="app-menu-anchor">
@@ -1154,7 +1178,7 @@
               <span>资源下载</span>{#if missingPacks}<small>缺少 {missingPacks} 个包</small>{/if}
             </button>
             <button type="button" role="menuitem" onclick={() => openAppSettings()}>
-              <span>设置…</span><kbd class="mono">Ctrl+,</kbd>
+              <span>设置…</span>{#if keys.settings}<kbd class="mono">{keys.settings}</kbd>{/if}
             </button>
             <button type="button" role="menuitem" onclick={() => { void openDataDirectory().catch(() => {}); }}>
               <span>打开数据目录</span>
@@ -1165,7 +1189,7 @@
     </div>
   </header>
 
-  <AppSettings {snapshot} onInstalled={resourcesChanged} bind:this={appSettings} limits={snapshot?.groupLimits} onLimits={limits => act({ kind: 'set_group_limits', limits })} {busy} {preferences} onChange={updatePreferences} onOpenDataDir={openDataDirectory}>
+  <AppSettings {snapshot} onModels={() => agentSettings?.show()} onInstalled={resourcesChanged} bind:this={appSettings} limits={snapshot?.groupLimits} onLimits={limits => act({ kind: 'set_group_limits', limits })} {busy} {preferences} onChange={updatePreferences} onOpenDataDir={openDataDirectory}>
     {#snippet memory()}
       {#if snapshot}
         {#key snapshot.project.path}
@@ -1193,10 +1217,10 @@
         {#if narrowThreads}
           <button class="thread-scrim" type="button" aria-label="收起制作会话列表" tabindex={-1} transition:fade={{ duration: motionDuration(150) }} onclick={closeNarrowThreads}></button>
           <div class="thread-drawer-overlay" transition:fly={{ x: -24, duration: motionDuration(180), easing: cubicOut }}>
-            <ThreadDrawer bind:this={threadDrawer} {conversations} busy={busy || recording} onControl={controlThread} />
+            <ThreadDrawer newThreadShortcut={keys.newThread} bind:this={threadDrawer} {conversations} busy={busy || recording} onControl={controlThread} />
           </div>
         {:else}
-          <ThreadDrawer bind:this={threadDrawer} {conversations} busy={busy || recording} onControl={controlThread} />
+          <ThreadDrawer newThreadShortcut={keys.newThread} bind:this={threadDrawer} {conversations} busy={busy || recording} onControl={controlThread} />
         {/if}
       {/if}
       {#if mode.view === 'diff' && candidate}
@@ -1210,7 +1234,8 @@
       {:else if mode.view === 'agent'}
         <main class="agent-main panel">
           {#key activeThread?.id}
-            <AgentChat conversation={snapshot.conversation} clip={midiClip} {trackNumber} tracks={snapshot.project.tracks} canCreate={snapshot.project.end === 0}
+            <AgentChat language={preferences.language} predictInput={preferences.predictInput} paletteShortcut={keys.palette}
+                recoverable={Boolean(discarded || snapshot.recoverableCandidate) && !candidate} conversation={snapshot.conversation} clip={midiClip} {trackNumber} tracks={snapshot.project.tracks} canCreate={snapshot.project.end === 0}
               section={activeSection} {sections} {activeThread} {threadCommands} {otherRunning} {foreignCandidate}
               pending={candidate !== null && !foreignCandidate} busy={busy || recording} bind:draft bind:useSelection review={pendingReview} {timeline}
               selectedIds={selection.notes} {knownClips} {agentSelection} {agentConnections} onSettings={() => agentSettings?.show()} onUsage={() => agentUsage?.show()}
@@ -1230,7 +1255,7 @@
               onSelect={(track, clip) => { sectionId = null; select(track, clip); }} onAct={act} onMixPreview={previewMix} onImport={importMedia}
               canHum={canRecord && hummingAvailable} canTranscribe={hummingAvailable} />
           </div>
-          <SplitHandle axis="y" label="调整编排区高度" onDelta={(delta) => { arrangementHeight = Math.max(124, Math.min(arrangementLimit, Math.min(arrangementHeight, arrangementLimit) + delta)); }} />
+          <SplitHandle axis="y" label="调整编排区高度" onDelta={(delta) => { arrangementHeight = Math.max(arrangementMinimum, Math.min(arrangementLimit, Math.min(arrangementHeight, arrangementLimit) + delta)); }} />
           <div class="roll-panel panel">
             {#if candidate}
               <ReviewBar {candidate} audition={snapshot.audition} auditionSolo={Boolean(auditionConfig?.solo)} {transport} busy={busy || recording}
@@ -1242,7 +1267,7 @@
                 {#if recording && snapshot.recording === activeTrack.id}
                   <p>正在录音</p>
                 {:else if activeClip?.audio}
-                  <p class="mono">{(activeClip.audio.frames / activeClip.audio.sampleRate).toFixed(2)} 秒 · {activeClip.audio.sampleRate / 1000} kHz</p>
+                  <AudioEditor clip={activeClip} {timeline} tick={transport.tick} bind:fadeInMs bind:fadeOutMs busy={busy || recording || !!activeTrack.frozen} onAct={act} />
                   {#if fadeClip}
                     <form class="clip-fades" onsubmit={event => {
                       event.preventDefault();
@@ -1295,7 +1320,7 @@
               trackId={selection.track} tracks={snapshot.project.tracks} {timeline}
               canEditControls={!busy && !recording && !activeTrack?.frozen} canEditNotes={!busy && !recording && !activeTrack?.frozen && !midiClip?.agentLocked}
               clipboard={noteClipboard} onCopy={notes => { noteClipboard = notes.map(note => ({ ...note })); }} onGhost={locateGhost}
-              onDock={!sidebarOpen || mode.editorPanel !== 'agent' ? dock : undefined}
+              onDock={!visibleSidebar || mode.editorPanel !== 'agent' ? dock : undefined}
               canVary={Boolean(midiClip && !midiClip.agentLocked && !busy && !candidate && !recording)}
               onSelect={(ids) => { selection.notes = ids; if (ids.length) sectionId = null; }} onEdit={act} />
             {/if}
@@ -1344,7 +1369,7 @@
           {:else if mode.view === 'mixer'}
             <div class="inspector-scroll">
               {#key activeTrack?.id}
-                <TrackInspector track={activeTrack} tracks={snapshot.project.tracks} {trackNumber} plugins={snapshot.plugins} pluginInfo={snapshot.pluginInfo} scanFailures={snapshot.scanFailures} instrumentProfiles={snapshot.instrumentProfiles} parameters={snapshot.pluginParameters}
+                <TrackInspector onResources={() => openAppSettings('resources')} track={activeTrack} tracks={snapshot.project.tracks} {trackNumber} plugins={snapshot.plugins} pluginInfo={snapshot.pluginInfo} scanFailures={snapshot.scanFailures} instrumentProfiles={snapshot.instrumentProfiles} parameters={snapshot.pluginParameters}
                   tick={transport.tick} {timeline} masterDb={snapshot.project.masterDb}
                   showMix={false} busy={busy || recording} {transport} onAct={act} onMixPreview={previewMix} onInstrumentPreview={controlInstrumentPreview} />
               {/key}
@@ -1356,17 +1381,18 @@
                   <select aria-label="当前制作对话" value={conversations.activeId} disabled={busy || recording}
                     onchange={event => selectThread(event.currentTarget.value)}>
                     {#each conversations.items as item (item.id)}
-                      <option value={item.id}>{item.title}{item.running ? '（运行中）' : item.hasPendingCandidate ? '（待审查）' : ''}</option>
+                      <option value={item.id}>{item.title}{item.questionId ? '（待回复）' : item.running ? '（运行中）' : item.hasPendingCandidate ? '（待审查）' : ''}</option>
                     {/each}
                   </select>
-                  <button type="button" aria-label="新建制作对话" aria-keyshortcuts="Control+n" title="新建制作对话 (Ctrl+N)" disabled={busy || recording} onclick={createThread}>
+                  <button type="button" aria-label="新建制作对话" aria-keyshortcuts={keys.newThread.replace("Ctrl","Control") || undefined} title={keys.newThread || undefined} disabled={busy || recording} onclick={createThread}>
                     <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" /></svg>
                   </button>
                 </div>
               {/if}
               <div class="docked-chat">
                 {#key activeThread?.id}
-                  <AgentChat conversation={snapshot.conversation} clip={midiClip} {trackNumber} tracks={snapshot.project.tracks} canCreate={snapshot.project.end === 0}
+                  <AgentChat language={preferences.language} predictInput={preferences.predictInput} paletteShortcut={keys.palette}
+                recoverable={Boolean(discarded || snapshot.recoverableCandidate) && !candidate} conversation={snapshot.conversation} clip={midiClip} {trackNumber} tracks={snapshot.project.tracks} canCreate={snapshot.project.end === 0}
                     section={activeSection} {sections} {activeThread} {threadCommands} {otherRunning} {foreignCandidate}
                     pending={candidate !== null && !foreignCandidate} busy={busy || recording} docked bind:draft bind:useSelection {timeline}
                     selectedIds={selection.notes} {knownClips} {agentSelection} {agentConnections} onSettings={() => agentSettings?.show()} onUsage={() => agentUsage?.show()}
@@ -1383,7 +1409,7 @@
                   {/key}
                 {:else}
                   {#key activeTrack?.id}
-                    <TrackInspector track={activeTrack} tracks={snapshot.project.tracks} {trackNumber} plugins={snapshot.plugins} pluginInfo={snapshot.pluginInfo} scanFailures={snapshot.scanFailures} instrumentProfiles={snapshot.instrumentProfiles} parameters={snapshot.pluginParameters}
+                    <TrackInspector onResources={() => openAppSettings('resources')} track={activeTrack} tracks={snapshot.project.tracks} {trackNumber} plugins={snapshot.plugins} pluginInfo={snapshot.pluginInfo} scanFailures={snapshot.scanFailures} instrumentProfiles={snapshot.instrumentProfiles} parameters={snapshot.pluginParameters}
                       tick={transport.tick} {timeline} masterDb={snapshot.project.masterDb} busy={busy || recording} {transport}
                       onAct={act} onMixPreview={previewMix} onInstrumentPreview={controlInstrumentPreview} />
                   {/key}
@@ -1475,7 +1501,7 @@
 <HintOverlay />
 
 <style>
-  .desktop-shell { height: 100dvh; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
+  .desktop-shell { height: 100dvh; display: grid; grid-template-columns: minmax(0,1fr); grid-template-rows: auto minmax(0, 1fr) auto; }
   .topbar { position: relative; z-index: 20; display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; min-height: 44px; padding: 5px 12px; background: var(--glass); backdrop-filter: blur(12px); border-bottom: 1px solid var(--line-soft); }
   .topbar > :global(button),
   .record-cluster > button:not(.recording),
@@ -1520,7 +1546,7 @@
   .switcher button:hover:enabled { color: var(--ink); background: color-mix(in srgb, var(--paper) 65%, transparent); border-color: transparent; }
   .switcher button[aria-pressed="true"] { border-color: transparent; background: var(--paper); color: var(--ink); box-shadow: 0 1px 2px rgb(32 31 30 / 8%); }
   .transport, .file-controls { display: flex; align-items: center; gap: 6px; }
-  .transport { flex: 1; min-width: 0; padding-left: 8px; border-left: 1px solid var(--line-soft); }
+  .transport { flex: 1 0 max-content; min-width: max-content; padding-left: 8px; border-left: 1px solid var(--line-soft); }
   .transport-deck {
     display: inline-flex;
     align-items: center;
@@ -1594,8 +1620,19 @@
   .record-keyboard-btn { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; text-align: left; }
   .record-keyboard-btn small { color: var(--subtle); font-size: 11px; }
   .record-keyboard-btn[aria-pressed="true"] small { color: var(--brand-text); }
-  @media (max-width: 960px) {
-    .transport { flex-wrap: wrap; }
+  @media (max-width: 1310px) {
+    .wordmark span { display: none; }
+    .topbar { gap: 5px; padding-inline: 8px; }
+    .topbar :global(.project-trigger) { max-width: 134px; }
+  }
+  @media (max-width: 1120px) {
+    .transport { order: 1; flex-basis: 100%; padding-left: 0; border-left: 0; justify-content: center; }
+    .switcher button { padding-inline: 6px; }
+  }
+  @media (max-width: 930px) {
+    .switcher button :global(svg) { display:none; }
+    .topbar :global(.project-trigger) { max-width: 112px; }
+    .file-controls { gap: 2px; padding-left: 3px; }
   }
   .icon-btn { display: inline-flex; align-items: center; justify-content: center; gap: 5px; }
   .compact-icon { min-width: 28px; padding-inline: 6px; }
@@ -1605,7 +1642,7 @@
   .recording-note::before, .record-btn.recording::before { content: ''; width: 7px; height: 7px; border-radius: 50%; color: var(--danger); background: var(--danger); flex-shrink: 0; animation: studio-pulse 1.3s ease-in-out infinite, studio-ring 1.3s ease-out infinite; }
   .record-btn.recording { color: var(--danger); border-color: currentColor; background: rgb(164 38 44 / 6%); padding-inline: 8px; }
   .counting-in { color: var(--brand-text); background: var(--selection); animation: studio-pulse 900ms ease-in-out infinite; }
-  .audio-detail { padding: 16px; }
+  .audio-detail { padding: 12px 16px; overflow: auto; min-height: 0; flex: 1; }
   .audio-detail p { margin-block: 8px 0; color: var(--subtle); }
   .clip-fades { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; margin-top: 12px; }
   .clip-fades label { display: grid; gap: 4px; }
@@ -1674,10 +1711,10 @@
   .thread-drawer-overlay { position: absolute; z-index: 6; inset: 8px auto 8px 8px; width: min(232px, calc(100% - 16px)); display: grid; }
   .thread-drawer-overlay > :global(.thread-drawer) { box-shadow: var(--shadow-popover); }
   .agent-main, .editor-main, .sidebar, .roll-panel { min-width: 0; min-height: 0; }
-  .editor-main { display: grid; grid-template-rows: var(--arrangement-height) 8px minmax(220px,1fr); overflow: hidden; }
+  .editor-main { display: grid; grid-template-rows: var(--arrangement-height) 8px minmax(0,1fr); overflow: hidden; }
   .diff-main { display: flex; flex-direction: column; gap: 8px; overflow: auto; }
   .arrangement-dock { min-height: 0; overflow: auto; }
-  .roll-panel { flex: 1; display: flex; flex-direction: column; min-height: 220px; overflow: hidden; }
+  .roll-panel { flex: 1; display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
   .sidebar { display: flex; flex-direction: column; overflow: hidden; }
   .project-context { display: grid; gap: 8px; padding: 14px; min-width: 0; border-bottom: 1px solid var(--line-soft); }
   .context-head { width: 100%; }
@@ -1695,8 +1732,14 @@
   .docked-chat { flex: 1; min-height: 0; }
   .inspector-scroll { overflow: auto; }
   .startup { align-self: start; margin: 24px; padding: 20px; }
-  .statusbar { display: flex; align-items: center; gap: 12px; min-height: 28px; padding: 4px 12px; color: var(--subtle); background: var(--paper); border-top: 1px solid var(--line); font-size: 12px; }
-  .statusbar > span { white-space: nowrap; }
+  .statusbar { min-width: 0; display: flex; overflow-x: auto; align-items: center; gap: 12px; min-height: 28px; padding: 4px 12px; color: var(--subtle); background: var(--paper); border-top: 1px solid var(--line); font-size: 12px; }
+  .statusbar > span, .statusbar > button { white-space: nowrap; }
+  .statusbar > button { flex-shrink: 0; }
+  @media (max-width: 1080px) {
+    .statusbar { gap: 7px; padding-inline: 8px; }
+    .statusbar > .status-right { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+    .statusbar > .hint-corner { display: none; }
+  }
   .status-right { margin-left: auto; color: var(--subtle); font-size: 11.5px; }
   .unsaved { color: var(--warning-ink, var(--warning)); font-weight: 600; }
   .sync-state { display: flex; align-items: center; gap: 6px; }

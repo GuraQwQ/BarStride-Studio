@@ -8,7 +8,8 @@
     used: number; size: number; reserve: number; download: number;
   };
   type Update = { progress: number; label: string };
-  let { visible, snapshot, onInstalled }: {
+  let { visible, snapshot, onInstalled, directory }: {
+    directory: string;
     visible: boolean; snapshot?: Snapshot | null; onInstalled: (retry: boolean) => Promise<void>;
   } = $props();
   const rates = [0, 256, 512, 1024, 2048, 5120, 10240];
@@ -91,6 +92,7 @@
   </div>
   {#if loading}<p role="status">读取资源清单…</p>
   {:else if packs.length}
+    <p class="destination" title={directory}>安装位置 · {directory}</p>
     <p>可用空间 {size(free)} · 已用 {size(packs.reduce((sum, p) => sum + p.used, 0))} · 基础音色随应用安装</p>
     {#if missing.length}
       <div class="line notice">
@@ -144,6 +146,7 @@
 </div>
 
 <style>
+  .destination { overflow-wrap: anywhere; margin-bottom: 0; }
   h3 { margin: 0; }
   p, small, label { color: var(--subtle); line-height: 1.5; font-size: 12px; }
   .line { display: flex; gap: 8px; justify-content: space-between; align-items: center; }

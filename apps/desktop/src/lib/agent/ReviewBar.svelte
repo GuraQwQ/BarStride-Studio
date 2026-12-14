@@ -78,7 +78,7 @@
 </section>
 
 <style>
-  .review-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; min-height: 38px; padding: 5px 12px; border-bottom: 1px solid var(--selection-line); background: var(--glass-tint); backdrop-filter: blur(10px); color: var(--brand-text); animation: studio-pop-down 140ms var(--ease-out) backwards; transform-origin: top center; }
+  .review-bar { flex: none; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; min-height: 38px; padding: 5px 12px; border-bottom: 1px solid var(--selection-line); background: var(--glass-tint); backdrop-filter: blur(10px); color: var(--brand-text); animation: studio-pop-down 140ms var(--ease-out) backwards; transform-origin: top center; }
   .review-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; min-width: 0; }
   .review-meta strong { font-size: 12.5px; white-space: nowrap; }
   .review-actions { display: flex; align-items: center; flex-wrap: wrap; min-width: 0; gap: 5px; margin-left: auto; }
@@ -88,5 +88,11 @@
   .ab-tag { font-size: 10.5px; font-weight: 700; opacity: 0.78; }
   .solo-btn { min-width: 26px; padding-inline: 6px; font-weight: 700; }
   .act-btn { display: inline-flex; align-items: center; gap: 4px; padding-inline: 8px; }
+  @media (max-width: 1100px), (max-height: 640px) {
+    .review-bar { padding: 4px 6px; gap: 4px; }
+    .review-actions { gap: 3px; }
+    .review-actions button { padding-inline: 5px; }
+    .review-actions .tool-sep { display: none; }
+  }
   .discard-btn:hover:enabled { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 42%, transparent); }
 </style>

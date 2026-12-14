@@ -80,6 +80,7 @@ pub(super) enum Event {
         state: Value,
         #[serde(default)]
         compactions: u32,
+        prediction: Option<String>,
     },
     Connection {
         data: Value,

@@ -1,3 +1,4 @@
+import { t } from '../i18n.svelte';
 import { beatPosition, meterAt, meterSegments, pitchName } from '../studio';
 import type { CandidateEdit, Clip, MidiControlPoint, MidiController, Note, Timeline } from '../studio';
 import { clamp, roundDelta } from './editor-grid';
@@ -315,7 +316,7 @@ function drawNote(ctx: CanvasRenderingContext2D, layout: RollLayout, note: Note,
         : kind === 'original'
           ? colors.subtle
           : colors.noteText;
-    ctx.fillText(drumMap?.get(note.pitch) ?? pitchName(note.pitch), x + 5, y + height / 2, width - 7);
+    ctx.fillText(t(drumMap?.get(note.pitch) ?? pitchName(note.pitch)), x + 5, y + height / 2, width - 7);
   }
   if (showVelocity && x >= layout.keyboardWidth) {
     const barX = x + 2.5;
@@ -404,7 +405,7 @@ function drawControlLane(ctx: CanvasRenderingContext2D, layout: RollLayout, lane
     const y = controlY(layout, controller, value);
     line(ctx, colors.beat, keyboardWidth, y, width, y, 0.8);
     ctx.fillStyle = colors.subtle;
-    ctx.fillText(label, 4, y);
+    ctx.fillText(t(label), 4, y);
   }
   const grid = (from: number, to: number) => {
     if (from >= to) return;
@@ -496,7 +497,7 @@ export function paintRoll(ctx: CanvasRenderingContext2D, layout: RollLayout, sta
         ctx.fillText(String(pitch), 6, y + row / 2);
         ctx.fillStyle = colors.ink;
         ctx.font = `${font}px "Microsoft YaHei UI", sans-serif`;
-        ctx.fillText(drum ?? pitchName(pitch), 30, y + row / 2, layout.keyboardWidth - 34);
+        ctx.fillText(t(drum ?? pitchName(pitch)), 30, y + row / 2, layout.keyboardWidth - 34);
       }
       continue;
     }
@@ -554,7 +555,8 @@ export function paintRoll(ctx: CanvasRenderingContext2D, layout: RollLayout, sta
   } else {
     ctx.fillStyle = colors.subtle;
     ctx.font = '600 10px "Microsoft YaHei UI", sans-serif';
-    ctx.fillText('力度', 4, gridBottom + (height - gridBottom) / 2);
+    const velocityLabel = t('力度');
+    ctx.fillText(velocityLabel === 'Velocity' ? 'Vel' : velocityLabel, 4, gridBottom + (height - gridBottom) / 2, 24);
     ctx.font = '9.5px Consolas, monospace';
     for (const velocity of [127, 64, 0]) {
       const y = velocityY(layout, velocity);
@@ -595,14 +597,26 @@ export function paintRoll(ctx: CanvasRenderingContext2D, layout: RollLayout, sta
     line(ctx, colors.blue, x, y, x + 3, y - 3 * direction, 1.3);
     drawDiffBadge(ctx, `${pitchName(edit.before.pitch)}→${pitchName(edit.after.pitch)}`, to.x + to.width / 2, to.y - 8, layout.keyboardWidth, width);
   }
-  const focusedNote = comparisonRole === 'original' || focus?.deleted ? focus?.before : focus?.after;
+  const focusedNote = comparisonRole === 'original' ? focus?.before
+    : focus?.deleted ? (comparisonRole ? null : focus.before) : focus?.after;
   if (focusedNote && visible(layout, focusedNote)) {
     const { x, y, width: noteWidth, height: noteHeight } = noteBounds(layout, focusedNote);
     ctx.lineWidth = 2;
-    ctx.strokeStyle = colors.focus;
+    ctx.strokeStyle = focus?.deleted ? colors.removed : colors.focus;
     ctx.beginPath();
     ctx.roundRect(x - 2, y - 2, noteWidth + 4, noteHeight + 4, 4);
     ctx.stroke();
+    if (focus && (comparisonRole || focus.deleted || !focus.before || focus.before.pitch === focus.after.pitch)) {
+      const before = focus.before;
+      const after = focus.after;
+      const badge = focus.deleted ? '−' : !before ? '+' : [
+        before.pitch !== after.pitch && pitchName(before.pitch) + '→' + pitchName(after.pitch),
+        before.start !== after.start && '↔ ' + (after.start - before.start),
+        before.length !== after.length && 'Δt ' + (after.length - before.length),
+        before.velocity !== after.velocity && 'V ' + before.velocity + '→' + after.velocity,
+      ].filter(Boolean).join('  ');
+      if (badge) drawDiffBadge(ctx, badge, x + noteWidth / 2, y - 10, layout.keyboardWidth, width);
+    }
   }
   if (ramp) {
     const { origin, point } = ramp;

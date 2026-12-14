@@ -20,7 +20,8 @@
 
   type Anchor = NonNullable<Entry['target']>;
   type ScopeTarget = { kind: 'section'; sectionId: number } | { kind: 'clip'; trackId: number; clipId: number } | { kind: 'project' };
-  let { conversation, clip, trackNumber, tracks = [], section, sections, canCreate, pending, busy, timeline, selectedIds, docked = false,
+  let { language = 'zh-CN', predictInput = false, paletteShortcut = 'Ctrl+K', recoverable = false,
+    conversation, clip, trackNumber, tracks = [], section, sections, canCreate, pending, busy, timeline, selectedIds, docked = false,
     draft = $bindable(), useSelection = $bindable(), knownClips, agentSelection, agentConnections, review,
     activeThread, threadCommands = [], otherRunning, foreignCandidate, threadsOpen = false,
     onBindScope, onAct, onReview, onEditor, onAnchor, onSettings, onUsage, onPalette, onToggleThreads, onSelectThread }: {
@@ -28,6 +29,10 @@
     clip: Clip | null;
     section: Section | null;
     sections: Section[];
+    language?: 'zh-CN' | 'en';
+    predictInput?: boolean;
+    paletteShortcut?: string;
+    recoverable?: boolean;
     trackNumber: number;
     tracks?: Track[];
     canCreate: boolean;
@@ -92,7 +97,37 @@
     ? `自动 · ${assistLabels[conversation.perception.effective]}` : assistLabels[assist]);
   const queuedAssist = $derived(running && assist !== conversation.perception.requested);
   const thinkingLabel = $derived(thinkingLevels.find(item => item.value === agentSelection.thinking)?.label ?? '随连接');
-  const centeredEmpty = $derived(!docked && turns.length === 0 && !pending && !conversation.plan && !conversation.goal && !conversation.question && !conversation.recovery);
+  const tips = [
+    ['帮我写一段 J-pop 风格的 demo，副歌要有记忆点。', 'Write a J-pop demo with a memorable chorus.'],
+    ['用八小节写一段温暖的 Neo Soul 和弦进行。', 'Write eight bars of warm neo-soul chords.'],
+    ['写一段 120 BPM 的 House 律动，让底鼓和贝斯互相留白。', 'Build a 120 BPM house groove with space between the kick and bass.'],
+    ['写一个两小节动机，在第四遍重复时换个结尾。', 'Write a two-bar motif and vary the ending on its fourth repeat.'],
+    ['帮我创作一个从安静钢琴逐渐展开的电影配乐片段。', 'Score a short cinematic cue that grows out of quiet piano.'],
+    ['给我一段轻快的 City Pop 贝斯，带一点切分。', 'Write a breezy city pop bass line with a touch of syncopation.'],
+    ['写一段 D 小调的独奏旋律，句尾多留一点呼吸。', 'Compose a D minor solo melody with space at the end of each phrase.'],
+    ['写一个六八拍的钢琴前奏，右手像水流一样起伏。', 'Write a piano intro in 6/8 with a flowing right hand.'],
+    ['用干净的电吉他和弦写一段独立流行乐的主歌。', 'Draft an indie pop verse with clean electric guitar chords.'],
+    ['先帮我规划一首两分钟的电子乐，标出每段的能量变化。', 'Plan a two-minute electronic track and map each section’s energy.'],
+    ['做一个 Lo-fi 鼓点，让军鼓略微靠后。', 'Make a lo-fi drum pattern with a slightly late snare.'],
+    ['写一段三拍子的弦乐，最后落在一个开放的和弦上。', 'Write a string passage in triple meter and land on an open chord.'],
+    ['试试用五声音阶写一段问答式旋律。', 'Try a call-and-response melody using a pentatonic scale.'],
+    ['设计一个从低通滤波逐渐打开的合成器铺底。', 'Design a synth pad with a slowly opening low-pass filter.'],
+    ['帮我写一段适合循环的游戏场景音乐，首尾自然衔接。', 'Write a seamless loop for a game scene.'],
+    ['用切分和弦和滑动贝斯做一段 UK Garage 风格的短曲。', 'Sketch a UK garage track with syncopated chords and gliding bass.'],
+  ];
+  let tipIndex = $state(Math.floor(Math.random() * tips.length));
+  let insertedTip = $state('');
+  const tip = $derived(tips[tipIndex][language === 'en' ? 1 : 0]);
+  let dismissedPrediction = $state('');
+  const suggestion = $derived(predictInput && !draft && !conversation.running && conversation.prediction !== dismissedPrediction
+    ? conversation.prediction : null);
+
+  function insertTip() {
+    insertedTip = tip;
+    fill(tip);
+    tipIndex = (tipIndex + 1 + Math.floor(Math.random() * (tips.length - 1))) % tips.length;
+  }
+
   const latestActivity = $derived.by(() => {
     for (let i = conversation.entries.length - 1; i >= 0; i--) {
       const entry = conversation.entries[i];
@@ -280,8 +315,8 @@
   });
 
   const statusBadge = $derived.by(() => {
-    if (running) return { label: '运行中', tone: 'running' as const };
     if (conversation.question) return { label: '待回复', tone: 'warning' as const };
+    if (running) return { label: '运行中', tone: 'running' as const };
     if (pending || foreignCandidate) return { label: '待审查', tone: 'warning' as const };
     return { label: '就绪', tone: 'ready' as const };
   });
@@ -349,7 +384,7 @@
     }
     if (onPalette) {
       items.push({
-        id: 'open-palette', group: '工作区', label: '打开全局命令面板', shortcut: 'Ctrl+K',
+        id: 'open-palette', group: '工作区', label: '打开全局命令面板', shortcut: paletteShortcut,
         description: '检索播放、审查与工作区全部快捷操作', keywords: 'palette command 命令 面板',
         run: () => { onPalette(); },
       });
@@ -373,7 +408,8 @@
       return section ? `${section.name} · ${barSpan(barStart(section.startBar, timeline), barStart(section.startBar + section.bars, timeline), timeline)}` : `原段落 · ${barSpan(anchor.start, anchor.start + anchor.length, timeline)}`;
     }
     if (!anchor.clip) return anchor.length ? `全曲${barSpan(anchor.start, anchor.start + anchor.length, timeline)}` : '整个工程';
-    return `MIDI 轨 ${anchor.track} · 全曲${barSpan(anchor.start, anchor.start + anchor.length, timeline)}`;
+    const track = tracks.find(item => item.clips.some(c => c.id === anchor.clip));
+    return `${track?.name || `MIDI 轨 ${anchor.track}`} · 全曲${barSpan(anchor.start, anchor.start + anchor.length, timeline)}`;
   }
 
   function anchors(entry: Entry & { anchors?: Anchor[] }): Anchor[] {
@@ -531,7 +567,10 @@
       mode: effectiveMode, connection: agentSelection.connection || undefined,
       model: selectedModel?.id, thinking: agentSelection.thinking || undefined, ...range });
     if (sent && draft === original) draft = '';
-    if (sent) newest();
+    if (sent) {
+      dismissedPrediction = '';
+      newest();
+    }
   }
 
   function fill(prompt: string, nextMode?: AgentSelection['mode']) {
@@ -636,6 +675,17 @@
 
   function composerKey(event: KeyboardEvent) {
     if (event.isComposing) return;
+    if (suggestion && !commandMenuVisible && !mentionMenuVisible) {
+      if (event.key === 'Tab' && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
+        event.preventDefault();
+        fill(suggestion);
+        return;
+      }
+      if (event.key === 'Escape') {
+        dismissedPrediction = suggestion;
+        return;
+      }
+    }
     if (inlineSlash !== null && !slashDismissed && handleMenuKey(event)) return;
     if (handleMentionKey(event)) return;
     if (event.key !== 'Enter') return;
@@ -672,7 +722,7 @@
   {/each}
 {/snippet}
 
-<section class:docked class:centered-empty={centeredEmpty} class="agent-chat" aria-label="制作对话">
+<section class:docked class="agent-chat" aria-label="制作对话">
   {#if !docked}
     <header class="chat-heading section-heading">
       <div class="heading-left">
@@ -690,9 +740,9 @@
         <span class="heading-meta">{activeThread?.scopeHint || (scope ? describe(scope) : '整个工程')}</span>
       </div>
       {#if onPalette}
-        <button type="button" class="palette-trigger" title="打开全局命令面板 (Ctrl+K)" onclick={onPalette}>
+        <button type="button" class="palette-trigger" title="打开全局命令面板" onclick={onPalette}>
           <span>命令</span>
-          <kbd class="mono">Ctrl+K</kbd>
+          {#if paletteShortcut}<kbd class="mono">{paletteShortcut}</kbd>{/if}
         </button>
       {/if}
     </header>
@@ -725,7 +775,6 @@
                 <BrandMark size={44} agent />
               </div>
               <h2>{canCreate ? '从这里，开始下一段乐句。' : clip ? (clip.notes.length ? '继续雕琢当前乐段' : '从空片段起草旋律') : '选择片段，或从全曲出发'}</h2>
-              <p class="launch-sub">输入 <kbd class="mono">/</kbd> 快捷命令 · <kbd class="mono">@</kbd> 引用轨道或段落 · <kbd class="mono">Enter</kbd> 发送 · <kbd class="mono">Ctrl+K</kbd> 全局命令</p>
             </div>
           {/if}
         {/if}
@@ -820,7 +869,10 @@
             {:else}<button class="review-link" onclick={onReview}>审查这组候选</button>{/if}
           </div>
         {/if}
-        {#if running}
+        {#if recoverable && !running}
+          <button class="restore-link" disabled={busy} onclick={() => void onAct({kind: 'restore_candidate'})}>恢复上次待审候选</button>
+        {/if}
+        {#if running && !conversation.question}
           <div class="thinking-row" role="status" aria-live="polite">
             <BrandMark agent size={22} thinking listening={conversation.listening} />
             <span>{conversation.listening?.length ? '正在分析试听音频…' : latestActivity || '正在思考与处理制作请求…'}</span>
@@ -909,6 +961,7 @@
         {/if}
         {#if scope || clip || section}
           <div class="anchors composer-scope">
+            {#if pending}<span class="scope-label">接下来修改</span>{/if}
             {#if scope}<button class="context-chip" type="button" title="定位上下文" onclick={() => onAnchor(scope!)}>{describe(scope)}{scope.noteIds?.length ? ` · ${scope.noteIds.length} 个音符` : ''}</button>
             {:else}<span class="context-chip muted">整个工程</span>{/if}
             {#if clip || section}<button class="plain context-switch" type="button" onclick={() => { useSelection = !useSelection; }}>{scope ? '切到整个工程' : '绑定当前选区'}</button>{/if}
@@ -917,19 +970,11 @@
 
         <textarea id={docked ? 'dock-prompt' : 'agent-prompt'} aria-label="制作指令" bind:this={composer} bind:value={draft} rows="1" maxlength="4000"
           oninput={syncCaret} onclick={syncCaret} onkeyup={syncCaret}
-          onkeydown={composerKey} placeholder={agentSelection.mode === 'ask' ? '询问当前工程或选区（/ 命令 · @ 引用上下文）' : agentSelection.mode === 'plan' ? '描述要完成的制作目标（/ 命令 · @ 引用上下文）'
-            : scope?.section ? '描述想为这个段落写怎样的伴奏（/ 命令 · @ 引用上下文）' : scope && clip?.notes.length ? '描述想怎样修改这个片段（/ 命令 · @ 引用上下文）' : '描述想写的旋律或节奏（/ 命令 · @ 引用上下文）'}></textarea>
+          onkeydown={composerKey} placeholder={suggestion || (agentSelection.mode === 'ask' ? '询问当前工程或选区（/ 命令 · @ 引用上下文）' : agentSelection.mode === 'plan' ? '描述要完成的制作目标（/ 命令 · @ 引用上下文）'
+            : scope?.section ? '描述想为这个段落写怎样的伴奏（/ 命令 · @ 引用上下文）' : scope && clip?.notes.length ? '描述想怎样修改这个片段（/ 命令 · @ 引用上下文）' : '描述想写的旋律或节奏（/ 命令 · @ 引用上下文）')}></textarea>
 
-        {#if !docked && !running && agentSelection.mode === 'edit' && turns.length > 0 && (scope?.section || clip?.notes.length)}
-          <div class="quick-prompts">
-            {#if scope?.section}
-              <button type="button" class="prompt-pill" onclick={() => fill('保留主旋律，对照当前段落的长音、切分和琶音伴奏。')}>生成段落伴奏</button>
-            {:else if clip?.notes.length}
-              <button type="button" class="prompt-pill" onclick={() => fill('微调当前片段的力度起伏，让乐句更有强弱层次，不改变音高和节奏。')}>微调力度起伏</button>
-              <button type="button" class="prompt-pill" onclick={() => fill('在当前调性内为这段旋律生成贴合的和声二声部。')}>生成和声二声部</button>
-              <button type="button" class="prompt-pill" onclick={() => fill('检查当前音符与和声是否存在不协和碰撞，给出局部音高微调建议。')}>检查音区碰撞</button>
-            {/if}
-          </div>
+        {#if suggestion}
+          <button type="button" class="suggestion" aria-label="接受预测输入" onclick={() => fill(suggestion!)}>Tab 填入</button>
         {/if}
 
         <div class="composer-bar">
@@ -1097,11 +1142,18 @@
         </div>
       </form>
 
+      {#if !docked && !running && !pending && !turns.length && (!draft || draft === insertedTip)}
+        <button class="tip" type="button" aria-label="输入建议" disabled={busy} onclick={insertTip}>{tip}</button>
+      {/if}
       <div class="telemetry-strip" aria-label="会话状态与上下文遥测">
         <div class="telemetry-left">
+          {#if !agentConnections.connections.length && !running}
+            <button type="button" class="plain setup-link" disabled={busy} onclick={onSettings}>设置模型</button>
+          {:else}
           <span class="state-dot" class:running={statusBadge.tone === 'running'} class:warning={statusBadge.tone === 'warning'}>
             <i></i>{statusBadge.label}
           </span>
+          {/if}
           {#if hasUsage}
             {#if !docked}
               <span class="ctx-meter" title={telemetry.contextTokens != null ? `已用 ${telemetry.contextTokens.toLocaleString('zh-CN')} / ${telemetry.contextWindow?.toLocaleString('zh-CN')}` : '尚未产生上下文记录'}>
@@ -1144,7 +1196,6 @@
 
 <style>
   .agent-chat { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; height: 100%; min-height: 0; min-width: 0; background: var(--paper); }
-  .agent-chat.centered-empty { grid-template-rows: auto minmax(120px, 1fr) auto minmax(80px, 1.35fr); }
   .docked { grid-template-rows: minmax(0, 1fr) auto; }
   .chat-heading { padding: 8px 16px; border-bottom: 1px solid var(--line-soft); background: var(--paper); }
   .heading-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
@@ -1160,17 +1211,13 @@
   .palette-trigger kbd { font-size: 10.5px; color: var(--subtle); background: var(--canvas); border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; }
   .conversation-region { position: relative; min-height: 0; }
   .conversation-scroll { height: 100%; overflow: auto; padding: 16px 18px; overscroll-behavior: contain; }
-  .centered-empty .conversation-scroll { padding-bottom: 14px; }
   .chat-column { width: min(100%, 720px); margin-inline: auto; }
   .empty-column { min-height: 100%; display: grid; align-content: center; }
-  .centered-empty .empty-column { align-content: end; }
 
   /* 居中极简启动台 */
   .launchpad { display: grid; justify-items: center; text-align: center; gap: 10px; padding: 12px 12px 6px; }
   .launch-mark { display: grid; place-items: center; }
   .launchpad h2 { font-size: 22px; font-weight: 600; letter-spacing: -0.025em; color: var(--ink); }
-  .launch-sub { margin: 0; font-size: 12.5px; color: var(--subtle); }
-  .launch-sub kbd { font-size: 11px; color: var(--ink); background: var(--canvas); border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; }
 
   .empty-chat { display: grid; gap: 10px; justify-items: start; margin-top: 12px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
   .turn + .turn { margin-top: 20px; }
@@ -1299,8 +1346,8 @@
 
   .slash-popover { position: absolute; bottom: calc(100% + 6px); left: 0; z-index: 28; width: min(320px, 100%); display: grid; gap: 4px; padding: 6px; background: var(--glass); backdrop-filter: blur(16px); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow-popover); }
   .slash-search { width: 100%; min-height: 28px; padding: 4px 8px; font-size: 12px; border-color: var(--line); background: var(--paper); border-radius: 6px; }
-  .slash-list { display: grid; gap: 2px; max-height: 236px; overflow: auto; }
-  .slash-item { display: grid; gap: 1px; width: 100%; text-align: left; padding: 6px 8px; min-height: 30px; border: 0; border-radius: 6px; background: transparent; }
+  .slash-list { display: grid; grid-auto-rows: max-content; gap: 2px; max-height: 236px; overflow: auto; }
+  .slash-item { display: grid; height: auto; line-height: 1.4; white-space: normal; gap: 1px; width: 100%; text-align: left; padding: 6px 8px; min-height: 30px; border: 0; border-radius: 6px; background: transparent; }
   .slash-item.active, .slash-item:hover:enabled { background: var(--selection); color: var(--brand-text); }
   .slash-item.selected .slash-label::after { content: ' · 当前'; font-weight: 400; font-size: 11px; color: var(--brand-text); }
   .slash-main { display: flex; align-items: center; gap: 6px; }
@@ -1310,15 +1357,13 @@
   .slash-desc { font-size: 11px; color: var(--subtle); }
   .slash-empty { margin: 6px 8px; font-size: 12px; color: var(--subtle); }
 
-  .quick-prompts { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
-  .prompt-pill { min-height: 23px; padding: 1px 8px; border-radius: 999px; font-size: 11.5px; color: var(--subtle); background: var(--panel); border-color: var(--line); }
-  .prompt-pill:hover:enabled { color: var(--brand-text); background: var(--selection); border-color: var(--selection-line); }
-  .submit-group { display: flex; align-items: center; gap: 5px; margin-left: auto; flex-shrink: 0; }
-  .replace-btn, .stop-btn { min-height: 26px; padding: 2px 8px; font-size: 12px; }
-  .send-btn { width: 30px; height: 30px; min-height: 30px; padding: 0; display: inline-flex; align-items: center; justify-content: center; border-radius: 8px; }
-  .send-btn:disabled { background: var(--recessed); border-color: transparent; color: var(--disabled-ink); }
-  .send-btn:active:enabled { transform: scale(0.94); }
-
+  .tip, .suggestion, .setup-link, .restore-link, .scope-label { font-size: 12px; color: var(--subtle); }
+  .tip, .suggestion, .setup-link, .restore-link { min-height: 22px; border-color: transparent; background: transparent; padding: 2px 5px; }
+  .tip { color: color-mix(in srgb, var(--ink) 62%, var(--paper)); height: auto; justify-self: center; max-width: 100%; white-space: normal; text-align: center; }
+  .suggestion { justify-self: start; }
+  .restore-link { justify-self: center; margin-inline: auto; }
+  .tip:hover:enabled, .suggestion:hover:enabled, .restore-link:hover:enabled { color: var(--brand-text); background: var(--selection); }
+  .setup-link, .restore-link { color: var(--brand-text); }
   .telemetry-strip { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 22px; padding: 0 4px; font-size: 11.5px; color: var(--subtle); }
   .telemetry-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
   .state-dot { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
@@ -1339,9 +1384,7 @@
   .conversation-error { margin: 2px 4px 0; color: var(--danger); font-size: 12px; animation: studio-fade-up 150ms var(--ease-out) both; }
   .docked .conversation-scroll { padding: 12px; }
   .docked .composer-region { padding: 0 8px 8px; }
-  .centered-empty .mode-popover,
-  .model-popover:global(.opens-down),
-  .centered-empty .slash-popover {
+  .model-popover:global(.opens-down) {
     bottom: auto;
     top: calc(100% + 8px);
     transform-origin: top left;

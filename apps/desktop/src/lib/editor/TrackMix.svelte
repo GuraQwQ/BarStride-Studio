@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Mix, StudioAction, Track } from '../studio';
+  import PeakMeter from './PeakMeter.svelte';
   import Knob from '../ui/Knob.svelte';
   import LevelMeter from '../ui/LevelMeter.svelte';
   import { hint } from '../ui/hint.svelte';
@@ -12,6 +13,10 @@
     strip?: boolean;
   } = $props();
 
+  let held = $state(0);
+  $effect(() => {
+    if (strip && track.peak > held) held = track.peak;
+  });
   let dbPreview = $state<number | null>(null);
   let panPreview = $state<number | null>(null);
 
@@ -78,14 +83,14 @@
             onchange={(event) => void commit('db', event.currentTarget.valueAsNumber)} />
         </div>
       </div>
-      <div class="db-scale mono" aria-hidden="true">
-        <span>+6</span><span>0</span><span>-12</span><span>-30</span><span>-∞</span>
-      </div>
-      <div class="meter-col">
-        <LevelMeter value={track.peak} orientation="vertical" segments={18} label="轨道电平" />
-      </div>
+      <PeakMeter peak={track.peak} {held} label="轨道电平" />
     </div>
-    <output class="strip-db mono">{shownDb} dB</output>
+    <div class="readings mono">
+      <output>{shownDb} dB</output>
+      <button type="button" class="peak plain" class:limit={held >= 1} onclick={() => held = track.peak}
+        use:hint={{ title: held >= 1 ? '峰值达到满幅' : '峰值保持', detail: '自打开调音台以来的最高读数（dBFS），点击重置' }}
+        aria-label="重置轨道峰值保持">{held >= 1 ? '≥0' : held > 0.0000316 ? (20 * Math.log10(held)).toFixed(1) : '−∞'}</button>
+    </div>
     <div class="ms-row">
       <button type="button" class="ms-btn mute" disabled={busy} aria-label="静音" aria-pressed={track.mix.muted}
         use:hint={{ title: '静音 (Mute)', detail: '暂时关闭该通道的声音输出' }}
@@ -191,7 +196,7 @@
   .strip-pan { display: grid; place-items: center; }
   .strip-fader-area {
     display: grid;
-    grid-template-columns: 28px auto 12px;
+    grid-template-columns: 28px auto;
     align-items: center;
     gap: 6px;
     height: var(--fader-length);
@@ -205,19 +210,8 @@
     margin: 0;
     transform: translate(-50%, -50%) rotate(-90deg);
   }
-  .db-scale {
-    display: flex;
-    flex-direction: column;
-    justify-content: space-between;
-    height: calc(var(--fader-length) - 8px);
-    font-size: 9px;
-    line-height: 1;
-    color: var(--subtle);
-    opacity: 0.72;
-    text-align: right;
-    user-select: none;
-  }
-  .meter-col { display: flex; align-items: center; height: var(--fader-length); }
-  .strip-db { font-size: 11px; color: var(--subtle); }
+  .readings { display: flex; justify-content: center; align-items: center; gap: 4px; font-size: 11px; }
+  .readings .peak { background: var(--canvas); border-radius: 4px; min-height: 20px; padding: 2px 4px; color: var(--subtle); font: inherit; }
+  .readings .limit { color: var(--danger); font-weight: 700; }
   .strip .ms-row { width: 100%; }
 </style>

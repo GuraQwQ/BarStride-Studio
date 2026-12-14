@@ -5,9 +5,13 @@
   import CandidateInstruments from './CandidateInstruments.svelte';
   import ScriptReview from './ScriptReview.svelte';
   import CandidateThumbnail from './CandidateThumbnail.svelte';
+  import { connectionModels, type AgentConnections, type AgentSelection } from './controls';
   import { compareInstruments, noteChange } from './candidate';
 
-  let { candidate, tracks, audition, auditionConfig, transport, busy, onAct, onLocate, onCompare, onRegenerate, timeline, modelReview, scriptThread, agentRunning, inline = false, comparing = false, activeClip = null }: {
+  let { agentConnections, agentSelection, onSettings, candidate, tracks, audition, auditionConfig, transport, busy, onAct, onLocate, onCompare, onRegenerate, timeline, modelReview, scriptThread, agentRunning, inline = false, comparing = false, activeClip = null }: {
+    agentSelection: AgentSelection;
+    agentConnections: AgentConnections;
+    onSettings: () => void;
     candidate: Candidate;
     tracks: Track[];
     audition: Snapshot['audition'];
@@ -28,6 +32,11 @@
   } = $props();
 
   let listen = $state(true);
+  const connection = $derived(agentConnections.connections.find(c => c.id === (agentSelection.connection || agentConnections.defaultConnection)));
+  const model = $derived(connectionModels(connection).find(m => m.id === (agentSelection.model || connection?.model)));
+  const input = $derived(model?.input ?? connection?.input);
+  const ready = $derived(!!connection && !!model && connection.configured !== false);
+  const canListen = $derived(ready && connection?.audioListening === true && input?.includes('audio') !== false);
   const levels = { note: '音符', clip: '片段', time_range: '时间范围', track: '整轨', bus: '总线', master: '主输出', project: '全工程' };
   const trackName = (id: number) => id === 0 ? '主输出' : tracks.find(t => t.id === id)?.name ?? `轨道 ${id}`;
   const meter = (value: number | null) => value?.toFixed(2) ?? '—';
@@ -171,8 +180,18 @@
   {/snippet}
   {#if !candidate.fresh && onRegenerate}<button class="plain" disabled={busy} onclick={onRegenerate}>按当前工程重新生成</button>{/if}
   <div class="model-review">
-    <label><input type="checkbox" bind:checked={listen} disabled={busy || agentRunning} /> 已授权时盲听 A/B（最多 3 个窗口）</label>
-    <button type="button" disabled={busy || agentRunning || !enabled.length || !candidate.fresh} onclick={() => onAct({ kind: 'review_candidate', listen })}>运行模型复核</button>
+    {#if !ready}
+      <button type="button" class="plain" onclick={onSettings}>设置复核模型</button>
+    {:else}
+      <small>{model?.name} · {canListen && listen ? (input ? '盲听与本地证据' : '发送前确认听音能力') : '仅使用本地分析证据'}</small>
+      {#if canListen}
+        <label><input type="checkbox" bind:checked={listen} disabled={busy || agentRunning} /> 盲听 A/B（最多 3 个窗口）</label>
+      {:else}
+        <button type="button" class="plain" onclick={onSettings}>{connection?.audioListening ? '模型不支持音频输入' : '直接听音未开启'}</button>
+      {/if}
+      <button type="button" disabled={busy || agentRunning || !enabled.length || !candidate.fresh}
+        onclick={() => onAct({ kind: 'review_candidate', listen: canListen && listen, connection: connection?.id, model: model?.id, thinking: agentSelection.thinking || undefined })}>运行模型复核</button>
+    {/if}
     {#if modelReview}
       {@const evidence = modelReview.evidence}
       <details open={modelReview.fresh}>
@@ -271,6 +290,7 @@
   .actions button { flex: 1 1 auto; }
   .review-status { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-height: 24px; color: var(--subtle); font-size: 12px; }
   .model-review { display: grid; gap: 6px; justify-items: start; }
+  .model-review small { color: var(--subtle); overflow-wrap: anywhere; }
   .model-review label { font-size: 12px; color: var(--subtle); }
   .model-review p { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 160px; overflow: auto; }
 </style>

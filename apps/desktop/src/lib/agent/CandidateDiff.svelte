@@ -1,9 +1,10 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import CandidateInstruments from './CandidateInstruments.svelte';
   import PianoRoll from '../editor/PianoRoll.svelte';
   import type { Candidate, CandidateEdit, MidiController, Snapshot, StudioAction, Track, Transport, Timeline } from '../studio';
   import { auditionSource, barNumber, barSpan, barStart, beatPosition } from '../studio';
-  import { alignClips, compareInstruments, compareNotes } from './candidate';
+  import { alignClips, compareInstruments, compareNotes, noteChange } from './candidate';
   import { compareControlPoints, describeControlValue, midiControllerIds, midiControllers, takeControlPoints } from '../editor/midi-controls';
   import ReviewBar from './ReviewBar.svelte';
 
@@ -54,9 +55,7 @@
     });
   });
   const clipId = $derived(affected.find(item => item.clip.id === selectedClip)?.clip.id ?? affected[0]?.clip.id);
-  const group = $derived(candidate.groups.find(item => item.clip === clipId));
   const base = $derived(clipId == null ? null : clips.get(clipId)?.clip ?? null);
-  const edits = $derived(group ? candidate.groups.filter((item) => item.clip === group.clip && item.enabled && item.fresh).flatMap((item) => item.edits) : []);
   const projected = $derived(clipId == null ? null : preview.get(clipId)?.clip ?? (hadProjection ? null : base));
   const pair = $derived(alignClips(base, projected));
   const original = $derived(pair?.[0] ?? null);
@@ -74,23 +73,57 @@
   const activeLane = $derived(selectedComparison === clipId && requestedLane === 'velocity' ? undefined
     : controllerDiffs.find(item => selectedComparison === clipId && requestedLane === item.controller) ?? controllerDiffs[0]);
   const controllerCount = $derived(controllerDiffs.reduce((sum, item) => sum + item.changes.length, 0));
+  const layeredEdits = $derived(original && alternate
+    ? compareNotes(original, alternate).sort((a, b) => a.after.start - b.after.start || a.after.pitch - b.after.pitch) : []);
+  const changeCount = $derived(activeLane?.changes.length ?? layeredEdits.length);
   let octaveOffset = $state(0);
-  const comparison = $derived.by(() => {
-    if (!original) return undefined;
-    const focal = focus ?? edits[0];
-    const length = original.length;
-    const focalTick = activeLane?.changes[0]?.tick ?? focal?.after.start;
-    const first = barNumber(original.start + (focalTick ?? 0), timeline);
-    const last = barNumber(original.start + length - 1, timeline);
-    const windowBar = Math.min(first, last - 3);
-    const start = whole || focalTick == null ? 0 : Math.max(0, barStart(windowBar, timeline) - original.start);
-    const pitch = focal?.after.pitch ?? original.notes[0]?.pitch ?? alternate?.notes[0]?.pitch ?? drumKeys?.[0]?.[0] ?? 60;
-    const related = focal?.before?.pitch ?? pitch;
-    const pitchBottom = Math.max(0, Math.min(98, Math.floor((pitch + related - 29) / 2) + octaveOffset));
-    return { start, end: whole || focalTick == null ? length : Math.min(length, barStart(windowBar + 4, timeline) - original.start), pitchBottom };
+  let cursor = $state(0);
+  const index = $derived(Math.min(cursor, Math.max(0, changeCount - 1)));
+  const focal = $derived(activeLane ? null : layeredEdits[index] ?? null);
+  const point = $derived(activeLane?.changes[index]);
+  const focalTick = $derived(point?.tick ?? focal?.after.start);
+
+  const variant = $derived(candidate.variant);
+  $effect(() => {
+    const requested = focus;
+    const id = clipId;
+    void variant;
+    cursor = 0;
+    octaveOffset = 0;
+    whole = false;
+    if (!requested) return;
+    const note = requested.before?.id || requested.after.id;
+    const match = untrack(() => layeredEdits.findIndex(edit => note ? (edit.before?.id ?? edit.after.id) === note
+      : edit.after.pitch === requested.after.pitch && edit.after.start === requested.after.start));
+    if (match >= 0) {
+      selectedComparison = id;
+      requestedLane = 'velocity';
+      cursor = match;
+    }
   });
 
-  const layeredEdits = $derived(original && alternate ? compareNotes(original, alternate) : []);
+  function navigate(step: number) {
+    cursor = (index + step + changeCount) % changeCount;
+    whole = false;
+    octaveOffset = 0;
+  }
+
+  const comparison = $derived.by(() => {
+    if (!original) return undefined;
+    const length = original.length;
+    const first = barNumber(original.start + Math.min(focalTick ?? 0, focal?.before?.start ?? Infinity), timeline);
+    const last = barNumber(original.start + length - 1, timeline);
+    const windowBar = Math.max(1, Math.min(first - 1, last - 3));
+    const start = whole || focalTick == null ? 0 : Math.max(0, barStart(windowBar, timeline) - original.start);
+    const lastTick = Math.max(focalTick ?? 0, focal?.before?.start ?? 0);
+    const end = whole || focalTick == null ? length : Math.min(length, Math.max(barStart(windowBar + 4, timeline) - original.start, lastTick + 240));
+    const pitch = focal?.after.pitch ?? original.notes[0]?.pitch ?? alternate?.notes[0]?.pitch ?? drumKeys?.[0]?.[0] ?? 60;
+    const related = focal?.before?.pitch ?? pitch;
+    const rows = Math.min(128, Math.max(30, Math.abs(pitch - related) + 5));
+    const pitchBottom = Math.max(0, Math.min(128 - rows, Math.floor((pitch + related - rows + 1) / 2) + octaveOffset));
+    return { start, end, pitchBottom, rows };
+  });
+
   const changedCount = $derived(layeredEdits.filter(edit => edit.before !== null).length);
   const proposedCount = $derived(layeredEdits.filter(edit => !edit.deleted).length);
   const activeMeta = $derived(affected.find(item => item.clip.id === clipId));
@@ -132,15 +165,17 @@
             <select aria-label="候选对比泳道" value={activeLane?.controller ?? 'velocity'} onchange={event => {
               selectedComparison = clipId;
               requestedLane = event.currentTarget.value as typeof requestedLane;
+              cursor = 0;
+              whole = false;
             }}>
               <option value="velocity">力度</option>
               {#each controllerDiffs as item (item.controller)}<option value={item.controller}>{midiControllers[item.controller].label}</option>{/each}
             </select>
           {/if}
-          {#if focus || edits.length || controllerDiffs.length}<button type="button" aria-pressed={whole} onclick={() => { whole = !whole; }}>{whole ? '定位区域' : '全片段'}</button>{/if}
+          {#if changeCount || controllerDiffs.length}<button type="button" aria-pressed={whole} onclick={() => { whole = !whole; }}>{whole ? '定位区域' : '全片段'}</button>{/if}
           {#if !drumKeys}
             <button type="button" disabled={comparison?.pitchBottom === 0} onclick={() => { octaveOffset -= 12; }}>低八度</button>
-            <button type="button" disabled={comparison?.pitchBottom === 98} onclick={() => { octaveOffset += 12; }}>高八度</button>
+            <button type="button" disabled={comparison && comparison.pitchBottom + comparison.rows === 128} onclick={() => { octaveOffset += 12; }}>高八度</button>
           {/if}
         </div>
       {/if}
@@ -158,6 +193,22 @@
       onSelect={ids => { selectedHummingNotes = ids; }} onEdit={editHummingNotes} {timeline} {drumKeys} canEditNotes={!busy} canEditControls={false} />
   </div>
 {:else if original && alternate}
+  {#if changeCount && focalTick != null}
+    <nav class="change-nav" aria-label="定位改动">
+      <button type="button" aria-label="上一处改动" disabled={changeCount < 2} onclick={() => navigate(-1)}>‹</button>
+      <span class="mono">{index + 1} / {changeCount}</span>
+      <button type="button" aria-label="下一处改动" disabled={changeCount < 2} onclick={() => navigate(1)}>›</button>
+      <span class="mono">{beatPosition(original.start + focalTick, timeline)}</span>
+      <span class="change-label" aria-live="polite" class:deletion={focal?.deleted || (point && point.after == null)}>
+        {#if focal}
+          {noteChange(focal)}
+        {:else if activeLane && point}
+          {midiControllers[activeLane.controller].label} · {point.before == null ? '新增' : describeControlValue(activeLane.controller, point.before)}
+          → {point.after == null ? '删除' : describeControlValue(activeLane.controller, point.after)}
+        {/if}
+      </span>
+    </nav>
+  {/if}
   {#if activeLane}
     <details class="panel controller-diff">
       <summary>{midiControllers[activeLane.controller].label} · {activeLane.changes.length} 处控制点改动</summary>
@@ -181,7 +232,7 @@
           <span class="status-chip">{controllerCount ? `${controllerCount} 处控制器改动` : `${proposedCount} 处建议音符`}</span>
         </header>
         {#if activeLane}<div class="control-legend"><span class="original">原版</span><span class="proposed">候选版</span></div>{/if}
-        <PianoRoll clip={original} {tick} edits={layeredEdits} {focus} selectedIds={[]} onSelect={ignore} onEdit={onAct} readOnly {comparison} {timeline} {loopRange} {onLoopRange}
+        <PianoRoll clip={original} {tick} edits={layeredEdits} focus={focal} selectedIds={[]} onSelect={ignore} onEdit={onAct} readOnly {comparison} {timeline} {loopRange} {onLoopRange}
           {drumKeys} comparisonController={activeLane?.controller} comparisonOriginal={activeLane?.before} comparisonPoints={activeLane?.after} />
       </section>
     {:else}
@@ -190,7 +241,7 @@
           <h2>原版</h2>
           <span class="status-chip warning">{activeLane ? `${activeLane.before.length} 个控制点` : changedCount ? `${changedCount} 处将被替换` : '保持原样'}</span>
         </header>
-        <PianoRoll clip={original} {tick} edits={layeredEdits} {focus} selectedIds={[]} onSelect={ignore} onEdit={onAct}
+        <PianoRoll clip={original} {tick} edits={layeredEdits} focus={focal} selectedIds={[]} onSelect={ignore} onEdit={onAct}
           readOnly comparisonRole="original" {comparison} {timeline} {loopRange} {onLoopRange} {drumKeys} comparisonController={activeLane?.controller} />
       </section>
       <section class="panel diff-pane">
@@ -198,7 +249,7 @@
           <h2>候选版</h2>
           <span class="status-chip">{activeLane ? `${activeLane.after.length} 个控制点` : `${proposedCount} 处建议音符`}</span>
         </header>
-        <PianoRoll clip={alternate} {tick} edits={layeredEdits} {focus} selectedIds={[]} onSelect={ignore} onEdit={onAct}
+        <PianoRoll clip={alternate} {tick} edits={layeredEdits} focus={focal} selectedIds={[]} onSelect={ignore} onEdit={onAct}
           readOnly comparisonRole="candidate" {comparison} {timeline} {loopRange} {onLoopRange} {drumKeys} comparisonController={activeLane?.controller} />
       </section>
     {/if}
@@ -208,11 +259,15 @@
 {/if}
 
 <style>
-  .diff-bar { flex: 0 0 auto; overflow: hidden; }
+  .diff-bar { flex: none; max-height: 40%; overflow: auto; }
+  .change-nav { display: flex; align-items: center; gap: 8px; color: var(--subtle); font-size: 12px; padding-inline: 6px; }
+  .change-nav button { min-height: 24px; min-width: 26px; font-size: 18px; line-height: 1; padding: 0 4px; }
+  .change-label { color: var(--brand-text); font-weight: 600; }
+  .change-label.deletion { color: var(--danger); }
   .diff-viewport-controls { display: inline-flex; align-items: center; flex-wrap: wrap; min-width: 0; gap: 5px; padding-left: 8px; border-left: 1px solid var(--selection-line); }
   .diff-viewport-controls select, .diff-viewport-controls button { max-width: 100%; min-height: 24px; padding: 1px 7px; font-size: 12px; }
   .diff-target { font-size: 12px; color: var(--brand-text); opacity: 0.85; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .comparison { display: grid; flex: 1; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 8px; min-width: 0; min-height: 250px; }
+  .comparison { display: grid; flex: 1; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 8px; min-width: 0; min-height: 160px; }
   .comparison.compact { grid-template-columns: minmax(0, 1fr); min-height: 166px; }
   .comparison.compact :global(.piano-roll.readonly .canvas-frame) { min-height: 108px; }
   .diff-pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }

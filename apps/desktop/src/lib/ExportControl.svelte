@@ -161,6 +161,9 @@
           onclick={() => void chooseDirectory()}><Icon name="folder" size={14} /></button>
       </div>
     {/if}
+    {#if path}
+      <small class="output-name mono" title={path}>{path.split(/[\\/]/).filter(Boolean).at(-1)}</small>
+    {/if}
     {#if !exportingMidi}
       <fieldset disabled={busy || exportJob?.running}>
         <legend>音频质量</legend>
@@ -240,6 +243,7 @@
   .dir-icon-btn { display: inline-flex; align-items: center; justify-content: center; min-width: 30px; padding-inline: 7px; }
   .export-form { display: grid; gap: 10px; margin-top: 12px; }
   .export-form label { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+  .output-name { display: block; overflow-wrap: anywhere; color:var(--brand-text); }
   .path-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .path-row label { flex: 1; min-width: 240px; }
   .export-form input:not([type='checkbox']) { flex: 1; min-width: 180px; }

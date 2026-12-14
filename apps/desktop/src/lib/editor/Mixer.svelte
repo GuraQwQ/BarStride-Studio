@@ -8,7 +8,7 @@
   import Sidechain from './Sidechain.svelte';
   import { studio, builtinEffects, type BuiltinEffect, type Mix, type Snapshot, type StudioAction, type Track, type TrackEffect, type Transport } from '../studio';
   import Icon from '../ui/Icon.svelte';
-  import LevelMeter from '../ui/LevelMeter.svelte';
+  import PeakMeter from './PeakMeter.svelte';
   import { hint } from '../ui/hint.svelte';
 
   let { tracks, trackId, transport, masterEffects, masterDb, parameters, plugins, pluginInfo, busy, onAct, onMixPreview, onInspect }: {
@@ -27,6 +27,17 @@
   } = $props();
 
   let channels = $state<HTMLDivElement>();
+  const widths = { compact: 110, normal: 146, expanded: 198 };
+  let density = $state<keyof typeof widths>('normal');
+  let viewportWidth = $state(0);
+  let expanded = $state<number[]>([]);
+  const active = $derived(tracks.find(item => item.id === trackId) ?? tracks[0]);
+  const roomForDetails = $derived(viewportWidth - tracks.length * widths[density] >= 364);
+  const buses = $derived(new Map(tracks.filter(t => t.kind === 'bus').map(t => [t.id, t.name || 'Bus ' + t.id])));
+  function effectLabel(track: Track, effect: TrackEffect) {
+    return effect.type === 'builtin' ? builtinEffects[effect.effect]
+      : pluginInfo.find(item => item.track === track.id && item.slot === effect.id)?.name ?? effect.path.split(/[\\/]/).at(-1);
+  }
   let showMasterChain = $state(false);
   let effectChoice = $state('limiter');
   let relinking = $state<number | null>(null);
@@ -88,10 +99,15 @@
   });
 </script>
 
-<main class="mixer panel" aria-labelledby="mixer-heading">
+<main class="mixer panel" data-density={density} style:--channel-width={widths[density] + 'px'} aria-labelledby="mixer-heading">
   <header class="section-heading">
     <h1 id="mixer-heading">调音台</h1>
     <div class="track-actions">
+      <div class="seg-group" role="group" aria-label="通道宽度">
+        <button type="button" aria-pressed={density === 'compact'} onclick={() => density = 'compact'}>紧凑</button>
+        <button type="button" aria-pressed={density === 'normal'} onclick={() => density = 'normal'}>标准</button>
+        <button type="button" aria-pressed={density === 'expanded'} onclick={() => density = 'expanded'}>扩展</button>
+      </div>
       <button type="button" class="mixer-add-btn" disabled={busy} aria-label="添加 MIDI 轨"
         use:hint={{ title: '添加 MIDI 轨道', detail: '新建 MIDI 乐器轨并加入混音台通道条' }}
         onclick={() => onAct({ kind: 'add_track' })}>
@@ -105,9 +121,10 @@
     </div>
   </header>
   <div class="mixer-body" class:editing-master={showMasterChain}>
-    <div class="channels" aria-label="混音通道" bind:this={channels}>
+    <div class="channels" aria-label="混音通道" bind:this={channels} bind:clientWidth={viewportWidth}>
       {#each tracks as track, index (track.id)}
         {@const name = track.name || (track.kind === 'bus' ? 'Bus ' : track.kind === 'audio' ? '音频轨 ' : 'MIDI 轨 ') + (index + 1)}
+        {@const rackOpen = density === 'expanded' || expanded.includes(track.id)}
         <section class="channel" class:bus={track.kind === 'bus'} class:selected={track.id === trackId}
           aria-label={name} data-mixer-track={track.id} data-track-color={index % 6}
           style:--track-accent={track.color ? '#' + track.color.toString(16).padStart(6, '0') : undefined}>
@@ -116,14 +133,36 @@
             <h2 title={name}><span>{name}</span></h2>
             <span class="kind-tag mono">{track.kind === 'bus' ? 'BUS' : track.kind === 'audio' ? 'AUD' : 'MID'}</span>
           </div>
-          <button type="button" class="effects" aria-label={name + ' 效果链'}
-            use:hint={{ title: `${name} · 效果链`, detail: '在右侧检查器打开该通道的音色与插入效果链' }}
-            onclick={() => onInspect(track)}>
-            <Icon name="sliders" size={12} />
-            <span>FX{track.effects.length ? ' · ' + track.effects.length : ''}</span>
-          </button>
+          <div class="rack">
+            <div class="rack-head">
+              <button type="button" class="effects" aria-label={name + ' 效果链'}
+                use:hint={{ title: name + ' · 效果链', detail: '在右侧检查器打开该通道的音色与插入效果链' }}
+                onclick={() => onInspect(track)}>
+                <Icon name="sliders" size={12} />
+                <span>FX{track.effects.length ? ' · ' + track.effects.length : ''}</span>
+              </button>
+              {#if density !== 'expanded'}
+                <button type="button" class="rack-toggle" aria-expanded={rackOpen} aria-label={name + ' 效果与发送'}
+                  onclick={() => expanded = rackOpen ? expanded.filter(id => id !== track.id) : [...expanded, track.id]}>
+                  <Icon name={rackOpen ? 'chevron-up' : 'chevron-down'} size={12} />
+                </button>
+              {/if}
+            </div>
+            {#if rackOpen}
+              <div class="rack-list">
+                {#each track.effects as effect (effect.id)}
+                  <button class="slot" type="button" onclick={() => onInspect(track)}>{effectLabel(track, effect)}</button>
+                {:else}
+                  <button type="button" class="slot" onclick={() => onInspect(track)}>添加效果</button>
+                {/each}
+                {#each track.sends as send (send.bus)}
+                  <small>↗ {buses.get(send.bus)} · {send.db} dB</small>
+                {/each}
+              </div>
+            {/if}
+          </div>
           <TrackMix {track} {busy} {onAct} {onMixPreview} strip />
-          <TrackRouting {track} {tracks} {busy} {onAct} strip />
+          <TrackRouting {track} {tracks} {busy} {onAct} strip showSends={rackOpen} />
         </section>
       {:else}
         <p class="empty">添加 MIDI 轨或 Bus 后即可开始混音。</p>
@@ -146,6 +185,22 @@
           <Icon name="bus" size={14} /><span>Bus</span>
         </button>
       </div>
+      {#if active && roomForDetails}
+        <aside class="signal" aria-label="选中通道信号链">
+          <h2>{active.name || '轨道 ' + active.id}</h2>
+          <div class="chain">
+            <small>输入</small>
+            {active.instrumentProfile?.name ?? active.instrument?.split(/[\\/]/).at(-1) ?? (active.kind === 'bus' ? 'Bus' : active.kind === 'midi' ? 'MIDI' : '音频')}
+            <small>插入效果</small>
+            {#each active.effects as fx (fx.id)}
+              <button class="slot" type="button" onclick={() => onInspect(active)}>{effectLabel(active, fx)}</button>
+            {:else}
+              <button type="button" class="plain" onclick={() => onInspect(active)}>添加效果</button>
+            {/each}
+          </div>
+          <TrackRouting track={active} {tracks} {busy} {onAct} />
+        </aside>
+      {/if}
     </div>
     <section class="master" class:expanded={showMasterChain} aria-labelledby="master-heading">
       <div class="master-head">
@@ -262,21 +317,21 @@
                   onchange={(event) => { masterPreview = null; onAct({ kind: 'set_master', db: event.currentTarget.valueAsNumber }); }} />
               </div>
             </div>
-            <div class="master-db-scale mono" aria-hidden="true">
-              <span>+6</span><span>0</span><span>-12</span><span>-30</span><span>-∞</span>
-            </div>
             <div class="stereo" aria-label="主输出峰值">
               {#each [[transport.peakLeft, transport.peakHoldLeft], [transport.peakRight, transport.peakHoldRight]] as [peak, hold], channel}
                 {@const side = channel === 0 ? '左声道' : '右声道'}
                 <div class="master-channel">
                   <span aria-hidden="true">{channel === 0 ? 'L' : 'R'}</span>
-                  <LevelMeter value={peak} peakHold={hold} orientation="vertical" segments={18} label={side} />
-                  <output class="mono" aria-label={`${side}峰值保持`} use:hint={{ title: `${side}峰值保持`, detail: '显示播放期间主输出该声道达到的最高 dBFS 峰值' }}>{level(hold)}</output>
+                  <PeakMeter {peak} held={hold} scale={channel === 0} label={side} />
+                  <output class="mono" class:over={hold >= 1} aria-label={`${side}峰值保持`} use:hint={{ title: `${side}峰值保持`, detail: '显示播放期间主输出该声道达到的最高 dBFS 峰值' }}>{level(hold)}</output>
                 </div>
               {/each}
             </div>
           </div>
           <output class="master-db-readout mono">{shownMaster} dB</output>
+          {#if Math.max(transport.peakHoldLeft, transport.peakHoldRight) > 1}
+            <strong class="over" role="status">超过 0 dBFS</strong>
+          {/if}
         </div>
       </div>
     </section>
@@ -285,7 +340,7 @@
 
 <style>
   .mixer {
-    --fader-length: clamp(100px, calc(37vh - 100px), 220px);
+    --fader-length: clamp(120px, calc(100vh - 488px), 620px);
     display: grid;
     grid-template-rows: auto minmax(0, 1fr);
     min-width: 0;
@@ -328,11 +383,28 @@
     display: grid;
     align-content: start;
     gap: 10px;
-    flex: 0 0 138px;
+    flex: 0 0 var(--channel-width);
+    grid-template-columns: minmax(0,1fr);
     padding: 12px 10px;
     min-width: 0;
     border-right: 1px solid var(--line);
   }
+  .mixer[data-density="compact"] .channel { padding-inline: 6px; }
+  .mixer[data-density="compact"] .kind-tag { display: none; }
+  .mixer[data-density="expanded"], .mixer:has(.rack-list) { --fader-length: clamp(112px, calc(100vh - 574px), 560px); }
+  .track-actions .seg-group button { padding-inline: 8px; font-size: 12px; }
+  .rack-head { display: flex; gap: 3px; }
+  .rack-head .effects { flex: 1; min-width: 0; padding-inline: 2px; }
+  .rack-toggle { padding-inline: 5px; }
+  .mixer:has(.rack-list) .rack { min-height: 118px; }
+  .rack-list { display: grid; min-width: 0; gap: 4px; margin-top: 5px; max-height: 80px; overflow: auto; }
+  .rack-list small { font-size: 11px; color: var(--subtle); }
+  .slot { min-width: 0; max-width: 100%; padding: 2px 6px; font-size: 12px; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; text-align: left; }
+  .signal { margin: 12px 16px 12px auto; display: grid; grid-template-columns: minmax(0,1fr); gap: 14px; flex: 0 0 clamp(220px, 25%, 300px); min-width: 0; padding: 14px; border: 1px solid var(--line-soft); border-radius: 8px; background: var(--canvas); align-content: start; overflow: auto; overflow-wrap: anywhere; }
+  .signal h2 { padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+  .chain { display: grid; gap: 6px; font-size: 12px; }
+  .chain small { color: var(--subtle); }
+  .chain .plain { justify-self: start; }
   .channel-accent-bar {
     position: absolute;
     inset: 0 0 auto 0;
@@ -379,7 +451,7 @@
   .master-loudness span { display: block; color: var(--subtle); font-size: 10px; }
   .master-fader-rack {
     display: grid;
-    grid-template-columns: 28px auto auto;
+    grid-template-columns: 28px auto;
     align-items: center;
     justify-content: center;
     gap: 5px;
@@ -393,18 +465,7 @@
     margin: 0;
     transform: translate(-50%, -50%) rotate(-90deg);
   }
-  .master-db-scale {
-    display: flex;
-    flex-direction: column;
-    justify-content: space-between;
-    height: calc(var(--fader-length) - 8px);
-    font-size: 9px;
-    line-height: 1;
-    color: var(--subtle);
-    opacity: 0.72;
-    text-align: right;
-    user-select: none;
-  }
+  .over { color: var(--danger); font-size: 12px; text-align: center; }
   .master-db-readout { text-align: center; font-size: 11px; color: var(--subtle); }
   .stereo { display: flex; justify-content: center; gap: 6px; }
   .master-channel { display: grid; justify-items: center; gap: 4px; color: var(--subtle); font-size: 10.5px; }
@@ -415,7 +476,7 @@
     .master.expanded .master-meters { border-left: 0; border-top: 1px solid var(--line-soft); padding-left: 0; padding-top: 8px; }
   }
   @media (max-height: 620px) {
-    .mixer { --fader-length: clamp(76px, calc(37vh - 130px), 100px); }
+    .mixer { --fader-length: 112px; }
     .channel { gap: 8px; padding-block: 8px; }
     .master { padding-top: 12px; }
   }

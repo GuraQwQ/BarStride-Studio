@@ -1,3 +1,5 @@
+import { t } from '../i18n.svelte';
+
 export interface PaletteCommand {
   id: string;
   group: string;
@@ -26,6 +28,6 @@ export function filterCommands<T extends Pick<PaletteCommand, 'label' | 'slash' 
   if (!needle) return items;
   return items.filter(item => {
     const haystack = `${item.label} ${item.slash ?? ''} ${item.description ?? ''} ${item.keywords ?? ''}`.toLowerCase();
-    return haystack.includes(needle);
+    return haystack.includes(needle) || t(item.label).toLowerCase().includes(needle) || t(item.description ?? '').toLowerCase().includes(needle);
   });
 }

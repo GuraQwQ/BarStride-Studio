@@ -162,6 +162,9 @@ const HELP: &str = r#"BarStride Studio CLI
   select_variant、audition、audition_difference、cancel_difference、set_audition_solo、set_audition_range、toggle_audition_playback
   差分首次后台复测后播放，重复试听复用缓存。轮询 snapshot.differenceJob 或 capabilities.difference_job 的 running、error、hits。
   accept、discard、restore_candidate、send、cancel_agent、resume_agent
+  send 可选 asyncQuestions、predictInput（默认均关闭）、language（zh-CN 或 en）。
+  conversation.question 存在时用 agent_control 的 answer 传 id 和 answer。异步时可继续独立读取。
+  conversation.prediction 仅是临时输入建议，须用户编辑或确认发送。
   review_candidate（独立模型复核，可选 focus、connection、model、thinking、listen，已授权时默认盲听 A/B）
   agent_control（operation.op：set_perception_assist、compact、answer、plan_revise、plan_approve、plan_execute、
     goal_start、goal_pause、goal_resume、goal_redo_part、goal_steer、goal_review、goal_cancel、connection、auth_open、auth_reply、connection_cancel）

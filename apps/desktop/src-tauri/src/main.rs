@@ -52,6 +52,47 @@ fn studio_app_info() -> Result<Value, String> {
 }
 
 #[tauri::command]
+fn studio_open_reference(page: &str) -> Result<(), String> {
+    let version = env!("CARGO_PKG_VERSION");
+    let repo = "https://github.com/GuraQwQ/BarStride-Studio";
+    let target = match page {
+        "source" => PathBuf::from(format!("{repo}/tree/v{version}")),
+        "releases" => PathBuf::from(format!("{repo}/releases")),
+        "licenses" => {
+            let dir = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("licenses");
+            if dir.is_dir() { dir } else { PathBuf::from(format!("{repo}/blob/v{version}/packaging/windows/THIRD-PARTY-NOTICES.md")) }
+        }
+        _ => return Err("未知参考页面".into()),
+    };
+    std::process::Command::new("explorer.exe").arg(target).spawn().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn studio_notify(event: &str, english: bool) -> Result<(), String> {
+    use windows::{Data::Xml::Dom::XmlDocument, UI::Notifications::{ToastNotification, ToastNotificationManager, NotificationSetting}, core::HSTRING};
+    // 通知可能出现在锁屏，只允许固定事件，不传递用户或工程内容。
+    let text = match (event, english) {
+        ("question", true) => "The Agent has a question for you.",
+        ("question", false) => "Agent 有问题等待你回答。",
+        ("review", true) => "A proposal is ready for review.",
+        ("review", false) => "候选方案已生成，等待审查。",
+        ("done", true) => "The Agent finished your task.",
+        ("done", false) => "Agent 任务已完成。",
+        _ => return Err("未知通知类型".into()),
+    };
+    let show = || -> windows::core::Result<bool> {
+        let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from("com.barstride.studio"))?;
+        if notifier.Setting()? != NotificationSetting::Enabled { return Ok(false); }
+        let xml = XmlDocument::new()?;
+        xml.LoadXml(&HSTRING::from(format!(r#"<toast><visual><binding template="ToastGeneric"><text>BarStride Studio</text><text>{text}</text></binding></visual><audio silent="true"/></toast>"#)))?;
+        notifier.Show(&ToastNotification::CreateToastNotification(&xml)?)?;
+        Ok(true)
+    };
+    if show().map_err(|e| e.to_string())? { Ok(()) } else { Err("Windows 通知已关闭".into()) }
+}
+
+#[tauri::command]
 fn studio_open_data_directory() -> Result<String, String> {
     let dir = with_desktop(|desktop| Ok(desktop.data.clone()))?;
     std::fs::create_dir_all(&dir).map_err(|error| format!("无法准备数据目录：{error}"))?;
@@ -299,6 +340,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .invoke_handler(tauri::generate_handler![
             studio_app_info,
+            studio_open_reference,
+            studio_notify,
             resources::studio_resources,
             resources::studio_cancel_download,
             studio_open_data_directory,

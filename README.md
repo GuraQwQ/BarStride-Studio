@@ -6,11 +6,11 @@
 
 [简体中文](README.zh-CN.md) · [Quick start](docs/getting-started.md) · [Build from source](docs/building.md) · [CLI](docs/cli.md) · [Roadmap](docs/roadmap.md) · [License](LICENSE)
 
-**Developer preview · Windows x64 · Chinese desktop UI · AGPL-3.0-only**
+**Developer preview · Windows x64 · English & 简体中文 · AGPL-3.0-only**
 
-[Windows x64 · v0.1.0-alpha.1 · unsigned](https://github.com/GuraQwQ/BarStride-Studio/releases/tag/v0.1.0-alpha.1)
+[Windows x64 · v0.1.0-alpha.2 · unsigned](https://github.com/GuraQwQ/BarStride-Studio/releases/tag/v0.1.0-alpha.2)
 
-![Original and proposed MIDI side by side. The proposed A5 pickup appears at the end of bar eight.](docs/screenshots/compare.png)
+![Original and proposed MIDI side by side. The proposed A5 pickup appears at the end of bar eight.](docs/screenshots/compare-en.png)
 
 In the included **Night Keys** example, a four-track arrangement ends with a proposed A5 pickup. The left pane shows the saved melody. The right pane includes the new note. The same proposal can start in a CLI session, survive a restart and be reviewed in the desktop app.
 
@@ -32,7 +32,7 @@ The last command creates a **new** eight-bar project in a unique folder under `.
 .\studio.ps1 -Project 'D:\path\to\Night Keys.bar'
 ~~~
 
-Click **恢复候选** to restore the proposal, open **候选对比** to compare versions, then choose **应用修改** or **放弃**. Accepting the group creates a single undo step. To open the regular workspace, run `.\studio.ps1`. See the [walkthrough](docs/getting-started.md) for project files and keyboard controls.
+Press **Ctrl+,** and select **English** in the first language menu. Click **Restore proposal**, open **Compare**, then choose **Apply** or **Discard**. Accepting the group creates a single undo step. To open the regular workspace, run `.\studio.ps1`. See the [walkthrough](docs/getting-started.md) for project files and keyboard controls.
 
 ## What can I make?
 
@@ -45,9 +45,13 @@ Click **恢复候选** to restore the proposal, open **候选对比** to compare
 | Review | Inspect grouped changes and their scope, audition A/B and raw or enhanced differences, reject individual groups, or request a local revision. |
 | Deliver | Export MIDI, WAV, FLAC, mixdowns and stems. Choose WAV for 32-bit floating point. |
 
-![Drum pattern, velocities and channel inspector in the editor](docs/screenshots/editor.png)
+![Drum pattern, velocities and channel inspector in the editor](docs/screenshots/editor-en.png)
 
 ## Work with an Agent
+
+![Agent workspace with a draft prompt and a suggestion](docs/screenshots/agent-en.png)
+
+The composer starts at the bottom of the workspace. Click a gray prompt to fill the draft, then edit it before sending. In **Settings → Agent**, enable asynchronous questions to let the Agent continue independent analysis while waiting for you. Windows notifications are on by default. Optional predictive input offers a next request based on your conversation and available project memory. Press **Tab** to fill it or **Esc** to dismiss it. Change key bindings under **Settings → Shortcuts**.
 
 Try selecting the hook and asking “Add a pickup at the end of bar eight. Leave the other tracks untouched.” Inspect the affected clips and audition the result. If you change a dependency by hand first, the candidate must pass validation again.
 
@@ -58,9 +62,9 @@ Try selecting the hook and asking “Add a pickup at the end of bar eight. Leave
 
 ## Instruments and mixing
 
-The core installation includes upright piano, finger bass, classical guitar and acoustic drums. Open **资源下载** for optional packs. Projects store references to audio and plugins. Keep the companion media folder with the project and check plugin availability on the destination computer.
+The core installation includes upright piano, finger bass, classical guitar and acoustic drums. Open **Downloads** for optional packs. Projects store references to audio and plugins. Keep the companion media folder with the project and check plugin availability on the destination computer.
 
-![Mixer with four channels and the master output](docs/screenshots/mixer.png)
+![Mixer with four channels and the master output](docs/screenshots/mixer-en.png)
 
 [Instruments and resource packs](docs/instruments.md) · [Plugins and routing](docs/plugins.md) · [Architecture](docs/architecture.md)
 

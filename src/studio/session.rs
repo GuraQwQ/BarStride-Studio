@@ -502,6 +502,11 @@ pub enum Action {
         tool_catalog: Option<ToolCatalog>,
         #[serde(alias = "music_skills")]
         music_skills: Option<bool>,
+        #[serde(default)]
+        async_questions: bool,
+        #[serde(default)]
+        predict_input: bool,
+        language: Option<String>,
     },
     AgentControl { operation: AgentControl },
     ReviewCandidate {
@@ -1771,7 +1776,11 @@ impl StudioSession {
                 thinking,
                 tool_catalog,
                 music_skills,
+                async_questions,
+                predict_input,
+                language,
             } => {
+                ensure(language.as_deref().is_none_or(|lang| matches!(lang, "en" | "zh-CN")), "不支持该界面语言")?;
                 ensure(
                     matches!(mode, AgentMode::Ask | AgentMode::Plan | AgentMode::Edit),
                     "请使用制作目标或候选复核的专用入口",
@@ -1843,6 +1852,9 @@ impl StudioSession {
                         },
                         tool_catalog,
                         music_skills,
+                        async_questions,
+                        predict_input,
+                        language,
                         ..RunOptions::default()
                     },
                 )

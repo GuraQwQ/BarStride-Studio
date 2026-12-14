@@ -6,9 +6,11 @@
 
 [English](README.md) · [快速开始](docs/getting-started.md) · [源码构建](docs/building.md) · [CLI 接口](docs/cli.md) · [公开路线图](docs/roadmap.md)
 
-**开发者预览版 · Windows x64 · 简体中文界面 · AGPL-3.0-only**
+**开发者预览版 · Windows x64 · 简体中文与英文界面 · AGPL-3.0-only**
 
-[下载 Windows x64 预览版 · v0.1.0-alpha.1 · 未签名](https://github.com/GuraQwQ/BarStride-Studio/releases/tag/v0.1.0-alpha.1)
+[下载 Windows x64 预览版 · v0.1.0-alpha.2 · 未签名](https://github.com/GuraQwQ/BarStride-Studio/releases/tag/v0.1.0-alpha.2)
+
+按 **Ctrl+,** 打开设置，可切换界面语言、自定义快捷键或调整 Agent。点击底部灰色示例可填入草稿。异步提问和预测输入默认关闭，Windows 系统通知默认开启。启用预测后，按 **Tab** 采纳建议或按 **Esc** 忽略，发送前仍可编辑。
 
 ![候选对比，右侧第八小节末尾新增了一个 A5 弱起音](docs/screenshots/compare.png)
 
@@ -49,6 +51,8 @@ node .\examples\demo-project\create.mjs
 
 ## 如何与 Agent 合作
 
+![制作对话与输入建议](docs/screenshots/agent.png)
+
 例如，选中主旋律片段，提出“在第八小节结尾加一个弱起音，保持其他轨道不变”。审查列表会显示改动组及影响范围。若期间手动修改过依赖，采纳前会重新校验。
 
 - **制作与规划**　[Agent 工作流](docs/agent.md)介绍计划、检查点、候选、受限脚本与[内置音乐技能](agent/skills)。
@@ -66,7 +70,7 @@ node .\examples\demo-project\create.mjs
 
 ## 开发阶段与参与方式
 
-请保留重要工程的备份。插件实际播放仍在进程内，复杂音乐的扒谱、声部和乐器归属属于估计。专业多轨录音、Comping、神经音源分离和在线更新仍在路线图中。当前提供源码和手动构建流程，预览安装包未经签名。
+请保留重要工程的备份。插件实际播放仍在进程内，复杂音乐的扒谱、声部和乐器归属属于估计。专业多轨录音、Comping、神经音源分离和在线更新仍在路线图中。预览安装包未经签名。
 
 [构建任务](https://github.com/GuraQwQ/BarStride-Studio/actions/workflows/windows.yml) · [发行页](https://github.com/GuraQwQ/BarStride-Studio/releases) · [更新记录](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md) · [安全反馈](SECURITY.md) · [社区行为准则](CODE_OF_CONDUCT.md)
 

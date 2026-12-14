@@ -9,16 +9,18 @@ fn validate_limits(time: Option<u64>, cost: Option<f64>) -> Result<()> {
 #[derive(Deserialize, Serialize)]
 pub(super) struct PendingQuestion {
     #[serde(default)]
-    id: String,
+    pub(super) id: String,
     question: String,
     #[serde(default)]
     options: Vec<String>,
+    #[serde(rename = "async", skip_deserializing)]
+    pub(super) asynchronous: bool,
     #[serde(skip)]
     call: String,
 }
 
 impl PendingQuestion {
-    pub fn new(task: usize, call: String, args: Value) -> Result<Self> {
+    pub fn new(thread: &str, task: usize, call: String, args: Value) -> Result<Self> {
         let mut question: Self = serde_json::from_value(args)?;
         ensure(valid_text(&question.question, 1000), "问题为空或过长")?;
         ensure(
@@ -29,7 +31,7 @@ impl PendingQuestion {
                     .all(|option| valid_text(option, 300)),
             "请精简备选答案",
         )?;
-        question.id = format!("{task}:{call}");
+        question.id = format!("{thread}:{task}:{call}");
         question.call = call;
         Ok(question)
     }
@@ -186,7 +188,8 @@ impl Conversation {
                 "summary": context["summary"], "sources": context["sources"] },
             "plan": self.transcript.plan, "goal": self.transcript.goal.as_ref().map(Goal::view),
             "past_goals": self.transcript.past_goals.iter().map(Goal::view).collect::<Vec<_>>(),
-            "question": self.question
+            "question": self.question,
+            "prediction": self.prediction
         })
     }
 
@@ -212,6 +215,7 @@ impl Conversation {
                 run.deadline = Instant::now() + Duration::from_secs(120);
                 let task = run.task;
                 let call = question.call.clone();
+                let summary = format!("{} · {answer}", question.question);
                 self.question = None;
                 if let Some(trace) = self.trace_mut(task)
                     && let Some(tool) = trace
@@ -224,7 +228,7 @@ impl Conversation {
                 }
                 self.record(
                     Role::Activity,
-                    format!("已回答 · {answer}"),
+                    format!("已回答 · {summary}"),
                     self.active_task(),
                 );
                 self.save()

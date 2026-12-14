@@ -18,6 +18,7 @@ class Runtime
     const string Manifest = "runtime-manifest.json", Desktop = "barstride-desktop.exe";
     const string Classes = @"Software\Classes\", ProgId = "BarstrideStudio.Project";
     const string Command = Classes + ProgId + @"\shell\open\command";
+    const string NotificationApp = Classes + @"AppUserModelId\com.barstride.studio";
     static string root, versions, stage, shortcut, previous;
     static readonly JavaScriptSerializer json = new JavaScriptSerializer();
     static readonly StringComparer Names = StringComparer.OrdinalIgnoreCase;
@@ -132,6 +133,10 @@ class Runtime
     static void Register(string id)
     {
         var user = Registry.CurrentUser;
+        using (var app = user.CreateSubKey(NotificationApp)) {
+            app.SetValue("DisplayName", "BarStride Studio");
+            app.SetValue("IconUri", Path.Combine(Folder(id), "project.ico"));
+        }
         user.CreateSubKey(Classes + ProgId).SetValue("", "BarStride Studio 工程");
         user.CreateSubKey(Classes + ProgId + @"\DefaultIcon").SetValue("", "\"" + Path.Combine(Folder(id), "project.ico") + "\",0");
         user.CreateSubKey(Command).SetValue("", Open(id));
@@ -224,6 +229,12 @@ class Runtime
             if (old != "") EnsureIdle(Folder(old));
             if (old != "" && (string)Registry.GetValue(@"HKEY_CURRENT_USER\" + Command, "", null) == Open(old)) {
                 var u = Registry.CurrentUser;
+                using (var app = u.OpenSubKey(NotificationApp, true)) {
+                    if (app != null && (string)app.GetValue("IconUri") == Path.Combine(Folder(old), "project.ico")) {
+                        app.DeleteValue("DisplayName", false);
+                        app.DeleteValue("IconUri", false);
+                    }
+                }
                 using (var ext = u.OpenSubKey(Classes + ".bar", true))
                     if (ext != null && (string)ext.GetValue("") == ProgId) ext.DeleteValue("");
                 using (var list = u.OpenSubKey(Classes + @".bar\OpenWithProgids", true))

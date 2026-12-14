@@ -244,7 +244,8 @@ export interface Conversation {
   plan?: AgentPlan | null;
   goal?: AgentGoal | null;
   past_goals?: AgentGoal[];
-  question?: { id: string; question: string; options: string[] } | null;
+  question?: { id: string; question: string; options: string[]; async: boolean } | null;
+  prediction?: string | null;
   settings?: AgentSettingsState;
   recovery?: { kind: 'interrupted' | 'expired'; text: string; clip: number | null; section?: number | null; anchorValid: boolean } | null;
 }
@@ -260,10 +261,12 @@ export const defaultTimeline: Timeline = { barTicks: TICKS_PER_BAR, timeSigNum: 
 export interface ConversationSummary {
   id: string;
   title: string;
+  autoTitle?: boolean;
   pinned: boolean;
   updatedAt: number;
   turnCount: number;
   running: boolean;
+  questionId?: string | null;
   hasPendingCandidate: boolean;
   pendingCandidateGroups?: number;
   scopeHint?: string | null;
@@ -502,7 +505,7 @@ export type StudioAction =
   | { kind: 'agent_control'; operation: AgentControl }
   | { kind: 'review_candidate'; listen?: boolean; focus?: string; connection?: string; model?: string; thinking?: string }
   | { kind: 'send'; clip?: number; section?: number; prompt: string; replace: boolean; firstBar?: number; lastBar?: number; noteIds?: number[];
-      mode?: AgentMode; connection?: string; model?: string; thinking?: string; toolCatalog?: 'fixed' | 'on_demand'; musicSkills?: boolean };
+      mode?: AgentMode; connection?: string; model?: string; thinking?: string; toolCatalog?: 'fixed' | 'on_demand'; musicSkills?: boolean; asyncQuestions?: boolean; predictInput?: boolean; language?: 'zh-CN' | 'en' };
 
 interface MidiImportReport {
   tracks: number[];

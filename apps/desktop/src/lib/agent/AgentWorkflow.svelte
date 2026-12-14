@@ -10,6 +10,8 @@
   } = $props();
 
   let answer = $state('');
+  const questionId = $derived(question?.id);
+  $effect(() => { if (questionId) answer = ''; });
   let feedback = $state('');
   let budget = $state<number>();
   let renderBudget = $state<number>();
@@ -273,17 +275,21 @@
 {#if question}
   {#key question.id}
     <section class="workflow question" aria-label="Agent 提问">
+      <div class="question-meta" role="status">
+        <strong>{question.async ? '异步提问' : '等待回答'}</strong>
+        <small>{question.async ? '可继续独立分析' : '回答后继续'}</small>
+      </div>
       <h2>{question.question}</h2>
       {#if question.options?.length}
         <div class="actions">
           {#each question.options as option}
-            <button type="button" disabled={busy} onclick={() => question && respond(question.id, option)}>{option}</button>
+            <button type="button" disabled={busy} aria-pressed={answer === option} onclick={() => answer = option}>{option}</button>
           {/each}
         </div>
       {/if}
       <form class="actions feedback" onsubmit={event => { event.preventDefault(); if (question) void respond(question.id, answer); }}>
         <input aria-label="回答 Agent" placeholder="输入回答" maxlength="4000" bind:value={answer} />
-        <button class="primary" type="submit" disabled={busy || !answer.trim()}>回答</button>
+        <button class="primary" type="submit" disabled={busy || !answer.trim()}>发送回答</button>
       </form>
     </section>
   {/key}
@@ -311,5 +317,8 @@
   details.feedback > form { margin-top: 6px; }
   .branch { margin-top: 6px; }
   .question { border-color: var(--selection-line); animation: studio-fade-up 170ms var(--ease-out) both, studio-highlight 800ms var(--ease-out); }
-  .question button { white-space: normal; text-align: left; }
+  .question-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; color: var(--brand-text); font-size: 12px; }
+  .question-meta small { color: var(--subtle); }
+  .question button[aria-pressed="true"] { background: var(--selection); color: var(--brand-text); border-color: var(--selection-line); }
+  .question button { height: auto; overflow-wrap: anywhere; white-space: normal; text-align: left; }
 </style>

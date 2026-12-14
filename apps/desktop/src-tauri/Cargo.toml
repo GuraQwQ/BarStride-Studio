@@ -1,6 +1,6 @@
 [package]
 name = "barstride-desktop"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 edition = "2024"
 publish = false
 license = "AGPL-3.0-only"
@@ -13,4 +13,5 @@ barstride-studio = { path = "../../.." }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", default-features = false, features = ["wry", "custom-protocol"] }
+windows = { version = "0.62", features = ["Data_Xml_Dom", "UI_Notifications"] }
 windows-sys = { version = "0.61", features = ["Win32_UI_Controls_Dialogs"] }

@@ -1,6 +1,6 @@
 # First session · 第一次使用
 
-Start with [the build guide](building.md). No provider, payment or plugin is required for the local exercise. The UI currently uses Simplified Chinese.
+Start with [the build guide](building.md). No provider, payment or plugin is required for the local exercise. The default language is Simplified Chinese. Press Ctrl+, and choose English from the first dropdown. Language changes take effect immediately.
 
 ## Create Night Keys
 
@@ -13,10 +13,10 @@ node .\examples\demo-project\create.mjs
 The JSON result contains a new `project` path, four clip IDs, the saved revision and a candidate version. Keep the folder open. Each run creates another folder. The eight bars use only internal sounds.
 
 1. Start `.\studio.ps1 -Project 'D:\path\to\Night Keys.bar'` with the printed path. Close any CLI holding that project first.
-2. Choose **编辑器** (editor). Select a clip in the arrangement. The lower pane shows notes and velocities. Use **调音台** (mixer) to inspect the four outputs.
-3. Choose **恢复候选** (restore proposal), then **候选对比** (compare). The Hook track has one proposed A5 near the end of bar eight.
-4. Compare **原版** and **候选** at a comfortable level. **原始差分** plays B minus A. **增强差分** can amplify small differences substantially.
-5. Use **应用修改** to accept or **放弃** to discard. Undo restores the prior version. Use Ctrl+K to find commands.
+2. Choose **Editor**. Select a clip in the arrangement. The lower pane shows notes and velocities. Use **Mixer** to inspect the four outputs.
+3. Choose **Restore proposal**, then **Compare**. The Hook track has one proposed A5 near the end of bar eight.
+4. Compare **Original** and **Proposal** at a comfortable level. **Raw diff** plays B minus A. **Boosted diff** can amplify small differences substantially.
+5. Use **Apply** to accept or **Discard** to discard. Undo restores the prior version. Use Ctrl+K to find commands.
 6. Export a stereo mix as WAV or FLAC. Choose stems to receive separate audio files with a manifest.
 
 ## Keep the session portable

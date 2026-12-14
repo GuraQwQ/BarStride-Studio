@@ -1,9 +1,16 @@
+import { defaults, normalizeShortcuts, type Shortcuts } from './shortcuts';
+
 export type DefaultView = 'agent' | 'editor' | 'mixer';
 export type ThemePreference = 'system' | 'light' | 'dark';
 export type MotionPreference = 'system' | 'full' | 'reduced';
 export type DensityPreference = 'comfortable' | 'compact';
 
 export interface AppPreferences {
+  language: 'zh-CN' | 'en';
+  asyncQuestions: boolean;
+  notifications: boolean;
+  predictInput: boolean;
+  shortcuts: Shortcuts;
   defaultView: DefaultView;
   keyboardOctave: number;
   keyboardVelocity: number;
@@ -15,6 +22,11 @@ export interface AppPreferences {
 const STORAGE_KEY = 'barstride.preferences.v1';
 
 export const DEFAULT_PREFERENCES: AppPreferences = {
+  language: 'zh-CN',
+  asyncQuestions: false,
+  notifications: true,
+  predictInput: false,
+  shortcuts: defaults,
   defaultView: 'agent',
   keyboardOctave: 4,
   keyboardVelocity: 96,
@@ -39,6 +51,11 @@ export function normalizePreferences(raw: unknown): AppPreferences {
   const density: DensityPreference =
     data.density === 'compact' ? 'compact' : 'comfortable';
   return {
+    language: data.language === 'en' ? 'en' : 'zh-CN',
+    asyncQuestions: data.asyncQuestions === true,
+    notifications: data.notifications !== false,
+    predictInput: data.predictInput === true,
+    shortcuts: normalizeShortcuts(data.shortcuts),
     defaultView,
     keyboardOctave: clampInt(data.keyboardOctave, 0, 6, DEFAULT_PREFERENCES.keyboardOctave),
     keyboardVelocity: clampInt(data.keyboardVelocity, 1, 127, DEFAULT_PREFERENCES.keyboardVelocity),

@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { settingsTabs } from './settingsTabs';
+  import { invoke } from '@tauri-apps/api/core';
+  import { chord, commandIds, commands, defaults, reserved, type CommandId } from './shortcuts';
   import { DEFAULT_PREFERENCES } from './preferences';
   import type { AppPreferences, DefaultView, DensityPreference, MotionPreference, ThemePreference } from './preferences';
   import { studio } from './studio';
@@ -6,9 +9,10 @@
   import ResourceDownloads from './ResourceDownloads.svelte';
   import BrandMark from './ui/BrandMark.svelte';
 
-  export type SettingsTab = 'general' | 'appearance' | 'memory' | 'resources' | 'about';
+  export type SettingsTab = 'general' | 'appearance' | 'agent' | 'shortcuts' | 'memory' | 'resources' | 'about';
 
-  let { snapshot, onInstalled, preferences, onChange, onOpenDataDir, children, memory, limits, onLimits, busy }: {
+  let { snapshot, onModels, onInstalled, preferences, onChange, onOpenDataDir, children, memory, limits, onLimits, busy }: {
+    onModels: () => void;
     snapshot?: Snapshot | null;
     onInstalled: (retry: boolean) => Promise<void>;
     memory: import('svelte').Snippet;
@@ -34,6 +38,8 @@
   const tabs: { id: SettingsTab; label: string }[] = [
     { id: 'general', label: '通用' },
     { id: 'appearance', label: '外观' },
+    { id: 'agent', label: 'Agent' },
+    { id: 'shortcuts', label: '快捷键' },
     { id: 'memory', label: '记忆' },
     { id: 'resources', label: '资源下载' },
     { id: 'about', label: '关于' },
@@ -62,8 +68,32 @@
     { value: 'compact', label: '紧凑', hint: '缩小字号与按钮高度，适合高信息密度编曲' },
   ];
 
+  let keyError = $state('');
+  let panel: HTMLDivElement;
+  function capture(event: KeyboardEvent, id: CommandId) {
+    if (event.key === 'Tab' || event.key === 'Escape') return;
+    event.stopPropagation();
+    event.preventDefault();
+    if (event.isComposing || event.repeat || ['Control','Alt','Meta','Shift'].includes(event.key)) return;
+    const clear = event.key === 'Backspace' || event.key === 'Delete';
+    const next = clear ? '' : chord(event);
+    const other = commandIds.find(item => item !== id && next && preferences.shortcuts[item] === next);
+    if (!clear && (!next || reserved(next))) { keyError = '此按键不可用，请换一个组合键。'; return; }
+    if (other) { keyError = next + ' · ' + '已用于' + ' ' + commands[other][0]; return; }
+    keyError = '';
+    update({ shortcuts: { ...preferences.shortcuts, [id]: next } });
+  }
+
+  function selectTab(next: SettingsTab) {
+    tab = next;
+    keyError = dirError = '';
+    panel.scrollTop = 0;
+  }
   const isDefault = $derived(
     (!limits || limits.batch === 12 && limits.candidate === 64)
+    && preferences.language === DEFAULT_PREFERENCES.language
+    && !preferences.asyncQuestions && preferences.notifications && !preferences.predictInput
+    && commandIds.every(id => preferences.shortcuts[id] === defaults[id])
     && preferences.defaultView === DEFAULT_PREFERENCES.defaultView
     && preferences.keyboardOctave === DEFAULT_PREFERENCES.keyboardOctave
     && preferences.keyboardVelocity === DEFAULT_PREFERENCES.keyboardVelocity
@@ -82,12 +112,17 @@
   }
 
   export function show(initialTab: SettingsTab = 'general') {
-    tab = initialTab;
+    selectTab(initialTab);
     dirError = '';
     if (!dialog.open) dialog.showModal();
     if (!info) {
       void studio.appInfo().then(result => { info = result; }).catch(() => {});
     }
+  }
+
+  async function openReference(page: 'source' | 'licenses' | 'releases') {
+    dirError = '';
+    try { await invoke('studio_open_reference', { page }); } catch (cause) { dirError = String(cause); }
   }
 
   async function openDirectory() {
@@ -112,21 +147,29 @@
   </header>
 
   <div class="settings-layout">
-    <div class="settings-nav" role="tablist" aria-label="设置分类">
+    <div class="settings-nav" use:settingsTabs role="tablist" aria-orientation="vertical" aria-label="设置分类">
       {#each tabs as item (item.id)}
         <button type="button" role="tab" id={`settings-tab-${item.id}`}
-          aria-selected={tab === item.id} aria-controls={`settings-panel-${item.id}`}
-          class:active={tab === item.id} onclick={() => { tab = item.id; }}>
+          aria-selected={tab === item.id} tabindex={tab === item.id ? 0 : -1} aria-controls={`settings-panel-${item.id}`}
+          class:active={tab === item.id} onclick={() => selectTab(item.id)}>
           {item.label}
         </button>
       {/each}
     </div>
 
-    <div class="settings-body">
-      <ResourceDownloads visible={tab === 'resources'} {snapshot} {onInstalled} />
+    <div class="settings-body" bind:this={panel}>
+      <ResourceDownloads directory={info ? displayPath(info.dataDirectory) : ''} visible={tab === 'resources'} {snapshot} {onInstalled} />
       {#if tab === 'general'}
         <div id="settings-panel-general" role="tabpanel" aria-labelledby="settings-tab-general" class="settings-panel">
           <h3>通用</h3>
+          <div class="field-group">
+            <label class="field-row">
+              <strong>界面语言</strong>
+              <select value={preferences.language} onchange={e => update({language: e.currentTarget.value === 'en' ? 'en' : 'zh-CN'})}>
+                <option value="zh-CN">简体中文</option><option value="en">English</option>
+              </select>
+            </label>
+          </div>
           <div class="field-group">
             <div class="field-row">
               <span class="field-label"><strong>音频输入与输出</strong><small>设备、通道、采样率、缓冲与实际延迟</small></span>
@@ -211,6 +254,43 @@
             <button type="button" class="plain" disabled={isDefault || busy} onclick={() => { onChange({ ...DEFAULT_PREFERENCES }); if (limits) void setLimits({ batch:12, candidate:64 }); }}>恢复默认设置</button>
           </div>
         </div>
+      {:else if tab === 'agent'}
+        <div id="settings-panel-agent" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-agent">
+          <h3>Agent</h3>
+          <div class="field-group">
+            <label class="field-row">
+              <span class="field-label"><strong>异步提问</strong><small>等待你回答时，Agent 可继续处理不依赖答案的工作。关闭后会暂停等待。</small></span>
+              <input type="checkbox" role="switch" checked={preferences.asyncQuestions} onchange={e => update({asyncQuestions: e.currentTarget.checked})} />
+            </label>
+            <label class="field-row">
+              <span class="field-label"><strong>系统通知</strong><small>提问、任务完成或候选待审时发送 Windows 通知，不显示对话内容。</small></span>
+              <input type="checkbox" role="switch" checked={preferences.notifications} onchange={e => update({notifications: e.currentTarget.checked})} />
+            </label>
+            <label class="field-row">
+              <span class="field-label"><strong>预测输入</strong><small>由当前模型根据对话和可用的工程记忆建议下一条指令。仅在采纳后填入，不自动发送。</small></span>
+              <input type="checkbox" role="switch" checked={preferences.predictInput} onchange={e => update({predictInput: e.currentTarget.checked})} />
+            </label>
+          </div>
+          <button class="plain" onclick={() => {dialog.close(); onModels()}}>模型与连接设置</button>
+        </div>
+      {:else if tab === 'shortcuts'}
+        <div id="settings-panel-shortcuts" role="tabpanel" aria-labelledby="settings-tab-shortcuts" class="settings-panel">
+          <h3>快捷键</h3>
+          <div class="keys-header">
+            <small>点击输入框后按组合键。按退格键或 Delete 清空，留空即停用。</small>
+            {#if keyError}<small role="alert">{keyError}</small>{/if}
+            <button class="plain" onclick={() => { keyError = ''; update({ shortcuts: { ...defaults } }); }}>恢复默认快捷键</button>
+          </div>
+          <div class="field-group">
+            {#each commandIds as id}
+              <label class="field-row">
+                <span>{commands[id][0]}</span>
+                <input class="key-input mono" readonly placeholder="未设置" value={preferences.shortcuts[id]}
+                  onkeydown={e => capture(e,id)} onfocus={() => keyError = ''} />
+              </label>
+            {/each}
+          </div>
+        </div>
       {:else if tab === 'appearance'}
         <div id="settings-panel-appearance" role="tabpanel" aria-labelledby="settings-tab-appearance" class="settings-panel">
           <h3>外观</h3>
@@ -270,7 +350,7 @@
             </div>
             <div>
               <h3>BarStride Studio</h3>
-              <p class="about-version mono">版本 {info?.version ?? '0.1.0-alpha.1'}</p>
+              <p class="about-version mono">版本 {info?.version ?? '0.1.0-alpha.2'}</p>
               <p class="about-desc">Agent-first 独立桌面音乐制作工作台。</p>
             </div>
           </div>
@@ -290,6 +370,11 @@
 
           <div class="field-group licenses">
             <strong>内置音色与开源许可</strong>
+            <div class="about-actions">
+              <button onclick={() => openReference('licenses')}>打开许可目录</button>
+              <button class="plain" onclick={() => openReference('source')}>查看源码</button>
+              <button class="plain" onclick={() => openReference('releases')}>版本更新</button>
+            </div>
             <ul>
               <li>立式钢琴 Upright Piano KW · Gonzalo、Roberto（FreePats）</li>
               <li>指弹电贝斯 Finger Bass YR · Andrea Biasior、Roberto（FreePats）</li>
@@ -307,7 +392,7 @@
 
 <style>
   .app-settings {
-    width: min(680px, calc(100vw - 40px));
+    width: min(740px, calc(100vw - 40px));
     padding: 0;
     overflow: hidden;
   }
@@ -321,44 +406,6 @@
     grid-template-columns: 148px minmax(0, 1fr);
     min-height: 360px;
     max-height: calc(100dvh - 120px);
-  }
-  .settings-nav {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    padding: 10px 8px;
-    border-right: 1px solid var(--line);
-    background: var(--panel);
-  }
-  .settings-nav button {
-    position: relative;
-    text-align: left;
-    padding: 6px 10px;
-    border-color: transparent;
-    background: transparent;
-    color: var(--subtle);
-    font-weight: 500;
-  }
-  .settings-nav button:not(.active):hover:enabled {
-    background: var(--paper);
-    border-color: transparent;
-    color: var(--ink);
-  }
-  .settings-nav button.active {
-    background: var(--selection);
-    border-color: var(--selection-line);
-    color: var(--brand-text);
-    font-weight: 600;
-  }
-  .settings-nav button.active::before {
-    content: '';
-    position: absolute;
-    left: 2px;
-    top: 6px;
-    bottom: 6px;
-    width: 3px;
-    border-radius: 999px;
-    background: var(--focus);
   }
   .settings-body {
     overflow: auto;
@@ -513,6 +560,15 @@
     font-size: 11.5px;
     color: var(--subtle);
   }
+  .key-input { width: 164px; text-align: center; cursor: pointer; scroll-margin: 100px 0 18px; }
+  .keys-header { position: sticky; top: -16px; z-index: 1; display: grid; gap: 4px; background: var(--paper); padding: 8px 0; justify-items: start; }
+  .keys-header small { color: var(--subtle); }
+  .keys-header [role=alert] { color: var(--danger); }
+  .about-actions { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+  input[role=switch] { appearance: none; flex: 0 0 34px; width: 34px; min-height: 0; height: 19px; padding: 2px; background: var(--panel); border: 1px solid var(--subtle); border-radius: 12px; cursor: pointer; }
+  input[role=switch]::after { content: ''; display: block; width: 13px; height: 13px; border-radius: 50%; background: var(--subtle); }
+  input[role=switch]:checked { background: var(--focus); border-color: var(--focus); }
+  input[role=switch]:checked::after { background: white; transform: translateX(15px); }
   @media (max-width: 600px) {
     .settings-layout {
       grid-template-columns: 1fr;

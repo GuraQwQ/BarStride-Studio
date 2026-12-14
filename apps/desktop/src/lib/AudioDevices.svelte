@@ -199,11 +199,16 @@
       </select>
     </label>
   </fieldset>
+  {#if caps}
+    <div class="ports">
+      <span>{draft.output} · {draft.output_channels.map(i => caps?.output_names[i]).join(' + ')}</span>
+      {#if draft.input}<span>{draft.input} · {draft.input_channels.map(i => caps?.input_names[i]).join(' + ')}</span>{/if}
+    </div>
+  {/if}
   <footer>
     <div aria-live="polite" class:failed={!!(failure || report?.error)}>
       {pending ? '正在读取设备…' : failure || report?.error || message || '切换设备将停止播放。'}
     </div>
-    <button type="button" onclick={() => dialog.close()}>关闭</button>
     <button type="button" class="primary" onclick={apply} disabled={locked || !ready}>应用</button>
   </footer>
 </dialog>
@@ -211,7 +216,7 @@
 <style>
   .device-button { min-height: 20px; padding: 0 5px; font-size: inherit; white-space: nowrap; }
   dialog {
-    width: min(560px, calc(100vw - 40px));
+    width: min(700px, calc(100vw - 40px));
     font-size: 13px;
     font-weight: 400;
     line-height: 1.5;
@@ -230,7 +235,8 @@
   label { display: grid; gap: 4px; min-width: 0; }
   .full { grid-column: 1 / -1; }
   select { width: 100%; min-width: 0; min-height: 31px; }
-  footer { margin-top: 20px; padding-top: 14px; border-top: 1px solid var(--line); color: var(--subtle); }
+  .ports { display:grid; gap:3px; margin-top:10px; overflow-wrap:anywhere; color:var(--subtle); font-size:12px; }
+  footer { margin-top: 12px; padding-top: 14px; border-top: 1px solid var(--line); color: var(--subtle); }
   footer div { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 12px; }
   .failed { color: var(--danger); }
   footer button { min-width: 66px; }
