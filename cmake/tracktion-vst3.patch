@@ -1,0 +1,33 @@
+--- a/modules/tracktion_engine/plugins/external/tracktion_ExternalPlugin.cpp
++++ b/modules/tracktion_engine/plugins/external/tracktion_ExternalPlugin.cpp
+@@ -652,6 +652,7 @@
+     dryGain->attachToCurrentValue (dryValue);
+     wetGain->attachToCurrentValue (wetValue);
+ 
++    desc.vst3ClassUid = state["vst3ClassUid"].toString();
+     desc.uniqueId = (int) state[IDs::uniqueId].toString().getHexValue64();
+     desc.deprecatedUid = (int) state[IDs::uid].toString().getHexValue64();
+     desc.fileOrIdentifier = state[IDs::filename];
+@@ -667,6 +668,7 @@
+ {
+     auto v = createValueTree (IDs::PLUGIN,
+                               IDs::type, xmlTypeName,
++                              "vst3ClassUid", desc.vst3ClassUid,
+                               IDs::uniqueId, juce::String::toHexString (desc.uniqueId),
+                               IDs::uid, juce::String::toHexString (desc.deprecatedUid),
+                               IDs::filename, desc.fileOrIdentifier,
+@@ -806,6 +808,14 @@
+ static std::unique_ptr<juce::PluginDescription> findMatchingPluginDescription (Engine& engine, const juce::PluginDescription& desc)
+ {
+     auto& pm = engine.getPluginManager();
++
++    if (desc.vst3ClassUid.isNotEmpty())
++    {
++        for (auto d : pm.knownPluginList.getTypes())
++            if (d.vst3ClassUid == desc.vst3ClassUid && desc.fileOrIdentifier == d.fileOrIdentifier)
++                return std::make_unique<juce::PluginDescription> (d);
++        return {};
++    }
+ 
+     if (desc.uniqueId != 0)
+         for (auto d : pm.knownPluginList.getTypes())

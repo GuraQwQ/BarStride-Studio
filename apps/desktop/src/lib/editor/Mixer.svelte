@@ -1,0 +1,422 @@
+<script lang="ts">
+  import { tick } from 'svelte';
+  import { slide } from 'svelte/transition';
+  import { motionDuration } from '../preferences';
+  import TrackMix from './TrackMix.svelte';
+  import EffectParameter from './EffectParameter.svelte';
+  import TrackRouting from './TrackRouting.svelte';
+  import Sidechain from './Sidechain.svelte';
+  import { studio, builtinEffects, type BuiltinEffect, type Mix, type Snapshot, type StudioAction, type Track, type TrackEffect, type Transport } from '../studio';
+  import Icon from '../ui/Icon.svelte';
+  import LevelMeter from '../ui/LevelMeter.svelte';
+  import { hint } from '../ui/hint.svelte';
+
+  let { tracks, trackId, transport, masterEffects, masterDb, parameters, plugins, pluginInfo, busy, onAct, onMixPreview, onInspect }: {
+    tracks: Track[];
+    trackId: number | null;
+    transport: Transport;
+    masterEffects: TrackEffect[];
+    masterDb: number;
+    parameters: Snapshot['pluginParameters'];
+    plugins: Snapshot['plugins'];
+    pluginInfo: Snapshot['pluginInfo'];
+    busy: boolean;
+    onAct: (action: StudioAction) => Promise<boolean>;
+    onMixPreview: (track: number, mix: Mix) => void;
+    onInspect: (track: Track) => void;
+  } = $props();
+
+  let channels = $state<HTMLDivElement>();
+  let showMasterChain = $state(false);
+  let effectChoice = $state('limiter');
+  let relinking = $state<number | null>(null);
+  let scanMessage = $state('');
+  let search = $state('');
+  const vstEffects = $derived(plugins.filter(plugin => !plugin.instrument));
+  const chosen = $derived(vstEffects.find(plugin => plugin.class_uid === effectChoice));
+  const searchText = $derived(search.trim().toLocaleLowerCase());
+
+  async function addEffect() {
+    if (chosen) {
+      const source = { path: chosen.path, class_uid: chosen.class_uid };
+      const ok = await onAct(relinking == null
+        ? { kind: 'add_effect', track: 0, type: 'vst3', ...source }
+        : { kind: 'relink_plugin', track: 0, slot: relinking, ...source });
+      if (ok) {
+        relinking = null;
+        scanMessage = '';
+      }
+    } else if (relinking == null && Object.hasOwn(builtinEffects, effectChoice)) {
+      await onAct({ kind: 'add_effect', track: 0, type: 'builtin', effect: effectChoice as BuiltinEffect });
+    }
+  }
+
+  async function chooseEffect(slot: number | null = null, uid?: string) {
+    scanMessage = '';
+    try {
+      const path = await studio.chooseVst3();
+      if (!path) return;
+      if (slot != null && uid) {
+        await onAct({ kind: 'relink_plugin', track: 0, slot, path, class_uid: uid });
+        return;
+      }
+      if (!await onAct({ kind: 'scan_plugins', path })) return;
+      await tick();
+      if (!vstEffects.length) {
+        scanMessage = '所选文件未提供可用的 VST3 效果器';
+        return;
+      }
+      relinking = slot;
+      effectChoice = vstEffects[0].class_uid;
+      if (vstEffects.length === 1) await addEffect();
+      else scanMessage = '请选择要使用的插件类';
+    } catch (error) {
+      scanMessage = String(error);
+    }
+  }
+  let masterPreview = $state<number | null>(null);
+  const shownMaster = $derived(masterPreview ?? masterDb);
+  const masterFill = $derived(`${Math.min(100, Math.max(0, ((shownMaster + 60) / 66) * 100)).toFixed(1)}%`);
+  const masterParameters = $derived(parameters?.track === 0 ? parameters : null);
+  const visibleParameters = $derived(masterParameters?.items.filter(item => !searchText || item.name.toLocaleLowerCase().includes(searchText) || String(item.index).includes(searchText)) ?? []);
+  // 静音门限：低于 -90 dBFS 或 -70 LUFS 统一显示 −∞，避免显示极小底噪浮点值
+  const level = (peak: number) => peak > 0.0000316 ? (20 * Math.log10(peak)).toFixed(1) : '−∞';
+  const formatLufs = (lufs: number | null) => lufs != null && Number.isFinite(lufs) && lufs > -70 ? lufs.toFixed(1) : '−∞';
+  $effect(() => {
+    channels?.querySelector(`[data-mixer-track="${trackId}"]`)
+      ?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  });
+</script>
+
+<main class="mixer panel" aria-labelledby="mixer-heading">
+  <header class="section-heading">
+    <h1 id="mixer-heading">调音台</h1>
+    <div class="track-actions">
+      <button type="button" class="mixer-add-btn" disabled={busy} aria-label="添加 MIDI 轨"
+        use:hint={{ title: '添加 MIDI 轨道', detail: '新建 MIDI 乐器轨并加入混音台通道条' }}
+        onclick={() => onAct({ kind: 'add_track' })}>
+        <Icon name="midi" size={14} /><Icon name="plus" size={11} />
+      </button>
+      <button type="button" class="mixer-add-btn" disabled={busy} aria-label="添加 Bus"
+        use:hint={{ title: '添加 Bus 总线', detail: '新建编组总线轨，汇聚多条通道做统一混音与公共效果' }}
+        onclick={() => onAct({ kind: 'add_bus' })}>
+        <Icon name="bus" size={14} /><Icon name="plus" size={11} />
+      </button>
+    </div>
+  </header>
+  <div class="mixer-body" class:editing-master={showMasterChain}>
+    <div class="channels" aria-label="混音通道" bind:this={channels}>
+      {#each tracks as track, index (track.id)}
+        {@const name = track.name || (track.kind === 'bus' ? 'Bus ' : track.kind === 'audio' ? '音频轨 ' : 'MIDI 轨 ') + (index + 1)}
+        <section class="channel" class:bus={track.kind === 'bus'} class:selected={track.id === trackId}
+          aria-label={name} data-mixer-track={track.id} data-track-color={index % 6}
+          style:--track-accent={track.color ? '#' + track.color.toString(16).padStart(6, '0') : undefined}>
+          <div class="channel-accent-bar" aria-hidden="true"></div>
+          <div class="channel-heading">
+            <h2 title={name}><span>{name}</span></h2>
+            <span class="kind-tag mono">{track.kind === 'bus' ? 'BUS' : track.kind === 'audio' ? 'AUD' : 'MID'}</span>
+          </div>
+          <button type="button" class="effects" aria-label={name + ' 效果链'}
+            use:hint={{ title: `${name} · 效果链`, detail: '在右侧检查器打开该通道的音色与插入效果链' }}
+            onclick={() => onInspect(track)}>
+            <Icon name="sliders" size={12} />
+            <span>FX{track.effects.length ? ' · ' + track.effects.length : ''}</span>
+          </button>
+          <TrackMix {track} {busy} {onAct} {onMixPreview} strip />
+          <TrackRouting {track} {tracks} {busy} {onAct} strip />
+        </section>
+      {:else}
+        <p class="empty">添加 MIDI 轨或 Bus 后即可开始混音。</p>
+      {/each}
+      <div class="channel-add-slot" aria-label="快速新建通道">
+        <span class="add-slot-title">新建通道</span>
+        <button type="button" disabled={busy} aria-label="快速添加 MIDI 轨"
+          use:hint={{ title: '新建 MIDI 轨', detail: '添加带软音源的 MIDI 乐器通道' }}
+          onclick={() => onAct({ kind: 'add_track' })}>
+          <Icon name="midi" size={14} /><span>MIDI</span>
+        </button>
+        <button type="button" disabled={busy} aria-label="快速添加音频轨"
+          use:hint={{ title: '新建音频轨', detail: '添加用于录音或波形素材的音频通道' }}
+          onclick={() => onAct({ kind: 'add_audio_track' })}>
+          <Icon name="audio" size={14} /><span>音频</span>
+        </button>
+        <button type="button" disabled={busy} aria-label="快速添加 Bus"
+          use:hint={{ title: '新建 Bus 总线', detail: '添加多轨编组混音与公共效果总线' }}
+          onclick={() => onAct({ kind: 'add_bus' })}>
+          <Icon name="bus" size={14} /><span>Bus</span>
+        </button>
+      </div>
+    </div>
+    <section class="master" class:expanded={showMasterChain} aria-labelledby="master-heading">
+      <div class="master-head">
+        <h2 id="master-heading">主输出</h2>
+        <button type="button" class="effects" aria-label={`效果链${masterEffects.length ? ' · ' + masterEffects.length : ''}`}
+          aria-expanded={showMasterChain}
+          use:hint={{ title: '主输出效果链', detail: '展开或收起总总线限制器、均衡与母带效果链' }}
+          onclick={() => showMasterChain = !showMasterChain}>
+          <Icon name="sliders" size={12} />
+          <span>效果链{masterEffects.length ? ' · ' + masterEffects.length : ''}</span>
+        </button>
+      </div>
+      <div class="master-layout">
+        {#if showMasterChain}
+          <div class="master-effects" aria-label="主输出效果链" transition:slide={{ duration: motionDuration(160) }}>
+          <ol>
+            {#each masterEffects as effect, index (effect.id)}
+              {@const info = pluginInfo.find(item => item.track === 0 && item.slot === effect.id)}
+              {@const missing = effect.type === 'vst3' && !!info?.missing}
+              {@const name = effect.type === 'builtin' ? builtinEffects[effect.effect] : info?.name ?? effect.path.split(/[\\/]/).at(-1)}
+              <li class="master-fx-slot">
+                <div class="master-fx-head">
+                  <i class="fx-led" class:warn={missing} aria-hidden="true"></i>
+                  <span class="fx-title" title={effect.type === 'vst3' ? effect.path : name}>{name}</span>
+                  <div class="fx-btns">
+                    {#if effect.type === 'vst3'}
+                      <button type="button" class="fx-icon-btn" disabled={busy || missing} aria-label={'打开 ' + name}
+                        use:hint={{ title: `打开 ${name} 界面`, detail: '打开原生 VST3 效果器窗口' }}
+                        onclick={() => onAct({ kind: 'plugin_ui', track: 0, instrument: false, effectId: effect.id })}>
+                        <Icon name="plug" size={12} />
+                      </button>
+                    {/if}
+                    <button type="button" class="fx-icon-btn" disabled={busy || missing} aria-label={'查看 ' + name + ' 参数'}
+                      aria-pressed={masterParameters?.effectId === effect.id}
+                      use:hint={{ title: `${name} 参数`, detail: '在主链下方展开或收起效果参数滑块' }}
+                      onclick={() => { search = ''; void onAct({ kind: 'get_plugin_parameters', track: 0, instrument: false, effectId: effect.id }); }}>
+                      <Icon name="sliders" size={12} />
+                    </button>
+                    <button type="button" class="fx-icon-btn" disabled={busy || index === 0} aria-label={'上移 ' + name}
+                      use:hint={{ title: '前移效果器', detail: '调整主输出信号链顺序' }}
+                      onclick={() => onAct({ kind: 'move_effect', track: 0, effectId: effect.id, index: index - 1 })}>
+                      <Icon name="chevron-up" size={12} />
+                    </button>
+                    <button type="button" class="fx-icon-btn" disabled={busy || index === masterEffects.length - 1} aria-label={'下移 ' + name}
+                      use:hint={{ title: '后移效果器', detail: '调整主输出信号链顺序' }}
+                      onclick={() => onAct({ kind: 'move_effect', track: 0, effectId: effect.id, index: index + 1 })}>
+                      <Icon name="chevron-down" size={12} />
+                    </button>
+                    <button type="button" class="fx-icon-btn fx-del" disabled={busy} aria-label={'移除 ' + name}
+                      use:hint={{ title: `移除 ${name}`, detail: '从主输出效果链中移除该效果器' }}
+                      onclick={() => onAct({ kind: 'remove_effect', track: 0, effectId: effect.id })}>
+                      <Icon name="close" size={12} />
+                    </button>
+                  </div>
+                </div>
+                {#if effect.type === 'vst3'}
+                  {#if missing}
+                    <span class="error-text" role="status">插件缺失</span>
+                    <button disabled={busy} onclick={() => chooseEffect(effect.id, effect.class_uid)}>重定位效果器</button>
+                  {:else if info}
+                    <small class="fx-meta">延迟 {info.latencySamples} 帧 · 尾音 {info.tailSeconds < 0 ? '∞' : info.tailSeconds.toFixed(2) + ' 秒'}</small>
+                    {#if info.unavailableParameters.length}
+                      <small class="error-text">未绑定的参数 ID · {info.unavailableParameters.join('、')}</small>
+                    {/if}
+                  {/if}
+                {/if}
+                <Sidechain track={0} {effect} {tracks} {pluginInfo} {busy} {onAct} />
+                {#if !missing && masterParameters?.effectId === effect.id}
+                  {#if masterParameters.items.length > 12}
+                    <input type="search" bind:value={search} aria-label="筛选主输出参数" placeholder="参数名或 ID" />
+                  {/if}
+                  <div class="master-parameters">
+                    {#each visibleParameters as item (item.index)}
+                      <EffectParameter {item} parameters={masterParameters} {busy} {onAct} />
+                    {/each}
+                  </div>
+                {/if}
+              </li>
+            {/each}
+          </ol>
+          <div class="effect-controls">
+            <select aria-label="添加主输出效果" bind:value={effectChoice} disabled={busy}>
+              {#if relinking == null}
+                {#each Object.entries(builtinEffects) as [effect, label] (effect)}
+                  <option value={effect}>{label}</option>
+                {/each}
+              {/if}
+              {#each vstEffects as plugin (plugin.class_uid)}
+                <option value={plugin.class_uid}>{plugin.name}</option>
+              {/each}
+            </select>
+            <button disabled={busy || (!chosen && !Object.hasOwn(builtinEffects, effectChoice))} onclick={addEffect}>{relinking == null ? '添加' : '重定位'}</button>
+          </div>
+          {#if relinking != null}
+            <button disabled={busy} onclick={() => { relinking = null; scanMessage = ''; }}>取消重定位</button>
+          {:else}
+            <button disabled={busy} onclick={() => chooseEffect()}>选择 VST3 效果器…</button>
+          {/if}
+            {#if scanMessage}<small role="status">{scanMessage}</small>{/if}
+          </div>
+        {/if}
+        <div class="master-meters">
+          <div class="master-loudness mono" use:hint={{ title: '瞬时响度 (LUFS)', detail: '主总线实时响度读数（低于 -70 LUFS 显示 −∞）' }}>
+            {formatLufs(transport.masterLufs)} LUFS<span>瞬时</span>
+          </div>
+          <div class="master-fader-rack">
+            <div class="master-fader-col">
+              <div class="master-fader-slot">
+                <input type="range" class="fader-range" min="-60" max="6" value={shownMaster} disabled={busy}
+                  style:--fill={masterFill}
+                  aria-label="主推子" aria-valuetext={`${shownMaster} dB`} aria-orientation="vertical"
+                  use:hint={{ title: '主输出推子', detail: `总总线输出电平 ${shownMaster} dB` }}
+                  oninput={(event) => { masterPreview = event.currentTarget.valueAsNumber; }}
+                  onchange={(event) => { masterPreview = null; onAct({ kind: 'set_master', db: event.currentTarget.valueAsNumber }); }} />
+              </div>
+            </div>
+            <div class="master-db-scale mono" aria-hidden="true">
+              <span>+6</span><span>0</span><span>-12</span><span>-30</span><span>-∞</span>
+            </div>
+            <div class="stereo" aria-label="主输出峰值">
+              {#each [[transport.peakLeft, transport.peakHoldLeft], [transport.peakRight, transport.peakHoldRight]] as [peak, hold], channel}
+                {@const side = channel === 0 ? '左声道' : '右声道'}
+                <div class="master-channel">
+                  <span aria-hidden="true">{channel === 0 ? 'L' : 'R'}</span>
+                  <LevelMeter value={peak} peakHold={hold} orientation="vertical" segments={18} label={side} />
+                  <output class="mono" aria-label={`${side}峰值保持`} use:hint={{ title: `${side}峰值保持`, detail: '显示播放期间主输出该声道达到的最高 dBFS 峰值' }}>{level(hold)}</output>
+                </div>
+              {/each}
+            </div>
+          </div>
+          <output class="master-db-readout mono">{shownMaster} dB</output>
+        </div>
+      </div>
+    </section>
+  </div>
+</main>
+
+<style>
+  .mixer {
+    --fader-length: clamp(100px, calc(37vh - 100px), 220px);
+    display: grid;
+    grid-template-rows: auto minmax(0, 1fr);
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+  }
+  header { padding: 8px 12px; border-bottom: 1px solid var(--line); }
+  .track-actions { display: flex; gap: 6px; }
+  .mixer-add-btn { display: inline-flex; align-items: center; justify-content: center; gap: 3px; min-width: 34px; padding-inline: 8px; }
+  .mixer-body { display: grid; grid-template-columns: minmax(0, 1fr) 156px; min-height: 0; }
+  .mixer-body.editing-master { grid-template-columns: minmax(0, 1fr) min(416px, 68%); }
+  .channels { display: flex; align-items: stretch; overflow: auto; }
+  .channel-add-slot {
+    flex: 0 0 96px;
+    display: grid;
+    align-content: center;
+    gap: 6px;
+    margin: 10px;
+    padding: 10px 8px;
+    border: 1px dashed var(--line);
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--canvas) 55%, transparent);
+    color: var(--subtle);
+  }
+  .add-slot-title { text-align: center; font-size: 10.5px; color: var(--subtle); opacity: 0.8; margin-bottom: 2px; }
+  .channel-add-slot button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    min-height: 28px;
+    font-size: 11.5px;
+    color: var(--subtle);
+    background: transparent;
+    border-color: var(--line-soft);
+  }
+  .channel-add-slot button:hover:enabled { color: var(--brand-text); border-color: var(--selection-line); background: var(--selection); }
+  .channel {
+    position: relative;
+    display: grid;
+    align-content: start;
+    gap: 10px;
+    flex: 0 0 138px;
+    padding: 12px 10px;
+    min-width: 0;
+    border-right: 1px solid var(--line);
+  }
+  .channel-accent-bar {
+    position: absolute;
+    inset: 0 0 auto 0;
+    height: 3px;
+    background: var(--track-accent, var(--brand));
+    opacity: 0.78;
+  }
+  .channel.selected .channel-accent-bar { opacity: 1; height: 3px; box-shadow: 0 1px 6px color-mix(in srgb, var(--track-accent, var(--brand)) 55%, transparent); }
+  .channel.bus, .master { background: var(--panel); }
+  .channel.selected .channel-heading { background: var(--selection); }
+  .channel-heading { display: flex; align-items: center; gap: 6px; padding: 4px 5px; border-radius: 5px; transition: background-color 120ms var(--ease); }
+  .channel-heading h2 { display: flex; align-items: center; gap: 5px; flex: 1; min-width: 0; font-size: 12.5px; }
+  .channel-heading h2 span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .kind-tag { color: var(--subtle); font-size: 9.5px; padding: 1px 4px; border-radius: 3px; background: var(--canvas); border: 1px solid var(--line-soft); }
+  .effects { display: inline-flex; align-items: center; justify-content: center; gap: 5px; font-size: 12px; }
+  .master { display: grid; grid-template-rows: auto minmax(0, 1fr); gap: 8px; padding: 12px; border-left: 1px solid var(--line); min-height: 0; overflow: hidden; }
+  .master-head { display: grid; gap: 6px; }
+  .master.expanded .master-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .master-head > button { width: 100%; }
+  .master.expanded .master-head > button { width: auto; }
+  .master-layout { display: grid; min-height: 0; overflow: hidden; }
+  .master.expanded .master-layout { grid-template-columns: minmax(0, 1fr) 134px; gap: 12px; }
+  .master-effects { display: grid; align-content: start; gap: 7px; min-height: 0; overflow: auto; padding-right: 4px; }
+  .master-effects li, .master-parameters { display: grid; gap: 6px; }
+  .master-effects, .master-effects li, .master-effects input { min-width: 0; overflow-wrap: anywhere; }
+  .master-meters { display: grid; align-content: start; gap: 6px; min-height: 0; overflow: auto; }
+  .master.expanded .master-meters { border-left: 1px solid var(--line-soft); padding-left: 10px; }
+  .master-parameters { max-height: min(38vh, 360px); overflow: auto; padding-top: 4px; border-top: 1px solid var(--line-soft); }
+  .master-effects ol { display: grid; gap: 5px; list-style: none; margin: 0; padding: 0; }
+  .master-fx-slot { border: 1px solid var(--line-soft); border-radius: 7px; padding: 6px 8px; background: var(--canvas); }
+  .master-fx-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .fx-led { width: 6px; height: 6px; border-radius: 50%; flex: 0 0 auto; background: var(--success); box-shadow: 0 0 4px color-mix(in srgb, var(--success) 55%, transparent); }
+  .fx-led.warn { background: var(--danger); box-shadow: none; }
+  .fx-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; font-weight: 500; }
+  .fx-btns { display: inline-flex; align-items: center; gap: 2px; flex: 0 0 auto; }
+  .fx-icon-btn { display: inline-flex; align-items: center; justify-content: center; min-width: 22px; min-height: 22px; padding: 2px; border-color: transparent; background: transparent; color: var(--subtle); border-radius: 4px; }
+  .fx-icon-btn:hover:enabled { color: var(--ink); background: var(--surface-hover); border-color: transparent; }
+  .fx-icon-btn[aria-pressed="true"] { color: var(--brand-text); background: var(--selection); border-color: var(--selection-line); }
+  .fx-icon-btn.fx-del:hover:enabled { color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }
+  .fx-meta { color: var(--subtle); font-size: 11px; }
+  .effect-controls { display: flex; flex-wrap: wrap; gap: 4px; }
+  .effect-controls select { min-width: 0; flex: 1; }
+  .master-loudness { font-size: 11.5px; padding: 5px 6px; border-radius: 6px; background: var(--canvas); border: 1px solid var(--line-soft); text-align: center; }
+  .master-loudness span { display: block; color: var(--subtle); font-size: 10px; }
+  .master-fader-rack {
+    display: grid;
+    grid-template-columns: 28px auto auto;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+  }
+  .master-fader-col { position: relative; width: 28px; height: var(--fader-length); }
+  .master-fader-slot { position: relative; width: 100%; height: 100%; }
+  .master-fader-slot input {
+    position: absolute;
+    inset: 50% auto auto 50%;
+    width: var(--fader-length);
+    margin: 0;
+    transform: translate(-50%, -50%) rotate(-90deg);
+  }
+  .master-db-scale {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    height: calc(var(--fader-length) - 8px);
+    font-size: 9px;
+    line-height: 1;
+    color: var(--subtle);
+    opacity: 0.72;
+    text-align: right;
+    user-select: none;
+  }
+  .master-db-readout { text-align: center; font-size: 11px; color: var(--subtle); }
+  .stereo { display: flex; justify-content: center; gap: 6px; }
+  .master-channel { display: grid; justify-items: center; gap: 4px; color: var(--subtle); font-size: 10.5px; }
+  .master-channel output { font-size: 10px; font-variant-numeric: tabular-nums; }
+  .empty { padding: 4px 12px; color: var(--subtle); }
+  @media (max-width: 680px) {
+    .master.expanded .master-layout { grid-template-columns: minmax(0, 1fr); overflow: auto; }
+    .master.expanded .master-meters { border-left: 0; border-top: 1px solid var(--line-soft); padding-left: 0; padding-top: 8px; }
+  }
+  @media (max-height: 620px) {
+    .mixer { --fader-length: clamp(76px, calc(37vh - 130px), 100px); }
+    .channel { gap: 8px; padding-block: 8px; }
+    .master { padding-top: 12px; }
+  }
+</style>

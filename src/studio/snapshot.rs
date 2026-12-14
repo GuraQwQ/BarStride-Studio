@@ -1,0 +1,291 @@
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use super::{engine::Transport, session::StudioSession, song::Song};
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransportView {
+    tick: f64,
+    playing: bool,
+    device_ready: bool,
+    counting_in: bool,
+    instrument_preview_playing: bool,
+    instrument_preview_peak: f32,
+    peak_left: f32,
+    peak_right: f32,
+    master_lufs: Option<f32>,
+    peak_hold_left: f32,
+    peak_hold_right: f32,
+    track_peaks: Vec<TrackPeak>,
+}
+
+#[derive(Serialize)]
+struct TrackPeak {
+    id: u32,
+    peak: f32,
+}
+
+impl From<Transport> for TransportView {
+    fn from(transport: Transport) -> Self {
+        Self {
+            tick: transport.tick,
+            playing: transport.playing != 0,
+            device_ready: transport.device_ready != 0,
+            counting_in: transport.counting_in != 0,
+            instrument_preview_playing: false,
+            instrument_preview_peak: 0.0,
+            peak_left: 0.0,
+            peak_right: 0.0,
+            master_lufs: None,
+            peak_hold_left: 0.0,
+            peak_hold_right: 0.0,
+            track_peaks: Vec::new(),
+        }
+    }
+}
+
+impl StudioSession {
+    pub fn transport(&self) -> TransportView {
+        let mut transport = TransportView::from(self.workbench.transport());
+        let preview = self.workbench.engine.instrument_preview_state();
+        transport.instrument_preview_playing = preview.playing != 0;
+        transport.instrument_preview_peak = preview.peak;
+        [transport.peak_left, transport.peak_right] = self.workbench.engine.stereo_level(0);
+        let meter = self.workbench.engine.master_meter();
+        transport.master_lufs = meter.lufs.is_finite().then_some(meter.lufs);
+        transport.peak_hold_left = meter.left;
+        transport.peak_hold_right = meter.right;
+        transport.track_peaks = self
+            .workbench
+            .project
+            .tracks
+            .iter()
+            .map(|track| TrackPeak {
+                id: track.id,
+                peak: self.workbench.engine.level(track.id),
+            })
+            .collect();
+        transport
+    }
+
+    pub fn context_id(&self) -> crate::project::Result<String> {
+        use sha2::{Digest, Sha256};
+        let wb = &self.workbench;
+        let bytes = serde_json::to_vec(&(&wb.path, &wb.project, wb.candidate_version_id()?,
+            &wb.candidate_thread, self.conversations.active().draft_view(wb), self.conversations.active_id(), self.conversations.memory_enabled()))?;
+        Ok(super::tool_contract::version_id("ctx", &Sha256::digest(bytes)))
+    }
+
+    pub fn cli_context(&self, thread_id: Option<&str>) -> crate::project::Result<Value> {
+        let wb = &self.workbench;
+        let active = self.conversations.active_id();
+        let id = thread_id.unwrap_or(active);
+        let thread = self.conversations.active();
+        let mut state = json!({
+            "memory_enabled": self.conversations.memory_enabled(),
+            "creative_rules":wb.project.creative_rules, "group_limits":wb.group_limits, "project_path":wb.path.to_string_lossy(),
+            "context_id":self.context_id()?,
+            "revision":wb.project.revision, "saved_revision":wb.saved_revision,
+            "playback_revision":wb.playback_revision, "sync_error":wb.sync_error,
+            "candidate_version":wb.candidate_version_id()?, "candidate_thread":wb.candidate_thread,
+            "thread_id":id, "active_thread":active, "perception":self.conversations.perception(id)?,
+            "busy":self.conversations.busy() || self.conversations.goal_busy(),
+            "recording":wb.recording.is_some() || wb.recording_pending(),
+            "recording_pending":wb.recording_pending(),
+            "stretch_processing":wb.stretch_processing(), "stretch_error":wb.stretch_error,
+            "humming_processing":wb.humming_processing(), "humming_error":wb.humming_error,
+            "difference_job":wb.difference.status(),
+            "processing":wb.stretch_processing() || wb.humming_processing(),
+            "export":self.export_job, "can_undo":wb.can_undo(), "can_redo":wb.can_redo()
+        });
+        if active == id {
+            state["recoverable_candidate"] = json!(thread.draft_view(wb));
+            state["script_replay"] = self.script_replay_view();
+            state["task"] = json!({"running":thread.is_running(), "active":thread.active_task(),
+                "pending":thread.pending_task(), "error":thread.error});
+        }
+        if let Some(candidate) = &wb.candidate {
+            let [items,bytes]=super::tool_contract::usage(&candidate.groups);
+            state["batch_used"]=json!({"groups":candidate.groups.len(),"bytes":bytes,"items":items});
+            state["read_sets"] = json!(candidate.groups.iter().filter(|g| g.enabled).map(|g| json!({
+                "group":g.id, "reads":g.read_evidence.iter().filter_map(|r| match r {
+                    super::agent_evidence::ReadEvidence::Resource(e)=>Some(e), _=>None
+                }).collect::<Vec<_>>() })).collect::<Vec<_>>());
+            state["candidate_range"] = json!(candidate.range());
+            state["write_scopes"] = json!(candidate.groups.iter().filter(|g| g.enabled)
+                .map(|g| json!({"group":g.id,"scope":g.write_scope})).collect::<Vec<_>>());
+            state["enabled_groups"] = json!(candidate.groups.iter().filter(|g| g.enabled)
+                .map(|g| g.id).collect::<Vec<_>>());
+        }
+        Ok(state)
+    }
+
+    pub fn compact_result(&self, target: &Value) -> crate::project::Result<Value> {
+        let mut state = self.cli_context(target["thread_id"].as_str())?;
+        match target["kind"].as_str() {
+            Some("configure_audio" | "audio_devices") => state["audioDevices"] = json!(self.workbench.engine.devices.status()),
+            Some("relink_asset" | "refresh_assets") => state["assets"] = json!(self.workbench.project.assets),
+            Some("get_plugin_parameters") => state["plugin_parameters"] = json!(self.plugin_parameters),
+            Some("scan_plugins") => {
+                state["plugins"] = json!(self.plugins);
+                state["scan_failures"] = json!(self.workbench.engine.scan_failures());
+            }
+            _ => {}
+        }
+        Ok(state)
+    }
+
+    pub fn snapshot(&mut self) -> Value {
+        self.poll();
+        let transport = self.transport();
+        let workbench = &self.workbench;
+        let song = &workbench.project;
+        let mut plugin_info = Vec::new();
+        for track in song.tracks.iter().filter(|track| track.frozen.is_none()) {
+            for (slot, _, uid) in track.vst3_slots() {
+                if let Ok(mut info) = workbench.engine.plugin_info(track.id, slot) {
+                    info["class_uid"] = json!(uid);
+                    info["pendingMigration"] = json!(uid.is_none());
+                    plugin_info.push(info);
+                }
+            }
+        }
+        for (slot, _, uid) in song.master_vst3_slots() {
+            if let Ok(mut info) = workbench.engine.plugin_info(0, slot) {
+                info["class_uid"] = json!(uid);
+                info["pendingMigration"] = json!(uid.is_none());
+                plugin_info.push(info);
+            }
+        }
+        let mut tracks = track_views(song, &transport.track_peaks);
+        for (track, view) in song.tracks.iter().zip(&mut tracks) {
+            if workbench.audition.as_ref().is_none_or(|item| !item.candidate) {
+                view["instrumentFallback"] = json!(workbench.engine.instrument_fallback(track.id));
+            }
+        }
+        let candidate =
+            workbench.candidate.as_ref().map(|candidate| {
+                let range = candidate.range();
+                let (statuses, preview) = workbench.project_candidate(candidate);
+                let groups: Vec<_> = candidate.groups.iter().zip(statuses).map(|(group, status)| {
+                    let range = group.range();
+                    let created = status.as_ref().ok().copied().flatten().filter(|_| preview.is_ok());
+                    let (track, clip) = created.unwrap_or((group.track, group.clip));
+                    let mut entry = json!({ "id": group.id, "enabled": group.enabled, "fresh": status.is_ok(), "dependsOn": group.depends_on,
+                        "title": group.title, "impact":group.impact(song, created), "rationale": group.rationale, "clip": clip, "track": track, "clipStart": group.clip_start,
+                        "start": range.start, "end": range.end, "edits": group.edits, "details": group.details() });
+                    if group.humming.is_some() { entry["transcription"] = json!(true); entry["transcriptionEvidence"]=super::transcription::summary(group); }
+                    if let Err(issue) = status { entry["issue"] = json!(issue); }
+                    if group.is_memory_suggestion() { entry["memorySuggestion"] = json!(true); }
+                    if group.arrangement_target().is_some() { entry["canRedoArrangement"] = json!(true); }
+                    if let Some(section) = group.section_id() {
+                        entry["section"] = json!(section);
+                        entry["sectionName"] = json!(song.section(section).ok().map(|s| s.name.as_str()).or_else(|| group.section_name()));
+                    }
+                    if let Some((before, after)) = group.mixes() { entry["mixBefore"] = json!(before); entry["mixAfter"] = json!(after); }
+                    entry
+                }).collect();
+                json!({
+                    "fresh": preview.is_ok(), "threadId": workbench.candidate_thread,
+                    "humming": candidate.groups.iter().any(|group| group.humming.is_some()),
+                    "start": range.start, "end": range.end, "groups": groups,
+                    "variant": workbench.variant, "variants": workbench.variants.iter().enumerate().map(|(id, (title, _))| json!({"id": id, "title": title})).collect::<Vec<_>>(),
+                    "previewRouting": preview.as_ref().ok().map(|song| song.routing_view()),
+                    "previewTracks": preview.map(|song| track_views(&song, &transport.track_peaks)).unwrap_or_default(),
+                })
+            });
+        let audition = workbench.audition.as_ref().map(|audition| json!({
+            "difference": audition.difference, "differenceMode":workbench.difference.status()["mode"], "reference": audition.reference,
+            "candidate": audition.candidate, "start": audition.range.start, "end": audition.range.end,
+        }));
+        let thread = self.conversations.active();
+        let mut conversation = self.conversations.workflow_view();
+        conversation.as_object_mut().expect("会话视图是对象").extend(
+            json!({
+                "entries": thread.entries(), "running": thread.is_running(), "perception":thread.perception(),
+                "pendingTask": thread.pending_task(), "activeTask": thread.active_task(),
+                "interrupted": thread.interrupted, "lastClip": thread.last_clip(), "error": thread.error,
+                "recovery": thread.recovery_view(song),
+                "candidate_review": thread.candidate_review_view(workbench),
+                "scripts": thread.scripts(), "script_replay": self.script_replay_view(),
+                "script_limits": {"edits": super::agent_tools::script::EDITS, "batch": workbench.group_limits.batch, "revision":song.revision},
+            }).as_object().expect("会话快照是对象").clone()
+        );
+        json!({
+            "recoverableCandidate": thread.draft_view(workbench),
+            "project": {
+                "routing": song.routing_view(),
+                "name": workbench.path.file_stem().unwrap_or_default().to_string_lossy(),
+                "path": workbench.path.to_string_lossy(), "revision": song.revision, "tracks": tracks, "end": song.end(),
+                "timelineEnd": song.timing().end_tick(),
+                "bpmTenths": song.bpm_tenths, "timeSigNum": song.time_sig_num, "timeSigDen": song.time_sig_den,
+                "barTicks": song.bar_ticks(), "timingPoints": song.timing_points_view(), "microsPerQuarter": song.timing().micros_per_quarter, "autosave": workbench.autosave, "keySignature": song.key_signature.as_deref().unwrap_or_default(),
+                "sections": song.sections.iter().map(|section| json!({ "id": section.id, "name": section.name, "startBar": section.start_bar, "bars": section.bars, "chords": section.chords })).collect::<Vec<_>>(),
+                "masterAutomation": song.master_automation, "masterMixAutomation": song.master_mix_automation,
+                "masterDetachedAutomation": song.master_detached_automation,
+                "automationClips": song.automation_clips,
+                "memoryEnabled": self.conversations.memory_enabled(),
+                "memorySources": self.conversations.memory_sources(&song.memory),
+                "creativeRules": song.creative_rules, "memory": song.memory, "masterDb": song.master_db, "masterEffects": song.master_effects, "dirty": song.revision != workbench.saved_revision,
+            },
+            "transport": transport, "syncError": workbench.sync_error, "playbackRevision": workbench.playback_revision,
+            "loop": workbench.loop_range.as_ref().map(|range| json!({ "enabled": true, "start": range.start, "end": range.end })),
+            "pluginInfo": plugin_info, "scanFailures": workbench.engine.scan_failures(),
+            "assets":song.assets, "audioDevices":workbench.engine.devices.status(),
+            "exportJob": self.export_job, "plugins": self.plugins, "pluginParameters": self.plugin_parameters,
+            "recording": workbench.recording,
+            "recordingKind": workbench.recording_kind, "hummingProcessing": workbench.humming_processing(), "hummingError": workbench.humming_error,
+            "stretchProcessing": workbench.stretch_processing(), "stretchError": workbench.stretch_error,
+            "collection":self.collection, "groupLimits":workbench.group_limits, "differenceJob": workbench.difference.status(),
+            "recordingPending": workbench.recording_pending(),
+            "metronome": {"enabled": workbench.metronome, "countIn": workbench.count_in},
+            "midiInputs": workbench.engine.midi_inputs().unwrap_or_default(),
+            "canUndo": workbench.can_undo(), "canRedo": workbench.can_redo(), "candidate": candidate, "audition": audition,
+            "auditionConfig": workbench.audition_range().map(|range| json!({"start":range.start,"end":range.end,"solo":workbench.audition_solo})),
+            "undoLabel": workbench.undo_label(), "redoLabel": workbench.redo_label(), "history": workbench.history(),
+            "conversation": conversation, "conversations": self.conversations.view(workbench),
+            "instrumentProfiles": super::instrument::installed_profiles(&workbench.engine),
+        })
+    }
+}
+
+fn track_views(song: &Song, peaks: &[TrackPeak]) -> Vec<Value> {
+    let routing = song.routing();
+    let mut references = std::collections::HashMap::new();
+    for clip in song.tracks.iter().flat_map(|track| &track.clips) {
+        *references.entry(clip.pattern).or_insert(0) += 1;
+    }
+    song.tracks.iter().map(|track| {
+        let mut clips: Vec<_> = track.clips.iter().map(|clip| {
+            let pattern = song.pattern(clip);
+            json!({ "id": clip.id, "start": clip.start, "length": pattern.length, "notes": pattern.notes, "midiControls": pattern.midi_controls,
+                "sharedPattern": references[&clip.pattern] > 1, "agentLocked": song.clip_agent_locked(clip.id) })
+        }).collect();
+        clips.extend(track.audio_clips.iter().map(|clip| json!({
+            "id": clip.id, "start": clip.start, "length": clip.length(&song.timing()), "notes": [], "midiControls": [],
+            "sharedPattern": false, "agentLocked": false,
+            "audio": { "file": clip.file, "sampleRate": clip.sample_rate, "offset": if clip.stretch_ticks.is_some() || clip.semitones != 0 || clip.loop_ticks.is_some() { 0 } else { clip.offset },
+                "frames": clip.output_frames(&song.timing()), "stretchBeats": clip.stretch_ticks.map(|ticks| f64::from(ticks) / 960.0),
+                "semitones": clip.semitones, "sourceBpm": clip.source_bpm_milli.map(|bpm| f64::from(bpm) / 1000.0),
+                "startShiftTicks": clip.start_tick() - f64::from(clip.start),
+                "gainDb": f64::from(clip.gain_centidb) / 100.0, "loopEnd": clip.loop_ticks.map(|length| clip.start + length),
+                "loopTicks": clip.cycle_length(&song.timing()),
+                "fadeInMs": clip.fade_in_ms, "fadeOutMs": clip.fade_out_ms },
+        })));
+        let effects: Vec<_> = track.effects.iter().map(|effect| {
+            let mut view = serde_json::to_value(&effect.source).expect("效果类型可序列化");
+            view["id"] = json!(effect.id);
+            view["sidechain"] = json!(effect.sidechain);
+            view
+        }).collect();
+        let first = effects.first();
+        json!({ "id": track.id, "name": track.name, "color": track.color, "role": track.role,
+            "routed": routing.outputs.contains(&track.id) || track.sends.iter().any(|s| routing.sends.contains(&(track.id,s.bus))),
+            "kind": track.kind, "outputBus": track.output_bus, "sends": track.sends, "frozen": track.frozen.is_some(),
+            "mix": track.mix, "builtinInstrument": track.builtin_instrument, "builtinPreset": track.builtin_preset,
+            "userSfz": track.user_sfz.as_ref().map(|source| &source.entry), "drumPads": track.drum_pads, "resourcePack": super::instrument::resource_pack(track), "instrumentProfile": super::instrument::track_profile(track), "instrumentMacros": super::instrument::macro_values(track), "instrument": track.instrument, "instrumentUid": track.instrument_uid, "effects": effects, "effect": first.and_then(|effect| effect.get("path")), "builtinEffect": first.and_then(|effect| effect.get("effect")), "clips": clips,
+            "detachedAutomation": track.detached_automation,
+            "automation": track.automation, "mixAutomation": track.mix_automation, "peak": peaks.iter().find(|peak| peak.id == track.id).map_or(0.0, |peak| peak.peak) })
+    }).collect()
+}

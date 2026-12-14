@@ -1,0 +1,1612 @@
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    ffi::{CStr, c_char, c_void},
+    ops::Range,
+    os::windows::{ffi::OsStrExt, process::CommandExt},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    ptr::NonNull,
+    sync::{Arc, atomic::{AtomicBool, Ordering}},
+    time::{Duration, Instant},
+};
+
+use crate::project::{Result, ensure};
+use libloading::Library;
+
+use super::song::{AudioClip, AutomationLane, AutomationPoint, MixAutomationLane, ParamTarget, MidiControlEvent, Note, Song, TrackKind, SendTap};
+
+type Handle = *mut c_void;
+type StretchWav = unsafe extern "C" fn(*const u16, u64, u64, u64, u64, *const StretchPoint, usize, f64, *const u16, extern "C" fn(*const AtomicBool) -> bool, *const AtomicBool) -> u32;
+
+#[repr(C)]
+#[derive(Hash)]
+struct StretchPoint { source_end: u64, output_end: u64 }
+
+type Destroy = unsafe extern "C" fn(Handle);
+type ReleaseAudioFiles = unsafe extern "C" fn(Handle, *const *const u16, usize) -> u32;
+type Project = unsafe extern "C" fn(Handle, *const TrackView, usize, ProjectClock) -> u32;
+type StartInstrumentPreview = unsafe extern "C" fn(Handle, *const u16, *const TrackView, usize, ProjectClock) -> u32;
+type InstrumentPreviewStatus = unsafe extern "C" fn(Handle) -> InstrumentPreviewState;
+type InstrumentFallback = unsafe extern "C" fn(Handle, u32) -> u32;
+type Play = unsafe extern "C" fn(Handle, u32, f64) -> u32;
+type RecordStart = unsafe extern "C" fn(Handle, u32, f64, u32, *const u16) -> u32;
+type MidiRecordStart = unsafe extern "C" fn(Handle, u32, u32, u32, *const u16) -> u32;
+type SetMetronome = unsafe extern "C" fn(Handle, u32) -> u32;
+type ReadWav = unsafe extern "C" fn(*const u16, *mut u32) -> u64;
+type ReadMidi = unsafe extern "C" fn(*const u16) -> *const c_char;
+type AudioWaveform = unsafe extern "C" fn(Handle, *const u16, u32, u64) -> *const c_char;
+type Status = unsafe extern "C" fn(Handle) -> Transport;
+type Seek = unsafe extern "C" fn(Handle, f64) -> u32;
+type SetLoop = unsafe extern "C" fn(Handle, u32, u32, u32) -> u32;
+type ComputerMidiNote = unsafe extern "C" fn(Handle, u32, u32, u32) -> u32;
+type PreviewNote = unsafe extern "C" fn(Handle, u32, u32, u32, u32) -> u32;
+type TrackCommand = unsafe extern "C" fn(Handle, u32) -> u32;
+type Level = unsafe extern "C" fn(Handle, u32) -> StereoLevel;
+type ReadMasterMeter = unsafe extern "C" fn(Handle) -> MasterMeter;
+type Reopen = unsafe extern "C" fn(Handle) -> u32;
+type HostText = unsafe extern "C" fn(Handle) -> *const c_char;
+type Vst3Paths = unsafe extern "C" fn() -> *const c_char;
+type ProbeVst3 = unsafe extern "C" fn(*const u16) -> *const c_char;
+type PluginCommand = unsafe extern "C" fn(Handle, u32, u32) -> u32;
+type PluginText = unsafe extern "C" fn(Handle, u32, u32) -> *const c_char;
+type BuiltinEffectText = unsafe extern "C" fn(Handle, u32) -> *const c_char;
+type Vst3EffectText = unsafe extern "C" fn(Handle, *const u16, *const u16) -> *const c_char;
+type SetParameter = unsafe extern "C" fn(Handle, u32, u32, u32, f32) -> u32;
+#[repr(C)]
+pub(super) struct RenderOptions {
+    pub start: u32,
+    pub end: u32,
+    pub sample_rate: u32,
+    pub bits: u32,
+    pub include_master: u32,
+    pub dither: u32,
+    pub tail_ms: u32,
+}
+
+type StartExport =
+    unsafe extern "C" fn(Handle, *const TrackView, usize, ProjectClock, *const u16, *mut RenderOptions) -> u32;
+type StepExport = unsafe extern "C" fn(Handle, *mut f32) -> u32;
+type PumpMessages = unsafe extern "C" fn();
+#[cfg(barstride_local_verify)]
+type TestBlock = unsafe extern "C" fn(Handle) -> f32;
+#[cfg(barstride_local_verify)]
+type TestMidiBlock = unsafe extern "C" fn(Handle, u32, u32, u32) -> f32;
+
+#[repr(C)]
+struct ClipView {
+    id: u32,
+    start: u32,
+    length: u32,
+    notes: *const Note,
+    note_count: usize,
+    controls: *const MidiControlView,
+    control_count: usize,
+}
+
+#[repr(C)]
+struct MidiControlView {
+    tick: u32,
+    controller: u32,
+    value: u32,
+}
+
+#[repr(C)]
+struct AudioClipView {
+    id: u32,
+    end: u32,
+    sample_rate: u32,
+    gain_centidb: i32,
+    start_tick: f64,
+    offset: u64,
+    frames: u64,
+    fade_in_ns: u64,
+    fade_out_ns: u64,
+    path: *const u16,
+    frozen: u32,
+}
+
+#[repr(C)]
+struct ProjectClock {
+    micros_per_quarter: u32,
+    numerator: u32,
+    denominator: u32,
+    master_db: i32,
+    points: *const super::time_map::ClockPoint,
+    count: usize,
+    effects: *const EffectView,
+    effect_count: usize,
+    parameters: *const ParameterView,
+    parameter_count: usize,
+    automation: *const AutomationView,
+    automation_count: usize,
+}
+
+#[repr(C)]
+struct ParameterView {
+    slot: u32,
+    index: u32,
+    value: u32,
+}
+
+#[repr(C)]
+struct AutomationView {
+    kind: u32,
+    slot: u32,
+    parameter: u32,
+    points: *const AutomationPoint,
+    count: usize,
+}
+
+fn automation_views(plugins: &[AutomationLane], mix: &[MixAutomationLane]) -> Vec<AutomationView> {
+    plugins.iter().map(|lane| (lane.target(), &lane.points))
+        .chain(mix.iter().map(|lane| (lane.target, &lane.points)))
+        .map(|(target, points)| {
+            let (kind, slot, parameter) = match target {
+                ParamTarget::Plugin { effect_id, parameter } => (0, effect_id.unwrap_or(0), parameter),
+                ParamTarget::Volume => (1, 0, 0),
+                ParamTarget::Pan => (2, 0, 0),
+                ParamTarget::Send { bus } => (3, bus, 0),
+                ParamTarget::Mute => (4, 0, 0),
+                ParamTarget::Bypass { effect_id } => (5, effect_id, 0),
+                ParamTarget::Macro { id } => (6, 0, id as u32),
+            };
+            AutomationView { kind, slot, parameter, points: points.as_ptr(), count: points.len() }
+        }).collect()
+}
+
+#[repr(C)]
+struct EffectView {
+    id: u32,
+    builtin: u32,
+    path: *const u16,
+    state: *const u16,
+    class_uid: *const u16,
+    source: u32,
+    port: u32,
+}
+
+#[repr(C)]
+struct SendView {
+    bus: u32,
+    db: i32,
+    tap: SendTap,
+    enabled: u32,
+}
+
+#[repr(C)]
+struct TrackView {
+    id: u32,
+    gain: i32,
+    pan: i32,
+    output_enabled: u32,
+    trigger_enabled: u32,
+    builtin_instrument: u32,
+    bus: u32,
+    output_bus: u32,
+    sends: *const SendView,
+    send_count: usize,
+    clips: *const ClipView,
+    clip_count: usize,
+    instrument: *const u16,
+    instrument_state: *const u16,
+    instrument_uid: *const u16,
+    effects: *const EffectView,
+    effect_count: usize,
+    parameters: *const ParameterView,
+    parameter_count: usize,
+    automation: *const AutomationView,
+    automation_count: usize,
+    audio_clips: *const AudioClipView,
+    audio_clip_count: usize,
+    audio: u32,
+}
+
+// 轨道与主输出共用投影。视图指向各自缓冲区，底层分配保持到 FFI 调用返回。
+struct EffectChain {
+    _strings: Vec<(Vec<u16>, Vec<u16>, Vec<u16>)>,
+    views: Vec<EffectView>,
+}
+
+impl EffectChain {
+    fn new(effects: &[super::song::TrackEffect]) -> Self {
+        use super::song::EffectSource;
+        let mut strings = Vec::with_capacity(effects.len());
+        let views = effects.iter().map(|effect| {
+            let (builtin, path, uid) = match &effect.source {
+                EffectSource::Vst3 { path, class_uid } => (0, Some(path.as_str()), class_uid.as_deref()),
+                EffectSource::Builtin { effect } => (*effect as u32, None, None),
+            };
+            let storage = (wide_text(path), wide_text(effect.state.as_deref()), wide_text(uid));
+            let view = EffectView {
+                id: effect.id, builtin,
+                path: storage.0.as_ptr(), state: storage.1.as_ptr(), class_uid: storage.2.as_ptr(),
+                source: effect.sidechain.map_or(0, |s| s.source),
+                port: effect.sidechain.map_or(0, |s| s.port),
+            };
+            strings.push(storage);
+            view
+        }).collect();
+        Self { _strings: strings, views }
+    }
+}
+
+struct TrackBacking {
+    sends: Vec<SendView>,
+    clips: Vec<ClipView>,
+    _controls: Vec<Vec<MidiControlView>>,
+    audio_clips: Vec<AudioClip>,
+    audio_paths: Vec<Vec<u16>>,
+    instrument: Vec<u16>,
+    instrument_state: Vec<u16>,
+    instrument_uid: Vec<u16>,
+    effects: EffectChain,
+    parameters: Vec<ParameterView>,
+    automation: Vec<AutomationView>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Transport {
+    pub tick: f64,
+    pub playing: u32,
+    pub device_ready: u32,
+    pub recording: u32,
+    pub counting_in: u32,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub struct MidiInput {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub struct MidiTake {
+    pub length: u32,
+    pub notes: Vec<Note>,
+    pub controls: Vec<MidiControlEvent>,
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct MidiFile {
+    pub division: u32,
+    pub tracks: Vec<MidiFileTrack>,
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct MidiFileTrack {
+    pub name: String,
+    pub events: Vec<MidiFileEvent>,
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct MidiFileEvent {
+    pub tick: u32,
+    pub channel: Option<u32>,
+    pub kind: String,
+    pub value: u32,
+    pub extra: u32,
+}
+
+#[repr(C)]
+pub(super) struct InstrumentPreviewState {
+    pub playing: u32,
+    pub peak: f32,
+}
+
+#[repr(C)]
+struct StereoLevel {
+    left: f32,
+    right: f32,
+}
+
+#[repr(C)]
+pub(super) struct MasterMeter {
+    pub lufs: f32,
+    pub left: f32,
+    pub right: f32,
+}
+
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+pub struct Vst3Plugin {
+    pub class_uid: String,
+    pub vendor: String,
+    pub version: String,
+    pub name: String,
+    pub path: String,
+    pub instrument: bool,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub struct PluginParameter {
+    #[serde(skip_serializing)]
+    pub(super) class_uid: Option<String>,
+    #[serde(skip_serializing)]
+    pub(super) plugin_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub curve: Option<String>,
+    pub writable: bool,
+    pub index: u32,
+    pub name: String,
+    pub value: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parameter_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    pub start_display: String,
+    pub end_display: String,
+    pub automatable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub physical_min: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub physical_max: Option<f64>,
+}
+
+impl PluginParameter {
+    pub(super) fn resolve<'a>(
+        items: &'a [Self],
+        index: Option<u32>,
+        parameter_id: Option<&str>,
+    ) -> Result<&'a Self> {
+        ensure(
+            index.is_some() || parameter_id.is_some(),
+            "请指定插件参数 ID",
+        )?;
+        items
+            .iter()
+            .find(|item| {
+                index.is_none_or(|index| item.index == index)
+                    && parameter_id.is_none_or(|id| item.parameter_id.as_deref() == Some(id))
+            })
+            .ok_or("未找到一致的插件参数，请重新查询参数 ID".into())
+    }
+
+    pub(super) fn hz(&self, frequency: f64) -> Result<u32> {
+        let (Some(min), Some(max)) = (self.physical_min, self.physical_max) else {
+            return Err("该参数使用宿主公开的归一化值及显示范围".into());
+        };
+        let (min, max) = (f64::from(min), f64::from(max));
+        if self.unit.as_deref() != Some("Hz") || max <= min || !(min..=max).contains(&frequency) {
+            return Err(format!("频率须在 {min}–{max} Hz 范围").into());
+        }
+        Ok(
+            ((frequency - min) / (max - min) * f64::from(super::song::PARAMETER_SCALE)).round()
+                as u32,
+        )
+    }
+}
+
+pub struct Engine {
+    pub devices: super::devices::DeviceControl,
+    handle: NonNull<c_void>,
+    destroy: Destroy,
+    project: Project,
+    difference: Project,
+    play: Play,
+    record_start: RecordStart,
+    record_stop: unsafe extern "C" fn(Handle, u32) -> *const c_char,
+    midi_inputs: HostText,
+    midi_record_start: MidiRecordStart,
+    midi_record_stop: HostText,
+    set_metronome: SetMetronome,
+    read_wav: ReadWav,
+    read_midi: ReadMidi,
+    audio_waveform: AudioWaveform,
+    release_audio_files: ReleaseAudioFiles,
+    asset_folder: PathBuf,
+    scratch: Option<PathBuf>,
+    pub(super) factory_folder: PathBuf,
+    vst3_catalog: RefCell<Vec<Vst3Plugin>>,
+    state: Status,
+    seek: Seek,
+    set_loop: SetLoop,
+    preview_note: PreviewNote,
+    computer_midi_note: ComputerMidiNote,
+    start_instrument_preview: StartInstrumentPreview,
+    stop_instrument_preview: Destroy,
+    instrument_preview_state: InstrumentPreviewStatus,
+    instrument_fallback: InstrumentFallback,
+    all_notes_off: TrackCommand,
+    level: Level,
+    master_meter: ReadMasterMeter,
+    reopen: Reopen,
+    vst3_paths: Vst3Paths,
+    choose_vst3: HostText,
+    choose_wav: HostText,
+    choose_midi: HostText,
+    choose_audio: HostText,
+    choose_stems_directory: HostText,
+    choose_sfz: HostText,
+    stretch_wav: StretchWav,
+    open_plugin_ui: PluginCommand,
+    close_plugin_ui: PluginCommand,
+    plugin_ui_is_open: PluginCommand,
+    surge_state: unsafe extern "C" fn(Handle, *const u8, u32) -> *const c_char,
+    instrument_parameters: unsafe extern "C" fn(Handle, *const u16, *const u16, *const u16) -> *const c_char,
+    plugin_state: PluginText,
+    plugin_parameters: PluginText,
+    plugin_info: PluginText,
+    vst3_parameter_ids: unsafe extern "C" fn(*const u16, *const u16) -> *const c_char,
+    scan_failures: RefCell<Vec<String>>,
+    builtin_effect_parameters: BuiltinEffectText,
+    vst3_effect_parameters: Vst3EffectText,
+    set_plugin_parameter: SetParameter,
+    export_start: StartExport,
+    export_step: StepExport,
+    export_cancel: Destroy,
+    render_window: StartExport,
+    pump_messages: PumpMessages,
+    #[cfg(barstride_local_verify)]
+    test_block: TestBlock,
+    #[cfg(barstride_local_verify)]
+    test_midi_block: TestMidiBlock,
+    _dll: std::sync::Arc<Library>,
+}
+
+struct StretchPlan {
+    path: PathBuf,
+    source: PathBuf,
+    offset: u64,
+    frames: u64,
+    semitones: i32,
+    cycle: u64,
+    phase: u64,
+    points: Vec<StretchPoint>,
+}
+
+impl StretchPlan {
+    fn render(&self, stretch: StretchWav, cancelled: Option<&std::sync::atomic::AtomicBool>) -> Result<()> {
+        extern "C" fn stopped(token: *const AtomicBool) -> bool {
+            // C++ 只在本次同步渲染调用内检查标志，所有权在工作线程。
+            unsafe { token.as_ref() }.is_some_and(|flag| flag.load(Ordering::Relaxed))
+        }
+        let token = cancelled.map_or(std::ptr::null(), std::ptr::from_ref);
+        let cancelled = || stopped(token);
+        if cancelled() || self.path.is_file() { return Ok(()); }
+        let cache = self.path.parent().ok_or("缓存路径无效")?;
+        std::fs::create_dir_all(cache)?;
+        let staged = tempfile::Builder::new().prefix(".render-").suffix(".part").tempfile_in(cache)?.into_temp_path();
+        let src = wide(&self.source);
+        let dst = wide(&staged);
+        ensure(unsafe { stretch(src.as_ptr(), self.offset, self.frames, self.cycle, self.phase, self.points.as_ptr(), self.points.len(), f64::from(self.semitones), dst.as_ptr(), stopped, token) } == 1,
+            "无法生成音频拉伸素材")?;
+        if !cancelled() && let Err(error) = staged.persist_noclobber(&self.path)
+            && error.error.kind() != std::io::ErrorKind::AlreadyExists { return Err(error.into()); }
+        Ok(())
+    }
+}
+
+pub(super) struct StretchPreparation {
+    receiver: std::sync::mpsc::Receiver<std::result::Result<(), String>>,
+    _worker: AudioWorker,
+}
+
+impl StretchPreparation {
+    pub(super) fn poll(&self) -> Option<Result<()>> {
+        match self.receiver.try_recv() {
+            Ok(result) => Some(result.map_err(Into::into)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("音频拉伸任务已中断".into())),
+        }
+    }
+}
+
+// 会话线程持有任务，音频回调不参与取消或等待。离开作用域前释放文件句柄和 DLL 引用。
+pub(super) struct AudioWorker {
+    cancelled: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AudioWorker {
+    pub(super) fn start(name: &str, work: impl FnOnce(&AtomicBool) + Send + 'static) -> Result<Self> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = cancelled.clone();
+        let thread = std::thread::Builder::new().name(name.into()).spawn(move || work(&flag))?;
+        Ok(Self { cancelled, thread: Some(thread) })
+    }
+}
+
+impl Drop for AudioWorker {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Engine {
+    pub fn open(folder: &Path, asset_folder: PathBuf, hosted: bool) -> Result<Self> {
+        // 工作台打开时尚无拉伸任务，只清理由本工程创建的未发布临时文件。
+        let cache = asset_folder.with_extension("barstride-stretch-cache");
+        if let Ok(entries) = std::fs::read_dir(cache) {
+            for file in entries.flatten() {
+                let name = file.file_name();
+                if name.to_str().and_then(|n| n.strip_prefix(".render-"))
+                    .and_then(|n| n.strip_suffix(".part"))
+                    .is_some_and(|id| id.len() == 6 && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+                    && file.file_type().is_ok_and(|kind| kind.is_file())
+                {
+                    let _ = std::fs::remove_file(file.path());
+                }
+            }
+        }
+        Self::open_engine(folder,asset_folder,hosted,None)
+    }
+
+    pub(super) fn open_render(folder:&Path,asset_folder:PathBuf)->Result<Self> {
+        Self::open_engine(folder,asset_folder,true,Some(folder.to_owned()))
+    }
+
+    fn open_engine(folder:&Path,asset_folder:PathBuf,hosted:bool,scratch:Option<PathBuf>)->Result<Self> {
+        let dll = std::env::current_exe()?.with_file_name("music_agent_engine.dll");
+        // 适配库只从当前可执行文件所在目录加载，句柄在库卸载前销毁。
+        unsafe {
+            let library =
+                Library::new(&dll).map_err(|e| format!("无法载入 {}：{e}", dll.display()))?;
+            let create = *library.get::<unsafe extern "C" fn(*const u16, u32, *const u16) -> Handle>(
+                b"ma_create",
+            )?;
+            let destroy = *library.get(b"ma_destroy")?;
+            let project = *library.get(b"ma_set_project")?;
+            let difference = *library.get(b"ma_set_difference")?;
+            let play = *library.get(b"ma_play")?;
+            let record_start = *library.get(b"ma_record_start")?;
+            let record_stop = *library.get(b"ma_finish_recording")?;
+            let midi_inputs = *library.get(b"ma_midi_inputs")?;
+            let midi_record_start = *library.get(b"ma_midi_record_start")?;
+            let midi_record_stop = *library.get(b"ma_midi_record_stop")?;
+            let set_metronome = *library.get(b"ma_set_metronome")?;
+            let read_wav = *library.get(b"ma_read_wav")?;
+            let read_midi = *library.get(b"ma_read_midi")?;
+            let audio_waveform = *library.get(b"ma_audio_waveform")?;
+            let release_audio_files = *library.get(b"ma_release_audio_files")?;
+            let state = *library.get(b"ma_state")?;
+            let seek = *library.get(b"ma_seek")?;
+            let set_loop = *library.get(b"ma_set_loop")?;
+            let preview_note = *library.get(b"ma_preview_note")?;
+            let computer_midi_note = *library.get(b"ma_computer_midi_note")?;
+            let start_instrument_preview = *library.get(b"ma_start_instrument_preview")?;
+            let stop_instrument_preview = *library.get(b"ma_stop_instrument_preview")?;
+            let instrument_preview_state = *library.get(b"ma_instrument_preview_state")?;
+            let instrument_fallback = *library.get(b"ma_instrument_fallback")?;
+            let all_notes_off = *library.get(b"ma_all_notes_off")?;
+            let level = *library.get(b"ma_stereo_level")?;
+            let master_meter = *library.get(b"ma_master_meter")?;
+            let reopen = *library.get(b"ma_reopen_device")?;
+            let vst3_paths = *library.get(b"ma_vst3_paths")?;
+            let choose_vst3 = *library.get(b"ma_choose_vst3")?;
+            let choose_wav = *library.get(b"ma_choose_wav")?;
+            let choose_midi = *library.get(b"ma_choose_midi")?;
+            let choose_audio = *library.get(b"ma_choose_audio")?;
+            let choose_stems_directory = *library.get(b"ma_choose_stems_directory")?;
+            let choose_sfz = *library.get(b"ma_choose_sfz")?;
+            let stretch_wav = *library.get(b"ma_stretch_wav_cancelable")?;
+            let open_plugin_ui = *library.get(b"ma_open_plugin_ui")?;
+            let close_plugin_ui = *library.get(b"ma_close_plugin_ui")?;
+            let plugin_ui_is_open = *library.get(b"ma_plugin_ui_is_open")?;
+            let plugin_state = *library.get(b"ma_plugin_state")?;
+            let plugin_parameters = *library.get(b"ma_plugin_parameters")?;
+            let plugin_info = *library.get(b"ma_plugin_info")?;
+            let vst3_parameter_ids = *library.get(b"ma_vst3_parameter_ids")?;
+            let builtin_effect_parameters = *library.get(b"ma_builtin_effect_parameters")?;
+            let vst3_effect_parameters = *library.get(b"ma_vst3_effect_parameters")?;
+            let set_plugin_parameter = *library.get(b"ma_set_plugin_parameter")?;
+            let export_start = *library.get(b"ma_export_start_spec")?;
+            let export_step = *library.get(b"ma_export_step")?;
+            let export_cancel = *library.get(b"ma_export_cancel")?;
+            let render_window = *library.get(b"ma_render_window_spec")?;
+            let pump_messages = *library.get(b"ma_pump_messages")?;
+            #[cfg(barstride_local_verify)]
+            let test_block = *library.get(b"ma_test_block")?;
+            #[cfg(barstride_local_verify)]
+            let test_midi_block = *library.get(b"ma_test_midi_block")?;
+            let path = wide(folder);
+            let runtime = dll.parent().ok_or("未找到运行时目录")?;
+            let factory = std::env::var_os("BARSTRIDE_INSTRUMENTS")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    let adjacent = runtime.join("instruments");
+                    if let Some(data) = super::agent_worker::installed_data_directory() {
+                        return data.join("instruments");
+                    }
+                    if adjacent.is_dir() {
+                        return adjacent;
+                    }
+                    runtime.ancestors()
+                        .find(|directory| directory.file_name().is_some_and(|name| name == ".barstride"))
+                        .unwrap_or(runtime)
+                        .join("instruments")
+                });
+            let factory_folder = std::path::absolute(factory)?;
+            let factory = wide(&factory_folder);
+            let devices = super::devices::DeviceControl::load(&library)?;
+            let handle = NonNull::new(create(path.as_ptr(), u32::from(hosted), factory.as_ptr()))
+                .ok_or("无法初始化 Tracktion")?;
+            Ok(Self {
+                devices: devices.open(handle, hosted),
+                handle,
+                destroy,
+                project,
+                difference,
+                play,
+                record_start,
+                record_stop,
+                midi_inputs,
+                midi_record_start,
+                midi_record_stop,
+                set_metronome,
+                read_wav,
+                read_midi,
+                audio_waveform,
+                release_audio_files,
+                asset_folder,
+                scratch,
+                factory_folder,
+                vst3_catalog: RefCell::new(super::surge::managed().into_iter().collect()),
+                state,
+                seek,
+                set_loop,
+                preview_note,
+                computer_midi_note,
+                start_instrument_preview,
+                stop_instrument_preview,
+                instrument_preview_state,
+                instrument_fallback,
+                all_notes_off,
+                level,
+                master_meter,
+                reopen,
+                vst3_paths,
+                choose_vst3,
+                choose_wav, choose_midi, choose_audio, choose_stems_directory, choose_sfz, stretch_wav,
+                open_plugin_ui,
+                close_plugin_ui,
+                plugin_ui_is_open,
+                surge_state: *library.get(b"ma_surge_state")?,
+                instrument_parameters: *library.get(b"ma_vst3_instrument_parameters")?,
+                plugin_state,
+                plugin_parameters,
+                plugin_info, vst3_parameter_ids, scan_failures: RefCell::default(),
+                builtin_effect_parameters, vst3_effect_parameters,
+                set_plugin_parameter,
+                export_start,
+                export_step,
+                export_cancel,
+                render_window,
+                pump_messages,
+                #[cfg(barstride_local_verify)]
+                test_block,
+                #[cfg(barstride_local_verify)]
+                test_midi_block,
+                _dll: std::sync::Arc::new(library),
+            })
+        }
+    }
+
+    pub(super) fn pump_messages(&self) {
+        unsafe { (self.pump_messages)() }
+    }
+
+    pub fn set_project(&self, song: &Song) -> Result<()> {
+        self.set_playback_project(song, false)
+    }
+
+    pub(super) fn set_playback_project(&self, song: &Song, difference: bool) -> Result<()> {
+        let update = if difference { self.difference } else { self.project };
+        let result = self.with_tracks(song, |tracks, clock| unsafe {
+            update(self.handle.as_ptr(), tracks.as_ptr(), tracks.len(), clock)
+        })?;
+        match result {
+            1 => Ok(()),
+            2 => Err("无法加载音频素材、轨道乐器、效果或插件参数".into()),
+            _ => Err("Tracktion 未能同步工程".into()),
+        }
+    }
+
+    pub fn render_excerpt(&self, song: &Song, path: &Path, range: Range<u32>) -> Result<()> {
+        let pcm = self.render_measurement(song, path.parent().ok_or("试听文件缺少目录")?, range)?;
+        pcm.write_audition(path)
+    }
+
+    pub(super) fn render_measurement(
+        &self,
+        song: &Song,
+        folder: &Path,
+        range: Range<u32>,
+    ) -> Result<super::analysis::Measurement> {
+        let scratch = tempfile::tempdir_in(folder)?;
+        let path = scratch.path().join("measurement.wav");
+        self.render_range(song, &path, range, false)?;
+        super::analysis::Measurement::open(&path)
+    }
+
+    pub(super) fn render_stem(&self, song: &Song, path: &Path, range: Range<u32>) -> Result<()> {
+        self.render_range(song, path, range, true)
+    }
+
+    fn render_range(
+        &self,
+        song: &Song,
+        path: &Path,
+        range: Range<u32>,
+        freeze: bool,
+    ) -> Result<()> {
+        let path = wide(path);
+        let mut options = super::render::RenderSpec::window(range.start, range.end, freeze);
+        let result = self.with_tracks(song, |tracks, clock| unsafe {
+            (self.render_window)(
+                self.handle.as_ptr(),
+                tracks.as_ptr(),
+                tracks.len(),
+                clock,
+                path.as_ptr(),
+                &mut options,
+            )
+        })?;
+        match result {
+            1 => Ok(()),
+            2 => Err("片段渲染无法加载音频素材、轨道乐器、效果或插件参数".into()),
+            _ => Err("片段渲染失败，请检查音频图和输出目录".into()),
+        }
+    }
+
+    pub(super) fn begin_prepare_stretch(&self, song: &Song) -> Result<Option<StretchPreparation>> {
+        let timing = song.timing();
+        let available = song.available_assets(&self.asset_folder);
+        let song = available.as_ref();
+        let mut plans = Vec::new();
+        for clip in song.tracks.iter().flat_map(|track| continuous_audio(&track.audio_clips, &timing)) {
+            if let Some(plan) = self.stretch_plan(&clip, &timing)?
+                && !plan.path.is_file() && !plans.iter().any(|old: &StretchPlan| old.path == plan.path)
+            { plans.push(plan); }
+        }
+        if plans.is_empty() { return Ok(None); }
+        let dll = self._dll.clone();
+        let stretch = self.stretch_wav;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = AudioWorker::start("音频拉伸", move |cancelled| {
+            let _dll = dll;
+            let result = plans.iter().try_for_each(|plan| {
+                plan.render(stretch, Some(cancelled)).map_err(|error| error.to_string())
+            });
+            let _ = sender.send(result);
+        })?;
+        Ok(Some(StretchPreparation { receiver, _worker: worker }))
+    }
+
+    fn stretch_plan(&self, clip: &AudioClip, timing: &super::song::TimeMap) -> Result<Option<StretchPlan>> {
+        use std::hash::{Hash, Hasher};
+        if clip.stretch_ticks.is_none() && clip.semitones == 0 && clip.loop_ticks.is_none() { return Ok(None); }
+        let mut points = Vec::new();
+        let output_frames = clip.output_frames(timing);
+        let cycle = clip.loop_ticks.map_or(0, |_| clip.frames);
+        let map_source = |elapsed, length| super::song::frames_for_ticks(elapsed, clip.frames, length);
+        let frames = if let Some(length) = clip.stretch_ticks {
+            let end = clip.start + clip.loop_ticks.unwrap_or(length);
+            let start_frame = timing.frame(clip.start, clip.sample_rate);
+            let mut micros = timing.points.iter().rev().find(|point| point.tick <= clip.start)
+                .map_or(timing.micros_per_quarter, |point| point.micros_per_quarter);
+            for point in timing.points.iter().filter(|point| point.tick > clip.start && point.tick < end) {
+                if std::mem::replace(&mut micros, point.micros_per_quarter) == point.micros_per_quarter { continue; }
+                let source_end = map_source(point.tick - clip.start, length);
+                let output_end = timing.frame(point.tick, clip.sample_rate) - start_frame;
+                points.push(StretchPoint { source_end, output_end });
+            }
+            map_source(end - clip.start, length)
+        } else if cycle != 0 {
+            output_frames
+        } else {
+            clip.frames
+        };
+        points.push(StretchPoint { source_end: frames, output_end: output_frames });
+        let (mut input, mut output) = (0, 0);
+        for point in &points {
+            let source = point.source_end - input;
+            let target = point.output_end - output;
+            ensure(source > 0 && target > 0 && source <= target.saturating_mul(4) && target <= source.saturating_mul(4),
+                "音频拉伸每段支持 0.25–4 倍，请调整原始拍数或工程速度")?;
+            (input, output) = (point.source_end, point.output_end);
+        }
+        let source_path = self.asset_folder.join(&clip.file);
+        let source_metadata = std::fs::metadata(&source_path)?;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        ("signalsmith-1.4.0-v2", &clip.file, source_metadata.len(), source_metadata.modified()?, clip.offset,
+            frames, cycle, clip.loop_phase_frames, clip.semitones, &points).hash(&mut hasher);
+        let cache = self.scratch.clone().unwrap_or_else(||self.asset_folder.with_extension("barstride-stretch-cache"));
+        let path = cache.join(format!("{:016x}.wav", hasher.finish()));
+        Ok(Some(StretchPlan { path, source: source_path, offset: clip.offset,
+            frames, semitones: clip.semitones, cycle, phase: clip.loop_phase_frames, points }))
+    }
+
+    fn stretched_audio(&self, clip: &AudioClip, timing: &super::song::TimeMap) -> Result<Option<(AudioClip, PathBuf)>> {
+        let Some(plan) = self.stretch_plan(clip, timing)? else { return Ok(None); };
+        if !plan.path.is_file() { plan.render(self.stretch_wav, None)?; }
+        let output_frames = clip.output_frames(timing);
+        let mut rendered = clip.clone();
+        rendered.source_frames = output_frames;
+        rendered.frames = output_frames;
+        rendered.offset = 0;
+        rendered.fit_output_fades();
+        Ok(Some((rendered, plan.path)))
+    }
+
+    pub(super) fn clean_stretch_cache(&self) -> Result<()> {
+        let cache = self.scratch.clone().unwrap_or_else(||self.asset_folder.with_extension("barstride-stretch-cache"));
+        let files = match std::fs::read_dir(cache) {
+            Ok(files) => files,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut paths = Vec::new();
+        for file in files {
+            let file = file?;
+            let name = file.file_name();
+            let Some(name) = name.to_str() else { continue; };
+            if file.file_type()?.is_file() && name.strip_suffix(".wav").is_some_and(|stem| stem.len() == 16 && stem.bytes().all(|byte| byte.is_ascii_hexdigit())) {
+                paths.push(file.path());
+            }
+        }
+        if paths.is_empty() {
+            return Ok(());
+        }
+        self.release_audio_file_paths(&paths)?;
+        for path in paths {
+            if let Err(error) = std::fs::remove_file(&path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(format!("无法删除拉伸缓存 {}：{error}", path.display()).into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn release_audio_file_paths(&self, paths: &[PathBuf]) -> Result<()> {
+        let wide_paths = paths.iter().map(|path| wide(path)).collect::<Vec<_>>();
+        let pointers = wide_paths.iter().map(|path| path.as_ptr()).collect::<Vec<_>>();
+        ensure(
+            unsafe { (self.release_audio_files)(self.handle.as_ptr(), pointers.as_ptr(), pointers.len()) } == 1,
+            "无法释放项目音频素材",
+        )
+    }
+
+    fn with_tracks<T>(&self, song: &Song, call: impl FnOnce(&[TrackView], ProjectClock) -> T) -> Result<T> {
+        let project_end = song.end();
+        let available = song.available_assets(&self.asset_folder);
+        let song = available.as_ref();
+        let projection;
+        let song = if song.tracks.iter().any(|track| track.frozen.is_some()) {
+            let mut playback = song.clone();
+            for track in &mut playback.tracks {
+                let Some(frozen) = &track.frozen else {
+                    continue;
+                };
+                if !self.asset_folder.join(&frozen.audio.file).is_file() {
+                    continue;
+                }
+                let mut audio = frozen.audio.clone();
+                let max_frames = song.timing().frame(project_end, audio.sample_rate);
+                audio.frames = audio.frames.min(max_frames);
+                track.kind = TrackKind::Audio;
+                track.audio_clips = vec![audio];
+                track.clips.clear();
+                track.instrument = None;
+                track.instrument_uid = None;
+                track.user_sfz = None;
+                track.instrument_state = None;
+                track.effects.clear();
+                track.plugin_parameters.clear();
+                track.automation.clear();
+                track.mix_automation.retain(|lane| !lane.target.pre_fader());
+            }
+            projection = playback;
+            &projection
+        } else {
+            song
+        };
+        let routing = song.routing();
+        let data: Vec<_> = song
+            .tracks
+            .iter()
+            .map(|track| {
+                let timing = song.timing();
+                let mut audio_paths = Vec::new();
+                let mut audio_clips = Vec::new();
+                for clip in continuous_audio(&track.audio_clips, &timing) {
+                    let (clip, path) = match self.stretched_audio(&clip, &timing)? {
+                        Some(rendered) => rendered,
+                        None => { let path = self.asset_folder.join(&clip.file); (clip, path) },
+                    };
+                    audio_paths.push(wide(&path));
+                    audio_clips.push(clip);
+                }
+                let controls: Vec<Vec<_>> = track.clips.iter().map(|clip| {
+                    song.pattern(clip).midi_controls.iter().map(|event| MidiControlView {
+                        tick: event.tick, controller: event.controller as u32, value: event.value,
+                    }).collect()
+                }).collect();
+                Ok(TrackBacking {
+                    sends: track.sends.iter().map(|s| SendView {
+                        bus: s.bus, db: s.db, tap: s.tap,
+                        enabled: u32::from(routing.sends.contains(&(track.id, s.bus))),
+                    }).collect(),
+                    audio_paths,
+                    audio_clips,
+                    clips: track
+                        .clips
+                        .iter()
+                        .zip(&controls)
+                        .map(|(c, controls)| {
+                            let pattern = song.pattern(c);
+                            ClipView {
+                                id: c.id,
+                                start: c.start,
+                                length: pattern.length,
+                                notes: pattern.notes.as_ptr(),
+                                note_count: pattern.notes.len(),
+                                controls: controls.as_ptr(),
+                                control_count: controls.len(),
+                            }
+                        })
+                        .collect(),
+                    _controls: controls,
+                    instrument: if let Some(source) = &track.user_sfz {
+                        wide(&source.path(&self.asset_folder))
+                    } else if track.kind == TrackKind::Midi && track.instrument.is_none()
+                        && track.builtin_instrument == super::song::BuiltinInstrument::CustomDrums {
+                        let folder=self.scratch.as_ref().unwrap_or(&self.asset_folder);
+                        if self.scratch.is_some() {
+                            for pad in track.drum_pads.values() {
+                                let dest=folder.join(&pad.file);
+                                if !dest.exists(){std::fs::copy(self.asset_folder.join(&pad.file),dest)?;}
+                            }
+                        }
+                        wide(&super::drum_pads::mapping(folder, &track.drum_pads)?)
+                    } else {
+                        let path = Path::new(track.instrument.as_deref().unwrap_or_default());
+                        if track.instrument_uid.as_deref().is_some_and(super::surge::is_surge)
+                            && !path.exists() && let Some(plugin) = super::surge::managed() {
+                            wide(Path::new(&plugin.path))
+                        } else {
+                            wide(path)
+                        }
+                    },
+                    instrument_state: wide_text(track.instrument_state.as_deref()),
+                    instrument_uid: wide_text(track.instrument_uid.as_deref()),
+                    effects: EffectChain::new(&track.effects),
+                    parameters: track
+                        .plugin_parameters
+                        .iter()
+                        .map(|parameter| ParameterView {
+                            slot: parameter.effect_id.unwrap_or(0),
+                            index: parameter.parameter,
+                            value: parameter.value,
+                        })
+                        .chain(track.instrument_macros.iter().filter(|_| track.kind == TrackKind::Midi && track.instrument.is_none())
+                            .map(|(id, value)| ParameterView { slot: u32::MAX, index: *id as u32, value: u32::from(*value) }))
+                        .collect(),
+                    automation: automation_views(&track.automation, &track.mix_automation),
+                })
+            })
+            .collect::<Result<_>>()?;
+        let audio: Vec<Vec<_>> = song
+            .tracks
+            .iter()
+            .zip(&data)
+            .map(|(track, data)| {
+                data.audio_clips
+                    .iter()
+                    .zip(&data.audio_paths)
+                    .map(|(clip, path)| {
+                        let frozen = track.frozen.as_ref().is_some_and(|f| f.audio.id == clip.id);
+                        AudioClipView {
+                            id: clip.id,
+                            end: if frozen {
+                                project_end
+                            } else {
+                                clip.start + clip.length(&song.timing()) as u32
+                            },
+                            sample_rate: clip.sample_rate,
+                            gain_centidb: clip.gain_centidb,
+                            fade_in_ns: clip.fade_in_ms.0,
+                            fade_out_ns: clip.fade_out_ms.0,
+                            start_tick: clip.start_tick(),
+                            offset: clip.offset,
+                            frames: clip.frames,
+                            path: path.as_ptr(),
+                            frozen: u32::from(frozen),
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let tracks: Vec<_> = song
+            .tracks
+            .iter()
+            .zip(&data)
+            .zip(&audio)
+            .map(
+                |((track, data), audio)| TrackView {
+                    id: track.id,
+                    gain: track.mix.db,
+                    pan: track.mix.pan,
+                    output_enabled: u32::from(routing.outputs.contains(&track.id)),
+                    trigger_enabled: u32::from(routing.triggers.contains(&track.id)),
+                    builtin_instrument: track.builtin_preset.map_or(track.builtin_instrument as u32, |preset| preset as u32),
+                    bus: u32::from(track.kind == TrackKind::Bus),
+                    output_bus: track.output_bus.unwrap_or(0),
+                    sends: data.sends.as_ptr(),
+                    send_count: data.sends.len(),
+                    clips: data.clips.as_ptr(),
+                    clip_count: data.clips.len(),
+                    instrument: data.instrument.as_ptr(),
+                    instrument_state: data.instrument_state.as_ptr(),
+                    instrument_uid: data.instrument_uid.as_ptr(),
+                    effects: data.effects.views.as_ptr(),
+                    effect_count: data.effects.views.len(),
+                    parameters: data.parameters.as_ptr(),
+                    parameter_count: data.parameters.len(),
+                    automation: data.automation.as_ptr(),
+                    automation_count: data.automation.len(),
+                    audio_clips: audio.as_ptr(),
+                    audio_clip_count: audio.len(),
+                    audio: u32::from(track.kind == TrackKind::Audio),
+                },
+            )
+            .collect();
+        let master_effects = EffectChain::new(&song.master_effects);
+        let master_automation = automation_views(&song.master_automation, &song.master_mix_automation);
+        let master_parameters: Vec<_> = song.master_parameters.iter().map(|value| ParameterView {
+            slot: value.effect_id.unwrap_or(0), index: value.parameter, value: value.value,
+        }).collect();
+        let boundaries: Vec<_> = song.timing().boundaries().map(|(point, _)| point).collect();
+        // C++ 在调用返回前读取所有借用的数据，播放对象只保留自己的副本。
+        Ok(call(
+            &tracks,
+            ProjectClock {
+                micros_per_quarter: song.timing().micros_per_quarter,
+                numerator: song.time_sig_num,
+                denominator: song.time_sig_den,
+                master_db: song.master_db,
+                points: boundaries.as_ptr(),
+                count: boundaries.len(),
+                effects: master_effects.views.as_ptr(),
+                effect_count: master_effects.views.len(),
+                parameters: master_parameters.as_ptr(),
+                parameter_count: master_parameters.len(),
+                automation: master_automation.as_ptr(),
+                automation_count: master_automation.len(),
+            },
+        ))
+    }
+
+    pub fn play(&self, playing: bool, tick: Option<f64>) -> Result<()> {
+        let started = unsafe {
+            (self.play)(
+                self.handle.as_ptr(),
+                u32::from(playing),
+                tick.unwrap_or(-1.0),
+            )
+        };
+        ensure(started == 1, "播放暂不可用，请检查音频输出设备")
+    }
+
+    pub fn start_recording(&self, track: u32, tick: u32) -> Result<()> {
+        self.start_audio_recording(track, tick, 0)
+    }
+
+    pub fn start_audio_recording(&self, track: u32, tick: u32, count_in: u32) -> Result<()> {
+        std::fs::create_dir_all(&self.asset_folder)?;
+        let folder = wide(&self.asset_folder);
+        match unsafe {
+            (self.record_start)(
+                self.handle.as_ptr(),
+                track,
+                f64::from(tick),
+                count_in,
+                folder.as_ptr(),
+            )
+        } {
+            1 => Ok(()),
+            2 => Err("请在设置 → 音频设备中选择录音输入和通道".into()),
+            _ => Err("Tracktion 无法开始录音，请检查输入设备和素材目录".into()),
+        }
+    }
+
+    pub fn midi_inputs(&self) -> Result<Vec<MidiInput>> {
+        let raw = unsafe { (self.midi_inputs)(self.handle.as_ptr()) };
+        Ok(serde_json::from_str(&native_response(raw, "无法读取 MIDI 输入设备")?)?)
+    }
+
+    pub fn start_midi_recording(
+        &self,
+        track: u32,
+        start: u32,
+        count_in: u32,
+        device: &str,
+    ) -> Result<()> {
+        let device = wide_text(Some(device));
+        let result = unsafe {
+            (self.midi_record_start)(self.handle.as_ptr(), track, start, count_in, device.as_ptr())
+        };
+        match result {
+            1 => Ok(()),
+            2 => Err("MIDI 输入设备不可用，请刷新输入设备".into()),
+            _ => Err("无法开始 MIDI 录弹".into()),
+        }
+    }
+
+    pub fn finish_midi_recording(&self) -> Result<Option<MidiTake>> {
+        let raw = unsafe { (self.midi_record_stop)(self.handle.as_ptr()) };
+        Ok(serde_json::from_str(&native_response(raw, "无法收集 MIDI 录弹结果")?)?)
+    }
+
+    pub fn set_metronome(&self, enabled: bool) -> Result<()> {
+        ensure(
+            unsafe { (self.set_metronome)(self.handle.as_ptr(), u32::from(enabled)) } == 1,
+            "无法切换节拍器",
+        )
+    }
+
+    pub fn finish_recording(&self) -> Result<Option<AudioClip>> {
+        self.finish_audio(false)
+    }
+
+    pub(super) fn finish_audio(&self, discard: bool) -> Result<Option<AudioClip>> {
+        let raw = unsafe { (self.record_stop)(self.handle.as_ptr(), u32::from(discard)) };
+        let response = native_response(raw, "录音没有生成可用片段")?;
+        Ok(serde_json::from_str(&response)?)
+    }
+
+    pub(super) fn read_midi(&self, path: &Path) -> Result<MidiFile> {
+        let path = wide(path);
+        let raw = unsafe { (self.read_midi)(path.as_ptr()) };
+        let response = native_response(raw, "无法读取 MIDI，请选择使用 PPQ 的完整 Format 0 或 1 文件")?;
+        Ok(serde_json::from_str(&response)?)
+    }
+
+    pub(super) fn read_wav(&self, path: &Path) -> Result<(u32, u64)> {
+        let path = wide(path);
+        let mut sample_rate = 0;
+        let frames = unsafe { (self.read_wav)(path.as_ptr(), &mut sample_rate) };
+        ensure(
+            frames != 0,
+            "无法导入此 WAV，请选择完整的单声道或双声道 PCM WAV",
+        )?;
+        Ok((sample_rate, frames))
+    }
+
+    pub(super) fn audio_waveform(&self, clip: &AudioClip, timing: &super::song::TimeMap) -> Result<serde_json::Value> {
+        let stretched = self.stretched_audio(clip, timing)?;
+        let original = self.asset_folder.join(&clip.file);
+        let (clip, path) = stretched.as_ref().map_or((clip, &original), |(clip, path)| (clip, path));
+        let path = wide(path);
+        let response = unsafe {
+            (self.audio_waveform)(
+                self.handle.as_ptr(),
+                path.as_ptr(),
+                clip.sample_rate,
+                clip.source_frames,
+            )
+        };
+        let response = native_response(response, "无法读取音频素材波形")?;
+        Ok(serde_json::from_str(&response)?)
+    }
+
+    pub fn status(&self) -> Transport {
+        unsafe { (self.state)(self.handle.as_ptr()) }
+    }
+
+    pub fn seek(&self, tick: f64) -> Result<()> {
+        ensure(
+            unsafe { (self.seek)(self.handle.as_ptr(), tick) } == 1,
+            "无法定位播放头",
+        )
+    }
+
+    pub fn set_loop(&self, range: Option<Range<u32>>) -> Result<()> {
+        let (enabled, start, end) = match range {
+            Some(range) => (1, range.start, range.end),
+            None => (0, 0, 0),
+        };
+        ensure(
+            unsafe { (self.set_loop)(self.handle.as_ptr(), enabled, start, end) } == 1,
+            "无法设置循环范围",
+        )
+    }
+
+    pub(super) fn start_instrument_preview(&self, song: &Song, key: &str) -> Result<()> {
+        let key = wide_text(Some(key));
+        let status = self.with_tracks(song, |tracks, clock| unsafe {
+            (self.start_instrument_preview)(self.handle.as_ptr(), key.as_ptr(), tracks.as_ptr(), tracks.len(), clock)
+        })?;
+        ensure(status == 1, "无法试听音色，请检查音频设备与音色文件")
+    }
+
+    pub(super) fn stop_instrument_preview(&self) {
+        unsafe { (self.stop_instrument_preview)(self.handle.as_ptr()) }
+    }
+
+    pub(super) fn instrument_preview_state(&self) -> InstrumentPreviewState {
+        unsafe { (self.instrument_preview_state)(self.handle.as_ptr()) }
+    }
+
+    pub(super) fn instrument_fallback(&self, track: u32) -> Option<&'static super::instrument::InstrumentProfile> {
+        super::instrument::profile_from_engine_id(unsafe { (self.instrument_fallback)(self.handle.as_ptr(), track) })
+    }
+
+    pub fn preview_note(&self, track: u32, pitch: u32, velocity: u32, on: bool) -> Result<()> {
+        ensure(
+            unsafe {
+                (self.preview_note)(self.handle.as_ptr(), track, pitch, velocity, u32::from(on))
+            } == 1,
+            "无法试奏音符，请检查轨道和音频设备",
+        )
+    }
+
+    pub fn computer_midi_note(&self, track: u32, pitch: u32, velocity: u32) -> Result<()> {
+        let accepted = unsafe { (self.computer_midi_note)(self.handle.as_ptr(), track, pitch, velocity) };
+        ensure(accepted == 1, "无法演奏电脑键盘音符")
+    }
+
+    pub fn all_notes_off(&self, track: Option<u32>) -> Result<()> {
+        ensure(
+            unsafe { (self.all_notes_off)(self.handle.as_ptr(), track.unwrap_or(0)) } == 1,
+            "无法结束音符试奏",
+        )
+    }
+
+    pub fn level(&self, track: u32) -> f32 {
+        let [left, right] = self.stereo_level(track);
+        left.max(right)
+    }
+
+    pub fn stereo_level(&self, track: u32) -> [f32; 2] {
+        let level = unsafe { (self.level)(self.handle.as_ptr(), track) };
+        [level.left, level.right]
+    }
+
+    pub(super) fn master_meter(&self) -> MasterMeter {
+        unsafe { (self.master_meter)(self.handle.as_ptr()) }
+    }
+
+    pub fn reopen_device(&self) -> Result<()> {
+        ensure(
+            unsafe { (self.reopen)(self.handle.as_ptr()) } == 1,
+            "未能重新打开音频设备",
+        )?;
+        self.devices.restore()
+    }
+
+    pub(super) fn discover_managed(&self) -> Option<Vst3Plugin> {
+        self.vst3_catalog.borrow_mut().retain(super::surge::available);
+        let p = super::surge::managed()?;
+        if self.scan_failures.borrow().contains(&p.path) { return None; }
+        let mut entries=self.vst3_catalog.borrow_mut();
+        if !entries.iter().any(|v|v.class_uid==p.class_uid) { entries.push(p.clone()); }
+        Some(p)
+    }
+
+    pub(super) fn vst3_catalog(&self) -> Vec<Vst3Plugin> {
+        self.vst3_catalog.borrow().iter().filter(|plugin| plugin.instrument).cloned().collect()
+    }
+
+    pub(super) fn vst3_effects(&self) -> Vec<Vst3Plugin> {
+        self.vst3_catalog.borrow().iter().filter(|plugin| !plugin.instrument).cloned().collect()
+    }
+
+    pub fn probe_vst3(path: &Path) -> Result<Vec<Vst3Plugin>> {
+        ensure(path.is_absolute() && path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("vst3")), "请指定 VST3 文件")?;
+        let dll = std::env::current_exe()?.with_file_name("music_agent_engine.dll");
+        unsafe {
+            let library = Library::new(dll)?;
+            let probe = library.get::<ProbeVst3>(b"ma_probe_vst3")?;
+            Ok(serde_json::from_str(&native_response(probe(wide(path).as_ptr()), "VST3 识别失败")?)?)
+        }
+    }
+
+    pub(super) fn plugin_info(&self, track: u32, slot: u32) -> Result<serde_json::Value> {
+        let data = unsafe { (self.plugin_info)(self.handle.as_ptr(), track, slot) };
+        Ok(serde_json::from_str(&native_response(data, "无法读取插件端口")?)?)
+    }
+
+    pub(super) fn vst3_parameter_ids(&self, path: &str, uid: &str) -> Result<Vec<u32>> {
+        let data = unsafe { (self.vst3_parameter_ids)(wide_text(Some(path)).as_ptr(), wide_text(Some(uid)).as_ptr()) };
+        Ok(serde_json::from_str(&native_response(data, "暂时无法迁移插件参数")?)?)
+    }
+
+    pub(super) fn scan_failures(&self) -> Vec<String> {
+        self.scan_failures.borrow().clone()
+    }
+
+    pub fn scan_vst3(&self, retry: bool, file: Option<String>) -> Result<Vec<Vst3Plugin>> {
+        let paths: Vec<String> = if let Some(path) = file {
+            ensure(Path::new(&path).is_absolute() && Path::new(&path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("vst3")), "请指定 VST3 文件")?;
+            self.scan_failures.borrow_mut().retain(|item| item != &path);
+            vec![path]
+        } else {
+            let response = unsafe { (self.vst3_paths)() };
+            let mut paths: Vec<String> = serde_json::from_str(&native_response(response, "VST3 扫描失败")?)?;
+            if let Some(surge) = super::surge::managed() {paths.insert(0,surge.path);}
+            if retry {
+                paths.append(&mut self.scan_failures.borrow_mut());
+                paths.sort();
+                paths.dedup();
+            }
+            paths
+        };
+        let executable = std::env::current_exe()?;
+        let directory = self.asset_folder.parent().ok_or("工程缺少目录")?;
+        let mut plugins = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for path in paths {
+            if self.scan_failures.borrow().contains(&path) { continue; }
+            let report = tempfile::NamedTempFile::new_in(directory)?;
+            // 插件可以令宿主直接崩溃，因此逐个隔离，保留其余识别结果。
+            let mut child = Command::new(&executable).arg("--barstride-vst3-probe").arg(&path)
+                .stdin(Stdio::null()).stdout(report.reopen()?).stderr(Stdio::null()).creation_flags(0x0800_0000).spawn()?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(status) = child.try_wait()? {
+                    if status.success() && let Ok(entries) = serde_json::from_reader::<_, Vec<Vst3Plugin>>(report.reopen()?)
+                        && !entries.is_empty() {
+                        plugins.extend(entries.into_iter().filter(|item| seen.insert(item.class_uid.clone())));
+                    } else {
+                        self.scan_failures.borrow_mut().push(path.clone());
+                    }
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    self.scan_failures.borrow_mut().push(path.clone());
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                self.pump_messages();
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+        if let Some(managed) = super::surge::managed()
+            && !plugins.iter().any(|p| p.class_uid == managed.class_uid)
+            && !self.scan_failures.borrow().contains(&managed.path) {
+            plugins.push(managed);
+        }
+        self.vst3_catalog.borrow_mut().clone_from(&plugins);
+        Ok(plugins)
+    }
+
+    pub fn choose_vst3(&self) -> Result<Option<String>> {
+        let response = unsafe { (self.choose_vst3)(self.handle.as_ptr()) };
+        let path = native_response(response, "无法打开 VST3 文件选择器")?;
+        Ok((!path.is_empty()).then_some(path))
+    }
+
+    pub(super) fn choose_media(&self, kind: &str) -> Result<Option<String>> {
+        let choose = match kind {
+            "midi" => self.choose_midi,
+            "audio" => self.choose_audio,
+            "stems" => self.choose_stems_directory,
+            "sfz" => self.choose_sfz,
+            _ => return Err("未知文件选择类型".into()),
+        };
+        let response = unsafe { choose(self.handle.as_ptr()) };
+        let path = native_response(response, "无法打开文件选择器")?;
+        Ok((!path.is_empty()).then_some(path))
+    }
+
+    pub fn choose_wav(&self) -> Result<Option<String>> {
+        let response = unsafe { (self.choose_wav)(self.handle.as_ptr()) };
+        let path = native_response(response, "无法打开 WAV 文件选择器")?;
+        Ok((!path.is_empty()).then_some(path))
+    }
+
+    pub fn open_plugin_ui(&self, track: u32, slot: u32) -> Result<()> {
+        ensure(
+            unsafe { (self.open_plugin_ui)(self.handle.as_ptr(), track, slot) } == 1,
+            "无法打开 VST3 原生编辑器",
+        )
+    }
+
+    pub fn close_plugin_ui(&self, track: u32, slot: u32) -> Result<()> {
+        ensure(
+            unsafe { (self.close_plugin_ui)(self.handle.as_ptr(), track, slot) } == 1,
+            "未找到轨道的 VST3 编辑器",
+        )
+    }
+
+    pub fn plugin_ui_is_open(&self, track: u32, slot: u32) -> bool {
+        unsafe { (self.plugin_ui_is_open)(self.handle.as_ptr(), track, slot) == 1 }
+    }
+
+    pub(super) fn surge_state(&self, data:&[u8])->Result<String>{
+        let response=unsafe{(self.surge_state)(self.handle.as_ptr(),data.as_ptr(),data.len().try_into()?)};
+        native_response(response, "无法构建 Surge XT 插件状态")
+    }
+
+    pub(super) fn staged_instrument_parameters(&self,path:&str,uid:&str,state:Option<&str>)->Result<Vec<PluginParameter>>{
+        let response=unsafe{(self.instrument_parameters)(self.handle.as_ptr(),wide_text(Some(path)).as_ptr(),wide_text(Some(uid)).as_ptr(),wide_text(state).as_ptr())};
+        Ok(serde_json::from_str(&native_response(response,"无法读取候选乐器参数")?)?)
+    }
+
+    pub fn plugin_state(&self, track: u32, slot: u32) -> Result<Option<String>> {
+        let response = unsafe { (self.plugin_state)(self.handle.as_ptr(), track, slot) };
+        let state = native_response(response, "无法读取 VST3 状态")?;
+        Ok((!state.is_empty()).then_some(state))
+    }
+
+    pub(super) fn vst3_parameters(&self, path: &str, uid: &str) -> Result<Vec<PluginParameter>> {
+        let response = unsafe {
+            (self.vst3_effect_parameters)(self.handle.as_ptr(), wide_text(Some(path)).as_ptr(), wide_text(Some(uid)).as_ptr())
+        };
+        Ok(serde_json::from_str(&native_response(response, "无法读取候选 VST3 效果器参数")?)?)
+    }
+
+    pub(super) fn builtin_effect_parameters(&self, effect: super::song::BuiltinEffect) -> Result<Vec<PluginParameter>> {
+        let response = unsafe { (self.builtin_effect_parameters)(self.handle.as_ptr(), effect as u32) };
+        Ok(serde_json::from_str(&native_response(response, "无法读取暂存效果器参数")?)?)
+    }
+
+    pub fn plugin_parameters(&self, track: u32, slot: u32) -> Result<Vec<PluginParameter>> {
+        let response = unsafe { (self.plugin_parameters)(self.handle.as_ptr(), track, slot) };
+        Ok(serde_json::from_str(&native_response(
+            response,
+            "无法读取 插件参数",
+        )?)?)
+    }
+
+    pub fn set_plugin_parameter(
+        &self,
+        track: u32,
+        slot: u32,
+        index: u32,
+        value: f32,
+    ) -> Result<()> {
+        ensure(
+            unsafe { (self.set_plugin_parameter)(self.handle.as_ptr(), track, slot, index, value) }
+                == 1,
+            "无法设置 插件参数",
+        )
+    }
+
+    pub(super) fn start_render(&self, song: &Song, path: &Path, options: &mut RenderOptions) -> Result<()> {
+        let path = wide(path);
+        let result = self.with_tracks(song, |tracks, clock| unsafe {
+            (self.export_start)(
+                self.handle.as_ptr(),
+                tracks.as_ptr(),
+                tracks.len(),
+                clock,
+                path.as_ptr(), options,
+            )
+        })?;
+        match result {
+            1 => Ok(()),
+            2 => Err("无法在 WAV 渲染副本中加载轨道乐器、效果或插件参数".into()),
+            _ => Err("无法开始 WAV 导出，请检查输出目录及当前任务".into()),
+        }
+    }
+
+    pub fn step_wav_export(&self) -> Result<Option<f32>> {
+        let mut progress = 0.0;
+        match unsafe { (self.export_step)(self.handle.as_ptr(), &mut progress) } {
+            1 => Ok(None),
+            2 => Ok(Some(progress)),
+            _ => Err("WAV 导出未完成，请检查输出文件和插件状态".into()),
+        }
+    }
+
+    pub fn cancel_wav_export(&self) {
+        unsafe { (self.export_cancel)(self.handle.as_ptr()) }
+    }
+
+    #[cfg(barstride_local_verify)]
+    pub fn test_block(&self) -> f32 {
+        unsafe { (self.test_block)(self.handle.as_ptr()) }
+    }
+
+    #[cfg(barstride_local_verify)]
+    pub fn test_midi_block(&self, pitch: u32, velocity: u32, on: bool) -> f32 {
+        let status = if on { 0x90 } else { 0x80 };
+        self.test_midi_message(status, pitch, velocity)
+    }
+
+    #[cfg(barstride_local_verify)]
+    pub fn test_midi_message(&self, status: u32, data1: u32, data2: u32) -> f32 {
+        unsafe { (self.test_midi_block)(self.handle.as_ptr(), status, data1, data2) }
+    }
+}
+
+fn continuous_audio(clips: &[AudioClip], timing: &super::song::TimeMap) -> Vec<AudioClip> {
+    let mut clips: Vec<_> = clips.iter().collect();
+    clips.sort_by_key(|clip| (clip.start, clip.start_remainder, clip.id));
+    let mut spans: Vec<AudioClip> = Vec::with_capacity(clips.len());
+    let mut ends: HashMap<_, usize> = HashMap::new();
+    for clip in clips {
+        // 连续片段共用播放节点，拆分点不会重置重采样器。
+        if clip.loop_ticks.is_some() {
+            let prior = spans.last_mut().filter(|prior| {
+                prior.loop_ticks.is_some()
+                    && prior.start + prior.length(timing) as u32 == clip.start
+                    && prior.file == clip.file && prior.offset == clip.offset
+                    && prior.frames == clip.frames && prior.sample_rate == clip.sample_rate
+                    && prior.stretch_ticks == clip.stretch_ticks && prior.semitones == clip.semitones
+                    && prior.gain_centidb == clip.gain_centidb
+                    && prior.fade_out_ms.0 == 0 && clip.fade_in_ms.0 == 0
+            });
+            if let Some(prior) = prior {
+                let advance = prior.stretch_ticks.map_or_else(|| prior.output_frames(timing), |length| {
+                    super::song::frames_for_ticks(prior.loop_ticks.unwrap_or_default() % length, prior.frames, length)
+                });
+                let phase = (prior.loop_phase_frames + advance) % prior.frames;
+                if phase == clip.loop_phase_frames {
+                    prior.loop_ticks = Some(clip.start - prior.start + clip.length(timing) as u32);
+                    prior.fade_out_ms = clip.fade_out_ms;
+                    continue;
+                }
+            }
+            spans.push(clip.clone());
+            continue;
+        }
+        let start = (
+            clip.file.as_str(),
+            clip.sample_rate,
+            clip.offset,
+            clip.gain_centidb,
+            clip.clock_start(timing),
+        );
+        let end = (
+            clip.file.as_str(),
+            clip.sample_rate,
+            clip.offset + clip.frames,
+            clip.gain_centidb,
+            clip.clock_end(timing),
+        );
+        if clip.stretch_ticks.is_some() || clip.semitones != 0 { spans.push(clip.clone()); continue; }
+        let index = if clip.fade_in_ms.0 == 0
+            && let Some(index) = ends.remove(&start)
+        {
+            spans[index].frames += clip.frames;
+            spans[index].fade_out_ms = clip.fade_out_ms;
+            index
+        } else {
+            let index = spans.len();
+            spans.push(clip.clone());
+            index
+        };
+        if clip.fade_out_ms.0 == 0 {
+            ends.insert(end, index);
+        }
+    }
+    spans
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        unsafe { (self.destroy)(self.handle.as_ptr()) }
+    }
+}
+
+fn wide(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain([0]).collect()
+}
+
+fn wide_text(text: Option<&str>) -> Vec<u16> {
+    text.unwrap_or_default().encode_utf16().chain([0]).collect()
+}
+
+fn native_response(response: *const c_char, error: &'static str) -> Result<String> {
+    ensure(!response.is_null(), error)?;
+    // 原生缓冲区在下一次调用前有效，此处同步复制。
+    Ok(unsafe { CStr::from_ptr(response) }.to_str()?.to_owned())
+}

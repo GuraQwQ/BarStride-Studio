@@ -1,0 +1,1162 @@
+use std::{collections::HashSet, io::Write, ops::Range, path::Path};
+
+use serde::{Deserialize, Serialize};
+
+use crate::project::{Result, ensure, write_file};
+
+use super::{
+    reference_audio,
+    song::{AudioClip, Change, Mix, Note, Song, TrackKind},
+    workbench::{Excerpt, ExcerptSource, Workbench},
+};
+
+#[path = "compare_render.rs"]
+mod comparison;
+pub use comparison::DifferenceMode;
+pub(super) use comparison::{review_pair, subtract, verified_pcm};
+pub use comparison::{CompareRequest, compare_render};
+#[path = "measurement.rs"]
+mod measurement;
+pub(super) use measurement::Measurement;
+
+#[derive(Clone, Copy, Deserialize, Serialize, Default, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MixOutput {
+    #[default]
+    Audition,
+    Measurement,
+}
+
+#[derive(Clone, Copy, Deserialize, schemars::JsonSchema)]
+pub struct MixAnalysisRequest {
+    pub first_bar: u32,
+    pub last_bar: u32,
+    pub track: Option<u32>,
+    #[serde(default)]
+    pub source: ExcerptSource,
+    #[serde(default)]
+    pub output: MixOutput,
+}
+
+impl MixAnalysisRequest {
+    pub(super) fn range(self, song: &Song) -> Result<Range<u32>> {
+        let timing = song.timing();
+        let end = song.end();
+        let range = timing.bars(self.first_bar, self.last_bar);
+        ensure(
+            self.first_bar > 0
+                && self.first_bar <= self.last_bar
+                && range.start < end
+                && timing.before_bar(self.last_bar) < end,
+            "指定的全曲小节超出演奏范围",
+        )?;
+        Ok(range.start..range.end.min(end))
+    }
+}
+
+#[derive(Serialize)]
+pub struct MixAnalysis {
+    pub revision: u32,
+    pub source: ExcerptSource,
+    pub track: Option<u32>,
+    pub start: u32,
+    pub end: u32,
+    pub audio_start: u32,
+    pub render_ms: u64,
+    pub audio: Levels,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub read_set: Vec<super::resource::EvidenceRef>,
+    pub evidence: MixEvidence,
+}
+
+#[derive(Serialize)]
+pub struct MixEvidence {
+    evidence_id: String,
+    algorithm: &'static str,
+    read_scope: serde_json::Value,
+    projection_id: String,
+    render_spec_id: String,
+    render_spec: super::render::RenderSpec,
+    candidate_version: Option<String>,
+    pcm_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audition_pcm_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audition_gain_db: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audition_spec: Option<super::render::RenderSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output: Option<MixOutput>,
+    bpm_tenths: u32,
+}
+
+impl MixAnalysis {
+    fn audition(&mut self, pcm: &Measurement, gain: f64) -> Vec<u8> {
+        let wav = pcm.audition(gain);
+        self.evidence.audition_pcm_id = Some(measurement::audition_id(&wav));
+        self.evidence.audition_gain_db = dbfs(gain);
+        self.evidence.audition_spec = Some(super::render::RenderSpec::audition(
+            self.audio_start,
+            self.end,
+        ));
+        self.evidence.output = Some(MixOutput::Audition);
+        wav
+    }
+}
+
+pub(super) fn content_id(kind: &str, bytes: &[u8]) -> String {
+    let hash = bytes.iter().fold(0xcbf29ce484222325u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+    });
+    format!("{kind}-1-{hash:016x}")
+}
+
+pub(super) fn analyze_mix(
+    workbench: &Workbench,
+    request: MixAnalysisRequest,
+    output: Option<&Path>,
+    expected_projection: Option<&str>,
+    expected_candidate: Option<&str>,
+) -> Result<MixAnalysis> {
+    let candidate;
+    let (song, candidate_version) = match request.source {
+        ExcerptSource::Original => (&workbench.project, None),
+        ExcerptSource::Candidate => {
+            candidate = workbench.candidate_preview(
+                workbench
+                    .candidate
+                    .as_ref()
+                    .filter(|candidate| candidate.groups.iter().any(|group| group.enabled))
+                    .ok_or("没有可试听的候选")?,
+            )?;
+            (&candidate, workbench.candidate_version_id()?)
+        }
+    };
+    ensure(
+        expected_candidate.is_none_or(|version| candidate_version.as_deref() == Some(version)),
+        "候选版本已变化，请重新试听并测量",
+    )?;
+    let mut report = measure_mix_window(workbench, song, request, output, expected_projection)?;
+    report.evidence.candidate_version = candidate_version;
+    Ok(report)
+}
+
+pub(super) fn measure_mix(
+    workbench: &Workbench,
+    song: &Song,
+    request: MixAnalysisRequest,
+) -> Result<MixAnalysis> {
+    measure_mix_window(workbench, song, request, None, None)
+}
+
+fn measure_mix_window(
+    workbench: &Workbench,
+    song: &Song,
+    request: MixAnalysisRequest,
+    output: Option<&Path>,
+    expected_projection: Option<&str>,
+) -> Result<MixAnalysis> {
+    if let Some(output) = output {
+        Workbench::validate_wav_output(output)?;
+    }
+    let (mut report, pcm) = measure_mix_range(
+        workbench,
+        song,
+        request,
+        request.range(song)?,
+        expected_projection,
+    )?;
+    if let Some(path) = output {
+        let bytes = match request.output {
+            MixOutput::Measurement => {
+                report.evidence.output = Some(MixOutput::Measurement);
+                pcm.wav
+            }
+            MixOutput::Audition => report.audition(&pcm, measurement::audition_gain(pcm.peak)),
+        };
+        write_file(path, |file| Ok(file.write_all(&bytes)?))?;
+    }
+    Ok(report)
+}
+
+fn measure_mix_range(
+    workbench: &Workbench,
+    song: &Song,
+    request: MixAnalysisRequest,
+    range: Range<u32>,
+    expected_projection: Option<&str>,
+) -> Result<(MixAnalysis, Measurement)> {
+    let excerpt = Excerpt {
+        clip: 0,
+        revision: song.revision,
+        source: request.source,
+        start: range.start,
+        end: range.end,
+        audio_start: song
+            .timing()
+            .before_bar(request.first_bar.saturating_sub(1)),
+        timing: song.timing(),
+    };
+    let mut isolated;
+    let song = if let Some(track) = request.track {
+        ensure(
+            song.tracks
+                .iter()
+                .any(|item| item.id == track && item.kind != TrackKind::Bus),
+            "请选择 MIDI 或音频来源轨",
+        )?;
+        isolated = song.clone();
+        Workbench::isolate_tracks(&mut isolated, &HashSet::from([track]));
+        &isolated
+    } else {
+        song
+    };
+    let render_spec = super::render::RenderSpec::measurement(excerpt.audio_start, excerpt.end);
+    let render_spec_id = content_id("render", &serde_json::to_vec(&render_spec)?);
+    let projection_id = content_id(
+        "mix",
+        &serde_json::to_vec(&(song, request.track, &excerpt, &render_spec_id))?,
+    );
+    ensure(
+        expected_projection.is_none_or(|expected| expected == projection_id),
+        "音频测量来源已变化，请重新试听并测量",
+    )?;
+    let (_, started) = workbench.excerpt_render_stats();
+    let pcm = workbench.render_measurement(&excerpt, song)?;
+    let audio = measure(&pcm, &excerpt)?;
+    Ok((
+        MixAnalysis {
+            read_set: if matches!(request.source, ExcerptSource::Original) {
+                vec![super::resource::ReadScope::Mix.capture(&workbench.project)?]
+            } else { Vec::new() },
+            revision: excerpt.revision,
+            source: excerpt.source,
+            track: request.track,
+            start: excerpt.start,
+            end: excerpt.end,
+            audio_start: excerpt.audio_start,
+            render_ms: (workbench.excerpt_render_stats().1 - started).as_millis() as u64,
+            evidence: MixEvidence {
+                evidence_id: content_id("mix-evidence", &serde_json::to_vec(&(&projection_id,
+                    &render_spec_id, &audio.window_pcm_id, audio.algorithm))?),
+                algorithm: audio.algorithm,
+                read_scope: serde_json::json!({"revision":song.revision, "track":request.track,
+                    "source":request.source, "start_tick":excerpt.start,"end_tick":excerpt.end}),
+                projection_id,
+                render_spec_id,
+                render_spec,
+                audition_pcm_id: None,
+                audition_gain_db: None,
+                audition_spec: None,
+                output: None,
+                candidate_version: None,
+                pcm_id: audio.pcm_id.clone(),
+                bpm_tenths: excerpt.timing.bpm_tenths,
+            },
+            audio,
+        },
+        pcm,
+    ))
+}
+
+#[derive(Serialize)]
+struct AudioClipScope {
+    source_start_frame: u64,
+    source_end_frame: u64,
+    source_start_seconds: f64,
+    source_end_seconds: f64,
+    sample_rate: u32,
+    project_start_tick: f64,
+    project_end_tick: u32,
+    project_duration_seconds: f64,
+    gain_centidb: i32,
+    stretch_ticks: Option<u32>,
+    semitones: i32,
+    loop_ticks: Option<u32>,
+    loop_phase_frames: u64,
+}
+
+fn audio_clip_scope(song: &Song, clip: &AudioClip) -> AudioClipScope {
+    let timing = song.timing();
+    let rate = f64::from(clip.sample_rate);
+    let source_end_frame = clip.offset + clip.frames;
+    AudioClipScope {
+        source_start_frame: clip.offset,
+        source_end_frame,
+        source_start_seconds: clip.offset as f64 / rate,
+        source_end_seconds: source_end_frame as f64 / rate,
+        sample_rate: clip.sample_rate,
+        project_start_tick: clip.start_tick(),
+        project_end_tick: clip.start + clip.length(&timing) as u32,
+        project_duration_seconds: clip.output_frames(&timing) as f64 / rate,
+        gain_centidb: clip.gain_centidb,
+        stretch_ticks: clip.stretch_ticks,
+        semitones: clip.semitones,
+        loop_ticks: clip.loop_ticks,
+        loop_phase_frames: clip.loop_phase_frames,
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct AudioClipAnalysis {
+    revision: u32,
+    clip: u32,
+    track: u32,
+    file: String,
+    scope: AudioClipScope,
+    source_bpm: Option<f64>,
+    tagged_bpm: Option<f64>,
+    estimated_bpm: Option<f64>,
+    channels: usize,
+    source_rms_dbfs: Option<f64>,
+    source_peak_dbfs: Option<f64>,
+    source_band_rms_dbfs: [Option<f64>; 3],
+    band_cutoffs_hz: [u32; 2],
+    energy_segments: Vec<EnergySegment>,
+    onsets: Vec<SourceOnset>,
+    onset_count: usize,
+}
+
+#[derive(Serialize)]
+struct EnergySegment {
+    source_start_frame: u64,
+    source_end_frame: u64,
+    clip_start_seconds: f64,
+    clip_end_seconds: f64,
+    rms_dbfs: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct SourceOnset {
+    source_frame: u64,
+    source_seconds: f64,
+    clip_seconds: f64,
+}
+
+// 统计修剪后的原始采样坐标，工程处理后的响度由参考对照单独测量。
+pub(super) fn analyze_audio_clip(
+    workbench: &Workbench,
+    song: &Song,
+    clip: u32,
+) -> Result<AudioClipAnalysis> {
+    let (track, item) = song.audio_clip(clip).ok_or("未找到音频片段")?;
+    let path = workbench
+        .path
+        .with_extension("barstride-audio")
+        .join(&item.file);
+    let stats = measure_audio_source(&path, item)?;
+    let times = source_onsets(&stats.envelope);
+    let onset_count = times.len();
+    let hop_seconds = stats.hop as f64 / f64::from(item.sample_rate);
+    let estimated_bpm = estimate_source_bpm(&times, hop_seconds);
+    let mut strongest = times;
+    strongest.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+    strongest.truncate(48);
+    strongest.sort_unstable_by_key(|hit| hit.0);
+    let rate = f64::from(item.sample_rate);
+    let onsets = strongest
+        .into_iter()
+        .map(|(start, _)| {
+            let frame = start as u64 * stats.hop;
+            SourceOnset {
+                source_frame: item.offset + frame,
+                source_seconds: (item.offset + frame) as f64 / rate,
+                clip_seconds: frame as f64 / rate,
+            }
+        })
+        .collect();
+    let energy_segments = stats
+        .segments
+        .iter()
+        .filter(|entry| entry.1 > 0)
+        .scan(0_u64, |start, &(energy, count)| {
+            let end = *start + count;
+            let segment = EnergySegment {
+                source_start_frame: item.offset + *start,
+                source_end_frame: item.offset + end,
+                clip_start_seconds: *start as f64 / rate,
+                clip_end_seconds: end as f64 / rate,
+                rms_dbfs: dbfs((energy / count as f64).sqrt()),
+            };
+            *start = end;
+            Some(segment)
+        })
+        .collect();
+    let tagged_bpm = reference_audio::source_bpm(&path)?;
+    Ok(AudioClipAnalysis {
+        revision: song.revision,
+        clip,
+        track: track.id,
+        file: item.file.clone(),
+        scope: audio_clip_scope(song, item),
+        source_bpm: item
+            .source_bpm_milli
+            .map(|value| f64::from(value) / 1000.0)
+            .or(tagged_bpm),
+        tagged_bpm,
+        estimated_bpm,
+        channels: stats.channels,
+        source_rms_dbfs: dbfs((stats.energy / item.frames as f64).sqrt()),
+        source_peak_dbfs: dbfs(stats.peak),
+        source_band_rms_dbfs: stats.bands.rms(item.frames as f64 * stats.channels as f64),
+        band_cutoffs_hz: BAND_CUTOFFS,
+        energy_segments,
+        onsets,
+        onset_count,
+    })
+}
+
+struct SourceStats {
+    channels: usize,
+    hop: u64,
+    peak: f64,
+    energy: f64,
+    bands: BandMeter,
+    envelope: Vec<f64>,
+    segments: [(f64, u64); 16],
+}
+
+fn measure_audio_source(path: &Path, clip: &AudioClip) -> Result<SourceStats> {
+    ensure(clip.frames > 0, "音频片段没有可测量的采样")?;
+    let mut stats = SourceStats {
+        channels: 0,
+        hop: u64::from((clip.sample_rate / 100).max(1)),
+        peak: 0.0,
+        energy: 0.0,
+        bands: BandMeter::new(clip.sample_rate),
+        envelope: Vec::new(),
+        segments: [(0.0, 0); 16],
+    };
+    let segment_frames = clip.frames.div_ceil(stats.segments.len() as u64);
+    let mut position = 0_u64;
+    let mut hop_energy = 0.0;
+    reference_audio::read_audio_frames(
+        path,
+        clip.offset,
+        clip.frames,
+        |samples, rate, channels| {
+            ensure(
+                rate == clip.sample_rate && (stats.channels == 0 || stats.channels == channels),
+                "音频素材的采样率或声道配置已变化",
+            )?;
+            stats.channels = channels;
+            for frame in samples.chunks_exact(channels) {
+                let mut energy = 0.0;
+                for (channel, sample) in frame.iter().enumerate() {
+                    let x = f64::from(*sample);
+                    ensure(x.is_finite(), "音频素材包含无效采样")?;
+                    energy += x * x;
+                    stats.peak = stats.peak.max(x.abs());
+                    stats.bands.push(channel, x);
+                }
+                energy /= channels as f64;
+                stats.energy += energy;
+                let segment = &mut stats.segments[(position / segment_frames) as usize];
+                segment.0 += energy;
+                segment.1 += 1;
+                hop_energy += energy;
+                position += 1;
+                if position.is_multiple_of(stats.hop) {
+                    stats.envelope.push((hop_energy / stats.hop as f64).sqrt());
+                    hop_energy = 0.0;
+                }
+            }
+            Ok(())
+        },
+    )?;
+    let tail = position % stats.hop;
+    if tail != 0 {
+        stats.envelope.push((hop_energy / tail as f64).sqrt());
+    }
+    Ok(stats)
+}
+
+pub(super) fn source_onsets(envelope: &[f64]) -> Vec<(usize, f64)> {
+    let mut previous = 0.0;
+    let novelty: Vec<_> = envelope
+        .iter()
+        .map(|&value| {
+            let rise = (value - previous).max(0.0);
+            previous = value;
+            rise
+        })
+        .collect();
+    let peak = novelty.iter().copied().fold(0.0_f64, f64::max);
+    let threshold = (peak * 0.12).max(0.001);
+    let mut hits: Vec<(usize, f64)> = Vec::new();
+    for (frame, &strength) in novelty.iter().enumerate() {
+        if strength < threshold {
+            continue;
+        }
+        if let Some(last) = hits.last_mut().filter(|last| frame - last.0 < 9) {
+            if strength > last.1 {
+                *last = (frame, strength);
+            }
+        } else {
+            hits.push((frame, strength));
+        }
+    }
+    hits
+}
+
+fn estimate_source_bpm(hits: &[(usize, f64)], hop_seconds: f64) -> Option<f64> {
+    if hits.len() < 5 {
+        return None;
+    }
+    let gaps: Vec<_> = hits
+        .windows(2)
+        .map(|pair| (pair[1].0 - pair[0].0) as f64 * hop_seconds)
+        .collect();
+    let mut best = None;
+    for step in 24..=120 {
+        let beat = f64::from(step) / 100.0;
+        let tolerance = (beat * 0.04).max(hop_seconds * 1.5);
+        let (mut direct, mut consistent, mut sum) = (0, 0, 0.0);
+        for &gap in &gaps {
+            if (gap - beat).abs() <= tolerance {
+                direct += 1;
+                consistent += 1;
+                sum += gap;
+            } else if (gap - 2.0 * beat).abs() <= 2.0 * tolerance {
+                consistent += 1;
+            }
+        }
+        if direct >= 4
+            && direct * 3 >= gaps.len() * 2
+            && consistent * 4 >= gaps.len() * 3
+            && best.is_none_or(|(seen, agree, _)| (direct, consistent) > (seen, agree))
+        {
+            best = Some((direct, consistent, 60.0 * direct as f64 / sum));
+        }
+    }
+    best.map(|(_, _, bpm)| bpm)
+}
+
+#[derive(Serialize)]
+pub(super) struct ReferenceComparison {
+    revision: u32,
+    reference: ReferenceWindow,
+    mix: MixAnalysis,
+    mix_minus_reference: LevelDifference,
+}
+
+#[derive(Serialize)]
+struct ReferenceWindow {
+    clip: u32,
+    track: u32,
+    scope: AudioClipScope,
+    start: u32,
+    end: u32,
+    pcm_id: String,
+    audio: Levels,
+}
+
+#[derive(Serialize)]
+struct LevelDifference {
+    rms_dbfs: Option<f64>,
+    integrated_lufs: Option<f64>,
+    true_peak_dbtp: Option<f64>,
+    pub(super) band_rms_dbfs: [Option<f64>; 3],
+}
+
+pub(super) fn compare_reference(
+    workbench: &Workbench,
+    song: &Song,
+    clip: u32,
+    request: MixAnalysisRequest,
+) -> Result<ReferenceComparison> {
+    let (track, item) = song.audio_clip(clip).ok_or("未找到参考音频片段")?;
+    ensure(
+        request.track != Some(track.id),
+        "比较目标不能是参考曲所在轨道",
+    )?;
+    let range = request.range(song)?;
+    let timing = song.timing();
+    let scope = audio_clip_scope(song, item);
+    let duration = timing.seconds(range.end) - timing.seconds(range.start);
+    let start = item.start;
+    let target = timing.seconds(start) + duration;
+    let mut end = scope
+        .project_end_tick
+        .min(timing.tick_at_seconds(target).max(start + 1));
+    if end > start + 1 && timing.seconds(end) > target {
+        end -= 1;
+    }
+    let mut reference = song.clone();
+    reference.tracks.retain(|other| other.id == track.id);
+    reference.master_db = 0;
+    reference.master_effects.clear();
+    reference.master_parameters.clear();
+    reference.master_automation.clear();
+    reference.master_mix_automation.clear();
+    let dry = &mut reference.tracks[0];
+    dry.audio_clips.retain(|other| other.id == clip);
+    dry.frozen = None;
+    dry.mix = Mix {
+        db: 0,
+        ..Mix::default()
+    };
+    dry.output_bus = None;
+    dry.sends.clear();
+    dry.effects.clear();
+    dry.plugin_parameters.clear();
+    dry.automation.clear();
+    dry.mix_automation.clear();
+    let excerpt = Excerpt {
+        clip,
+        revision: song.revision,
+        source: request.source,
+        start,
+        end,
+        audio_start: start,
+        timing,
+    };
+    let audio = measure(
+        &workbench.render_measurement(&excerpt, &reference)?,
+        &excerpt,
+    )?;
+
+    // 移除来源也移除其独奏和发送，其余轨道仍走原混音图。
+    let mut mix_song = song.clone();
+    mix_song.tracks.retain(|other| other.id != track.id);
+    mix_song.disconnect_source(track.id);
+    let mix = measure_mix_range(workbench, &mix_song, request, range, None)?.0;
+    let diff = |mix: Option<f64>, reference: Option<f64>| Some(mix? - reference?);
+    let mix_minus_reference = LevelDifference {
+        rms_dbfs: diff(mix.audio.rms_dbfs, audio.rms_dbfs),
+        integrated_lufs: diff(mix.audio.integrated_lufs, audio.integrated_lufs),
+        true_peak_dbtp: diff(mix.audio.true_peak_dbtp, audio.true_peak_dbtp),
+        band_rms_dbfs: std::array::from_fn(|index| {
+            diff(mix.audio.band_rms_dbfs[index], audio.band_rms_dbfs[index])
+        }),
+    };
+    Ok(ReferenceComparison {
+        revision: song.revision,
+        reference: ReferenceWindow {
+            clip,
+            track: track.id,
+            scope,
+            start,
+            end,
+            pcm_id: audio.pcm_id.clone(),
+            audio,
+        },
+        mix,
+        mix_minus_reference,
+    })
+}
+
+pub(super) fn mix_gain_is_safe(delta_db: i32, before: &Levels, after: &Levels) -> bool {
+    if delta_db > 0 {
+        after.true_peak_dbtp.is_none_or(|peak| peak <= -1.0) && after.clipped_samples == 0
+    } else {
+        after.clipped_samples <= before.clipped_samples
+            && after.true_peak_dbtp.unwrap_or(f64::NEG_INFINITY)
+                <= before.true_peak_dbtp.unwrap_or(f64::NEG_INFINITY).max(-1.0)
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct MixTrial {
+    pub delta_db: i32,
+    pub measurement: MixAnalysis,
+    pub safe: bool,
+}
+
+pub(super) fn try_mix_gain(
+    workbench: &Workbench,
+    song: &Song,
+    track: u32,
+    mix: Mix,
+    before: &MixAnalysis,
+    request: MixAnalysisRequest,
+    target: f64,
+) -> Result<(Vec<MixTrial>, Option<usize>)> {
+    let peak = before
+        .audio
+        .true_peak_dbtp
+        .ok_or("主输出在选区内没有可测信号")?;
+    let min = (-60 - mix.db).max(-6);
+    let max = (6 - mix.db).min(6);
+    let mut distance = (target - peak).abs();
+    let mut delta = ((target - peak).round() as i32).clamp(min, max);
+    let mut trials: Vec<MixTrial> = Vec::new();
+    let mut best = None;
+    // 整数推子以半分贝作为目标容差，最多比较两个候选。
+    for _ in 0..2 {
+        if distance <= 0.5 || delta == 0 || trials.iter().any(|trial| trial.delta_db == delta) {
+            break;
+        }
+        let mut pending = song.clone();
+        pending.apply(Change::Mix {
+            track,
+            mix: Mix {
+                db: mix.db + delta,
+                ..mix
+            },
+        })?;
+        let measurement = measure_mix(workbench, &pending, request)?;
+        let safe = mix_gain_is_safe(delta, &before.audio, &measurement.audio);
+        let peak = measurement.audio.true_peak_dbtp;
+        if let Some(peak) = peak {
+            let difference = (target - peak).abs();
+            if safe && difference < distance {
+                best = Some(trials.len());
+                distance = difference;
+            }
+        }
+        trials.push(MixTrial {
+            delta_db: delta,
+            measurement,
+            safe,
+        });
+        let Some(peak) = peak else { break };
+        delta = (delta + (target - peak).round() as i32).clamp(min, max);
+    }
+    Ok((trials, best))
+}
+
+#[derive(Serialize)]
+pub struct Analysis {
+    pub excerpt: Excerpt,
+    pub track: u32,
+    pub note_count: usize,
+    pub onset_count: usize,
+    pub notes: Vec<Note>,
+    pub notes_truncated: bool,
+    pub audio: Option<Levels>,
+    pub audio_error: Option<String>,
+}
+
+pub(super) fn inspect(song: &Song, excerpt: Excerpt) -> Result<Analysis> {
+    let (track, clip) = song.clip(excerpt.clip).ok_or("未找到目标片段")?;
+    let mut notes: Vec<_> = song
+        .pattern(clip)
+        .notes
+        .iter()
+        .copied()
+        .filter(|note| (excerpt.start..excerpt.end).contains(&(clip.start + note.start)))
+        .collect();
+    notes.sort_unstable_by_key(|note| (note.start, note.pitch, note.id));
+    let note_count = notes.len();
+    let onset_count = notes.first().map_or(0, |_| {
+        1 + notes
+            .windows(2)
+            .filter(|pair| pair[0].start != pair[1].start)
+            .count()
+    });
+    notes.truncate(128);
+    Ok(Analysis {
+        excerpt,
+        track: track.id,
+        note_count,
+        onset_count,
+        notes,
+        notes_truncated: note_count > 128,
+        audio: None,
+        audio_error: None,
+    })
+}
+
+#[derive(Serialize)]
+pub struct Levels {
+    frames: usize,
+    start_frame: usize,
+    render_frames: usize,
+    render_start_frame: u64,
+    pcm_id: String,
+    window_pcm_id: String,
+    format: &'static str,
+    algorithm: &'static str,
+    sample_rate: u32,
+    channels: u16,
+    peak_dbfs: Option<f64>,
+    pub(super) rms_dbfs: Option<f64>,
+    pub(super) clipped_samples: usize,
+    pub(super) integrated_lufs: Option<f64>,
+    pub(super) true_peak_dbtp: Option<f64>,
+    pub(super) band_rms_dbfs: [Option<f64>; 3],
+    band_cutoffs_hz: [u32; 2],
+}
+
+fn rendered_pcm(wav: &[u8]) -> Result<Range<usize>> {
+    ensure(
+        wav.starts_with(b"RIFF") && wav.get(8..12) == Some(b"WAVE"),
+        "无法读取渲染后的 WAV",
+    )?;
+    let mut format = None;
+    let mut data = None;
+    let mut at = 12;
+    while let Some(header) = wav.get(at..at + 8) {
+        let length = u32::from_le_bytes(header[4..8].try_into()?) as usize;
+        let begin = at + 8;
+        let end = begin.checked_add(length).ok_or("WAV 块长度无效")?;
+        let chunk = wav.get(begin..end).ok_or("WAV 数据不完整")?;
+        match &header[..4] {
+            b"fmt " => format = Some(chunk),
+            b"data" => data = Some(begin..end),
+            _ => {}
+        }
+        at = end + (length % 2);
+    }
+    let format = format
+        .filter(|format| format.len() >= 16)
+        .ok_or("WAV 缺少格式")?;
+    let data = data.ok_or("WAV 缺少采样数据")?;
+    let code = u16::from_le_bytes(format[..2].try_into()?);
+    let channels = u16::from_le_bytes(format[2..4].try_into()?);
+    let sample_rate = u32::from_le_bytes(format[4..8].try_into()?);
+    let bits = u16::from_le_bytes(format[14..16].try_into()?);
+    let pcm = code == 3 || (code == 0xfffe && format.get(24..26) == Some(&[3, 0]));
+    ensure(
+        pcm && bits == 32 && channels == 2 && sample_rate == 48000,
+        "测量需要 48 kHz Float32 立体声 WAV",
+    )?;
+    ensure(
+        !data.is_empty() && data.len().is_multiple_of(8),
+        "渲染后的 WAV 含有不完整的音频帧",
+    )?;
+    ensure(data.len() <= 30 * 48000 * 8, "音频含预卷最多 30 秒")?;
+    Ok(data)
+}
+
+pub(super) fn measure(pcm: &Measurement, excerpt: &Excerpt) -> Result<Levels> {
+    measure_pcm(pcm.pcm(), &pcm.pcm_id, excerpt)
+}
+
+fn measure_pcm(data: &[u8], source_id: &str, excerpt: &Excerpt) -> Result<Levels> {
+    let (channels, sample_rate) = (2, 48000);
+    let frame = |tick| excerpt.timing.frame(tick, sample_rate);
+    let stride = 8;
+    let render_frames = data.len() / stride;
+    let pcm_id = source_id.to_owned();
+    let render_start_frame = frame(excerpt.audio_start);
+    // Tracktion 从四舍五入后的工程帧开始渲染，先取整再减去预卷起点。
+    let first = (frame(excerpt.start) - render_start_frame) as usize * stride;
+    let last = ((frame(excerpt.end) - render_start_frame) as usize * stride).min(data.len());
+    let data = data
+        .get(first..last)
+        .filter(|data| data.len() >= stride)
+        .ok_or("选区没有可测量的采样")?;
+    let mut peak = 0.0_f64;
+    let mut squares = 0.0_f64;
+    let mut clipped_samples = 0;
+    let mut weighted_frames = Vec::with_capacity(data.len() / stride);
+    let mut samples = [
+        Vec::with_capacity(data.len() / stride),
+        Vec::with_capacity(data.len() / stride),
+    ];
+    let mut shelf_history = [[0.0; 4]; 2];
+    let mut high_pass_history = [[0.0; 4]; 2];
+    let mut bands = BandMeter::new(sample_rate);
+    for frame in data.chunks_exact(stride) {
+        let mut weighted = 0.0;
+        for (channel, x) in measurement::samples(frame).enumerate() {
+            clipped_samples += usize::from(x.abs() > 1.0);
+            samples[channel].push(x);
+            peak = peak.max(x.abs());
+            squares += x * x;
+            let boosted = biquad(
+                x,
+                &mut shelf_history[channel],
+                [
+                    1.53512485958697,
+                    -2.69169618940638,
+                    1.19839281085285,
+                    -1.69065929318241,
+                    0.73248077421585,
+                ],
+            );
+            let k = biquad(
+                boosted,
+                &mut high_pass_history[channel],
+                [1.0, -2.0, 1.0, -1.99004745483398, 0.99007225036621],
+            );
+            weighted += k * k;
+            bands.push(channel, x);
+        }
+        weighted_frames.push(weighted);
+    }
+    let count = (data.len() / 4) as f64;
+    Ok(Levels {
+        frames: data.len() / stride,
+        start_frame: first / stride,
+        render_frames,
+        render_start_frame,
+        pcm_id,
+        window_pcm_id: if first == 0 && last == render_frames * stride {
+            source_id.to_owned()
+        } else {
+            measurement::pcm_id("f32le", data)
+        },
+        format: "f32le",
+        algorithm: "stereo-k-gated-4x-sinc-v3",
+        sample_rate,
+        channels,
+        peak_dbfs: dbfs(peak),
+        rms_dbfs: dbfs((squares / count).sqrt()),
+        clipped_samples,
+        integrated_lufs: integrated_lufs(&weighted_frames, sample_rate),
+        true_peak_dbtp: dbfs(true_peak(&samples, peak)),
+        band_rms_dbfs: bands.rms(count),
+        band_cutoffs_hz: BAND_CUTOFFS,
+    })
+}
+
+const BAND_CUTOFFS: [u32; 2] = [250, 2500];
+
+fn dbfs(amplitude: f64) -> Option<f64> {
+    (amplitude > 0.0).then(|| 20.0 * amplitude.log10())
+}
+
+struct BandMeter {
+    low: [f64; 2],
+    mid: [f64; 2],
+    alpha: [f64; 2],
+    energy: [f64; 3],
+}
+
+impl BandMeter {
+    fn new(rate: u32) -> Self {
+        Self {
+            low: [0.0; 2],
+            mid: [0.0; 2],
+            alpha: BAND_CUTOFFS
+                .map(|hz| 1.0 - (-std::f64::consts::TAU * f64::from(hz) / f64::from(rate)).exp()),
+            energy: [0.0; 3],
+        }
+    }
+
+    fn push(&mut self, channel: usize, sample: f64) {
+        let low = &mut self.low[channel];
+        let mid = &mut self.mid[channel];
+        *low += self.alpha[0] * (sample - *low);
+        *mid += self.alpha[1] * (sample - *mid);
+        for (energy, amplitude) in self
+            .energy
+            .iter_mut()
+            .zip([*low, *mid - *low, sample - *mid])
+        {
+            *energy += amplitude * amplitude;
+        }
+    }
+
+    fn rms(&self, count: f64) -> [Option<f64>; 3] {
+        self.energy.map(|energy| dbfs((energy / count).sqrt()))
+    }
+}
+
+fn biquad(x: f64, history: &mut [f64; 4], [b0, b1, b2, a1, a2]: [f64; 5]) -> f64 {
+    let [x1, x2, y1, y2] = *history;
+    let y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+    *history = [x, x1, y, y1];
+    y
+}
+
+fn integrated_lufs(frames: &[f64], sample_rate: u32) -> Option<f64> {
+    let hop = (sample_rate / 10) as usize;
+    let size = 4 * hop;
+    if frames.len() < size {
+        return None;
+    }
+    let loudness = |power: f64| -0.691 + 10.0 * power.log10();
+    let blocks: Vec<_> = frames
+        .windows(size)
+        .step_by(hop)
+        .map(|window| window.iter().sum::<f64>() / size as f64)
+        .filter(|&power| loudness(power) >= -70.0)
+        .collect();
+    if blocks.is_empty() {
+        return None;
+    }
+    let gate = loudness(blocks.iter().sum::<f64>() / blocks.len() as f64) - 10.0;
+    let (count, power) = blocks
+        .into_iter()
+        .filter(|&power| loudness(power) >= gate)
+        .fold((0u32, 0.0), |(count, energy), value| {
+            (count + 1, energy + value)
+        });
+    (count > 0).then(|| loudness(power / f64::from(count)))
+}
+
+fn true_peak(channels: &[Vec<f64>; 2], sample_peak: f64) -> f64 {
+    const TAPS: usize = 16;
+    let weights = [0.25, 0.5, 0.75].map(|phase| {
+        std::array::from_fn::<_, TAPS, _>(|index| {
+            let x = index as f64 - 7.0 - phase;
+            let angle = std::f64::consts::PI * x;
+            angle.sin() / angle * (0.5 + 0.5 * (angle / 8.0).cos())
+        })
+    });
+    let mut peak = sample_peak;
+    for samples in channels {
+        // 选区外补零，只检查相邻真实帧之间的三个相位。短音频也要检测采样间峰值。
+        let mut edge = [0.; TAPS];
+        for index in 0..samples.len().saturating_sub(1) {
+            let window = if index >= 7 && index + 8 < samples.len() {
+                &samples[index - 7..=index + 8]
+            } else {
+                edge.fill(0.);
+                let first = index.saturating_sub(7);
+                let end = (index + 9).min(samples.len());
+                let offset = (7usize).saturating_sub(index);
+                edge[offset..offset + end - first].copy_from_slice(&samples[first..end]);
+                &edge[..]
+            };
+            for kernel in weights {
+                let estimate = window
+                    .iter()
+                    .zip(kernel)
+                    .map(|(sample, coefficient)| sample * coefficient)
+                    .sum::<f64>();
+                peak = peak.max(estimate.abs());
+            }
+        }
+    }
+    peak
+}
+
+#[cfg(all(test, barstride_local_verify))]
+mod tests {
+    include!("../../fixtures/analysis_tests.rs");
+}
+
+#[cfg(test)]
+mod audio_analysis_tests {
+    use super::*;
+    use std::fs;
+
+    fn write_wav(path: &Path, rate: u32, channels: u16, frames: u32, pulsed: bool) -> Result<()> {
+        let size = frames * u32::from(channels) * 2;
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((size + 36).to_le_bytes());
+        wav.extend(b"WAVEfmt \x10\0\0\0\x01\0");
+        wav.extend(channels.to_le_bytes());
+        wav.extend(rate.to_le_bytes());
+        wav.extend((rate * u32::from(channels) * 2).to_le_bytes());
+        wav.extend((channels * 2).to_le_bytes());
+        wav.extend(b"\x10\0data");
+        wav.extend(size.to_le_bytes());
+        for frame in 0..frames {
+            let attack = !pulsed || frame % (rate / 2) < rate / 20;
+            let sample = if attack {
+                let phase = std::f64::consts::TAU * 440.0 * f64::from(frame) / f64::from(rate);
+                (12_000.0 * phase.sin()).round() as i16
+            } else {
+                0
+            };
+            wav.extend(sample.to_le_bytes());
+            if channels == 2 {
+                wav.extend((-sample).to_le_bytes());
+            }
+        }
+        fs::write(path, wav)?;
+        Ok(())
+    }
+
+    #[test]
+    fn trimmed_pulses_measure_antiphase_stereo_and_mono_at_44100() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("rhythm.wav");
+        let rate = 44_100;
+        let item = AudioClip {
+            sample_rate: rate,
+            offset: u64::from(rate / 4),
+            frames: u64::from(rate * 3),
+            ..AudioClip::default()
+        };
+        write_wav(&path, rate, 2, rate * 4, true)?;
+        let stereo = measure_audio_source(&path, &item)?;
+        write_wav(&path, rate, 1, rate * 4, true)?;
+        let mono = measure_audio_source(&path, &item)?;
+        assert_eq!((stereo.channels, mono.channels), (2, 1));
+        assert!(stereo.energy > 0.0);
+        assert_eq!(stereo.energy, mono.energy);
+        assert_eq!(
+            stereo.segments.iter().map(|segment| segment.1).sum::<u64>(),
+            item.frames
+        );
+        let hits = source_onsets(&stereo.envelope);
+        assert_eq!(hits.len(), 6);
+        assert_eq!(
+            hits[0].0 as u64 * stereo.hop + item.offset,
+            u64::from(rate / 2)
+        );
+        assert_eq!(estimate_source_bpm(&hits, 0.01), Some(120.0));
+        assert!(stereo.bands.rms(item.frames as f64 * 2.0)[1].is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn silence_and_irregular_attacks_have_no_tempo() {
+        assert!(source_onsets(&[0.0; 1000]).is_empty());
+        assert_eq!(estimate_source_bpm(&[], 0.01), None);
+        let irregular = [12, 28, 66, 117, 197, 254].map(|frame| (frame, 1.0));
+        assert_eq!(estimate_source_bpm(&irregular, 0.01), None);
+    }
+
+    #[cfg(all(windows, barstride_local_verify))]
+    #[test]
+    fn comparison_uses_clip_gain_and_keeps_bus_and_master_gain_with_reference_solo() -> Result<()> {
+        let _engine = super::super::workbench::HOSTED_ENGINE_TEST
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("tone.wav");
+        write_wav(&path, 44_100, 1, 88_200, false)?;
+        let bench = &mut Workbench::open(directory.path().join("comparison.json"), true)?;
+        let reference = bench.import_audio(None, 0, &path)?;
+        let music = bench.import_audio(None, 0, &path)?;
+        let mut song = bench.project.clone();
+        let reference_track = song.audio_clip(reference).unwrap().0.id;
+        let music_track = song.audio_clip(music).unwrap().0.id;
+        let bus = song.apply(Change::AddBus)?.unwrap();
+        song.apply(Change::SetTrackOutput {
+            track: music_track,
+            bus: Some(bus),
+        })?;
+        for (track, db, solo) in [
+            (reference_track, -25, true),
+            (music_track, 0, false),
+            (bus, -6, false),
+        ] {
+            song.apply(Change::Mix {
+                track,
+                mix: Mix {
+                    db,
+                    solo,
+                    ..Mix::default()
+                },
+            })?;
+        }
+        song.apply(Change::SetMaster { db: -3 })?;
+        song.apply(Change::SetAudioClipGain {
+            clip: reference,
+            gain_centidb: -300,
+        })?;
+        let request = MixAnalysisRequest {
+            first_bar: 1,
+            last_bar: 1,
+            track: None,
+            source: ExcerptSource::Original,
+            output: MixOutput::Audition,
+        };
+        let report = compare_reference(bench, &song, reference, request)?;
+        assert_eq!(report.reference.audio.frames, report.mix.audio.frames);
+        let delta = report.mix_minus_reference.rms_dbfs.unwrap();
+        assert!(
+            (delta + 6.0).abs() < 0.1,
+            "分轨路由与主输出的 RMS 差值为 {delta}"
+        );
+        assert!(
+            song.tracks
+                .iter()
+                .find(|track| track.id == reference_track)
+                .unwrap()
+                .mix
+                .solo
+        );
+        assert_eq!(bench.excerpt_render_stats().0, 2);
+        Ok(())
+    }
+}

@@ -1,0 +1,74 @@
+[
+  {
+    "id": "surge",
+    "name": "Surge XT",
+    "detail": "混合合成器与 3,008 个预设",
+    "banks": [],
+    "url": "https://github.com/surge-synthesizer/releases-xt/releases/download/1.3.4/surge-xt-win64-1.3.4-portable-install.zip",
+    "sha256": "a5f2376702ad218c0382640ed0c7b9ebb222ba2410a210879899c0f726859d8e",
+    "bytes": 301759660,
+    "version": "1.3.4"
+  },
+  {
+    "id": "guitar",
+    "name": "现代吉他和贝斯",
+    "detail": "清音、失真电吉他与 Lately Bass",
+    "banks": [
+      "cleanGuitar",
+      "driveGuitar",
+      "latelyBass"
+    ],
+    "bytes": 134775084,
+    "version": "1.0.0"
+  },
+  {
+    "id": "keys",
+    "name": "键盘",
+    "detail": "三角钢琴、FM 电钢琴与 Wurlitzer EP200",
+    "banks": [
+      "grand",
+      "fmkeys",
+      "wurlitzer"
+    ],
+    "bytes": 185280556,
+    "version": "1.0.0"
+  },
+  {
+    "id": "drums",
+    "name": "节奏和环境",
+    "detail": "三套电子鼓、沙锤、环境录音与吉他音效",
+    "banks": [
+      "electronic",
+      "shakerKit",
+      "foundKit"
+    ],
+    "bytes": 17885974,
+    "version": "1.0.0"
+  },
+  {
+    "id": "strings",
+    "name": "弦乐",
+    "detail": "独奏小提琴、弦乐组长弓、跳弓与大提琴组",
+    "banks": [
+      "violin",
+      "ensemble",
+      "spiccato",
+      "celli"
+    ],
+    "bytes": 202174285,
+    "version": "1.0.0"
+  },
+  {
+    "id": "orchestra",
+    "name": "管弦与色彩乐器",
+    "detail": "长笛、圆号、竖琴与马林巴",
+    "banks": [
+      "flute",
+      "horn",
+      "harp",
+      "marimba"
+    ],
+    "bytes": 117058058,
+    "version": "1.0.0"
+  }
+]

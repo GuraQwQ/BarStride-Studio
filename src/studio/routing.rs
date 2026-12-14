@@ -1,0 +1,299 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::song::{BuiltinEffect, EffectSource, Song, Track, TrackEffect, TrackKind};
+use crate::project::{Result, ensure};
+
+#[repr(u32)]
+#[derive(schemars::JsonSchema, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendTap {
+    PreFx,
+    PreFader,
+    #[default]
+    PostFader,
+}
+
+#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sidechain {
+    pub source: u32,
+    pub port: u32,
+}
+
+impl TrackEffect {
+    pub(super) fn validate_sidechain(&self, link: Sidechain) -> Result<()> {
+        ensure(match self.source {
+            EffectSource::Builtin { effect } => effect == BuiltinEffect::Compressor && link.port == 1,
+            EffectSource::Vst3 { .. } => link.port > 0 && link.port <= i32::MAX as u32,
+        }, "效果器未提供指定侧链输入")
+    }
+}
+
+impl Track {
+    pub(super) fn requires_live_effects(&self) -> bool {
+        self.sends.iter().any(|s| s.tap == SendTap::PreFx)
+            || self.effects.iter().any(|e| e.sidechain.is_some())
+    }
+}
+
+type Links = HashMap<u32, Vec<u32>>;
+
+fn reachable(links: &Links, sources: &HashSet<u32>) -> HashSet<u32> {
+    let mut reached = sources.clone();
+    let mut pending: Vec<_> = sources.iter().copied().collect();
+    while let Some(id) = pending.pop() {
+        for &target in links.get(&id).into_iter().flatten() {
+            if target != 0 && reached.insert(target) {
+                pending.push(target);
+            }
+        }
+    }
+    reached
+}
+
+pub(super) struct Routing {
+    pub outputs: HashSet<u32>,
+    pub sends: HashSet<(u32, u32)>,
+    pub triggers: HashSet<u32>,
+}
+
+impl Song {
+    fn effect_chains(&self) -> impl Iterator<Item = (u32, &[TrackEffect])> {
+        self.tracks.iter().map(|t| (t.id, t.effects.as_slice()))
+            .chain([(0, self.master_effects.as_slice())])
+    }
+
+    pub(super) fn trigger_routes(&self) -> impl Iterator<Item = (u32, u32, u32, u32)> + '_ {
+        self.effect_chains().flat_map(|(target, effects)| effects.iter().filter_map(move |e| {
+            e.sidechain.map(|link| (link.source, target, e.id, link.port))
+        }))
+    }
+
+    pub(super) fn audio_routes(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.tracks.iter().flat_map(|t| t.output_bus.into_iter()
+            .chain(t.sends.iter().map(|s| s.bus)).map(move |bus| (t.id, bus)))
+    }
+
+    fn graph(&self) -> Links {
+        let mut graph = Links::new();
+        for (from, to) in self.audio_routes().chain(self.trigger_routes().map(|(from, to, ..)| (from, to))) {
+            graph.entry(from).or_default().push(to);
+        }
+        graph
+    }
+
+    pub(super) fn check_connection(&self, source: u32, target: u32) -> Result<()> {
+        ensure(self.tracks.iter().any(|t| t.id == source), "未找到来源轨道")?;
+        ensure(!reachable(&self.graph(), &HashSet::from([target])).contains(&source),
+            "该路由会形成音频反馈环")
+    }
+
+    pub(super) fn validate_routing(&self) -> Result<()> {
+        let mut inputs: BTreeMap<_, usize> = self.tracks.iter().map(|t| (t.id, 0)).collect();
+        ensure(!inputs.contains_key(&0) && inputs.len() == self.tracks.len(), "轨道标识无效或重复")?;
+        let buses: HashSet<_> = self.tracks.iter().filter(|t| t.kind == TrackKind::Bus).map(|t| t.id).collect();
+        for track in &self.tracks {
+            let mut targets = HashSet::new();
+            ensure(track.output_bus.is_none_or(|bus| buses.contains(&bus)), "未找到输出 Bus")?;
+            ensure(track.sends.iter().all(|s| buses.contains(&s.bus)
+                && targets.insert(s.bus) && (-60..=6).contains(&s.db)), "无效的轨道发送")?;
+        }
+        for (_, effects) in self.effect_chains() {
+            for effect in effects {
+                if let Some(link) = effect.sidechain {
+                    ensure(inputs.contains_key(&link.source), "未找到侧链来源轨道")?;
+                    effect.validate_sidechain(link)?;
+                }
+            }
+        }
+        // 图中同时计入音频和检测信号。迭代拓扑排序可校验从磁盘读入的任意长 Bus 链。
+        let graph = self.graph();
+        for &target in graph.values().flatten() {
+            if target != 0 { *inputs.get_mut(&target).ok_or("未找到路由目标")? += 1; }
+        }
+        let mut pending: Vec<_> = inputs.iter().filter_map(|(&id, &n)| (n == 0).then_some(id)).collect();
+        while let Some(id) = pending.pop() {
+            for target in graph.get(&id).into_iter().flatten() {
+                if let Some(degree) = inputs.get_mut(target) {
+                    *degree -= 1;
+                    if *degree == 0 { pending.push(*target); }
+                }
+            }
+        }
+        if let Some((id, _)) = inputs.iter().find(|(_, n)| **n > 0) {
+            return Err(format!("音频反馈环影响轨道 #{id}").into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn disconnect_source(&mut self, source: u32) {
+        for effect in self.tracks.iter_mut().flat_map(|t| &mut t.effects).chain(&mut self.master_effects) {
+            if effect.sidechain.is_some_and(|link| link.source == source) { effect.sidechain = None; }
+        }
+    }
+
+    pub(super) fn routing(&self) -> Routing {
+        let solo: HashSet<_> = self.tracks.iter().filter(|t| t.mix.solo).map(|t| t.id).collect();
+        let muted: HashSet<_> = self.tracks.iter().filter(|t| t.mix.muted).map(|t| t.id).collect();
+        let mut downstream = Links::new();
+        let mut upstream = Links::new();
+        for (from, to) in self.audio_routes().filter(|(from, _)| !muted.contains(from)) {
+            downstream.entry(from).or_default().push(to);
+            upstream.entry(to).or_default().push(from);
+        }
+        let after = reachable(&downstream, &solo);
+        let mut before = reachable(&upstream, &solo);
+        // 独奏保留目标效果器的侧链及其上游，检测信号不随之混入主输出。
+        let mut keys = HashSet::new();
+        for (from, to, ..) in self.trigger_routes() {
+            if muted.contains(&from) { continue; }
+            if to == 0 || after.contains(&to) || before.contains(&to) { keys.insert(from); }
+            upstream.entry(to).or_default().push(from);
+        }
+        before.extend(reachable(&upstream, &keys));
+        let enabled = |from, to| !muted.contains(&from)
+            && (solo.is_empty() || after.contains(&from) || before.contains(&to));
+        Routing {
+            outputs: self.tracks.iter().filter(|t| enabled(t.id, t.output_bus.unwrap_or(0))).map(|t| t.id).collect(),
+            sends: self.tracks.iter().flat_map(|t| t.sends.iter().map(move |s| (t.id, s.bus)))
+                .filter(|&(from, to)| enabled(from, to)).collect(),
+            triggers: self.trigger_routes().filter(|&(from, to, ..)| !muted.contains(&from)
+                && (solo.is_empty() || to == 0 || after.contains(&to) || before.contains(&to)))
+                .map(|(from, ..)| from).collect(),
+        }
+    }
+
+    pub(super) fn routing_view(&self) -> Value {
+        let active = self.routing();
+        let mut edges = Vec::new();
+        for t in &self.tracks {
+            edges.push(json!({"kind":"output","source":t.id,"target":t.output_bus.unwrap_or(0),
+                "enabled":active.outputs.contains(&t.id)}));
+            for s in &t.sends {
+                edges.push(json!({"kind":"send","source":t.id,"target":s.bus,"db":s.db,
+                    "tap":s.tap,"enabled":active.sends.contains(&(t.id,s.bus))}));
+            }
+        }
+        for (source, target, effect, port) in self.trigger_routes() {
+            edges.push(json!({"kind":"sidechain","source":source,"target":target,
+                "effect_id":effect,"port":port,"enabled":active.triggers.contains(&source)}));
+        }
+        json!({"revision":self.revision,"edges":edges,
+            "master":{"id":0,"db":self.master_db,"parameters":self.master_parameters,
+                "automation":self.master_automation,"mixAutomation":self.master_mix_automation},
+            "chains":self.effect_chains().map(|(track,effects)|json!({"track":track,
+                "effects":effects.iter().map(|e| json!({"id":e.id,"source":e.source})).collect::<Vec<_>>()
+            })).collect::<Vec<_>>()})
+    }
+
+    pub(super) fn prepare_stem(&mut self, id: u32) {
+        let mut inputs = Links::new();
+        for (from, targets) in self.graph() {
+            for to in targets { inputs.entry(to).or_default().push(from); }
+        }
+        let needed = reachable(&inputs, &HashSet::from([id]));
+        self.tracks.retain(|t| needed.contains(&t.id));
+        for t in &mut self.tracks {
+            t.mix.solo = t.id == id;
+            if t.mix.solo { t.mix.muted = false; }
+            t.output_bus = t.output_bus.filter(|bus| needed.contains(bus));
+            t.sends.retain(|s| needed.contains(&s.bus));
+            t.mix_automation.retain(|lane| !matches!(lane.target, super::song::ParamTarget::Send { bus } if !needed.contains(&bus)));
+        }
+        self.master_effects.clear();
+        self.master_parameters.clear();
+        self.master_automation.clear();
+        self.master_mix_automation.clear();
+        self.master_db = 0;
+    }
+}
+
+impl super::workbench::Workbench {
+    pub(super) fn check_sidechain_port(&self, song: &Song, track: u32, slot: u32, sidechain: Option<Sidechain>) -> Result<()> {
+        let Some(link) = sidechain else { return Ok(()); };
+        let effect = song.effect_chains().find(|(id, _)| *id == track)
+            .and_then(|(_, effects)| effects.iter().find(|e| e.id == slot))
+            .ok_or("未找到侧链目标效果器")?;
+        effect.validate_sidechain(link)?;
+        if matches!(effect.source, EffectSource::Vst3 { .. }) {
+            let info = self.engine.plugin_info(track, slot)?;
+            let inputs = info["inputs"].as_array().ok_or("插件未提供输入端口")?;
+            ensure(inputs.iter().any(|p| p["port"] == 0 && p["channels"] == 2)
+                && inputs.iter().any(|p| p["port"] == link.port && (p["channels"] == 1 || p["channels"] == 2)),
+                "请选择具有立体声主输入及单声道或立体声辅助输入的插件端口")?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::song::{Change, TrackSend};
+
+    fn compressor(song: &mut Song, track: u32) -> Result<u32> {
+        Ok(song.apply(Change::AddEffect { track,
+            source: EffectSource::Builtin { effect: BuiltinEffect::Compressor } })?.unwrap())
+    }
+
+    #[test]
+    fn nested_solo_keeps_only_requested_paths_and_rejects_feedback() -> Result<()> {
+        let mut song = Song::empty();
+        let input = song.apply(Change::AddTrack)?.unwrap();
+        let group = song.apply(Change::AddBus)?.unwrap();
+        let fx = song.apply(Change::AddBus)?.unwrap();
+        let other = song.apply(Change::AddAudioTrack)?.unwrap();
+        let old: TrackSend = serde_json::from_str(r#"{"bus":2,"db":-12}"#)?;
+        assert_eq!(old.tap, SendTap::PostFader);
+        song.apply(Change::SetTrackOutput { track: input, bus: Some(group) })?;
+        song.apply(Change::SetTrackSend { track: group, bus: fx, db: Some(-6), tap: Some(SendTap::PreFader) })?;
+        song.apply(Change::SetTrackSend { track: group, bus: fx, db: Some(-3), tap: None })?;
+        assert_eq!(song.track_mut(group)?.sends[0].tap, SendTap::PreFader);
+        song.track_mut(fx)?.mix.solo = true;
+        let graph = song.routing();
+        assert_eq!(graph.outputs, HashSet::from([input, fx]));
+        assert_eq!(graph.sends, HashSet::from([(group, fx)]));
+        assert!(!graph.outputs.contains(&other));
+        assert!(song.apply(Change::SetTrackOutput { track: fx, bus: Some(group) }).is_err());
+        assert!(song.apply(Change::SetTrackSend { track: fx, bus: fx, db: Some(0), tap: None }).is_err());
+        let slot = compressor(&mut song, input)?;
+        assert!(song.apply(Change::SetSidechain { track: input, effect_id: slot,
+            sidechain: Some(Sidechain { source: fx, port: 1 }) }).is_err());
+        song.validate()?;
+        song.track_mut(fx)?.output_bus = Some(group);
+        assert!(song.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn sidechain_is_post_fader_but_does_not_leak_into_isolated_stem() -> Result<()> {
+        let mut song = Song::empty();
+        let trigger = song.apply(Change::AddTrack)?.unwrap();
+        let target = song.apply(Change::AddAudioTrack)?.unwrap();
+        song.apply(Change::AddTrack)?;
+        let slot = compressor(&mut song, target)?;
+        let master = compressor(&mut song, 0)?;
+        for (track, effect_id) in [(target, slot), (0, master)] {
+            assert!(song.apply(Change::SetSidechain { track, effect_id,
+                sidechain: Some(Sidechain { source: trigger, port: 2 }) }).is_err());
+            song.apply(Change::SetSidechain { track, effect_id,
+                sidechain: Some(Sidechain { source: trigger, port: 1 }) })?;
+        }
+        let copy: Song = serde_json::from_value(serde_json::to_value(&song)?)?;
+        copy.validate()?;
+        assert_eq!(copy.routing_view(), song.routing_view());
+        let mut stem = copy;
+        stem.prepare_stem(target);
+        assert_eq!(stem.tracks.len(), 2);
+        assert_eq!(stem.routing().triggers, HashSet::from([trigger]));
+        assert_eq!(stem.routing().outputs, HashSet::from([target]));
+        stem.track_mut(trigger)?.mix.muted = true;
+        assert!(stem.routing().triggers.is_empty());
+        song.apply(Change::DeleteTrack { track: trigger })?;
+        song.validate()?;
+        assert!(song.trigger_routes().next().is_none());
+        Ok(())
+    }
+}

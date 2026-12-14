@@ -1,0 +1,276 @@
+<script lang="ts">
+  import { auditionNames, auditionSource, barSpan, beatPosition } from '../studio';
+  import type { Candidate, CandidateEdit, CandidateGroup, Conversation, Snapshot, StudioAction, Track, Transport, Timeline } from '../studio';
+  import BrandMark from '../ui/BrandMark.svelte';
+  import CandidateInstruments from './CandidateInstruments.svelte';
+  import ScriptReview from './ScriptReview.svelte';
+  import CandidateThumbnail from './CandidateThumbnail.svelte';
+  import { compareInstruments, noteChange } from './candidate';
+
+  let { candidate, tracks, audition, auditionConfig, transport, busy, onAct, onLocate, onCompare, onRegenerate, timeline, modelReview, scriptThread, agentRunning, inline = false, comparing = false, activeClip = null }: {
+    candidate: Candidate;
+    tracks: Track[];
+    audition: Snapshot['audition'];
+    auditionConfig: NonNullable<Snapshot['auditionConfig']> | null;
+    transport: Transport;
+    busy: boolean;
+    agentRunning: boolean;
+    modelReview: Conversation['candidate_review'];
+    scriptThread?: Conversation;
+    inline?: boolean;
+    comparing?: boolean;
+    activeClip?: number | null;
+    timeline: Timeline;
+    onAct: (action: StudioAction) => void;
+    onLocate: (group: CandidateGroup, edit?: CandidateEdit) => void;
+    onCompare: () => void;
+    onRegenerate?: () => void;
+  } = $props();
+
+  let listen = $state(true);
+  const levels = { note: '音符', clip: '片段', time_range: '时间范围', track: '整轨', bus: '总线', master: '主输出', project: '全工程' };
+  const trackName = (id: number) => id === 0 ? '主输出' : tracks.find(t => t.id === id)?.name ?? `轨道 ${id}`;
+  const meter = (value: number | null) => value?.toFixed(2) ?? '—';
+  let redoGroup = $state<number>();
+  let redoFirst = $state<number>();
+  let redoLast = $state<number>();
+  let redoStyle = $state<import('./controls').ArrangementStyle>('arpeggiated');
+  const enabled = $derived(candidate.groups.filter((group) => group.enabled));
+  const canApply = $derived(!busy && candidate.fresh && enabled.length > 0);
+  const canAudition = $derived(canApply && transport.deviceReady);
+  const source = $derived(auditionSource(audition));
+  const auditionSolo = $derived(Boolean(auditionConfig?.solo));
+  const instrumentChanges = $derived(compareInstruments(tracks, candidate.previewTracks));
+  const sections = $derived([...new Set(candidate.groups.map(group => group.section))]);
+  const groupedBySection = $derived(sections.filter(section => section !== undefined).length > 1);
+</script>
+
+<section class:inline class="candidate" aria-label="候选审查">
+  <header class="section-heading">
+    <h2>候选审查</h2>
+    <span class:warning={!candidate.fresh} class="status-chip">{candidate.fresh ? '待确认' : '依赖已变化'}</span>
+  </header>
+  <div class="summary">
+    <span>全曲{barSpan(candidate.start, candidate.end, timeline)}</span>
+    <span>{enabled.length} / {candidate.groups.length} 组</span>
+  </div>
+  {#if scriptThread?.scripts?.length}
+    <ScriptReview conversation={scriptThread} {tracks} {timeline} busy={busy || agentRunning} {onAct} />
+  {/if}
+  {#if candidate.variants.length > 1}
+    <label class="variant">候选方案
+      <select value={candidate.variant} disabled={busy} onchange={(event) => onAct({ kind: 'select_variant', variant: Number(event.currentTarget.value) })}>
+        {#each candidate.variants as variant (variant.id)}<option value={variant.id}>{variant.title}</option>{/each}
+      </select>
+    </label>
+  {/if}
+  {#if inline}<CandidateThumbnail {candidate} {tracks} tick={transport.tick} {timeline} loopRange={auditionConfig} />{/if}
+  {#if instrumentChanges.length && !comparing}<CandidateInstruments changes={instrumentChanges} />{/if}
+  <div class="groups" aria-label="改动分组">
+    {#if groupedBySection}
+      {#each sections as section (section)}
+        {@const groups = candidate.groups.filter(group => group.section === section)}
+        {@const all = groups.every(group => group.enabled)}
+        {@const some = groups.some(group => group.enabled)}
+        {#if section !== undefined}
+          <label class="section-toggle">
+            <input type="checkbox" checked={all} indeterminate={some && !all} disabled={busy}
+              aria-label={`纳入${groups[0].sectionName}的全部改动`}
+              onchange={(event) => {
+                event.currentTarget.checked = all;
+                event.currentTarget.indeterminate = some && !all;
+                onAct({ kind: 'toggle_candidate_section', section, enabled: !all });
+              }} />
+            <span>{groups[0].sectionName}</span>
+            <small>{barSpan(Math.min(...groups.map(group => group.start)), Math.max(...groups.map(group => group.end)), timeline)}</small>
+          </label>
+        {/if}
+        {#each groups as group (group.id)}{@render reviewGroup(group)}{/each}
+      {/each}
+    {:else}
+      {#each candidate.groups as group (group.id)}{@render reviewGroup(group)}{/each}
+    {/if}
+  </div>
+  {#snippet reviewGroup(group: CandidateGroup)}
+      {@const impact = group.impact}
+      <div class="group" class:stale={!group.fresh} class:focused={comparing && group.clip > 0 && group.clip === activeClip}>
+        <input class="group-toggle" type="checkbox" aria-label={`纳入${groupedBySection && group.sectionName ? `${group.sectionName} · ` : ''}${group.title}`} checked={group.enabled} disabled={busy} onchange={(event) => {
+          const enabled = event.currentTarget.checked;
+          event.currentTarget.checked = group.enabled;
+          onAct({ kind: 'toggle_candidate_group', group: group.id, enabled });
+        }} />
+        <details open={candidate.groups.length === 1}>
+        <summary onclick={() => { if (comparing && group.clip) onLocate(group); }}>
+          <span>{group.title} · {levels[group.impact.level]}</span>
+          <span class="group-count">{!group.enabled ? '已排除' : !group.fresh ? '需复核' : group.edits.length ? `${group.edits.length} 音符` : '编排或混音'}</span>
+        </summary>
+        <div class="group-content">
+          {#if impact.tracks.length || impact.range}
+            <p>影响 {impact.tracks.map(trackName).join('、')}{#if impact.range}{impact.tracks.length ? ' · ' : ''}{barSpan(impact.range.start, impact.range.end, timeline)}{/if}</p>
+          {/if}
+          {#if impact.downstream.length}<p>下游 {impact.downstream.map(trackName).join('、')}</p>{/if}
+          {#if group.issue && group.enabled}<p class="group-issue" role="status">{group.issue}</p>{/if}
+          {#if group.transcriptionEvidence}
+            {@const e = group.transcriptionEvidence}
+            <p>原素材 {(e.start_frame/e.sample_rate).toFixed(2)}–{(e.end_frame/e.sample_rate).toFixed(2)} 秒{#if e.low_confidence && e.algorithm !== 'yin-v1'} · {e.low_confidence} 个低置信检测{/if}</p>
+          {/if}
+          {#if group.rationale}<p>{group.rationale}</p>{/if}
+          {#if group.details?.length}<ul class="changes">
+            {#each group.details as detail}<li>{detail}</li>{/each}
+          </ul>{/if}
+          {#if group.dependsOn?.length}
+            <p>依赖 {group.dependsOn.map(id => candidate.groups.find(item => item.id === id)?.title ?? `第 ${id} 组`).join('、')}</p>
+          {/if}
+          {#if group.mixBefore && group.mixAfter}
+            <button class="plain" onclick={() => onLocate(group)}>定位轨道</button>
+            <p>音量 {group.mixBefore.db} → {group.mixAfter.db} dB{group.mixBefore.pan !== group.mixAfter.pan ? ` · 声像 ${group.mixBefore.pan} → ${group.mixAfter.pan}` : ''}</p>
+            {#if group.mixBefore.muted !== group.mixAfter.muted || group.mixBefore.solo !== group.mixAfter.solo}
+              <p>{group.mixBefore.muted !== group.mixAfter.muted ? (group.mixAfter.muted ? '开启静音' : '解除静音') : ''}
+                {group.mixBefore.solo !== group.mixAfter.solo ? (group.mixAfter.solo ? '开启独奏' : '关闭独奏') : ''}</p>
+            {/if}
+          {/if}
+          {#if group.canRedoArrangement && candidate.fresh}
+            {#if redoGroup === group.id}
+              <div class="redo-form">
+                <label>新律动 <select bind:value={redoStyle}>
+                  <option value="sustained">长音</option>
+                  <option value="syncopated">切分</option>
+                  <option value="arpeggiated">琶音</option>
+                </select></label>
+                <div class="redo-bars">
+                  <label>起始小节 <input type="number" min="1" placeholder="整段" bind:value={redoFirst} /></label>
+                  <label>结束小节 <input type="number" min={redoFirst ?? 1} placeholder="整段" bind:value={redoLast} /></label>
+                </div>
+                <div class="redo-actions">
+                  <button type="button" class="primary" disabled={busy || agentRunning} onclick={() => {
+                    onAct({ kind: 'redo_candidate_arrangement', group: group.id, style: redoStyle, firstBar: redoFirst, lastBar: redoLast });
+                    redoGroup = undefined;
+                  }}>重做声部</button>
+                  <button type="button" class="plain" disabled={busy} onclick={() => { redoGroup = undefined; }}>取消</button>
+                </div>
+              </div>
+            {:else}
+              <button class="plain" disabled={busy || agentRunning} onclick={() => { redoGroup = group.id; redoFirst = redoLast = undefined; }}>重做这段声部</button>
+            {/if}
+          {/if}
+          {#if group.edits.length}
+            <ul class="changes" aria-label="改动音符">
+              {#each group.edits as edit}
+                <li>
+                  <button class="change-row" title={`定位到钢琴卷帘 · 时值 ${edit.after.length} ticks · 力度 ${edit.after.velocity}`} onclick={() => onLocate(group, edit)}>
+                    <span class="mono">{beatPosition(group.clipStart + edit.after.start, timeline)} 拍</span>
+                    <span>{noteChange(edit)}</span>
+                  </button>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        </div>
+        </details>
+      </div>
+  {/snippet}
+  {#if !candidate.fresh && onRegenerate}<button class="plain" disabled={busy} onclick={onRegenerate}>按当前工程重新生成</button>{/if}
+  <div class="model-review">
+    <label><input type="checkbox" bind:checked={listen} disabled={busy || agentRunning} /> 已授权时盲听 A/B（最多 3 个窗口）</label>
+    <button type="button" disabled={busy || agentRunning || !enabled.length || !candidate.fresh} onclick={() => onAct({ kind: 'review_candidate', listen })}>运行模型复核</button>
+    {#if modelReview}
+      {@const evidence = modelReview.evidence}
+      <details open={modelReview.fresh}>
+        <summary>{modelReview.fresh ? '模型复核结果' : '早期候选复核'} · 修订 {modelReview.target.revision}</summary>
+        {#if evidence}
+          <p>{evidence.listening_status === 'judged' ? '已返回盲听判断' : evidence.audio_delivered ? '音频已发送，未确认听到' : '仅依据本地证据'}{#if evidence.window}{' · '}第 {evidence.window.first_bar}{#if evidence.window.first_bar !== evidence.window.last_bar}–{evidence.window.last_bar}{/if} 小节{/if}</p>
+          {#if evidence.enabled_groups && evidence.enabled_groups > 16}
+            <p>已提供 {evidence.detailed_groups?.length ?? 0} / {evidence.enabled_groups} 组详情，其余仅提供概要</p>
+          {/if}
+          {#if evidence.issue}<p>{evidence.issue}</p>{/if}
+          {#if evidence.mapping}<p>盲听 · {evidence.mapping.A === 'original' ? 'A 原版 / B 候选' : 'A 候选 / B 原版'}</p>{/if}
+          {#if evidence.judgment}<p>{evidence.judgment}</p>{/if}
+          {#each evidence.windows?.slice(1) ?? [] as extra}
+            {#if extra.window}
+              <p>第 {extra.window.first_bar}–{extra.window.last_bar} 小节 · {extra.judgment ?? extra.issue ?? '仅本地测量'}
+                {#if extra.mapping}（{extra.mapping.A === 'original' ? 'A 原版 / B 候选' : 'A 候选 / B 原版'}）{/if}
+                {#if extra.measurements?.candidate} · 候选 {meter(extra.measurements.candidate.audio.integrated_lufs)} LUFS{/if}
+              </p>
+            {/if}
+          {/each}
+          {#each evidence.windows ?? [] as item}
+            {@const diff = item.measurements?.difference}
+            {#if diff && diff.status !== 'not_requested'}
+              <p>第 {item.window?.first_bar}–{item.window?.last_bar} 小节 ·
+                {#if diff.status === 'available'}差分 RMS {meter(diff.rms_dbfs ?? null)} dBFS · 峰值 {meter(diff.peak_dbfs ?? null)} dBFS · 增强 {meter(diff.audition_gain_db ?? null)} dB
+                {:else if diff.status === 'identical'}两版采样相同
+                {:else}重复渲染不一致或失败，无法判断差分{/if}
+              </p>
+            {/if}
+          {/each}
+          {#if evidence.measurements}
+            {#each [evidence.measurements.original.audio, evidence.measurements.candidate.audio] as audio, i}
+              <p>{i ? '候选' : '原版'} · {meter(audio.integrated_lufs)} LUFS · {meter(audio.true_peak_dbtp)} dBTP · 超满幅 {audio.clipped_samples} 样本</p>
+            {/each}
+          {/if}
+        {/if}
+        <p>{modelReview.text}</p>
+      </details>
+    {/if}
+  </div>
+  {#if !comparing}<div class="actions">
+    {#if candidate.humming}<button type="button" disabled={busy || !transport.deviceReady} aria-pressed={source === 'reference'} onclick={() => onAct({ kind: 'audition_humming' })}>试听原录音</button>{/if}
+    <button disabled={!canAudition} aria-pressed={source === 'original'} onclick={() => onAct({ kind: 'audition', candidate: false })}>试听原版</button>
+    <button disabled={!canAudition} aria-pressed={source === 'candidate'} onclick={() => onAct({ kind: 'audition', candidate: true })}>试听候选</button>
+    <button type="button" disabled={!canAudition} aria-pressed={source === 'difference' && audition?.differenceMode === 'raw'}
+      title="原电平 B − A，保留真实幅度，注意超满幅峰值" onclick={() => onAct({ kind: 'audition_difference', mode: 'raw' })}>原始差分</button>
+    <button type="button" disabled={!canAudition} aria-pressed={source === 'difference' && audition?.differenceMode === 'enhanced'}
+      title="将 B − A 的峰值调整至约 −1.94 dBFS，便于辨认细节" onclick={() => onAct({ kind: 'audition_difference', mode: 'enhanced' })}>增强差分</button>
+    <button disabled={!canApply} aria-pressed={auditionSolo} aria-label="仅试听受影响轨" title="仅试听受影响轨 (试听时按 S)" onclick={() => onAct({kind: 'set_audition_solo', enabled: !auditionSolo})}>仅听改动轨</button>
+    <button onclick={onCompare}>查看差异</button>
+    <button disabled={busy} onclick={() => onAct({ kind: 'discard' })}>放弃</button>
+    <button class="primary" disabled={!canApply} onclick={() => onAct({ kind: 'accept' })}>应用修改</button>
+  </div>{/if}
+  {#if audition && source}
+    <div class="review-status" aria-live="polite">
+      <BrandMark agent size={20} {audition} {transport} />
+      {transport.playing ? '正在试听' : '已暂停试听'}{auditionNames[source]}
+      <span class="mono">{beatPosition(audition.start, timeline)}–{beatPosition(audition.end, timeline)}</span>
+    </div>
+  {/if}
+</section>
+
+<style>
+  .candidate { display: grid; min-width: 0; gap: 9px; padding: 12px; animation: studio-fade-up 160ms var(--ease-out) both; }
+  .inline { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); padding: 14px; }
+  .summary { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 10px; color: var(--subtle); font-size: 12px; }
+  .variant { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--subtle); }
+  .variant select { flex: 1; min-width: 0; }
+  .groups { max-height: 280px; overflow: auto; border-block: 1px solid var(--line); }
+  .section-toggle { display: flex; align-items: center; gap: 7px; padding: 6px 6px 6px 4px; background: var(--panel); border-block: 1px solid var(--line-soft); font-weight: 600; }
+  .section-toggle input { flex: 0 0 auto; }
+  .section-toggle small { margin-left: auto; color: var(--subtle); font-weight: 400; white-space: nowrap; }
+  .group { display: grid; grid-template-columns: 24px minmax(0,1fr); align-items: start; border-left: 2px solid transparent; transition: background-color 120ms var(--ease), border-color 120ms var(--ease); }
+  .group:hover { background: var(--panel); }
+  .group.focused { border-left-color: var(--focus); background: var(--selection); }
+  .group + .group { border-top: 1px solid var(--line-soft); }
+  summary { padding: 7px 4px 7px 0; cursor: pointer; font-weight: 500; }
+  .stale summary { color: var(--warning); }
+  .group-count { float: right; color: var(--subtle); font-size: 11.5px; font-weight: 400; }
+  .group-content { padding: 2px 4px 8px 0; color: var(--subtle); font-size: 12.5px; }
+  .group-content p { margin: 4px 0; overflow-wrap: anywhere; }
+  .group-issue { padding: 5px 8px; border-radius: 5px; border-left: 3px solid var(--warning); background: var(--chip-warning-bg); color: var(--chip-warning-ink); font-size: 12px; }
+  .redo-form { display: grid; gap: 6px; margin-top: 6px; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
+  .redo-form label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--subtle); }
+  .redo-form select { flex: 1; min-width: 0; }
+  .redo-bars { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+  .redo-bars input { width: 100%; min-width: 0; }
+  .redo-actions { display: flex; align-items: center; gap: 6px; }
+  .redo-actions button { min-height: 25px; padding: 2px 9px; font-size: 12px; }
+  .group-toggle { margin: 9px 4px 0; accent-color: var(--focus); cursor: pointer; }
+  .changes { list-style: none; margin: 4px 0 0; padding: 0; max-height: 116px; overflow: auto; border: 1px solid var(--line-soft); border-radius: 6px; background: var(--paper); }
+  .change-row { width: 100%; display: flex; justify-content: space-between; gap: 8px; border: 0; border-radius: 0; padding: 5px 8px; min-height: 26px; font-size: 12px; text-align: left; background: transparent; }
+  .change-row:hover:enabled { background: var(--selection); color: var(--brand-text); }
+  .changes li + li { border-top: 1px solid var(--line-soft); }
+  .actions { display: flex; flex-wrap: wrap; gap: 6px; }
+  .actions button { flex: 1 1 auto; }
+  .review-status { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-height: 24px; color: var(--subtle); font-size: 12px; }
+  .model-review { display: grid; gap: 6px; justify-items: start; }
+  .model-review label { font-size: 12px; color: var(--subtle); }
+  .model-review p { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 160px; overflow: auto; }
+</style>

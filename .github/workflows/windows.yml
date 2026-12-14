@@ -1,0 +1,39 @@
+name: Windows x64 installer
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Build and check installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:CMAKE_BUILD_PARALLEL_LEVEL = '2'
+          $env:CARGO_BUILD_JOBS = '2'
+          ./install.ps1
+          ./studio.ps1 -BuildInstaller
+          $dir = '.barstride/packaging'
+          $sum, $name = (Get-Content "$dir/SHA256SUMS" -First 1) -split '  '
+          if ((Get-FileHash -LiteralPath "$dir/$name").Hash -ne $sum) { throw '安装包校验失败' }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: BarStride-Studio-windows-x64
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+          include-hidden-files: true
+          path: |
+            .barstride/packaging/*-setup.exe
+            .barstride/packaging/SHA256SUMS
+            .barstride/packaging/runtime-manifest.json

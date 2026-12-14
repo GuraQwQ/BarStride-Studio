@@ -1,0 +1,30 @@
+<global> amp_veltrack=75 ampeg_release=0.22
+<region> lokey=33 hikey=34 pitch_keycenter=33 volume=14.42 sample=samples/MOHorn_sus_A0_v1_1.wav
+<region> lokey=35 hikey=37 pitch_keycenter=36 xfout_lovel=35 xfout_hivel=49 volume=9.51 sample=samples/MOHorn_sus_C1_v1_1.wav
+<region> lokey=35 hikey=37 pitch_keycenter=36 xfin_lovel=35 xfin_hivel=49 xfout_lovel=78 xfout_hivel=92 volume=8.86 sample=samples/MOHorn_sus_C1_v2_1.wav
+<region> lokey=35 hikey=37 pitch_keycenter=36 xfin_lovel=78 xfin_hivel=92 volume=11.30 sample=samples/MOHorn_sus_C1_v3_1.wav
+<region> lokey=38 hikey=41 pitch_keycenter=39 xfout_lovel=35 xfout_hivel=49 volume=8.74 sample=samples/MOHorn_sus_Ds1_v1_1.wav
+<region> lokey=38 hikey=41 pitch_keycenter=39 xfin_lovel=35 xfin_hivel=49 xfout_lovel=78 xfout_hivel=92 volume=7.19 sample=samples/MOHorn_sus_Ds1_v2_1.wav
+<region> lokey=38 hikey=41 pitch_keycenter=39 xfin_lovel=78 xfin_hivel=92 volume=5.62 sample=samples/MOHorn_sus_Ds1_v3_1.wav
+<region> lokey=42 hikey=44 pitch_keycenter=43 xfout_lovel=35 xfout_hivel=49 volume=16.38 sample=samples/MOHorn_sus_G1_v1_1.wav
+<region> lokey=42 hikey=44 pitch_keycenter=43 xfin_lovel=35 xfin_hivel=49 xfout_lovel=78 xfout_hivel=92 volume=9.09 sample=samples/MOHorn_sus_G1_v2_1.wav
+<region> lokey=42 hikey=44 pitch_keycenter=43 xfin_lovel=78 xfin_hivel=92 volume=8.77 sample=samples/MOHorn_sus_G1_v3_1.wav
+<region> lokey=45 hikey=48 pitch_keycenter=46 xfout_lovel=35 xfout_hivel=49 volume=20.31 sample=samples/MOHorn_sus_As1_v1_1.wav
+<region> lokey=45 hikey=48 pitch_keycenter=46 xfin_lovel=35 xfin_hivel=49 xfout_lovel=78 xfout_hivel=92 volume=19.21 sample=samples/MOHorn_sus_As1_v2_1.wav
+<region> lokey=45 hikey=48 pitch_keycenter=46 xfin_lovel=78 xfin_hivel=92 volume=15.00 sample=samples/MOHorn_sus_As1_v3_1.wav
+<region> lokey=49 hikey=51 pitch_keycenter=50 xfout_lovel=25 xfout_hivel=39 volume=20.40 sample=samples/MOHorn_sus_D2_v1_1.wav
+<region> lokey=49 hikey=51 pitch_keycenter=50 xfin_lovel=25 xfin_hivel=39 xfout_lovel=57 xfout_hivel=71 volume=12.70 sample=samples/MOHorn_sus_D2_v2_1.wav
+<region> lokey=49 hikey=51 pitch_keycenter=50 xfin_lovel=57 xfin_hivel=71 xfout_lovel=88 xfout_hivel=102 volume=5.62 sample=samples/MOHorn_sus_D2_v3_1.wav
+<region> lokey=49 hikey=51 pitch_keycenter=50 xfin_lovel=88 xfin_hivel=102 volume=4.40 sample=samples/MOHorn_sus_D2_v4_1.wav
+<region> lokey=52 hikey=55 pitch_keycenter=53 xfout_lovel=35 xfout_hivel=49 volume=14.35 sample=samples/MOHorn_sus_F2_v1_1.wav
+<region> lokey=52 hikey=55 pitch_keycenter=53 xfin_lovel=35 xfin_hivel=49 xfout_lovel=78 xfout_hivel=92 volume=13.14 sample=samples/MOHorn_sus_F2_v2_1.wav
+<region> lokey=52 hikey=55 pitch_keycenter=53 xfin_lovel=78 xfin_hivel=92 volume=8.13 sample=samples/MOHorn_sus_F2_v3_1.wav
+<region> lokey=56 hikey=58 pitch_keycenter=57 xfout_lovel=35 xfout_hivel=49 volume=8.34 sample=samples/MOHorn_sus_A2_v1_1.wav
+<region> lokey=56 hikey=58 pitch_keycenter=57 xfin_lovel=35 xfin_hivel=49 xfout_lovel=78 xfout_hivel=92 volume=5.00 sample=samples/MOHorn_sus_A2_v2_1.wav
+<region> lokey=56 hikey=58 pitch_keycenter=57 xfin_lovel=78 xfin_hivel=92 volume=3.66 sample=samples/MOHorn_sus_A2_v3_1.wav
+<region> lokey=59 hikey=67 pitch_keycenter=60 xfout_lovel=25 xfout_hivel=39 volume=4.64 sample=samples/MOHorn_sus_C3_v1_1.wav
+<region> lokey=59 hikey=67 pitch_keycenter=60 xfin_lovel=25 xfin_hivel=39 xfout_lovel=57 xfout_hivel=71 volume=4.65 sample=samples/MOHorn_sus_C3_v2_1.wav
+<region> lokey=59 hikey=67 pitch_keycenter=60 xfin_lovel=57 xfin_hivel=71 xfout_lovel=88 xfout_hivel=102 volume=3.62 sample=samples/MOHorn_sus_C3_v3_1.wav
+<region> lokey=59 hikey=67 pitch_keycenter=60 xfin_lovel=88 xfin_hivel=102 volume=0.35 sample=samples/MOHorn_sus_C3_v4_1.wav
+<region> lokey=68 hikey=75 pitch_keycenter=74 volume=0.24 sample=samples/MOHorn_sus_D4_v1_1.wav
+<region> lokey=76 hikey=77 pitch_keycenter=77 volume=-0.45 sample=samples/MOHorn_sus_F4_v1_1.wav

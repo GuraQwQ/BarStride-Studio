@@ -1,0 +1,4 @@
+{"id":1,"op":"snapshot","reply":"compact"}
+{"id":2,"op":"capabilities","command":"propose_batch"}
+{"id":3,"op":"inspect_song"}
+{"id":4,"op":"quit"}

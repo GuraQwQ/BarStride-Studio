@@ -1,0 +1,27 @@
+diff --git a/modules/tracktion_engine/playback/graph/tracktion_EditNodeBuilder.cpp b/modules/tracktion_engine/playback/graph/tracktion_EditNodeBuilder.cpp
+--- a/modules/tracktion_engine/playback/graph/tracktion_EditNodeBuilder.cpp
++++ b/modules/tracktion_engine/playback/graph/tracktion_EditNodeBuilder.cpp
+@@ -1458,6 +1458,9 @@
+             if (plugin->producesAudioWhenNoAudioInput())
+             {
+                 node = makeNode<SilentNode> (2);
++                if (! params.forRendering)
++                    node = makeNode<LiveMidiInjectingNode> (at, std::move (node));
++
+                 break;
+             }
+         }
+diff --git a/modules/tracktion_engine/playback/graph/tracktion_LiveMidiInjectingNode.cpp b/modules/tracktion_engine/playback/graph/tracktion_LiveMidiInjectingNode.cpp
+--- a/modules/tracktion_engine/playback/graph/tracktion_LiveMidiInjectingNode.cpp
++++ b/modules/tracktion_engine/playback/graph/tracktion_LiveMidiInjectingNode.cpp
+@@ -32,7 +32,9 @@
+ {
+     auto props = input->getNodeProperties();
+     props.hasMidi = true;
+-    assert (props.nodeID != 0);
++    if (props.nodeID == 0)
++        hash_combine (props.nodeID, static_cast<size_t> (0x4c6976654d494449ull)); // "LiveMIDI"
++
+     hash_combine (props.nodeID, track->itemID.getRawID());
+ 
+     return props;

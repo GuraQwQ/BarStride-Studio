@@ -1,0 +1,8 @@
+--- a/modules/juce_audio_processors/format_types/juce_VST3Headers.h
++++ b/modules/juce_audio_processors/format_types/juce_VST3Headers.h
+@@ -100,4 +100,4 @@
+
+-#include <juce_audio_processors/format_types/VST3_SDK/pluginterfaces/base/fplatform.h>
++#include <pluginterfaces/base/fplatform.h>
+
+ #ifdef SMTG_CPP20

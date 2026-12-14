@@ -1,0 +1,7 @@
+* text=auto
+*.patch text eol=lf
+*.sfz text eol=lf
+*.mjs text eol=lf
+*.json text eol=lf
+*.png binary
+*.ico binary

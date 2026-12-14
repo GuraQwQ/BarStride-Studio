@@ -1,0 +1,153 @@
+diff --git a/modules/tracktion_engine/plugins/effects/tracktion_FourOscPlugin.cpp b/modules/tracktion_engine/plugins/effects/tracktion_FourOscPlugin.cpp
+index 86acf83..e1bae1e 100644
+--- a/modules/tracktion_engine/plugins/effects/tracktion_FourOscPlugin.cpp
++++ b/modules/tracktion_engine/plugins/effects/tracktion_FourOscPlugin.cpp
+@@ -387,6 +387,7 @@ public:
+             lastLegato = paramValue (synth.legato);
+             activeNote.reset (newRate, paramValue (synth.legato) / 1000.0f);
+             filterFrequencySmoother.reset (newRate, 0.05f);
++            expression.reset (newRate, 0.005);
+ 
+             for (auto& itr : smoothers)
+                 itr.second.reset (newRate, 0.01f);
+@@ -444,6 +445,19 @@ public:
+ 
+         // Apply ADSR
+         ampAdsr.applyEnvelopeToBuffer (renderBuffer, 0, numSamples);
++        const auto target = synth.performance[currentlyPlayingNote.midiChannel - 1].expression;
++        if (snapAllValues)
++            expression.setCurrentAndTargetValue (target);
++        else
++            expression.setTargetValue (target);
++        auto* left = renderBuffer.getWritePointer (0);
++        auto* right = renderBuffer.getWritePointer (1);
++        for (int sample = 0; sample < numSamples; ++sample)
++        {
++            const auto gain = expression.getNextValue();
++            left[sample] *= gain;
++            right[sample] *= gain;
++        }
+ 
+         // Add to output
+         if (outputBuffer.getNumChannels() == 1)
+@@ -659,10 +673,14 @@ public:
+         double activeNoteSmoothed = activeNote.getNextValue();
+         activeNote.skip (numSamples);
+ 
++        const auto wheel = synth.performance[currentlyPlayingNote.midiChannel - 1].wheel;
++        const auto cycle = juce::MathConstants<double>::twoPi;
++        const auto vibrato = 0.32 * wheel * std::sin (vibratoPhase);
++        vibratoPhase = std::fmod (vibratoPhase + cycle * 5.0 * numSamples / currentSampleRate, cycle);
+         int idx = 0;
+         for (auto& o : oscillators)
+         {
+-            double note = activeNoteSmoothed + currentlyPlayingNote.totalPitchbendInSemitones;
++            double note = activeNoteSmoothed + currentlyPlayingNote.totalPitchbendInSemitones + vibrato;
+             note += juce::roundToInt (paramValue (synth.oscParams[idx]->tune))
+                       + paramValue (synth.oscParams[idx]->fineTune) / 100.0;
+ 
+@@ -748,7 +766,8 @@ private:
+     ValueSmoother<float> filterFrequencySmoother;
+ 
+     bool retrigger = false, isPlaying = false, isQuickStop = false, snapAllValues = false, firstBlock = false;
+-    juce::LinearSmoothedValue<float> activeNote;
++    juce::LinearSmoothedValue<float> activeNote, expression { 1.0f };
++    double vibratoPhase = 0.0;
+     float lastLegato = -1.0f, lastFilterFreq = 0;
+ 
+     float currentModValue[FourOscPlugin::numModSources] = {0};
+@@ -1344,9 +1363,33 @@ void FourOscPlugin::valueTreeChildRemoved (juce::ValueTree& v, juce::ValueTree&
+             triggerAsyncUpdate();
+ }
+ 
+-void FourOscPlugin::handleController (int, int controllerNumber, int controllerValue)
++void FourOscPlugin::handleController (int channel, int controllerNumber, int controllerValue)
++{
++    const auto value = controllerValue / 127.0f;
++    controllerValues[controllerNumber] = value;
++    auto& state = performance[channel - 1];
++    if (controllerNumber == 1)
++        state.wheel = value;
++    else if (controllerNumber == 11)
++        state.expression = value;
++    else if (controllerNumber == 121)
++    {
++        state = {};
++        instrument.sustainPedal (channel, false);
++        instrument.pitchbend (channel, juce::MPEValue::centreValue());
++    }
++}
++
++void FourOscPlugin::resetPerformanceControls()
+ {
+-    controllerValues[controllerNumber] = controllerValue / 127.0f;
++    for (int channel = 1; channel <= 16; ++channel)
++    {
++        performance[channel - 1] = {};
++        instrument.sustainPedal (channel, false);
++        instrument.pitchbend (channel, juce::MPEValue::centreValue());
++    }
++    controllerValues[1] = 0.0f;
++    controllerValues[11] = 1.0f;
+ }
+ 
+ void FourOscPlugin::handleAsyncUpdate()
+@@ -1446,12 +1489,14 @@ void FourOscPlugin::deinitialise()
+ //==============================================================================
+ void FourOscPlugin::reset()
+ {
++    const juce::ScopedLock sl (voicesLock);
+     turnOffAllVoices (false);
++    resetPerformanceControls();
+ }
+ 
+ void FourOscPlugin::midiPanic()
+ {
+-    turnOffAllVoices (false);
++    reset();
+ }
+ 
+ void FourOscPlugin::applyToBuffer (const PluginRenderContext& fc)
+@@ -1469,7 +1514,10 @@ void FourOscPlugin::applyToBuffer (const PluginRenderContext& fc)
+         // Handle all notes off first
+         if (fc.bufferForMidiMessages != nullptr)
+             if (fc.bufferForMidiMessages->isAllNotesOff)
++            {
+                 turnOffAllVoices (true);
++                resetPerformanceControls();
++            }
+ 
+         // Chop the buffer in 32 sample blocks so modulation is smooth
+         int todo = fc.bufferNumSamples;
+@@ -1487,7 +1535,9 @@ void FourOscPlugin::applyToBuffer (const PluginRenderContext& fc)
+             {
+                 for (auto m : *fc.bufferForMidiMessages)
+                 {
+-                    int midiPos = int (m.getTimeStamp());
++                    // 音频图中的 MIDI 时间戳以秒表示。
++                    const auto midiPos = fc.bufferStartSample + juce::jlimit (0, fc.bufferNumSamples - 1,
++                        juce::roundToInt (m.getTimeStamp() * getSampleRate()));
+                     if (midiPos >= pos && midiPos < pos + thisBlock)
+                         midi.addEvent (m, midiPos - pos);
+                 }
+diff --git a/modules/tracktion_engine/plugins/effects/tracktion_FourOscPlugin.h b/modules/tracktion_engine/plugins/effects/tracktion_FourOscPlugin.h
+index 40db52a..07f2621 100644
+--- a/modules/tracktion_engine/plugins/effects/tracktion_FourOscPlugin.h
++++ b/modules/tracktion_engine/plugins/effects/tracktion_FourOscPlugin.h
+@@ -354,6 +354,8 @@ public:
+ 
+     std::unordered_map<AutomatableParameter*, ModAssign> modMatrix;
+     float controllerValues[128] = {0};
++    struct PerformanceControls { float wheel = 0.0f, expression = 1.0f; };
++    PerformanceControls performance[16];
+ 
+     float getLevel (int channel);
+ 
+@@ -365,6 +367,7 @@ private:
+     void valueTreeChildRemoved (juce::ValueTree&, juce::ValueTree&, int) override;
+     void handleAsyncUpdate() override;
+     void handleController (int midiChannel, int controllerNumber, int controllerValue) override;
++    void resetPerformanceControls();
+ 
+     void flushPluginStateToValueTree() override;
+ 

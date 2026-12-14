@@ -1,0 +1,14 @@
+<global> amp_veltrack=75 ampeg_release=0.22 loop_mode=one_shot
+<region> key=36 volume=-11.06 sample=samples/x0xproc2-kick.wav
+<region> key=37 volume=-4.50 sample=samples/x0xproc2-rimshot.wav
+<region> key=38 volume=-2.96 sample=samples/x0xproc2-snare.wav
+<region> key=39 volume=-7.13 sample=samples/x0xproc2-clap.wav
+<region> key=42 group=1 off_by=1 volume=-4.51 sample=samples/x0xproc2-hatclsd.wav
+<region> key=45 volume=-11.92 sample=samples/x0xproc2-lotom.wav
+<region> key=46 group=1 off_by=1 volume=-11.03 sample=samples/x0xproc2-hatopen.wav
+<region> key=47 volume=-10.59 sample=samples/x0xproc2-midtom.wav
+<region> key=49 volume=-11.49 sample=samples/x0xproc2-cymbal.wav
+<region> key=50 volume=-10.44 sample=samples/x0xproc2-hitom.wav
+<region> key=56 volume=-2.54 sample=samples/x0xproc2-cowbell.wav
+<region> key=70 volume=-5.96 sample=samples/x0xproc2-maracas.wav
+<region> key=75 volume=-2.22 sample=samples/x0xproc2-claves.wav

@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "seed": 42,
+  "steps": [
+    { "op": "transform", "source": { "clip": 2, "pitch": 42 }, "jitter_velocity": 5 }
+  ]
+}

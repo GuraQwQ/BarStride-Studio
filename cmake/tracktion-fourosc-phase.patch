@@ -1,0 +1,37 @@
+--- a/modules/tracktion_engine/utilities/tracktion_Oscillators.h
++++ b/modules/tracktion_engine/utilities/tracktion_Oscillators.h
+@@ -89,6 +89,7 @@
+     MultiVoiceOscillator (int maxVoices = 8);
+
+     void start();
++    void start (juce::Random&);
+     void setSampleRate (double sr);
+     void setWave (Oscillator::Waves w);
+     void setNote (float n);
+--- a/modules/tracktion_engine/utilities/tracktion_Oscillators.cpp
++++ b/modules/tracktion_engine/utilities/tracktion_Oscillators.cpp
+@@ -205,6 +205,11 @@
+ void MultiVoiceOscillator::start()
+ {
+     static juce::Random r;
++    start (r);
++}
++
++void MultiVoiceOscillator::start (juce::Random& r)
++{
+
+     for (int i = 0; i < oscillators.size(); i += 2)
+     {
+--- a/modules/tracktion_engine/plugins/effects/tracktion_FourOscPlugin.cpp
++++ b/modules/tracktion_engine/plugins/effects/tracktion_FourOscPlugin.cpp
+@@ -338,7 +338,9 @@
+             filterL2.reset();
+             filterR2.reset();
+
++            // 同音同相位起点，四个振荡器的相位仍分别取样，避免重渲染产生假差分。
++            juce::Random phaseSource (0x6a09e667LL + 0x9e3779b9LL * currentlyPlayingNote.initialNote);
+             for (auto& o : oscillators)
+-                o.start();
++                o.start (phaseSource);
+
+             filterFrequencySmoother.snapToValue();

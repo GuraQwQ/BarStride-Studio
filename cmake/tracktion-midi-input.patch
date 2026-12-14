@@ -1,0 +1,11 @@
+diff --git a/modules/tracktion_engine/playback/tracktion_DeviceManager.h b/modules/tracktion_engine/playback/tracktion_DeviceManager.h
+--- a/modules/tracktion_engine/playback/tracktion_DeviceManager.h
++++ b/modules/tracktion_engine/playback/tracktion_DeviceManager.h
+@@ -179,6 +179,7 @@
+
+     /** Changes to the devices get applied asyncronously so this function can be called to trigger any pending updates to be flushed. */
+     void dispatchPendingUpdates();
++    void rescanMidiDeviceListImmediately() { onlyRescanMidiOnHardwareChange = false; applyNewMidiDeviceList(); }
+
+     //==============================================================================
+     void checkDefaultDevicesAreValid();

@@ -1,0 +1,11 @@
+<global> amp_veltrack=75 ampeg_release=0.45
+<region> lokey=41 hikey=44 pitch_keycenter=41 volume=23.80 sample=samples/Marimba_hit_Outrigger_F1_loud_01.wav
+<region> lokey=45 hikey=51 pitch_keycenter=48 volume=16.88 sample=samples/Marimba_hit_Outrigger_C2_loud_01.wav
+<region> lokey=52 hikey=57 pitch_keycenter=55 volume=20.44 sample=samples/Marimba_hit_Outrigger_G2_loud_01.wav
+<region> lokey=58 hikey=62 pitch_keycenter=59 volume=21.08 sample=samples/Marimba_hit_Outrigger_B2_loud_01.wav
+<region> lokey=63 hikey=68 pitch_keycenter=65 volume=15.38 sample=samples/Marimba_hit_Outrigger_F3_loud_01.wav
+<region> lokey=69 hikey=75 pitch_keycenter=72 volume=19.11 sample=samples/Marimba_hit_Outrigger_C4_loud_01.wav
+<region> lokey=76 hikey=81 pitch_keycenter=79 volume=18.45 sample=samples/Marimba_hit_Outrigger_G4_loud_01.wav
+<region> lokey=82 hikey=86 pitch_keycenter=83 volume=20.58 sample=samples/Marimba_hit_Outrigger_B4_loud_01.wav
+<region> lokey=87 hikey=92 pitch_keycenter=89 volume=24.34 sample=samples/Marimba_hit_Outrigger_F5_loud_01.wav
+<region> lokey=93 hikey=96 pitch_keycenter=96 volume=19.28 sample=samples/Marimba_hit_Outrigger_C6_loud_01.wav

@@ -1,0 +1,349 @@
+{
+  "engine": {
+    "version": "1.2.3",
+    "url": "https://github.com/sfztools/sfizz/releases/download/1.2.3/sfizz-1.2.3.tar.gz",
+    "sha256": "a9339eac7620d7f0f6b44bdfe860680fab73e66efad4b5f15b21198dd9436822"
+  },
+  "archives": [
+    {
+      "id": "piano",
+      "folder": "UprightPianoKW-SFZ+FLAC-20220221",
+      "entry": "UprightPianoKW-20220221.sfz",
+      "url": "https://freepats.zenvoid.org/Piano/UprightPianoKW/UprightPianoKW-SFZ+FLAC-20220221.7z",
+      "sha256": "3a66da3b25a2fd9499d90bcf09f1aee4431825796e249361b48af59b1201e703"
+    },
+    {
+      "id": "bass",
+      "folder": "FingerBassYR SFZ+FLAC-20190930",
+      "entry": "FingerBassYR 20190930.sfz",
+      "url": "https://github.com/freepats/electric-bass-YR/releases/download/2019-09-30/FingerBassYR-SFZ+FLAC-20190930.7z",
+      "sha256": "36f87ec9eb086ef25050312522aacf71213c582f46989e0c5a12681304596587"
+    },
+    {
+      "id": "guitar",
+      "folder": "SpanishClassicalGuitar-SFZ+FLAC-20190618",
+      "entry": "SpanishClassicalGuitar-20190618.sfz",
+      "url": "https://freepats.zenvoid.org/Guitar/SpanishClassicalGuitar/SpanishClassicalGuitar-SFZ+FLAC-20190618.7z",
+      "sha256": "903916921a21662d2237ade7f0e98e55de93cb7b86da219e4e10f4ad385b8f5e"
+    }
+  ],
+  "drums": [
+    {
+      "path": "LICENSE",
+      "url": "https://raw.githubusercontent.com/sfzinstruments/virtuosity_drums/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc/LICENSE",
+      "sha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499"
+    },
+    {
+      "path": "samples/oh_kick_snon_vl1_rr1.flac",
+      "url": "https://raw.githubusercontent.com/sfzinstruments/virtuosity_drums/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc/Samples/oh/kick/oh_kick_snon_vl1_rr1.flac",
+      "sha256": "2233f42fd634fd99767eb61763e1ef24cd7d3d8dad362a7e7ef0a00bed085fa3"
+    },
+    {
+      "path": "samples/oh_kick_snon_vl2_rr1.flac",
+      "url": "https://raw.githubusercontent.com/sfzinstruments/virtuosity_drums/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc/Samples/oh/kick/oh_kick_snon_vl2_rr1.flac",
+      "sha256": "72d67008439ced422b6ef952efcc6ed66979f1319a56ef82ab0a531485741dee"
+    },
+    {
+      "path": "samples/oh_kick_snon_vl4_rr1.flac",
+      "url": "https://raw.githubusercontent.com/sfzinstruments/virtuosity_drums/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc/Samples/oh/kick/oh_kick_snon_vl4_rr1.flac",
+      "sha256": "48254fc11d8daab4601283205f0c0b7dcb6374f120aff4bda2191462ce2dde2d"
+    },
+    {
+      "path": "samples/oh_snare_crossstick_vl1.flac",
+      "url": "https://raw.githubusercontent.com/sfzinstruments/virtuosity_drums/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc/Samples/oh/snare/oh_snare_crossstick_vl1.flac",
+      "sha256": "fc50479bac42a47fa4a358d66e8e503110913d9b91873d3f9880f5adbfb61f7e"
+    },
+    {
+      "path": "samples/oh_snare_crossstick_vl4.flac",
+      "url": "https://raw.githubusercontent.com/sfzinstruments/virtuosity_drums/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc/Samples/oh/snare/oh_snare_crossstick_vl4.flac",
+      "sha256": "02444cdbd262ef63a3718cd76ab1212395240b6813659d6de630ae6121e19486"
+    },
+    {
+      "path": "samples/oh_snare_crossstick_vl7.flac",
+      "url": "https://raw.githubusercontent.com/sfzinstruments/virtuosity_drums/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc/Samples/oh/snare/oh_snare_crossstick_vl7.flac",
+      "sha256": "6dcbd22ac377fad2ae60877ea1b437f57e56d0673c7bae862e07b3f43b19df66"
+    },
+    {
+      "path": "samples/oh_snare_center_vl4.flac",
+      "url": "https://raw.githubusercontent.com/sfzinstruments/virtuosity_drums/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc/Samples/oh/snare/oh_snare_center_vl4.flac",
+      "sha256": "ae5c05e25026791d519a98120d7b96a142b86b323886202a74206a11ddca8c0e"
+    },
+    {
+      "path": "samples/oh_snare_center_vl18.flac",
+      "url": "https://raw.githubusercontent.com/sfzinstruments/virtuosity_drums/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc/Samples/oh/snare/oh_snare_center_vl18.flac",
+      "sha256": "cf4246fc66188e635c046f1ff5fa2adebb1a5075945280790a3533455fcb64ae"
+    },
+    {
+      "path": "samples/oh_snare_center_vl34.flac",
+      "url": "https://raw.githubusercontent.com/sfzinstruments/virtuosity_drums/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc/Samples/oh/snare/oh_snare_center_vl34.flac",
+      "sha256": "0a3773a798213f91045429db16f5b435e080df3c92a14364abfbf956684a6b08"
+    },
+    {
+      "path": "samples/oh_hh_closed_vl1_rr1.flac",
+      "url": "https://raw.githubusercontent.com/sfzinstruments/virtuosity_drums/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc/Samples/oh/hh/oh_hh_closed_vl1_rr1.flac",
+      "sha256": "8e23666927c51d04c0e70085f746778fbac0f76638bde06ff54d88c70031c0dc"
+    },
+    {
+      "path": "samples/oh_hh_closed_vl2_rr1.flac",
+      "url": "https://raw.githubusercontent.com/sfzinstruments/virtuosity_drums/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc/Samples/oh/hh/oh_hh_closed_vl2_rr1.flac",
+      "sha256": "466a0dac394ae52abea418ca62c27614986159cd6c7127cb25b4991a9cb614df"
+    },
+    {
+      "path": "samples/oh_hh_closed_vl4_rr1.flac",
+      "url": "https://raw.githubusercontent.com/sfzinstruments/virtuosity_drums/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc/Samples/oh/hh/oh_hh_closed_vl4_rr1.flac",
+      "sha256": "163b306f52ebe55017e46a7b664b8438458bd7becc01553309a2f441c0bd452b"
+    },
+    {
+      "path": "samples/oh_ltom_center_vl2.flac",
+      "url": "https://raw.githubusercontent.com/sfzinstruments/virtuosity_drums/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc/Samples/oh/ltom/oh_ltom_center_vl2.flac",
+      "sha256": "a3710859008e12e8406558764887bcc19c8108bd3be0063803c043d12e4110b9"
+    },
+    {
+      "path": "samples/oh_ltom_center_vl8.flac",
+      "url": "https://raw.githubusercontent.com/sfzinstruments/virtuosity_drums/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc/Samples/oh/ltom/oh_ltom_center_vl8.flac",
+      "sha256": "57e2cbfb2a0e63451bf01bc469ba16c8ae99e38a6d53690ab2ff0e68a26a81c9"
+    },
+    {
+      "path": "samples/oh_ltom_center_vl16.flac",
+      "url": "https://raw.githubusercontent.com/sfzinstruments/virtuosity_drums/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc/Samples/oh/ltom/oh_ltom_center_vl16.flac",
+      "sha256": "28cab9363a520570377df54026b2036f03e59da5f96c60993e1ddf5d7795026c"
+    },
+    {
+      "path": "samples/oh_hh_pedal_vl1_rr1.flac",
+      "url": "https://raw.githubusercontent.com/sfzinstruments/virtuosity_drums/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc/Samples/oh/hh/oh_hh_pedal_vl1_rr1.flac",
+      "sha256": "914fdab7847eacf82f016d48959ddd286c8dff9626ba9a4873a600b3d5d8f6d0"
+    },
+    {
+      "path": "samples/oh_hh_pedal_vl2_rr1.flac",
+      "url": "https://raw.githubusercontent.com/sfzinstruments/virtuosity_drums/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc/Samples/oh/hh/oh_hh_pedal_vl2_rr1.flac",
+      "sha256": "8e7cf653e07bb6773e835e3fa7502bc199c23ee6e94d44cf3b6fda783ac309b0"
+    },
+    {
+      "path": "samples/oh_hh_pedal_vl3_rr1.flac",
+      "url": "https://raw.githubusercontent.com/sfzinstruments/virtuosity_drums/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc/Samples/oh/hh/oh_hh_pedal_vl3_rr1.flac",
+      "sha256": "5311c752a8852e48a05be2d5841bbccb5dedce5b606f49ad8168cc8c52b22235"
+    },
+    {
+      "path": "samples/oh_hh_open_vl1_rr1.flac",
+      "url": "https://raw.githubusercontent.com/sfzinstruments/virtuosity_drums/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc/Samples/oh/hh/oh_hh_open_vl1_rr1.flac",
+      "sha256": "bce174c48b9ab905bb48e36ecd5023f6f507d5210d220c7f2a00c21dca670121"
+    },
+    {
+      "path": "samples/oh_hh_open_vl2_rr1.flac",
+      "url": "https://raw.githubusercontent.com/sfzinstruments/virtuosity_drums/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc/Samples/oh/hh/oh_hh_open_vl2_rr1.flac",
+      "sha256": "70974258a4b6b702b4d9ce3ef0f6668d0b0d211e0481253d4408d9acf848d012"
+    },
+    {
+      "path": "samples/oh_hh_open_vl4_rr1.flac",
+      "url": "https://raw.githubusercontent.com/sfzinstruments/virtuosity_drums/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc/Samples/oh/hh/oh_hh_open_vl4_rr1.flac",
+      "sha256": "784687e70ed0adf17229a38f4347674ac4283a0dd85def26c556a5e9be3b1ffc"
+    },
+    {
+      "path": "samples/oh_crash_crash_vl1_rr1.flac",
+      "url": "https://raw.githubusercontent.com/sfzinstruments/virtuosity_drums/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc/Samples/oh/crash/oh_crash_crash_vl1_rr1.flac",
+      "sha256": "3307ad060004db51990b81b80badc0d26c90dae87e7b0f9b9ebcf099224fd823"
+    },
+    {
+      "path": "samples/oh_crash_crash_vl2_rr1.flac",
+      "url": "https://raw.githubusercontent.com/sfzinstruments/virtuosity_drums/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc/Samples/oh/crash/oh_crash_crash_vl2_rr1.flac",
+      "sha256": "2eb8c5bddc510bb56a48f325d9cdcc54ea52d926645df9180b206a820638fce1"
+    },
+    {
+      "path": "samples/oh_crash_crash_vl3_rr1.flac",
+      "url": "https://raw.githubusercontent.com/sfzinstruments/virtuosity_drums/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc/Samples/oh/crash/oh_crash_crash_vl3_rr1.flac",
+      "sha256": "28ac4dc5c130175555ef54009f9186e418a664c544c1f996058b5acd3b85ccb9"
+    },
+    {
+      "path": "samples/oh_htom_center_vl2.flac",
+      "url": "https://raw.githubusercontent.com/sfzinstruments/virtuosity_drums/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc/Samples/oh/htom/oh_htom_center_vl2.flac",
+      "sha256": "74314d5c30f6dd29da9b0c307b84277c9c70118e7863a0c30a02f341589b96c6"
+    },
+    {
+      "path": "samples/oh_htom_center_vl8.flac",
+      "url": "https://raw.githubusercontent.com/sfzinstruments/virtuosity_drums/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc/Samples/oh/htom/oh_htom_center_vl8.flac",
+      "sha256": "c68daba8574ee466c0871f1da699fc9de5472f2ae9c1a2c8bb61df3763b6c76a"
+    },
+    {
+      "path": "samples/oh_htom_center_vl16.flac",
+      "url": "https://raw.githubusercontent.com/sfzinstruments/virtuosity_drums/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc/Samples/oh/htom/oh_htom_center_vl16.flac",
+      "sha256": "04367c509397f84691d389a4166720b1940c9b7d9ff7a87abd35364b3e9ba6bf"
+    },
+    {
+      "path": "samples/oh_ride_ride_vl1_rr1.flac",
+      "url": "https://raw.githubusercontent.com/sfzinstruments/virtuosity_drums/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc/Samples/oh/ride/oh_ride_ride_vl1_rr1.flac",
+      "sha256": "df47cd9bee89a98afa6626e38a7363c36ac6091e9964f113693807d0675fd0ab"
+    },
+    {
+      "path": "samples/oh_ride_ride_vl2_rr1.flac",
+      "url": "https://raw.githubusercontent.com/sfzinstruments/virtuosity_drums/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc/Samples/oh/ride/oh_ride_ride_vl2_rr1.flac",
+      "sha256": "56481c1109ac7baba9ab4b049cacfbc5050cf29d59951c654e7316595385eeaa"
+    },
+    {
+      "path": "samples/oh_ride_ride_vl3_rr1.flac",
+      "url": "https://raw.githubusercontent.com/sfzinstruments/virtuosity_drums/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc/Samples/oh/ride/oh_ride_ride_vl3_rr1.flac",
+      "sha256": "855f22d2408439f7944c056dab306003b8fc172310c92b37b63a6aef21aa4f5c"
+    }
+  ],
+  "violin": [
+    {
+      "path": "SViolinVib.sfz",
+      "url": "https://raw.githubusercontent.com/sgossner/VSCO-2-CE/6dd651d55dde97fd4028699be9d4481f26917891/SViolinVib.sfz",
+      "sha256": "a2ca3611463547ac9371aa9d13a693af9cd10804f9232d2c602d65937387a992", "bytes": 3366
+    },
+    {
+      "path": "LICENSE",
+      "url": "https://raw.githubusercontent.com/sgossner/VSCO-2-CE/6dd651d55dde97fd4028699be9d4481f26917891/LICENSE",
+      "sha256": "36ffd9dc085d529a7e60e1276d73ae5a030b020313e6c5408593a6ae2af39673", "bytes": 6555
+    },
+    {
+      "path": "Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_A3_p.wav",
+      "url": "https://raw.githubusercontent.com/sgossner/VSCO-2-CE/6dd651d55dde97fd4028699be9d4481f26917891/Strings/Solo%20Violin/Arco%20Vib/LLVln_ArcoVib_A3_p.wav",
+      "sha256": "8daa4ca0eba8a834814435047e36b47826e730a7796c325966323f53debc9e46", "bytes": 2911130
+    },
+    {
+      "path": "Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_A4_p.wav",
+      "url": "https://raw.githubusercontent.com/sgossner/VSCO-2-CE/6dd651d55dde97fd4028699be9d4481f26917891/Strings/Solo%20Violin/Arco%20Vib/LLVln_ArcoVib_A4_p.wav",
+      "sha256": "0d05607b46b78690893006d5aa7923ac304c7fb497df1e96536dc88ac5ac487f", "bytes": 2612122
+    },
+    {
+      "path": "Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_A5_p.wav",
+      "url": "https://raw.githubusercontent.com/sgossner/VSCO-2-CE/6dd651d55dde97fd4028699be9d4481f26917891/Strings/Solo%20Violin/Arco%20Vib/LLVln_ArcoVib_A5_p.wav",
+      "sha256": "204834bfb91ee62d53d3b2c9e9d37928617f643922f434323508a15a70ee591c", "bytes": 2562122
+    },
+    {
+      "path": "Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_A6_p.wav",
+      "url": "https://raw.githubusercontent.com/sgossner/VSCO-2-CE/6dd651d55dde97fd4028699be9d4481f26917891/Strings/Solo%20Violin/Arco%20Vib/LLVln_ArcoVib_A6_p.wav",
+      "sha256": "0f212759660b2fb0d645b2089adbf4222eebc829927c1e002caa434ecd804f0b", "bytes": 2614110
+    },
+    {
+      "path": "Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_C4_p.wav",
+      "url": "https://raw.githubusercontent.com/sgossner/VSCO-2-CE/6dd651d55dde97fd4028699be9d4481f26917891/Strings/Solo%20Violin/Arco%20Vib/LLVln_ArcoVib_C4_p.wav",
+      "sha256": "592ebf4404ccafc7164c13cc543911ba9a2fe5f5e70dbb200807e2ae37b25035", "bytes": 3096650
+    },
+    {
+      "path": "Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_C5_p.wav",
+      "url": "https://raw.githubusercontent.com/sgossner/VSCO-2-CE/6dd651d55dde97fd4028699be9d4481f26917891/Strings/Solo%20Violin/Arco%20Vib/LLVln_ArcoVib_C5_p.wav",
+      "sha256": "77a2133b5f97e1ec0edb759c0c552fc3efa7caf4ce1e0a4aa22625cf4c9da130", "bytes": 2498790
+    },
+    {
+      "path": "Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_C6_p.wav",
+      "url": "https://raw.githubusercontent.com/sgossner/VSCO-2-CE/6dd651d55dde97fd4028699be9d4481f26917891/Strings/Solo%20Violin/Arco%20Vib/LLVln_ArcoVib_C6_p.wav",
+      "sha256": "48039f28964328d0b8235b8d61e39b06f8d22f836a6940fa036fe7004fc58e6c", "bytes": 2358906
+    },
+    {
+      "path": "Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_C7_p.wav",
+      "url": "https://raw.githubusercontent.com/sgossner/VSCO-2-CE/6dd651d55dde97fd4028699be9d4481f26917891/Strings/Solo%20Violin/Arco%20Vib/LLVln_ArcoVib_C7_p.wav",
+      "sha256": "02b077cecc5002156fb439c5e0edfb75dbed94a97502a0252e57a76930415889", "bytes": 2274706
+    },
+    {
+      "path": "Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_E4_p.wav",
+      "url": "https://raw.githubusercontent.com/sgossner/VSCO-2-CE/6dd651d55dde97fd4028699be9d4481f26917891/Strings/Solo%20Violin/Arco%20Vib/LLVln_ArcoVib_E4_p.wav",
+      "sha256": "57c5aec0678a5d582d87ab33cd2f8954fea26ffd04c932eb6753d6a78e08736b", "bytes": 2600174
+    },
+    {
+      "path": "Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_E5_p.wav",
+      "url": "https://raw.githubusercontent.com/sgossner/VSCO-2-CE/6dd651d55dde97fd4028699be9d4481f26917891/Strings/Solo%20Violin/Arco%20Vib/LLVln_ArcoVib_E5_p.wav",
+      "sha256": "c60c3bcfc64ea00ebf8d97b16f2876c892393839a017a945c5e557359b6369a4", "bytes": 2517094
+    },
+    {
+      "path": "Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_E6_p.wav",
+      "url": "https://raw.githubusercontent.com/sgossner/VSCO-2-CE/6dd651d55dde97fd4028699be9d4481f26917891/Strings/Solo%20Violin/Arco%20Vib/LLVln_ArcoVib_E6_p.wav",
+      "sha256": "f1f0f8062eda1af6147852bf61b39e6b8734d4b0236737810c9d660297a34f0c", "bytes": 2514702
+    },
+    {
+      "path": "Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_G3_p.wav",
+      "url": "https://raw.githubusercontent.com/sgossner/VSCO-2-CE/6dd651d55dde97fd4028699be9d4481f26917891/Strings/Solo%20Violin/Arco%20Vib/LLVln_ArcoVib_G3_p.wav",
+      "sha256": "c52d8ef3e2882984c09da1b7c7ef40b82e997bc78cfdd380fe167bbcb94b03de", "bytes": 2788822
+    },
+    {
+      "path": "Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_G4_p.wav",
+      "url": "https://raw.githubusercontent.com/sgossner/VSCO-2-CE/6dd651d55dde97fd4028699be9d4481f26917891/Strings/Solo%20Violin/Arco%20Vib/LLVln_ArcoVib_G4_p.wav",
+      "sha256": "ad1ba8442a6b40919093c9c831a8171c7030f7e651fbe075ab87764665deef88", "bytes": 2594066
+    },
+    {
+      "path": "Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_G5_p.wav",
+      "url": "https://raw.githubusercontent.com/sgossner/VSCO-2-CE/6dd651d55dde97fd4028699be9d4481f26917891/Strings/Solo%20Violin/Arco%20Vib/LLVln_ArcoVib_G5_p.wav",
+      "sha256": "537df6072b0922a0231a6b3fad117e84bcaaa3e60ca68c665776a83c9bd9062d", "bytes": 2596714
+    },
+    {
+      "path": "Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_G6_p.wav",
+      "url": "https://raw.githubusercontent.com/sgossner/VSCO-2-CE/6dd651d55dde97fd4028699be9d4481f26917891/Strings/Solo%20Violin/Arco%20Vib/LLVln_ArcoVib_G6_p.wav",
+      "sha256": "eb40e796d0e40ff4a729fd93dc9436ac08b30de308a8191e944351fee49aef9d", "bytes": 2417222
+    },
+    {
+      "path": "Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_A3_f.wav",
+      "url": "https://raw.githubusercontent.com/sgossner/VSCO-2-CE/6dd651d55dde97fd4028699be9d4481f26917891/Strings/Solo%20Violin/Arco%20Vib/LLVln_ArcoVib_A3_f.wav",
+      "sha256": "76934f3a85e4ba3b6518132c2fe6effa340c33fbb02f94e88c60b00073dc722f", "bytes": 2864482
+    },
+    {
+      "path": "Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_A4_f.wav",
+      "url": "https://raw.githubusercontent.com/sgossner/VSCO-2-CE/6dd651d55dde97fd4028699be9d4481f26917891/Strings/Solo%20Violin/Arco%20Vib/LLVln_ArcoVib_A4_f.wav",
+      "sha256": "19e5374658351508a9e2c929e871a43caff41e62d5e3363ead6f88428a9ab863", "bytes": 2488526
+    },
+    {
+      "path": "Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_A5_f.wav",
+      "url": "https://raw.githubusercontent.com/sgossner/VSCO-2-CE/6dd651d55dde97fd4028699be9d4481f26917891/Strings/Solo%20Violin/Arco%20Vib/LLVln_ArcoVib_A5_f.wav",
+      "sha256": "0558d79d23db55c710e664e6283b62619f5a582ce261a5c082700a0d01536627", "bytes": 1986834
+    },
+    {
+      "path": "Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_A6_f.wav",
+      "url": "https://raw.githubusercontent.com/sgossner/VSCO-2-CE/6dd651d55dde97fd4028699be9d4481f26917891/Strings/Solo%20Violin/Arco%20Vib/LLVln_ArcoVib_A6_f.wav",
+      "sha256": "37f6cc2f12b1b443a77d3ee370178da4a002a2ac3b6529663cc7ee002728ddcf", "bytes": 2052254
+    },
+    {
+      "path": "Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_C4_f.wav",
+      "url": "https://raw.githubusercontent.com/sgossner/VSCO-2-CE/6dd651d55dde97fd4028699be9d4481f26917891/Strings/Solo%20Violin/Arco%20Vib/LLVln_ArcoVib_C4_f.wav",
+      "sha256": "4169605b51a72454f11bc2c34efc66c1d9993fd2b7d5f097a025ef9d3a2dbdfa", "bytes": 2334170
+    },
+    {
+      "path": "Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_C5_f.wav",
+      "url": "https://raw.githubusercontent.com/sgossner/VSCO-2-CE/6dd651d55dde97fd4028699be9d4481f26917891/Strings/Solo%20Violin/Arco%20Vib/LLVln_ArcoVib_C5_f.wav",
+      "sha256": "af72f852ef2892233699851dacf5f8d97d446822d8eb4ce9e0ec27d5a721b118", "bytes": 2497990
+    },
+    {
+      "path": "Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_C6_f.wav",
+      "url": "https://raw.githubusercontent.com/sgossner/VSCO-2-CE/6dd651d55dde97fd4028699be9d4481f26917891/Strings/Solo%20Violin/Arco%20Vib/LLVln_ArcoVib_C6_f.wav",
+      "sha256": "7ec8e0c2dde75282a4aaacccc713c84faa3e84daa9cf43df45ffc0e209964d46", "bytes": 2162774
+    },
+    {
+      "path": "Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_C7_f.wav",
+      "url": "https://raw.githubusercontent.com/sgossner/VSCO-2-CE/6dd651d55dde97fd4028699be9d4481f26917891/Strings/Solo%20Violin/Arco%20Vib/LLVln_ArcoVib_C7_f.wav",
+      "sha256": "f8223aed62911ef3f6937111bf3cdcc36fc25a636d4f99480b97029c4d28f393", "bytes": 2176486
+    },
+    {
+      "path": "Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_E4_f.wav",
+      "url": "https://raw.githubusercontent.com/sgossner/VSCO-2-CE/6dd651d55dde97fd4028699be9d4481f26917891/Strings/Solo%20Violin/Arco%20Vib/LLVln_ArcoVib_E4_f.wav",
+      "sha256": "418512905f3294a23cf999f0587bf8e04d60192fe317ea8c80c150a85670eda2", "bytes": 2416566
+    },
+    {
+      "path": "Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_E5_f.wav",
+      "url": "https://raw.githubusercontent.com/sgossner/VSCO-2-CE/6dd651d55dde97fd4028699be9d4481f26917891/Strings/Solo%20Violin/Arco%20Vib/LLVln_ArcoVib_E5_f.wav",
+      "sha256": "5c278e263fd59650190fc58294945cd291906eb1abd8293f728a96a878d1d478", "bytes": 2365174
+    },
+    {
+      "path": "Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_E6_f.wav",
+      "url": "https://raw.githubusercontent.com/sgossner/VSCO-2-CE/6dd651d55dde97fd4028699be9d4481f26917891/Strings/Solo%20Violin/Arco%20Vib/LLVln_ArcoVib_E6_f.wav",
+      "sha256": "8d1712f5659274a83aa90807132084559633e4817027c8a5b5f40826b3d9bc84", "bytes": 2363554
+    },
+    {
+      "path": "Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_G3_f.wav",
+      "url": "https://raw.githubusercontent.com/sgossner/VSCO-2-CE/6dd651d55dde97fd4028699be9d4481f26917891/Strings/Solo%20Violin/Arco%20Vib/LLVln_ArcoVib_G3_f.wav",
+      "sha256": "80bae3776b0ccd3d4774f47429e829c7764f5fe6061ff844a8affc6ac68b7899", "bytes": 2936890
+    },
+    {
+      "path": "Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_G4_f.wav",
+      "url": "https://raw.githubusercontent.com/sgossner/VSCO-2-CE/6dd651d55dde97fd4028699be9d4481f26917891/Strings/Solo%20Violin/Arco%20Vib/LLVln_ArcoVib_G4_f.wav",
+      "sha256": "14e3ea3d5172722d4d2686bae5da3d603800a7a474fa295d98275a9410913822", "bytes": 2366050
+    },
+    {
+      "path": "Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_G5_f.wav",
+      "url": "https://raw.githubusercontent.com/sgossner/VSCO-2-CE/6dd651d55dde97fd4028699be9d4481f26917891/Strings/Solo%20Violin/Arco%20Vib/LLVln_ArcoVib_G5_f.wav",
+      "sha256": "b5bb27541d6187e6eeb20baf50625ca35fc9d44c7f113936a9369bc7ce490a68", "bytes": 2222106
+    },
+    {
+      "path": "Strings/Solo Violin/Arco Vib/LLVln_ArcoVib_G6_f.wav",
+      "url": "https://raw.githubusercontent.com/sgossner/VSCO-2-CE/6dd651d55dde97fd4028699be9d4481f26917891/Strings/Solo%20Violin/Arco%20Vib/LLVln_ArcoVib_G6_f.wav",
+      "sha256": "68c49e55565810ea822866e3d39e51c1a5ad53cfa1a67bc25836ca7feac3fe0c", "bytes": 2164026
+    }
+  ]
+}

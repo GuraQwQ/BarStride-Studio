@@ -1,0 +1,520 @@
+use super::{Candidate, Deserialize, Result, Sandbox, Value, Workbench, ensure, indexed, json};
+use crate::studio::{candidate::OperationError, song::TrackKind};
+
+use schemars::{JsonSchema, r#gen::SchemaGenerator, schema::Schema};
+
+macro_rules! batch_tools {
+    ($($name:literal => $args:ident),+ $(,)?) => {
+        pub const BATCH_TOOLS: &[&str] = &[$($name),+];
+
+        pub fn batch_schema(tool: &str) -> Option<Value> {
+            match tool {
+                $($name => Some(json!(schemars::schema_for!(super::$args))),)+
+                _ => None,
+            }
+        }
+    };
+}
+
+batch_tools! {
+    "propose_audio_transcription" => AudioProposal,
+    "propose_note_batch" => NoteBatch,
+    "propose_midi_cc" => MidiCc,
+    "propose_midi_transform" => Transform,
+    "propose_track_instrument" => InstrumentChoice,
+    "propose_track_and_clip" => Arrange,
+    "propose_effect_chain" => EffectChain,
+    "propose_bus" => BusProposal,
+    "propose_track_output" => TrackOutput,
+    "propose_track_send" => SendChange,
+    "propose_sidechain" => SidechainProposal,
+    "propose_mix_adjust" => MixAdjust,
+    "propose_mix_automation" => MixCurve,
+    "propose_plugin_parameter" => PluginChange,
+}
+
+pub(super) fn insert_note_schema(generator: &mut SchemaGenerator) -> Schema {
+    let mut schema = super::Note::json_schema(generator).into_object();
+    schema.object().required.remove("id");
+    schema.into()
+}
+
+fn version_schema(generator: &mut SchemaGenerator) -> Schema {
+    Option::<String>::json_schema(generator)
+}
+
+fn tool_schema(generator: &mut SchemaGenerator) -> Schema {
+    let mut schema = String::json_schema(generator).into_object();
+    schema.enum_values = Some(BATCH_TOOLS.iter().map(|name| json!(name)).collect());
+    schema.into()
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct BatchRequest {
+    #[serde(default)]
+    #[schemars(length(max = 32))]
+    pub read_set: Vec<crate::studio::resource::EvidenceRef>,
+    /// 省略时追加沿用原候选范围，新建默认允许整个工程。
+    pub scope: Option<BatchScope>,
+    pub expected_revision: u32,
+    /// 新候选显式传 null，追加时传 inspect_candidate 返回的版本。
+    #[schemars(schema_with = "version_schema")]
+    pub expected_candidate: Value,
+    #[schemars(length(min = 1, max = "crate::studio::tool_contract::MAX_BATCH"))]
+    pub groups: Vec<BatchGroup>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BatchScope {
+    track: Option<u32>,
+    clip: Option<u32>,
+    #[serde(default)]
+    note_ids: Vec<u32>,
+    first_bar: Option<u32>,
+    last_bar: Option<u32>,
+}
+
+impl BatchScope {
+    pub(super) fn resolve(self, song: &super::Song) -> Result<crate::studio::candidate::WriteScope> {
+        let range = match (self.first_bar, self.last_bar) {
+            (Some(a), Some(b)) if a > 0 && a <= b && b <= song.timing().last_bar() => {
+                Some(song.timing().bars(a, b))
+            }
+            (None, None) => None,
+            _ => return Err("请指定有效的全曲首尾小节".into()),
+        };
+        let track = if let Some(id) = self.clip {
+            let (track, clip) = song.clip(id).ok_or("请指定当前工程的 MIDI 片段")?;
+            ensure(
+                self.note_ids
+                    .iter()
+                    .all(|id| song.pattern(clip).notes.iter().any(|n| n.id == *id)),
+                "音符选区已变化",
+            )?;
+            ensure(
+                self.track.is_none_or(|id| track.id == id),
+                "选区轨道与片段不匹配",
+            )?;
+            Some(track.id)
+        } else {
+            ensure(self.note_ids.is_empty(), "音符选区需要片段 ID")?;
+            ensure(
+                self.track
+                    .is_none_or(|id| id == 0 || song.tracks.iter().any(|t| t.id == id)),
+                "选区轨道不存在",
+            )?;
+            self.track
+        };
+        ensure(
+            track.is_some() || range.is_some(),
+            "请指定轨道、片段或小节范围",
+        )?;
+        Ok(crate::studio::candidate::WriteScope {
+            track,
+            clip: self.clip,
+            notes: self.note_ids,
+            range,
+        })
+    }
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct BatchGroup {
+    #[schemars(schema_with = "tool_schema")]
+    pub tool: String,
+    /// 可用 {"$ref":"1.clip"} 引用本批前组回执中的 ID。
+    #[schemars(with = "serde_json::Map<String, Value>")]
+    pub args: Value,
+    #[serde(default)]
+    pub depends_on: Vec<u32>,
+}
+
+#[derive(Debug)]
+pub struct BatchError {
+    pub info: Value,
+    pub group: usize,
+    pub operation: usize,
+    pub tool: String,
+    pub reason: String,
+}
+
+impl std::fmt::Display for BatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "第 {} 组 {} 操作 {}：{}",
+            self.group, self.tool, self.operation, self.reason
+        )
+    }
+}
+
+impl std::error::Error for BatchError {}
+
+impl BatchRequest {
+    pub(crate) fn stage(self, workbench: &mut Workbench) -> Result<Value> {
+        use crate::studio::tool_contract::fault;
+        if self.expected_revision != workbench.project.revision {
+            return Err(fault(
+                "STALE_CONTEXT",
+                "inspect_song",
+                "工程修订已变化，请通过 inspect_song 重新读取",
+            ));
+        }
+        if self.expected_candidate != json!(workbench.candidate_version_id()?) {
+            return Err(fault(
+                "STALE_CONTEXT",
+                "inspect_candidate",
+                "候选版本已变化，请通过 inspect_candidate 重新读取",
+            ));
+        }
+        use crate::studio::tool_contract::{budget, cost};
+        let prior = workbench
+            .candidate
+            .as_ref()
+            .map_or(&[][..], |c| c.groups.as_slice());
+        let prior_count = prior.len();
+        ensure(!self.groups.is_empty(), "请提供至少一组改动")?;
+        budget(
+            "batch_groups",
+            0,
+            self.groups.len(),
+            workbench.group_limits.batch,
+        )?;
+        budget("read_set", 0, self.read_set.len(), 32)?;
+        let costs: Vec<_> = self
+            .groups
+            .iter()
+            .map(|g| cost(&g.tool, &g.args, g.depends_on.len()))
+            .collect();
+        let total = costs.iter().fold([0, 0], |[i, b], c| [i + c[0], b + c[1]]);
+        workbench
+            .group_limits
+            .check(prior, self.groups.len(), total)?;
+        for reference in &self.read_set {
+            reference.check(&workbench.project)?;
+        }
+        let mut sandbox = Sandbox::new(&workbench.project, None, None, Vec::new(), None);
+        if let Some(candidate) = &workbench.candidate {
+            sandbox.song = workbench.candidate_preview(candidate)?;
+            sandbox.groups = candidate.groups.clone();
+        }
+
+        let prior = sandbox.groups.iter().find_map(|g| g.write_scope.as_ref());
+        let scope = self
+            .scope
+            .map(|s| s.resolve(&workbench.project))
+            .transpose()?;
+        if let (Some(previous), Some(requested)) = (prior, &scope) {
+            ensure(
+                previous == requested,
+                "OUT_OF_SCOPE：追加时请沿用原候选的授权范围",
+            )?;
+        }
+        if let Some(scope) = scope.or_else(|| prior.cloned()) {
+            sandbox.clip = scope.clip;
+            sandbox.anchor = scope.range.clone();
+            sandbox.selected_notes = scope.notes.clone();
+            sandbox.write_scope = Some(scope);
+        }
+        let mut replies = Vec::new();
+        for (i, group) in self.groups.into_iter().enumerate() {
+            let reply = sandbox
+                .batch_group(
+                    workbench,
+                    &group.tool,
+                    group.args,
+                    group.depends_on,
+                    &replies,
+                )
+                .map_err(|error| {
+                    let (operation, cause) = match error.downcast::<OperationError>() {
+                        Ok(error) => (error.index, error.cause),
+                        Err(error) => (1, error),
+                    };
+                    BatchError {
+                        group: i + 1,
+                        operation,
+                        tool: group.tool,
+                        info: crate::studio::tool_contract::error_info(cause.as_ref()),
+                        reason: cause.to_string(),
+                    }
+                })?;
+            replies.push(reply);
+        }
+
+        // 先生成版本，再通过统一审查路径重新投影整份候选。发布后只剩构造回执。
+        for (group, cost) in sandbox.groups[prior_count..].iter_mut().zip(costs) {
+            group.charge(cost);
+            group.read_evidence.extend(
+                self.read_set
+                    .iter()
+                    .cloned()
+                    .map(super::ReadEvidence::Resource),
+            );
+        }
+        let candidate = Candidate {
+            groups: sandbox.groups,
+        };
+        let version = workbench.version_for_candidate(&candidate)?;
+        workbench.stage_batch(candidate)?;
+        Ok(json!({
+            "revision": workbench.project.revision,
+            "candidate_version": version,
+            "preview_only": true,
+            "read_set":self.read_set,
+            "groups": replies,
+        }))
+    }
+}
+
+impl Sandbox {
+    fn batch_group(
+        &mut self,
+        workbench: &Workbench,
+        tool: &str,
+        mut args: Value,
+        mut dependencies: Vec<u32>,
+        replies: &[Value],
+    ) -> Result<Value> {
+        if !BATCH_TOOLS.contains(&tool) {
+            return Err(crate::studio::tool_contract::fault(
+                "UNSUPPORTED_CAPABILITY",
+                "capabilities",
+                "请选择 capabilities 中支持批量提案的工具",
+            ));
+        }
+        let fields = args.as_object_mut().ok_or("args 须为对象")?;
+        for (key, value) in fields.iter_mut() {
+            if key == "operations"
+                && let Some(operations) = value.as_array_mut()
+            {
+                for (i, op) in operations.iter_mut().enumerate() {
+                    indexed(i, resolve_ids(op, replies, &mut dependencies))?;
+                    if tool == "propose_note_batch"
+                        && op["kind"] == "insert"
+                        && let Some(note) = op["note"].as_object_mut()
+                    {
+                        note.insert("id".into(), json!(0));
+                    }
+                }
+            } else {
+                resolve_ids(value, replies, &mut dependencies)?;
+            }
+        }
+        if let Some(ids) = fields.remove("depends_on") {
+            dependencies.extend(serde_json::from_value::<Vec<u32>>(ids)?);
+        }
+        dependencies.sort_unstable();
+        dependencies.dedup();
+        for id in &dependencies {
+            ensure(
+                self.groups.iter().any(|g| g.id == *id && g.enabled),
+                &format!("依赖组 {id} 未启用或不存在，请通过 inspect_candidate 核对"),
+            )?;
+        }
+        if matches!(tool, "propose_track_send" | "propose_track_output")
+            && let Some(bus) = args["bus"].as_u64()
+            && (bus != 0 || tool == "propose_track_send")
+        {
+            ensure(
+                self.song
+                    .tracks
+                    .iter()
+                    .any(|t| u64::from(t.id) == bus && t.kind == TrackKind::Bus),
+                &format!("找不到 Bus {bus}，请通过 inspect_routing 重新查询路由"),
+            )?;
+        }
+
+        let next = self.song.next_id;
+        let previous = self.groups.len();
+        let mut reply = self.execute(workbench, tool, args)?;
+        ensure(
+            self.groups.len() == previous + 1,
+            "提案工具未产生单个候选组",
+        )?;
+        let group = &mut self.groups[previous];
+        group.depends_on = dependencies;
+        reply["depends_on"] = json!(group.depends_on);
+        reply["range"] = json!(group.range());
+        reply["tool"] = json!(tool);
+        if reply.get("created_ids").is_none() {
+            reply["created_ids"] = json!((next..self.song.next_id).collect::<Vec<_>>());
+        }
+        let mut track = group.track;
+        let mut clip = group.clip;
+        for t in &self.song.tracks {
+            if t.id >= next {
+                track = t.id;
+            }
+            if let Some(c) = t.clips.iter().find(|c| c.id >= next) {
+                (track, clip) = (t.id, c.id);
+                break;
+            }
+        }
+        reply["impact"] = group.impact(
+            &self.song,
+            (group.humming.is_some() && clip != 0).then_some((track, clip)),
+        );
+        if track != 0 {
+            reply["track"] = json!(track);
+        }
+        if clip != 0 {
+            reply["clip"] = json!(clip);
+        }
+        Ok(reply)
+    }
+}
+
+fn resolve_ids(value: &mut Value, replies: &[Value], dependencies: &mut Vec<u32>) -> Result<()> {
+    match value {
+        Value::Object(map) if map.contains_key("$ref") => {
+            ensure(map.len() == 1, "临时引用只接受一个 $ref 字段")?;
+            let reference = map["$ref"].as_str().ok_or("请使用 1.clip 形式的引用")?;
+            let (index, field) = reference.split_once('.').ok_or("请指定引用的组号和字段")?;
+            let prior = index
+                .parse::<usize>()?
+                .checked_sub(1)
+                .and_then(|n| replies.get(n))
+                .ok_or("只能引用本批次前面的组，序号从 1 开始")?;
+            let id = match field {
+                "track" | "clip" | "bus" | "group" => prior.get(field),
+                _ => field
+                    .strip_prefix("created_ids.")
+                    .and_then(|i| i.parse::<usize>().ok())
+                    .and_then(|i| prior["created_ids"].get(i)),
+            }
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("找不到临时引用 {reference}"))?;
+            dependencies.push(prior["group"].as_u64().ok_or("缺少候选组编号")? as u32);
+            *value = json!(id);
+        }
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                resolve_ids(item, replies, dependencies)?;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                resolve_ids(item, replies, dependencies)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schema_exposes_every_tool_and_required_nullable_version() {
+        let schema = json!(schemars::schema_for!(BatchRequest));
+        assert!(
+            schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("expected_candidate"))
+        );
+        let types = schema["properties"]["expected_candidate"]["type"]
+            .as_array()
+            .unwrap();
+        assert!(types.contains(&json!("string")) && types.contains(&json!("null")));
+        for name in BATCH_TOOLS {
+            let args = batch_schema(name).unwrap();
+            assert!(args["properties"].is_object(), "{name}");
+        }
+        assert!(batch_schema("accept").is_none());
+    }
+
+    #[test]
+    fn version_guard_requires_explicit_null_or_version() {
+        let mut value = json!({"expected_revision":4, "groups":[]});
+        assert!(serde_json::from_value::<BatchRequest>(value.clone()).is_err());
+        value["expected_candidate"] = Value::Null;
+        assert!(serde_json::from_value::<BatchRequest>(value.clone()).is_ok());
+        value["expected_candidate"] = json!("candidate-345");
+        assert!(serde_json::from_value::<BatchRequest>(value).is_ok());
+    }
+
+    #[test]
+    fn references_use_batch_positions_and_actual_candidate_group_ids() -> Result<()> {
+        let replies = [json!({"group":5, "track":18, "created_ids":[18,19]})];
+        let mut dependencies = Vec::new();
+        let mut args = json!({"routes":[{"track":{"$ref":"1.created_ids.0"}}]});
+        resolve_ids(&mut args, &replies, &mut dependencies)?;
+        assert_eq!(args["routes"][0]["track"], 18);
+        assert_eq!(dependencies, [5]);
+        for reference in [
+            "0.track",
+            "2.track",
+            "1.clip",
+            "1.created_ids.2",
+            "1.depends_on",
+        ] {
+            let mut bad = json!({"$ref":reference});
+            assert!(resolve_ids(&mut bad, &replies, &mut dependencies).is_err());
+        }
+        Ok(())
+    }
+
+    #[cfg(barstride_local_verify)]
+    #[test]
+    fn batch_is_atomic_versioned_and_undoable() -> Result<()> {
+        use crate::studio::workbench::{Command, HOSTED_ENGINE_TEST};
+
+        let _engine = HOSTED_ENGINE_TEST
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let folder = tempfile::tempdir_in(std::path::absolute(".barstride")?)?;
+        let mut bench = Workbench::open(folder.path().join("跨轨批次.json"), true)?;
+        let original = bench.project.clone();
+        let request = |version: Value, groups: Value| -> Result<BatchRequest> {
+            Ok(serde_json::from_value(json!({
+                "expected_revision":original.revision, "expected_candidate":version, "groups":groups
+            }))?)
+        };
+        let add = json!({"tool":"propose_track_and_clip", "args":{
+            "operation":"add_clip", "title":"新乐句", "start":0, "length":3840
+        }});
+        let note =
+            json!({"kind":"insert","note":{"pitch":64,"velocity":85,"start":0,"length":480}});
+        let notes = json!({"tool":"propose_note_batch", "args":{
+            "title":"首音", "clip":{"$ref":"1.clip"}, "operations":[note]
+        }});
+        let first = request(Value::Null, json!([add, notes]))?.stage(&mut bench)?;
+        let version = first["candidate_version"].clone();
+        assert_eq!(version, json!(bench.candidate_version_id()?));
+        assert_eq!(first["groups"][1]["depends_on"], json!([1]));
+        assert!(bench.project == original);
+        assert!(
+            request(Value::Null, json!([add]))?
+                .stage(&mut bench)
+                .is_err()
+        );
+        let mut invalid = notes.clone();
+        invalid["args"]["operations"] = json!([note,{"kind":"delete","id":999999}]);
+        let error = request(version.clone(), json!([add, invalid]))?
+            .stage(&mut bench)
+            .unwrap_err();
+        let error = error.downcast_ref::<BatchError>().unwrap();
+        assert_eq!((error.group, error.operation), (2, 2));
+        assert_eq!(version, json!(bench.candidate_version_id()?));
+        assert!(bench.project == original);
+
+        let second = request(version.clone(), json!([add, notes]))?.stage(&mut bench)?;
+        assert_eq!(second["groups"][1]["depends_on"], json!([3]));
+        assert!(request(version, json!([add]))?.stage(&mut bench).is_err());
+        bench.toggle_group(3, false)?;
+        assert!(!bench.candidate.as_ref().unwrap().groups[3].enabled);
+        bench.toggle_group(3, true)?;
+        bench.toggle_group(4, true)?;
+        bench.accept()?;
+        assert_eq!(bench.project.tracks.len(), original.tracks.len() + 2);
+        assert_eq!(bench.project.revision, original.revision + 1);
+        bench.dispatch(Command::Undo)?;
+        assert_eq!(bench.project.tracks.len(), original.tracks.len());
+        Ok(())
+    }
+}

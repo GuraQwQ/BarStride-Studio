@@ -1,0 +1,12 @@
+# VST3 and signal routing
+
+Use trusted Windows x64 plugins. Add an instrument on a MIDI track or insert an effect on a track, bus or master channel. Scan before selecting a class. A single bundle can expose multiple classes.
+
+1. Query the catalog after scanning. Keep both the path and the class UID.
+2. Use `inspect_plugin_parameters` to discover writable parameters, choices and native IDs. Page through results. A list position is not a stable automation target.
+3. Route the output to a bus or add a send. Check dry and wet paths, polarity, gain, latency and tails. Sidechain support depends on the plugin's actual input buses.
+4. Save a copy and reopen it. Confirm class identity and state before resuming edits. Use `relink_plugin` when the original path is unavailable.
+
+Scan isolation does not provide runtime isolation. A crashing or unresponsive plugin can affect the entire session. Save backups and test updates on a copy. For a timing report include sample rate, buffer size, routing, plugin version, relevant parameter changes and a short synthetic impulse example.
+
+The [audio host](../src/studio/tracktion.cpp) and [build patches](../cmake) implement the bridge to Tracktion and JUCE. The VST3 SDK license applies to the SDK. Individual plugin licenses remain separate.

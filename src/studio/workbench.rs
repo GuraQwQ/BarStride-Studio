@@ -1,0 +1,2350 @@
+use std::{
+    cell::Cell,
+    collections::{BTreeSet, HashSet},
+    ops::Range,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use crate::project::{Result, ensure, write_file};
+use serde::{Deserialize, Serialize};
+
+use super::{
+    analysis::{self, Analysis, MixAnalysis, MixAnalysisRequest},
+    candidate::{Variation, apply_notes, needs_plugin_check, notes_in},
+    engine::{Engine, MidiTake, Transport},
+    project_assets::{AssetScan, gather_audio_files, managed_audio_entry, publish_collection, read_asset_folder, read_project_json},
+    song::{AudioClip, BAR, Change, FrozenTrack, Mix, Note, Song, TimeMap, TrackKind},
+};
+
+pub use super::candidate::{
+    ArrangementInsert, Candidate, CandidateEdit, CandidateGroup, ClipContext, NoteOperation,
+    PlannedGroup, PlannedVariant, VariationSelection,
+};
+
+#[path = "difference.rs"]
+mod difference;
+pub use difference::run_difference_worker;
+
+pub enum Command {
+    Edit(Change),
+    EditNotes {
+        clip: u32,
+        operations: Vec<NoteOperation>,
+    },
+    CreateFirstClip(Option<u32>),
+    SetClipAgentLock {
+        clip: u32,
+        locked: bool,
+    },
+    ApplyCandidate(String),
+    Undo,
+    Redo,
+    RestoreRevision(u32),
+}
+
+pub struct Audition {
+    pub candidate: bool,
+    pub difference: bool,
+    pub reference: bool,
+    pub range: Range<u32>,
+    audio: Option<tempfile::TempPath>,
+}
+
+#[derive(schemars::JsonSchema, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ExcerptSource {
+    #[default]
+    Original,
+    Candidate,
+}
+
+#[derive(schemars::JsonSchema, Deserialize)]
+pub struct ExcerptRequest {
+    pub first_bar: u32,
+    pub last_bar: u32,
+    #[serde(default)]
+    pub source: ExcerptSource,
+}
+
+#[derive(Serialize)]
+pub struct Excerpt {
+    pub clip: u32,
+    pub revision: u32,
+    pub source: ExcerptSource,
+    pub start: u32,
+    pub end: u32,
+    pub audio_start: u32,
+    #[serde(skip_serializing)]
+    pub(super) timing: TimeMap,
+}
+
+pub fn bar_span(range: Range<u32>) -> String {
+    bar_span_at(range, BAR)
+}
+
+pub fn bar_span_at(range: Range<u32>, bar_ticks: u32) -> String {
+    let first = range.start / bar_ticks + 1;
+    let last = range.end.saturating_sub(1).max(range.start) / bar_ticks + 1;
+    bar_span_numbers(first, last)
+}
+
+pub(super) fn bar_span_numbers(first: u32, last: u32) -> String {
+    if first == last {
+        format!("第 {first} 小节")
+    } else {
+        format!("第 {first}–{last} 小节")
+    }
+}
+
+type DiscardedCandidate = (Candidate, Vec<(String, Candidate)>, usize, Option<String>);
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RecordingKind { Audio, Midi, Humming }
+
+struct StretchEdit {
+    pending: Song,
+    history: History,
+    base_revision: u32,
+    job: super::engine::StretchPreparation,
+}
+
+pub struct Workbench {
+    pub project: Song,
+    pub path: PathBuf,
+    pub engine: Engine,
+    pub(super) group_limits: super::tool_contract::GroupLimits,
+    pub(super) recording: Option<u32>,
+    pub(super) pending_recording: Option<(u32, AudioClip)>,
+    pub(super) recording_kind: Option<RecordingKind>,
+    pending_midi: Option<(u32, u32, MidiTake)>,
+    recording_start: u32,
+    humming_target: Option<u32>,
+    humming_worker: Option<(u32, super::engine::AudioWorker)>,
+    pub(super) humming_error: Option<String>,
+    stretch_edit: Option<StretchEdit>,
+    pub(super) stretch_error: Option<String>,
+    humming_audio: Option<(AudioClip, bool)>,
+    humming_analysis: Option<std::sync::mpsc::Receiver<std::result::Result<Vec<super::humming::HummedNote>, String>>>,
+    pub(super) metronome: bool,
+    pub(super) count_in: bool,
+    pub candidate: Option<Candidate>,
+    pub(super) candidate_thread: Option<String>,
+    pub audition: Option<Audition>,
+    pub(super) difference: difference::Difference,
+    pub audition_solo: bool,
+    audition_window: Option<Range<u32>>,
+    pub playback_revision: Option<u32>,
+    pub sync_error: Option<String>,
+    pub variants: Vec<(String, Candidate)>,
+    pub variant: usize,
+    pub loop_range: Option<Range<u32>>,
+    pub autosave: bool,
+    pub saved_revision: u32,
+    pub playback_anchor: f64,
+    excerpt_renders: Cell<(u64, Duration)>,
+    discarded: Option<DiscardedCandidate>,
+    undo: Vec<(Song, String)>,
+    redo: Vec<(Song, String)>,
+}
+
+impl Workbench {
+    pub(super) fn project_path(mut path: PathBuf) -> PathBuf {
+        if path.extension().is_none_or(|ext| ext.eq_ignore_ascii_case("xml") || ext.eq_ignore_ascii_case("json")) {
+            path.set_extension("bar");
+        }
+        path
+    }
+
+    pub fn open(path: PathBuf, hosted: bool) -> Result<Self> {
+        Self::open_with_policy(path, hosted, false)
+    }
+
+    pub(super) fn open_with_policy(path: PathBuf, hosted: bool, require_file: bool) -> Result<Self> {
+        let path = Self::project_path(path);
+        let folder = path.parent().ok_or("工程缺少目录")?;
+        std::fs::create_dir_all(folder)?;
+        let (mut project, mut history) = Song::open_project(&path, require_file)?;
+        let saved_revision = project.revision;
+        let engine = Engine::open(folder, path.with_extension("barstride-audio"), hosted)?;
+        super::vst3::migrate(&engine, &mut project, &mut history)?;
+        let mut scan = AssetScan::new(&engine, &path);
+        scan.update(&mut project, true);
+        for (prior, _) in history.undo.iter_mut().chain(&mut history.redo) {
+            scan.update(prior, true);
+        }
+        let autosave = !path.with_extension("barstride-no-autosave").try_exists()?;
+        let mut app = Self {
+            group_limits: super::tool_contract::GroupLimits::load(),
+            playback_revision: None,
+            sync_error: None,
+            project,
+            engine,
+            recording: None,
+            pending_recording: None,
+            recording_kind: None,
+            pending_midi: None,
+            recording_start: 0,
+            humming_target: None,
+            humming_worker: None,
+            humming_error: None,
+            stretch_edit: None,
+            stretch_error: None,
+            humming_audio: None,
+            humming_analysis: None,
+            metronome: false,
+            count_in: true,
+            path,
+            candidate: None,
+            candidate_thread: None,
+            audition: None,
+            difference: Default::default(),
+            audition_solo: false,
+            audition_window: None,
+            variants: Vec::new(),
+            variant: 0,
+            loop_range: None,
+            autosave,
+            saved_revision,
+            playback_anchor: 0.0,
+            excerpt_renders: Cell::default(),
+            discarded: None,
+            undo: history.undo,
+            redo: history.redo,
+        };
+        // 保留可编辑的工程，插件缺失时可以从轨道移除或重新选择。
+        let _ = app.sync_committed();
+        if let Err(error) = app.recover_take() {
+            app.sync_error = Some(format!("读取待保存录音失败：{error}"));
+        }
+        Ok(app)
+    }
+
+    pub fn save(&mut self) -> Result<()> {
+        self.save_project(&self.project, None)?;
+        self.saved_revision = self.project.revision;
+        Ok(())
+    }
+
+    fn save_project(&self, song: &Song, edit: Option<&History>) -> Result<()> {
+        self.write_project(&self.path, song, edit)
+    }
+
+    fn write_project(&self, path: &Path, song: &Song, edit: Option<&History>) -> Result<()> {
+        type Entry<'a> = (&'a Song, &'a str);
+        #[derive(Serialize)]
+        struct ProjectFile<'a> {
+            #[serde(flatten)]
+            song: &'a Song,
+            history: serde_json::Value,
+        }
+
+        let mut undo: Vec<Entry<'_>> = self.undo.iter().map(|(s, l)| (s, l.as_str())).collect();
+        let mut redo: Vec<Entry<'_>> = self.redo.iter().map(|(s, l)| (s, l.as_str())).collect();
+        match edit {
+            Some(History::New(label)) => {
+                undo.push((&self.project, label));
+                redo.clear();
+            }
+            Some(History::Undo(index)) => {
+                navigate_history(&mut undo, &mut redo, &self.project, *index)
+            }
+            Some(History::Redo(index)) => {
+                navigate_history(&mut redo, &mut undo, &self.project, *index)
+            }
+            None => (),
+        }
+        write_file(path, |file| {
+            use std::io::{BufWriter, Write};
+            let mut out = BufWriter::with_capacity(64 * 1024, file);
+            let mut doc = serde_json::to_value(ProjectFile {
+                song,
+                history: super::song::ProjectHistory::encode(undo, redo)?,
+            })?;
+            super::plugin_states::pack(&mut doc)?;
+            serde_json::to_writer(&mut out, &doc)?;
+            out.flush()?;
+            Ok(())
+        })
+    }
+
+    pub fn set_autosave(&mut self, enabled: bool) -> Result<()> {
+        if self.autosave == enabled {
+            return Ok(());
+        }
+        let path = self.path.with_extension("barstride-no-autosave");
+        if enabled {
+            self.save()?;
+            match std::fs::remove_file(path) {
+                Ok(()) => (),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            write_file(&path, |_| Ok(()))?;
+        }
+        self.autosave = enabled;
+        Ok(())
+    }
+
+    pub fn dispatch(&mut self, command: Command) -> Result<Option<u32>> {
+        ensure(self.recording.is_none(), "请先停止录音")?;
+        ensure(!self.stretch_processing(), "请等待音频拉伸完成")?;
+        let (pending, history) = match command {
+            Command::CreateFirstClip(track) => {
+                ensure(self.project.end() == 0, "请在编辑器中选取现有片段")?;
+                let mut pending = self.project.clone();
+                let track = match track.or_else(|| {
+                    pending
+                        .tracks
+                        .iter()
+                        .find(|t| t.kind == TrackKind::Midi)
+                        .map(|t| t.id)
+                }) {
+                    Some(id) => id,
+                    None => pending.apply(Change::AddTrack)?.ok_or("无法创建 MIDI 轨")?,
+                };
+                let clip = pending.apply(Change::AddClip {
+                    track,
+                    start: 0,
+                    length: self.project.timing().before_bar(5),
+                })?;
+                self.commit(pending, History::New("创建四小节片段".into()), false)?;
+                return Ok(clip);
+            }
+            Command::Undo => (
+                self.undo.last().map(|(song, _)| song),
+                History::Undo(self.undo.len().saturating_sub(1)),
+            ),
+            Command::Redo => (
+                self.redo.last().map(|(song, _)| song),
+                History::Redo(self.redo.len().saturating_sub(1)),
+            ),
+            Command::RestoreRevision(revision) => {
+                if revision == self.project.revision {
+                    return Ok(None);
+                }
+                if let Some(index) = self
+                    .undo
+                    .iter()
+                    .position(|(song, _)| song.revision == revision)
+                {
+                    (Some(&self.undo[index].0), History::Undo(index))
+                } else if let Some(index) = self
+                    .redo
+                    .iter()
+                    .position(|(song, _)| song.revision == revision)
+                {
+                    (Some(&self.redo[index].0), History::Redo(index))
+                } else {
+                    return Err("未找到该工程修订".into());
+                }
+            }
+            Command::Edit(mut edit) => {
+                super::vst3::resolve_edit(&mut edit)?;
+                let check_plugin = needs_plugin_check(&edit);
+                let prepare_audio = matches!(edit, Change::SetTiming { .. } | Change::SetTimingChange(_) | Change::SetTimingPoints(_)
+                    | Change::MoveClip { .. } | Change::TrimAudioClip { .. } | Change::SplitAudioClip { .. } | Change::SetAudioClipLoop { .. });
+                let label = change_label(&edit);
+                let mut pending = self.project.clone();
+                let result = pending.apply(edit)?;
+                if pending != self.project {
+                    if prepare_audio {
+                        self.commit_stretch_edit(pending, History::New(label.into()))?;
+                    } else {
+                        self.commit(pending, History::New(label.into()), check_plugin)?;
+                    }
+                } else if matches!(label, "调整轨道混音" | "调整乐器宏控制") {
+                    self.sync_committed()?;
+                }
+                return Ok(result);
+            }
+            Command::EditNotes { clip, operations } => {
+                ensure(!operations.is_empty(), "请提供至少一条音符操作")?;
+                let (track, _) = self.project.clip(clip).ok_or("未找到片段")?;
+                ensure(track.frozen.is_none() && !self.project.clip_agent_locked(clip), "请先解除片段保护或轨道冻结")?;
+                let mut pending = self.project.clone();
+                apply_notes(&mut pending, clip, operations)?;
+                if pending != self.project {
+                    self.commit(pending, History::New("批量编辑音符".into()), false)?;
+                }
+                return Ok(None);
+            }
+            Command::SetClipAgentLock { clip, locked } => {
+                let mut pending = self.project.clone();
+                if pending.set_clip_agent_lock(clip, locked)? {
+                    let label = if locked {
+                        "锁定 Agent 编辑"
+                    } else {
+                        "解锁 Agent 编辑"
+                    };
+                    self.commit(pending, History::New(label.into()), false)?;
+                }
+                return Ok(None);
+            }
+            Command::ApplyCandidate(label) => {
+                let candidate = self.candidate.as_ref().ok_or("请选择一个候选")?;
+                ensure(
+                    candidate.groups.iter().any(|group| group.enabled),
+                    "请选择要提交的改动",
+                )?;
+                for group in candidate.groups.iter().filter(|g|g.enabled) {
+                    super::transcription::check_source(self, group)?;
+                }
+                let pending = self.candidate_preview(candidate)?;
+                self.commit(
+                    pending,
+                    History::New(label),
+                    candidate.needs_plugin_check(),
+                )?;
+                self.candidate = None;
+                self.candidate_thread = None;
+                self.variants.clear();
+                self.discarded = None;
+                return Ok(None);
+            }
+        };
+        if let Some(pending) = pending.cloned() {
+            self.commit_stretch_edit(pending, history)?;
+        }
+        Ok(None)
+    }
+    pub(super) fn stretch_processing(&self) -> bool { self.stretch_edit.is_some() }
+
+    pub(super) fn commit_stretch_edit(&mut self, pending: Song, history: History) -> Result<()> {
+        self.stretch_error = None;
+        pending.validate()?;
+        if let Some(job) = self.engine.begin_prepare_stretch(&pending)? {
+            self.stretch_edit = Some(StretchEdit { base_revision: self.project.revision, pending, history, job });
+            return Ok(());
+        }
+        self.commit(pending, history, false)
+    }
+
+    pub(super) fn poll_stretch(&mut self) -> Result<()> {
+        let Some(result) = self.stretch_edit.as_ref().and_then(|edit| edit.job.poll()) else { return Ok(()); };
+        let edit = self.stretch_edit.take().expect("拉伸任务存在");
+        result?;
+        ensure(self.project.revision == edit.base_revision, "工程已修改，请重新应用音频拉伸")?;
+        self.commit(edit.pending, edit.history, false)
+    }
+
+    pub(super) fn commit(&mut self, mut pending: Song, history: History, check_plugin: bool) -> Result<()> {
+        if matches!(history, History::New(_)) {
+            pending.invalidate_freezes(&self.project);
+        }
+        pending.revision = self.project.revision.checked_add(1).ok_or("修订号已用尽")?;
+        pending.next_id = pending.next_id.max(self.project.next_id);
+        pending.validate()?;
+        AssetScan::new(&self.engine, &self.path).update(&mut pending, false);
+        if check_plugin {
+            let result = self.engine.set_project(&pending)
+                .and_then(|()| super::vst3::check_loaded(&self.engine, &self.project, &pending));
+            self.restore_on_error(result)?;
+        }
+        if self.autosave
+            && let Err(error) = self.save_project(&pending, Some(&history))
+        {
+            return if check_plugin { self.restore_on_error(Err(error)) } else { Err(error) };
+        }
+        self.difference.invalidate();
+        let prior = std::mem::replace(&mut self.project, pending);
+        if prior.timing() != self.project.timing() {
+            let end = self.project.timing().end_tick();
+            self.playback_anchor = self.playback_anchor.min(f64::from(end));
+            self.loop_range = self.loop_range.take().filter(|range| range.end <= end);
+            self.audition_window = self.audition_window.take().filter(|range| range.end <= end);
+        }
+        if self.autosave {
+            self.saved_revision = self.project.revision;
+        }
+        match history {
+            History::New(label) => {
+                self.undo.push((prior, label));
+                self.redo.clear();
+            }
+            History::Undo(index) => navigate_history(&mut self.undo, &mut self.redo, prior, index),
+            History::Redo(index) => navigate_history(&mut self.redo, &mut self.undo, prior, index),
+        }
+        if check_plugin {
+            self.mark_synced();
+            if let Err(error) = self.engine.set_metronome(self.metronome).and_then(|_| self.refresh_loop()) {
+                self.playback_revision = None;
+                self.sync_error = Some(error.to_string());
+            }
+        } else {
+            let _ = self.sync_committed();
+        }
+        Ok(())
+    }
+
+    fn clear_audition(&mut self) {
+        if let Some(path) = self.audition.take().and_then(|item| item.audio) {
+            // Windows 上实时图和音频缓存可能仍持有临时 WAV。
+            let _ = self.engine.release_audio_file_paths(&[path.to_path_buf()]);
+        }
+    }
+
+    fn mark_synced(&mut self) {
+        self.playback_revision = Some(self.project.revision);
+        self.sync_error = None;
+        self.clear_audition();
+    }
+
+    fn project_for_playback(&self, song: &Song) -> Result<()> {
+        self.engine.set_project(song)?;
+        self.engine.set_metronome(self.metronome)?;
+        self.refresh_loop()
+    }
+
+    // 工程和历史已独立落盘。播放图失败只恢复最近可用投影，下一次播放重试当前修订。
+    pub(super) fn sync_committed(&mut self) -> Result<()> {
+        self.difference.cancel();
+        let previous = self.playback_revision.take();
+        self.clear_audition();
+        if let Err(error) = self.project_for_playback(&self.project) {
+            let _ = self.engine.play(false, None);
+            let mut message = error.to_string();
+            if let Some((song, _)) = self.undo.iter().chain(&self.redo)
+                .find(|(song, _)| Some(song.revision) == previous)
+            {
+                match self.project_for_playback(song) {
+                    Ok(()) => {
+                        self.playback_revision = previous;
+                        message.push_str(&format!("，播放已回到修订 {}", song.revision));
+                    }
+                    Err(rollback) => message.push_str(&format!("，恢复播放失败：{rollback}")),
+                }
+            }
+            self.sync_error = Some(message.clone());
+            return Err(message.into());
+        }
+        self.mark_synced();
+        Ok(())
+    }
+
+    fn restore_on_error(&mut self, result: Result<()>) -> Result<()> {
+        if let Err(error) = result {
+            if let Err(rollback) = self.sync_committed() {
+                return Err(format!("{error}，恢复正式工程播放失败：{rollback}").into());
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub fn undo_label(&self) -> Option<&str> {
+        self.undo.last().map(|(_, label)| label.as_str())
+    }
+    pub fn redo_label(&self) -> Option<&str> {
+        self.redo.last().map(|(_, label)| label.as_str())
+    }
+
+    pub(super) fn history(&self) -> serde_json::Value {
+        let entries = |stack: &[(Song, String)]| -> Vec<_> {
+            stack.iter().rev().map(|(song, label)| {
+                serde_json::json!({ "revision": song.revision, "label": label })
+            }).collect()
+        };
+        serde_json::json!({
+            "revision": self.project.revision, "saved_revision": self.saved_revision,
+            "undo": entries(&self.undo), "redo": entries(&self.redo),
+        })
+    }
+
+    pub(super) fn preview_instrument_macro(&self, track: u32, r#macro: super::instrument::InstrumentMacro, value: Option<u8>) -> Result<()> {
+        if self.audition.is_some() || self.recording.is_some() {
+            return Ok(());
+        }
+        if let Some(value) = value {
+            let mut song = self.project.clone();
+            song.apply(Change::SetInstrumentMacro { track, r#macro, value })?;
+            song.invalidate_freezes(&self.project);
+            self.engine.set_project(&song)
+        } else {
+            self.engine.set_project(&self.project)
+        }
+    }
+
+    pub fn preview_mix(&self, track: u32, mix: Mix) -> Result<()> {
+        if self.audition.is_some() || self.recording.is_some() {
+            return Ok(());
+        }
+        let mut song = self.project.clone();
+        song.apply(Change::Mix { track, mix })?;
+        song.validate()?;
+        self.engine.set_project(&song)
+    }
+
+    #[cfg(barstride_local_verify)]
+    pub fn propose(&mut self, clip: u32, note: Note) -> Result<()> {
+        ensure(self.project.has_note(clip, note), "目标音符已修改")?;
+        let pitch = if note.pitch <= 125 {
+            note.pitch + 2
+        } else {
+            note.pitch - 2
+        };
+        let edit = CandidateEdit {
+            before: Some(note),
+            after: Note { pitch, ..note },
+            deleted: false,
+        };
+        let context = ClipContext::capture(&self.project, clip)?;
+        self.stage(Candidate {
+            groups: vec![context.group(note.start..note.start + 1, vec![edit])],
+        })
+    }
+
+    pub fn propose_transpose(
+        &mut self,
+        context: &ClipContext,
+        first_bar: u32,
+        last_bar: u32,
+        semitones: i32,
+        replace: bool,
+    ) -> Result<usize> {
+        ensure(
+            replace || self.candidate.is_none(),
+            "请先审查候选，或使用替换候选",
+        )?;
+        let group = Self::transpose_group(context, first_bar, last_bar, semitones)?;
+        let count = group.edits.len();
+        self.stage(Candidate {
+            groups: vec![group],
+        })?;
+        Ok(count)
+    }
+
+    pub fn transpose_group(
+        context: &ClipContext,
+        first_bar: u32,
+        last_bar: u32,
+        semitones: i32,
+    ) -> Result<CandidateGroup> {
+        let scope = context
+            .bars(first_bar, last_bar)
+            .ok_or("小节范围超出当前 MIDI 片段")?;
+        ensure(
+            (-24..=24).contains(&semitones) && semitones != 0,
+            "移调须为非零的 ±24 半音以内",
+        )?;
+        let edits = notes_in(&context.notes, &scope)
+            .into_iter()
+            .map(|before| {
+                let pitch = before.pitch as i32 + semitones;
+                ensure((0..128).contains(&pitch), "移调后有音符超出 MIDI 音高范围")?;
+                Ok(CandidateEdit {
+                    before: Some(before),
+                    after: Note {
+                        pitch: pitch as u32,
+                        ..before
+                    },
+                    deleted: false,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ensure(!edits.is_empty(), "所选小节没有起音的音符")?;
+        Ok(context.group(scope, edits))
+    }
+
+    pub fn propose_insert(
+        &mut self,
+        context: &ClipContext,
+        notes: Vec<Note>,
+        replace: bool,
+    ) -> Result<usize> {
+        ensure(
+            replace || self.candidate.is_none(),
+            "请先审查候选，或使用替换候选",
+        )?;
+        let group = context.insertion(notes)?;
+        let count = group.edits.len();
+        self.stage(Candidate {
+            groups: vec![group],
+        })?;
+        Ok(count)
+    }
+
+    pub(super) fn propose_variation(
+        &mut self,
+        plan: &VariationSelection,
+        variation: Variation,
+        replace: bool,
+    ) -> Result<()> {
+        ensure(
+            replace || self.candidate.is_none(),
+            "请先审查候选，或使用替换候选",
+        )?;
+        let clip = ClipContext::capture(&self.project, plan.clip.ok_or("请指定 MIDI 片段")?)?;
+        let group = plan.group(&self.project, &clip, variation, None)?;
+        self.stage(Candidate {
+            groups: vec![group],
+        })
+    }
+
+    pub fn propose_arrangement(
+        &mut self,
+        parts: [(&ClipContext, Vec<Note>); 2],
+        replace: bool,
+    ) -> Result<usize> {
+        ensure(
+            replace || self.candidate.is_none(),
+            "请先审查候选，或使用替换候选",
+        )?;
+        let [(first, first_notes), (second, second_notes)] = parts;
+        ensure(
+            first.track != second.track
+                && first.start < second.start + second.length
+                && second.start < first.start + first.length,
+            "请选择时间有交叠的两条轨道片段",
+        )?;
+        let groups = vec![
+            first.insertion(first_notes)?,
+            second.insertion(second_notes)?,
+        ];
+        let count = groups.iter().map(|group| group.edits.len()).sum();
+        self.stage(Candidate { groups })?;
+        Ok(count)
+    }
+
+    fn stage(&mut self, candidate: Candidate) -> Result<()> {
+        self.stage_batch(candidate)?;
+        self.candidate_thread = None;
+        self.variants.clear();
+        self.variant = 0;
+        Ok(())
+    }
+
+    // 追加批次只替换正在审查的方案，其他方案和会话归属保持不变。
+    pub(super) fn stage_batch(&mut self, mut candidate: Candidate) -> Result<()> {
+        self.group_limits.check(&candidate.groups,0,[0,0])?;
+        for (index, group) in candidate.groups.iter_mut().enumerate() {
+            if group.id == 0 {
+                group.id = index as u32 + 1;
+            }
+        }
+        self.candidate_preview(&candidate)?;
+        self.difference.invalidate();
+        if self.audition.is_some() {
+            self.engine.play(false, None)?;
+            self.sync_committed()?;
+        }
+        if self.candidate.is_none() {
+            self.variant = 0;
+        }
+        self.candidate = Some(candidate);
+        self.audition_solo = false;
+        self.audition_window = None;
+        self.discarded = None;
+        Ok(())
+    }
+
+    pub fn install_variants(
+        &mut self,
+        variants: Vec<(String, Candidate)>,
+        replace: bool,
+    ) -> Result<()> {
+        ensure(
+            replace || self.candidate.is_none(),
+            "请先审查候选，或使用替换候选",
+        )?;
+        for (_, variant) in variants.iter().skip(1) { self.group_limits.check(&variant.groups,0,[0,0])?; }
+        let first = variants.first().ok_or("没有可审查的方案")?.1.clone();
+        self.stage(first)?;
+        self.variants = variants;
+        Ok(())
+    }
+
+    pub fn select_variant(&mut self, variant: usize) -> Result<()> {
+        if variant == self.variant && self.candidate.is_some() {
+            return Ok(());
+        }
+        let mut next = self
+            .variants
+            .get(variant)
+            .ok_or("未找到该候选方案")?
+            .1
+            .clone();
+        std::mem::swap(self.candidate.as_mut().ok_or("没有候选")?, &mut next);
+        self.variants[self.variant].1 = next;
+        self.variant = variant;
+        self.refresh_candidate_audition()
+    }
+
+    pub(super) fn redo_arrangement_group(&mut self, id: u32, style: super::music::ArrangementStyle, bars: Option<(u32, u32)>) -> Result<()> {
+        let mut candidate = self.candidate.clone().ok_or("没有候选")?;
+        self.group_limits.check(&candidate.groups,1,[0,0])?;
+        let index = candidate.groups.iter().position(|group| group.id == id).ok_or("未找到对应的候选改动")?;
+        let (section, _, part) = candidate.groups[index].arrangement_target().ok_or("请选择待审的段落伴奏声部")?;
+        let chords = candidate.groups[index].arrangement_progression.clone();
+        let (statuses, projected) = self.project_candidate(&candidate);
+        let mut projected = projected?;
+        let mut replacement = super::arrangement::SectionArrangement { section, chords, parts: Some(vec![part]) }
+            .candidate(&projected, None, style)?.groups.into_iter().next().ok_or("该声部没有可试听的改动")?;
+        let target = statuses[index].as_ref().ok().copied().flatten().unwrap_or((candidate.groups[index].track, candidate.groups[index].clip));
+        ensure(target.1 != 0 && target == (replacement.track, replacement.clip), "原声部片段已变化")?;
+        if let Some((first, last)) = bars {
+            let timing = projected.timing();
+            ensure(first > 0 && first <= last && last <= timing.last_bar(), "请输入有效的全曲小节")?;
+            replacement.limit_arrangement_redo(timing.bars(first, last))?;
+        }
+        replacement.title = format!("重做{} · {}", part.label(), style.label());
+        replacement.depends_on = vec![id];
+        replacement.write_scope = candidate.groups[index].write_scope.clone();
+        replacement.mark_staged_references(&self.project);
+        Self::append_built_group(&mut projected, &mut candidate.groups, replacement)?;
+        self.group_limits.check(&candidate.groups,0,[0,0])?;
+        self.candidate_preview(&candidate)?;
+        self.candidate = Some(candidate);
+        self.refresh_candidate_audition()
+    }
+
+    pub fn toggle_group(&mut self, id: u32, enabled: bool) -> Result<()> {
+        self.toggle_groups(|group| group.id == id, enabled)
+    }
+
+    pub fn toggle_section(&mut self, id: u32, enabled: bool) -> Result<()> {
+        self.toggle_groups(|group| group.section_id() == Some(id), enabled)
+    }
+
+    fn toggle_groups(
+        &mut self,
+        matches: impl Fn(&CandidateGroup) -> bool,
+        enabled: bool,
+    ) -> Result<()> {
+        let candidate = self.candidate.as_mut().ok_or("没有可审查的候选")?;
+        let mut found = false;
+        let mut disabled = Vec::new();
+        for group in &mut candidate.groups {
+            if matches(group) {
+                found = true;
+                group.enabled = enabled;
+                if !enabled {
+                    disabled.push(group.id);
+                }
+            } else if group.depends_on.iter().any(|id| disabled.contains(id)) {
+                group.enabled = false;
+                disabled.push(group.id);
+            }
+        }
+        ensure(found, "未找到对应的候选改动")?;
+        self.refresh_candidate_audition()
+    }
+
+    fn refresh_candidate_audition(&mut self) -> Result<()> {
+        self.difference.invalidate();
+        if self.audition.as_ref().is_some_and(|item| item.difference || item.reference) {
+            return self.stop(None);
+        }
+        if self
+            .audition
+            .as_ref()
+            .is_some_and(|preview| preview.candidate)
+        {
+            if self.candidate.as_ref().is_some_and(|candidate| {
+                candidate.groups.iter().any(|group| group.enabled)
+                    && self.candidate_preview(candidate).is_ok()
+            }) {
+                let state = self.engine.status();
+                self.audition(true)?;
+                if state.playing == 0 {
+                    self.engine.play(false, Some(state.tick))?;
+                }
+            } else {
+                self.engine.play(false, None)?;
+                self.sync_committed()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn audition_selection(&self) -> Result<(Song, HashSet<u32>, Range<u32>)> {
+        let selected = self.candidate.as_ref().ok_or("请选择一个候选")?;
+        ensure(
+            selected.groups.iter().any(|group| group.enabled),
+            "请选择要试听的改动",
+        )?;
+        let range = self.audition_range().ok_or("请选择试听区间")?;
+        ensure(!range.is_empty(), "请选择试听区间")?;
+        let edited = self.candidate_preview(selected)?;
+        let solo = if self.audition_solo {
+            self.project
+                .tracks
+                .iter()
+                .chain(&edited.tracks)
+                .filter_map(|track| {
+                    let base = self.project.tracks.iter().find(|item| item.id == track.id);
+                    let changed = edited.tracks.iter().find(|item| item.id == track.id);
+                    (base != changed
+                        || selected
+                            .groups
+                            .iter()
+                            .any(|group| group.enabled && group.track == track.id)
+                        || track.clips.iter().any(|clip| {
+                            match (self.project.clip(clip.id), edited.clip(clip.id)) {
+                                (Some((_, a)), Some((_, b))) => {
+                                    self.project.pattern(a) != edited.pattern(b)
+                                }
+                                _ => true,
+                            }
+                        }))
+                    .then_some(track.id)
+                })
+                .collect()
+        } else {
+            Default::default()
+        };
+        Ok((edited, solo, range))
+    }
+
+    pub fn audition(&mut self, candidate: bool) -> Result<()> {
+        let (edited, solo, range) = self.audition_selection()?;
+        let end = range.end;
+        let mut preview = if candidate {
+            edited
+        } else {
+            self.project.clone()
+        };
+        if !solo.is_empty() {
+            Self::isolate_tracks(&mut preview, &solo);
+        }
+        let timed_silence = preview.end() < end;
+        if timed_silence {
+            // 两版试听共用时长，较短的一版用临时空片段补足。
+            let start = preview.end();
+            let track = match preview
+                .tracks
+                .iter()
+                .find(|track| track.kind == TrackKind::Midi)
+            {
+                Some(track) => track.id,
+                None => preview.apply(Change::AddTrack)?.ok_or("无法准备试听")?,
+            };
+            preview.apply(Change::AddClip {
+                track,
+                start,
+                length: end - start,
+            })?;
+        }
+        let synced = !candidate && solo.is_empty() && !timed_silence;
+        self.play_audition(&preview, Audition {
+            candidate, difference: false, reference: false, range, audio: None,
+        }, synced, false)
+    }
+
+    fn play_audition(&mut self, preview: &Song, audition: Audition, synced: bool, paused: bool) -> Result<()> {
+        self.difference.background();
+        let status = self.engine.status();
+        let start = f64::from(audition.range.start);
+        let switching_file = self.audition.as_ref().is_some_and(|item| item.difference);
+        // 差分复测期间原走带仍在前进。首次进入时从窗口开头播放，避免短片段直接结束。
+        let in_range = self.audition.is_some() && (!audition.difference || switching_file)
+            && (start..f64::from(audition.range.end)).contains(&status.tick);
+        if switching_file || audition.difference {
+            self.engine.play(false, None)?;
+        }
+        self.playback_revision = None;
+        self.clear_audition();
+        let difference = audition.difference;
+        self.audition = Some(audition);
+        let result = (|| -> Result<()> {
+            self.engine.set_playback_project(preview, difference)?;
+            self.engine.set_metronome(false)?;
+            if synced {
+                self.playback_revision = Some(self.project.revision);
+                self.sync_error = None;
+            }
+            self.refresh_loop()?;
+            if in_range && status.playing != 0 && !switching_file && !paused {
+                Ok(())
+            } else {
+                self.engine.play(!paused, Some(if in_range { status.tick } else { start }))
+            }
+        })();
+        self.restore_on_error(result)
+    }
+
+    fn play_difference(&mut self, wav: &[u8], start: u32, range: Range<u32>, paused: bool) -> Result<()> {
+        let folder = self.path.with_extension("barstride-audio");
+        std::fs::create_dir_all(&folder)?;
+        let path = tempfile::Builder::new().prefix("difference-").suffix(".wav")
+            .tempfile_in(folder)?.into_temp_path();
+        std::fs::write(&path, wav)?;
+        let (sample_rate, frames) = self.engine.read_wav(&path)?;
+        let mut audio = AudioClip {
+            start, sample_rate, source_frames: frames, frames,
+            file: path.file_name().and_then(|name| name.to_str()).ok_or("无法建立差分试听路径")?.into(),
+            ..AudioClip::default()
+        };
+        audio.fit_timeline(&self.project.timing());
+        self.audition_audio(audio, range, Some(path), paused)
+    }
+
+    pub fn audition_range(&self) -> Option<Range<u32>> {
+        let candidate = self.candidate.as_ref()?;
+        let selected = candidate.range();
+        let beat = self.project.timing().beat_ticks_at(selected.start);
+        let range = self.audition_window.clone().unwrap_or_else(|| {
+            if candidate.measured_mix() {
+                return selected.clone();
+            }
+            let limit = if candidate.has_transition() {
+                self.project.timing().end_tick()
+            } else {
+                self.project.end().max(selected.end)
+            };
+            selected.start.saturating_sub(beat)..(selected.end + beat).min(limit)
+        });
+        Some(range)
+    }
+
+    pub(super) fn isolate_tracks(song: &mut Song, direct: &HashSet<u32>) {
+        let present = song.tracks.iter().any(|t| direct.contains(&t.id));
+        for track in &mut song.tracks {
+            track.mix.solo = direct.contains(&track.id);
+            track.mix.muted |= !present;
+        }
+    }
+
+    pub fn set_audition_range(&mut self, range: Range<u32>) -> Result<()> {
+        ensure(self.candidate.is_some(), "请先选择候选")?;
+        ensure(
+            range.start < range.end && range.end <= self.project.timing().end_tick(),
+            "试听区间超出时间轴",
+        )?;
+        if self.audition_range().as_ref() == Some(&range) { return Ok(()); }
+        if self.wants_difference() {
+            let prior = self.audition_window.replace(range);
+            return self.retarget_difference().inspect_err(|_| self.audition_window = prior);
+        }
+        self.difference.invalidate();
+        if let Some(audition) = self.audition.as_mut() {
+            let prior = std::mem::replace(&mut audition.range, range.clone());
+            if let Err(error) = self.refresh_loop() {
+                self.audition.as_mut().expect("正在试听").range = prior;
+                return Err(error);
+            }
+            let status = self.engine.status();
+            if status.playing != 0
+                && !(f64::from(range.start)..f64::from(range.end)).contains(&status.tick)
+            {
+                self.engine.seek(f64::from(range.start))?;
+            }
+        }
+        self.audition_window = Some(range);
+        Ok(())
+    }
+
+    pub fn set_audition_solo(&mut self, enabled: bool) -> Result<()> {
+        ensure(self.candidate.is_some(), "请先选择候选")?;
+        if self.audition_solo == enabled {
+            return Ok(());
+        }
+        let prior = std::mem::replace(&mut self.audition_solo, enabled);
+        if self.wants_difference() {
+            return self.retarget_difference().inspect_err(|_| self.audition_solo = prior);
+        }
+        self.difference.invalidate();
+        if let Some(audition) = &self.audition {
+            if audition.reference {
+                return Ok(());
+            }
+            let state = self.engine.status();
+            if let Err(error) = self.audition(audition.candidate) {
+                self.audition_solo = prior;
+                return Err(error);
+            }
+            if state.playing == 0 {
+                self.engine.play(false, Some(state.tick))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn toggle_audition_playback(&mut self) -> Result<()> {
+        self.difference.background();
+        let audition = self.audition.as_ref().ok_or("请先开始试听")?;
+        let status = self.engine.status();
+        if status.playing != 0 {
+            return self.engine.play(false, None);
+        }
+        let start = f64::from(audition.range.start);
+        let end = f64::from(audition.range.end);
+        self.engine.play(
+            true,
+            Some(if (start..end).contains(&status.tick) {
+                status.tick
+            } else {
+                start
+            }),
+        )
+    }
+
+    pub fn set_loop(&mut self, range: Option<Range<u32>>) -> Result<()> {
+        if let Some(range) = &range {
+            ensure(
+                range.start < range.end && range.end <= self.project.timing().end_tick(),
+                "循环区间超出时间轴",
+            )?;
+        }
+        let old = std::mem::replace(&mut self.loop_range, range);
+        if let Err(error) = self.refresh_loop() {
+            self.loop_range = old;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn refresh_loop(&self) -> Result<()> {
+        self.engine.set_loop(self.loop_range.as_ref().map(|range| {
+            self.audition
+                .as_ref()
+                .map_or_else(|| range.clone(), |audition| audition.range.clone())
+        }))
+    }
+
+    pub fn reconnect(&mut self) -> Result<()> {
+        self.engine.reopen_device()?;
+        self.sync_committed()
+    }
+
+    pub fn transport(&self) -> Transport {
+        let state = self.engine.status();
+        if self.loop_range.is_none()
+            && let Some(audition) = &self.audition
+            && state.playing != 0
+            && state.tick >= f64::from(audition.range.end)
+        {
+            let _ = self.engine.play(false, Some(f64::from(audition.range.end)));
+            return self.engine.status();
+        }
+        state
+    }
+
+    pub fn discard(&mut self) -> Result<()> {
+        self.difference.invalidate();
+        if let Some(candidate) = self.candidate.take() {
+            self.discarded = Some((candidate, std::mem::take(&mut self.variants), self.variant, self.candidate_thread.take()));
+        }
+        if self.audition.is_some() {
+            self.engine.play(false, None)?;
+            self.sync_committed()?;
+        }
+        Ok(())
+    }
+
+    pub fn restore_candidate(&mut self) -> Result<()> {
+        ensure(self.candidate.is_none(), "请先审查当前候选")?;
+        let (candidate, variants, index, thread) = self.discarded.take().ok_or_else(||super::tool_contract::fault("MISSING_OBJECT","music_script_history",
+            "当前工作台没有已放弃的候选。重开工程后请从音乐脚本历史重放，Goal 请从检查点继续"))?;
+        self.candidate = Some(candidate);
+        self.candidate_thread = thread;
+        self.variants = variants;
+        self.variant = index;
+        Ok(())
+    }
+
+    pub(super) fn remove_thread_candidate(&mut self, id: &str) {
+        if self.candidate_thread.as_deref() == Some(id)
+            && let Err(error) = self.discard()
+        {
+            self.sync_error = Some(error.to_string());
+        }
+        if self.discarded.as_ref().is_some_and(|(_, _, _, owner)| owner.as_deref() == Some(id)) {
+            self.discarded = None;
+        }
+    }
+
+    pub fn accept(&mut self) -> Result<()> {
+        self.accept_named("应用候选改动".into())
+    }
+
+    pub(super) fn accept_named(&mut self, label: String) -> Result<()> {
+        self.dispatch(Command::ApplyCandidate(label)).map(|_| ())
+    }
+
+    pub(super) fn has_history_label(&self, label: &str) -> bool {
+        self.undo.iter().chain(&self.redo).any(|(_, item)| item == label)
+    }
+
+    pub(super) fn close_goal_review(&mut self) -> Result<()> {
+        self.discard()?;
+        self.discarded = None;
+        Ok(())
+    }
+
+    pub fn start(&mut self, tick: f64) -> Result<()> {
+        self.difference.cancel();
+        ensure(
+            tick.is_finite() && tick >= 0.0 && self.project.end() != 0,
+            "请先添加片段",
+        )?;
+        if self.playback_revision != Some(self.project.revision) {
+            self.sync_committed()?;
+        }
+        self.audition = None;
+        self.refresh_loop()?;
+        self.engine.play(true, Some(tick))
+    }
+
+    #[cfg(test)]
+    pub(super) fn start_recording(&mut self, track: u32, tick: u32) -> Result<()> {
+        self.start_take(track, tick, None, false)
+    }
+
+    pub(super) fn recording_pending(&self) -> bool {
+        self.pending_recording.is_some() || self.pending_midi.is_some()
+    }
+
+    pub(super) fn set_metronome(&mut self, enabled: bool, count_in: Option<bool>) -> Result<()> {
+        if self.audition.is_none() {
+            self.engine.set_metronome(enabled)?;
+        }
+        self.metronome = enabled;
+        if let Some(count_in) = count_in {
+            self.count_in = count_in;
+        }
+        Ok(())
+    }
+
+    pub(super) fn start_take(&mut self, track: u32, tick: u32, device: Option<&str>, count_in: bool) -> Result<()> {
+        ensure(!self.recording_pending(), "请先重试保存上一段录音")?;
+        ensure(tick < self.project.timing().end_tick(), "录音起点超出时间轴")?;
+        let kind = if device.is_some() { TrackKind::Midi } else { TrackKind::Audio };
+        ensure(self.project.tracks.iter().any(|item| item.id == track && item.kind == kind && item.frozen.is_none()),
+            "请选择与输入匹配且未冻结的轨道")?;
+        ensure(!self.humming_processing(), "正在分析哼唱")?;
+        self.stop(None)?;
+        if self.playback_revision != Some(self.project.revision) {
+            self.sync_committed()?;
+        }
+        if let Some(device) = device {
+            self.engine.start_midi_recording(track, tick, u32::from(count_in), device)?;
+            self.recording_kind = Some(RecordingKind::Midi);
+        } else {
+            self.engine.start_audio_recording(track, tick, u32::from(count_in))?;
+            self.recording_kind = Some(RecordingKind::Audio);
+        }
+        self.recording_start = tick;
+        self.recording = Some(track);
+        Ok(())
+    }
+
+    pub(super) fn humming_processing(&self) -> bool { self.humming_analysis.is_some() }
+
+    fn check_humming_target(&self, target: Option<u32>) -> Result<()> {
+        ensure(self.candidate.is_none() && !self.humming_processing(), "请先完成当前候选审查或哼唱分析")?;
+        ensure(target.is_none_or(|id| self.project.tracks.iter().any(|track| track.id == id && track.kind == TrackKind::Midi && track.frozen.is_none())),
+            "请选择未冻结的 MIDI 轨")
+    }
+
+    pub(super) fn start_humming(&mut self, tick: u32, target: Option<u32>) -> Result<()> {
+        self.check_humming_target(target)?;
+        self.humming_error = None;
+        ensure(!self.recording_pending() && tick < self.project.timing().end_tick(), "请处理上一段录音并检查录音起点")?;
+        self.stop(None)?;
+        let mut monitoring = self.project.clone();
+        let input = monitoring.apply(Change::AddAudioTrack)?.ok_or("无法准备麦克风")?;
+        self.playback_revision = None;
+        if let Err(error) = self.engine.set_project(&monitoring).and_then(|()| self.engine.start_audio_recording(input, tick, u32::from(self.count_in))) {
+            let _ = self.sync_committed();
+            return Err(error);
+        }
+        self.recording = Some(target.unwrap_or(input));
+        self.humming_target = target;
+        self.recording_kind = Some(RecordingKind::Humming);
+        Ok(())
+    }
+
+    pub(super) fn transcribe_audio(&mut self, clip: u32, target: Option<u32>) -> Result<()> {
+        self.check_humming_target(target)?;
+        let source = self.project.audio_clip(clip).ok_or("请选择录有单声部哼唱的音频片段")?.1.clone();
+        ensure(source.stretch_ticks.is_none() && source.semitones == 0, "请选择原始哼唱片段")?;
+        self.humming_target = target;
+        self.begin_humming_analysis(source, false)
+    }
+
+    fn begin_humming_analysis(&mut self, audio: AudioClip, temporary: bool) -> Result<()> {
+        self.clear_humming_audio();
+        self.humming_error = None;
+        let source = self.path.with_extension("barstride-audio").join(&audio.file);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (offset, frames) = (audio.offset, audio.frames);
+        let worker = super::engine::AudioWorker::start("哼唱音高分析", move |cancelled| {
+            let result = super::humming::transcribe_until(&source, offset, frames, cancelled).map_err(|error| error.to_string());
+            let _ = tx.send(result);
+        });
+        self.humming_audio = Some((audio, temporary));
+        let worker = worker.inspect_err(|_| self.clear_humming_audio())?;
+        self.humming_worker = Some((self.project.revision, worker));
+        self.humming_analysis = Some(rx);
+        Ok(())
+    }
+
+    pub(super) fn poll_humming(&mut self) -> Result<()> {
+        let Some(receiver) = &self.humming_analysis else { return Ok(()); };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(()),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("哼唱分析线程已退出".into()),
+        };
+        self.humming_analysis = None;
+        let worker = self.humming_worker.take();
+        let result = (|| {
+            ensure(worker.is_none_or(|(revision, _)| revision == self.project.revision),
+                "工程已变化，请重新分析哼唱")?;
+            let found = result?;
+            ensure(!found.is_empty(), "没有识别到稳定的单声部音高，请重录一段")?;
+            let audio = &self.humming_audio.as_ref().ok_or("哼唱素材不存在")?.0;
+            let timing = self.project.timing();
+            let length = audio.length(&timing) as u32;
+            let notes = super::humming::midi_notes(found, audio, &timing);
+            ensure(!notes.is_empty() && self.candidate.is_none(), "哼唱时间范围已失效，或已有候选待审")?;
+            let group = CandidateGroup::humming(&self.project, self.humming_target, audio.start, length, notes);
+            self.stage(Candidate { groups: vec![group] })
+        })();
+        if result.is_err() {
+            self.clear_humming_audio();
+        }
+        result
+    }
+
+    pub(super) fn edit_humming_candidate(&mut self, id: u32, operations: Vec<NoteOperation>) -> Result<()> {
+        let mut candidate = self.candidate.clone().ok_or("没有候选")?;
+        let group = candidate.groups.iter_mut().find(|group| group.id == id && group.humming.is_some()).ok_or("请选择哼唱候选")?;
+        let (statuses, working) = self.project_candidate(self.candidate.as_ref().expect("候选已存在"));
+        let mut working = working?;
+        let clip = statuses.into_iter().zip(&self.candidate.as_ref().expect("候选已存在").groups)
+            .find(|(_, group)| group.id == id).and_then(|(status, _)| status.ok().flatten())
+            .ok_or("找不到转录候选片段")?.1;
+        apply_notes(&mut working, clip, operations)?;
+        working.validate()?;
+        let notes = working.pattern(working.clip(clip).expect("片段存在").1).notes.clone();
+        ensure(!notes.is_empty(), "请保留至少一个候选音符，或直接放弃候选")?;
+        let previous_cost=group.batch_cost.take().unwrap_or_default();
+        group.edits = notes.into_iter().map(|note| CandidateEdit {
+            before: None, after: Note { id: 0, ..note }, deleted: false,
+        }).collect();
+        group.charge(previous_cost);
+        self.group_limits.check(&candidate.groups,0,[0,0])?;
+        self.candidate_preview(&candidate)?;
+        self.candidate = Some(candidate);
+        self.refresh_candidate_audition()
+    }
+
+    pub(super) fn audition_humming(&mut self) -> Result<()> {
+        ensure(self.candidate.as_ref().is_some_and(|candidate| candidate.groups.iter().any(|group| group.humming.is_some())), "没有可试听的哼唱候选")?;
+        let (audio,range) = self.candidate.as_ref().and_then(|candidate| candidate.groups.iter().find_map(|group| {
+            let audio=group.humming.as_ref()?.audio_source.as_ref()?;
+            group.enabled.then(||(audio.clone(),group.range()))
+        })).or_else(|| self.humming_audio.as_ref().map(|(clip, _)| {
+            (clip.clone(),clip.start..clip.start + clip.length(&self.project.timing()) as u32)
+        })).ok_or("原始音频不可用")?;
+        self.audition_audio(audio, range, None, false)
+    }
+
+    fn audition_audio(&mut self, audio: AudioClip, range: Range<u32>, path: Option<tempfile::TempPath>, paused: bool) -> Result<()> {
+        let mut probe = self.project.clone();
+        probe.tracks.clear();
+        probe.master_effects.clear();
+        probe.master_parameters.clear();
+        probe.master_automation.clear();
+        probe.master_mix_automation.clear();
+        probe.master_db = 0;
+        let track = probe.apply(Change::AddAudioTrack)?.ok_or("无法准备试听")?;
+        probe.apply(Change::AddAudioClip { track, clip: audio })?;
+        self.play_audition(&probe, Audition {
+            candidate: true, difference: path.is_some(), reference: path.is_none(), range, audio: path,
+        }, false, paused)
+    }
+
+    pub(super) fn clear_humming_audio(&mut self) {
+        if let Some((audio, true)) = self.humming_audio.take() {
+            let source = self.path.with_extension("barstride-audio").join(audio.file);
+            if let Err(error) = std::fs::remove_file(&source)
+                && error.kind() != std::io::ErrorKind::NotFound
+                && self.engine.release_audio_file_paths(std::slice::from_ref(&source)).is_ok()
+            {
+                self.playback_revision = None;
+                let _ = std::fs::remove_file(source);
+            }
+        }
+    }
+
+    pub(super) fn set_track_frozen(&mut self, track: u32, frozen: bool) -> Result<()> {
+        let source = self
+            .project
+            .tracks
+            .iter()
+            .find(|item| item.id == track)
+            .ok_or("未找到轨道")?;
+        ensure(source.kind != TrackKind::Bus, "请选择 MIDI 或音频来源轨")?;
+        if source.frozen.is_some() == frozen {
+            return Ok(());
+        }
+        let mut pending = self.project.clone();
+        if !frozen {
+            pending.set_freeze(track, None)?;
+            return self.commit(pending, History::New("解冻轨道".into()), false);
+        }
+        ensure(
+            !source.clips.is_empty() || !source.audio_clips.is_empty(),
+            "请先为该轨道添加片段",
+        )?;
+        ensure(!source.requires_live_effects(), "此轨道需要实时效果前发送或侧链输入，请先断开再冻结")?;
+        let end = self.project.end();
+        let mut stem = self.project.clone();
+        stem.tracks.retain(|item| item.id == track);
+        stem.master_db = 0;
+        let source = &mut stem.tracks[0];
+        source.mix = Mix {
+            db: 0,
+            ..Mix::default()
+        };
+        source.output_bus = None;
+        source.sends.clear();
+        source.mix_automation.retain(|lane| lane.target.pre_fader());
+
+        let folder = self.path.with_extension("barstride-audio");
+        std::fs::create_dir_all(&folder)?;
+        let temp = tempfile::Builder::new()
+            .prefix("freeze-")
+            .suffix(".part")
+            .rand_bytes(12)
+            .tempfile_in(&folder)?
+            .into_temp_path();
+        self.engine.render_stem(&stem, &temp, 0..end)?;
+        let (sample_rate, frames) = self.engine.read_wav(&temp)?;
+        let asset = temp.with_extension("wav");
+        let file = asset
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("无法建立冻结素材路径")?
+            .to_owned();
+        let mut audio = AudioClip {
+            id: 0,
+            start: 0,
+            file,
+            sample_rate,
+            source_frames: frames,
+            offset: 0,
+            frames,
+            start_remainder: 0,
+            fade_in_ms: Default::default(),
+            fade_out_ms: Default::default(),
+            ..AudioClip::default()
+        };
+        audio.fit_timeline(&self.project.timing());
+        pending.set_freeze(
+            track,
+            Some(FrozenTrack {
+                audio,
+                through: end,
+            }),
+        )?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&temp)?
+            .sync_all()?;
+        temp.persist_noclobber(&asset)?;
+        let result = self.commit(pending, History::New("冻结轨道".into()), false);
+        if result.is_err() {
+            let _ = std::fs::remove_file(&asset);
+        }
+        result
+    }
+
+    pub(super) fn cancel_stretch(&mut self) {
+        self.stretch_edit = None;
+        self.stretch_error = None;
+    }
+
+    pub(super) fn cancel_humming(&mut self) {
+        if self.humming_analysis.take().is_some() {
+            self.humming_worker = None;
+            self.clear_humming_audio();
+            self.humming_error = None;
+        }
+    }
+
+    pub(super) fn cancel_recording(&mut self) -> Result<()> {
+        if self.recording.take().is_some() {
+            let kind = self.recording_kind.take();
+            let stopped = if kind == Some(RecordingKind::Midi) {
+                self.engine.finish_midi_recording().map(|_| ())
+            } else {
+                self.engine.finish_audio(true).map(|_| ())
+            };
+            self.sync_committed()?;
+            stopped?;
+        }
+        if self.recording_pending() {
+            self.remove_recovery()?;
+            self.pending_recording = None;
+            self.pending_midi = None;
+            self.recording_kind = None;
+        }
+        Ok(())
+    }
+
+    fn recovery_path(&self) -> PathBuf {
+        self.path.with_extension("barstride-take.json")
+    }
+
+    fn remove_recovery(&self) -> Result<()> {
+        match std::fs::remove_file(self.recovery_path()) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        }
+    }
+
+    fn recover_take(&mut self) -> Result<()> {
+        let path = self.recovery_path();
+        if !path.try_exists()? { return Ok(()); }
+        let (next_id, audio, midi): (u32, Option<(u32, AudioClip)>, Option<(u32, u32, MidiTake)>) =
+            serde_json::from_reader(std::fs::File::open(path)?)?;
+        ensure(audio.is_some() != midi.is_some(), "待恢复录音格式错误")?;
+        // 恢复期间可能另存过无关修改。只在历史或当前工程确实已有同一录音时清理恢复文件。
+        let recorded = |song: &Song| {
+            if let Some((_, take)) = &audio {
+                return song.tracks.iter().any(|track| track.audio_clips.iter().any(|clip| clip.file == take.file));
+            }
+            let Some((track, start, take)) = &midi else { return false; };
+            song.tracks.iter().filter(|item| item.id == *track).any(|item| item.clips.iter().any(|clip| {
+                if clip.id < next_id || clip.start != *start { return false; }
+                let pattern = song.pattern(clip);
+                pattern.length == take.length && pattern.midi_controls == take.controls
+                    && pattern.notes.iter().map(|&note| Note { id: 0, ..note }).eq(take.notes.iter().copied())
+            }))
+        };
+        if recorded(&self.project) || self.undo.iter().chain(&self.redo).any(|(song, _)| recorded(song)) {
+            return self.remove_recovery();
+        }
+        self.pending_recording = audio;
+        self.pending_midi = midi;
+        Ok(())
+    }
+
+    pub(super) fn stop_recording(&mut self) -> Result<Option<u32>> {
+        let retry = self.recording_pending();
+        let result = self.finish_take();
+        if let Err(error) = &result {
+            if self.recording_pending() {
+                write_file(&self.recovery_path(), |file| {
+                    serde_json::to_writer(file, &(self.project.next_id, &self.pending_recording, &self.pending_midi))?;
+                    Ok(())
+                }).map_err(|save| format!("{error}，录音仍在内存中，写入恢复文件失败：{save}"))?;
+            }
+        } else if retry && !self.recording_pending() && let Err(error) = self.remove_recovery() {
+            self.sync_error = Some(format!("录音已处理，清理恢复文件失败：{error}"));
+        }
+        result
+    }
+
+    fn finish_take(&mut self) -> Result<Option<u32>> {
+        if self.recording_kind == Some(RecordingKind::Humming) {
+            self.recording.take().ok_or("当前没有哼唱录音")?;
+            self.recording_kind = None;
+            let audio = self.engine.finish_recording();
+            self.sync_committed()?;
+            let mut audio = match audio {
+                Ok(Some(audio)) => audio,
+                Ok(None) => return Ok(None),
+                Err(error) => { self.humming_error = Some(error.to_string()); return Ok(None); }
+            };
+            audio.fit_timeline(&self.project.timing());
+            if audio.frames > 0 { self.begin_humming_analysis(audio, true)?; }
+            return Ok(None);
+        }
+        if self.recording_kind == Some(RecordingKind::Midi) || self.pending_midi.is_some() {
+            if let Some(track) = self.recording.take() {
+                self.recording_kind = None;
+                let Some(take) = self.engine.finish_midi_recording()? else { return Ok(None); };
+                self.pending_midi = Some((track, self.recording_start, take));
+            }
+            let (track, start, take) = self.pending_midi.as_ref().ok_or("当前没有 MIDI 录音")?;
+            let length = take.length.min(self.project.timing().end_tick().saturating_sub(*start));
+            let notes = take.notes.iter().copied().filter(|note| note.start < length).map(|mut note| {
+                note.length = note.length.min(length - note.start);
+                note
+            }).collect::<Vec<_>>();
+            let controls = take.controls.iter().copied().filter(|event| event.tick < length).collect::<Vec<_>>();
+            let mut pending = self.project.clone();
+            let created = if notes.is_empty() && controls.is_empty() { None } else {
+                let clip = pending.add_midi_take(*track, *start, length, notes, controls)?;
+                self.commit(pending, History::New("录制 MIDI 片段".into()), false)?;
+                Some(clip)
+            };
+            self.pending_midi = None;
+            self.recording_kind = None;
+            return Ok(created);
+        }
+        if let Some(track) = self.recording.take() {
+            self.recording_kind = None;
+            let Some(mut clip) = self.engine.finish_recording()? else { return Ok(None); };
+            clip.fit_timeline(&self.project.timing());
+            ensure(clip.frames > 0, "录音范围内没有采样")?;
+            self.pending_recording = Some((track, clip));
+        }
+        let (track, clip) = self.pending_recording.clone().ok_or("当前没有录音")?;
+        let path = self.path.with_extension("barstride-audio").join(&clip.file);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)?
+            .sync_all()?;
+        let result = self.dispatch(Command::Edit(Change::AddAudioClip { track, clip }))?;
+        self.pending_recording = None;
+        Ok(result)
+    }
+
+    pub(super) fn set_drum_pad(
+        &mut self,
+        track: u32,
+        key: u8,
+        source: Option<(&str, &[u8])>,
+    ) -> Result<()> {
+        use std::io::Write;
+        use super::{drum_pads::{DrumPad, MAX_WAV_BYTES, PAD_KEYS}, song::BuiltinInstrument};
+
+        ensure(PAD_KEYS.contains(&key), "鼓垫音高超出 MIDI 36–51")?;
+        let mut pending = self.project.clone();
+        let target = pending.track_mut(track)?;
+        ensure(target.kind == TrackKind::Midi && target.builtin_instrument == BuiltinInstrument::CustomDrums
+            && target.instrument.is_none() && target.user_sfz.is_none() && target.frozen.is_none(), "请选择未冻结的自定义鼓垫轨")?;
+        let mut asset = None;
+        if let Some((name, wav)) = source {
+            ensure(name.to_ascii_lowercase().ends_with(".wav") && wav.len() <= MAX_WAV_BYTES,
+                "请选择不超过 16 MiB 的 WAV 采样")?;
+            let folder = self.path.with_extension("barstride-audio");
+            std::fs::create_dir_all(&folder)?;
+            let mut staged = tempfile::Builder::new().prefix("pad-").suffix(".part").rand_bytes(12).tempfile_in(&folder)?;
+            staged.write_all(wav)?;
+            staged.as_file().sync_all()?;
+            let (rate, frames) = self.engine.read_wav(staged.path())?;
+            ensure(frames <= u64::from(rate) * 10, "鼓垫 WAV 采样最长为 10 秒")?;
+            let path = staged.path().with_extension("wav");
+            let file = path.file_name().and_then(|part| part.to_str()).ok_or("无法建立鼓垫素材路径")?.to_owned();
+            ensure(frames >= 2, "采样至少需要两帧")?;
+            target.drum_pads.insert(key, DrumPad { file, name: name.chars().take(96).collect(), frames, settings: Default::default() });
+            drop(staged.persist_noclobber(&path)?);
+            asset = Some(path);
+        } else if target.drum_pads.remove(&key).is_none() {
+            return Ok(());
+        }
+        if let Err(error) = self.commit(pending, History::New("设置鼓垫采样".into()), true) {
+            if let Some(path) = asset { let _ = std::fs::remove_file(path); }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(super) fn slice_sample(&mut self, track: u32, key: u8, count: u8, transient: bool) -> Result<()> {
+        use super::drum_pads::PAD_KEYS;
+        ensure(PAD_KEYS.contains(&key) && count >= 2 && count <= 52 - key, "从当前鼓垫起需有 2–16 个连续位置")?;
+        let mut pending = self.project.clone();
+        let target = pending.tracks.iter_mut().find(|t| t.id == track).ok_or("未找到轨道")?;
+        ensure(target.kind == TrackKind::Midi && target.builtin_instrument == super::song::BuiltinInstrument::CustomDrums
+            && target.instrument.is_none() && target.user_sfz.is_none() && target.frozen.is_none(), "请选择未冻结的自定义鼓垫轨")?;
+        let pad = target.drum_pads.get(&key).ok_or("请先载入采样")?.clone();
+        let path = self.path.with_extension("barstride-audio").join(&pad.file);
+        let (rate, frames) = self.engine.read_wav(&path)?;
+        ensure(frames == pad.frames && frames <= 10 * u64::from(rate), "采样长度变化，请重新载入")?;
+        let cuts = super::drum_pads::cuts(&path, rate, &pad, count, transient)?;
+        for (i, range) in cuts.windows(2).enumerate() {
+            let note = key + i as u8;
+            ensure(note == key || !target.drum_pads.contains_key(&note), "目标鼓垫已使用，请预留相邻空位")?;
+            let mut slice = pad.clone();
+            slice.settings.start_frame = range[0];
+            slice.settings.end_frame = Some(range[1]);
+            slice.settings.chromatic = false;
+            slice.settings.root = None;
+            target.drum_pads.insert(note, slice);
+        }
+        self.commit(pending, History::New("采样切片到鼓垫".into()), true)
+    }
+
+    pub(super) fn configure_sample(&mut self, track: u32, key: u8, settings: super::drum_pads::SampleSettings) -> Result<()> {
+        let mut pending = self.project.clone();
+        let target = pending.track_mut(track)?;
+        ensure(target.kind == TrackKind::Midi && target.builtin_instrument == super::song::BuiltinInstrument::CustomDrums
+            && target.instrument.is_none() && target.user_sfz.is_none() && target.frozen.is_none(), "请选择未冻结的自定义鼓垫轨")?;
+        let pad = target.drum_pads.get_mut(&key).ok_or("请先载入 WAV 采样")?;
+        let (_, frames) = self.engine.read_wav(&self.path.with_extension("barstride-audio").join(&pad.file))?;
+        settings.validate(frames)?;
+        if pad.settings == settings && pad.frames == frames { return Ok(()); }
+        pad.frames = frames;
+        pad.settings = settings;
+        self.commit(pending, History::New("编辑采样参数".into()), true)
+    }
+
+    pub(super) fn import_wav(&mut self, track: u32, start: u32, path: &Path) -> Result<Option<u32>> {
+        ensure(path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("wav")), "请选择 WAV 文件")?;
+        self.import_audio(Some(track), start, path).map(Some)
+    }
+
+    pub(super) fn import_audio(&mut self, track: Option<u32>, start: u32, path: &Path) -> Result<u32> {
+        let timing = self.project.timing();
+        let end = timing.end_tick();
+        ensure(start < end, "导入起点超出时间轴")?;
+        ensure(path.is_file(), "找不到要导入的音频文件")?;
+        let mut pending = self.project.clone();
+        let track = match track {
+            Some(id) => {
+                ensure(pending.tracks.iter().any(|item| item.id == id && item.kind == TrackKind::Audio && item.frozen.is_none()), "请选择未冻结的音频轨")?;
+                id
+            }
+            None => {
+                let id = pending.apply(Change::AddAudioTrack)?.ok_or("无法创建音频轨")?;
+                pending.tracks.last_mut().expect("已添加音频轨").name = path.file_stem().and_then(|name| name.to_str()).unwrap_or("参考音频").chars().take(64).collect();
+                id
+            }
+        };
+        let folder = self.path.with_extension("barstride-audio");
+        std::fs::create_dir_all(&folder)?;
+        let mut staged = tempfile::Builder::new().prefix("import-").suffix(".part").rand_bytes(12).tempfile_in(&folder)?;
+        let (sample_rate, frames, bpm) = if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("wav")) {
+            std::io::copy(&mut std::fs::File::open(path)?, staged.as_file_mut())?;
+            let (rate, frames) = self.engine.read_wav(staged.path())?;
+            (rate, frames, super::reference_audio::source_bpm(path).ok().flatten())
+        } else {
+            let max_seconds = timing.seconds(end) - timing.seconds(start);
+            let decoded = super::reference_audio::decode_to_wav(path, staged.as_file_mut(), max_seconds)?;
+            (decoded.sample_rate, decoded.frames, decoded.source_bpm)
+        };
+        let asset = staged.path().with_extension("wav");
+        let clip = AudioClip {
+            id: 0, start, file: asset.file_name().and_then(|name| name.to_str()).ok_or("无法建立工程素材路径")?.into(),
+            sample_rate, source_frames: frames, offset: 0, frames, start_remainder: 0,
+            source_bpm_milli: bpm.map(|bpm| (bpm * 1000.0).round() as u32),
+            ..AudioClip::default()
+        };
+        ensure(clip.length(&timing) <= u64::from(end - start), "音频放不进剩余时间轴，请调整起点或换较短的文件")?;
+        let created = pending.apply(Change::AddAudioClip { track, clip })?.ok_or("没有创建音频片段")?;
+        staged.as_file().sync_all()?;
+        drop(staged.persist_noclobber(&asset)?);
+        if let Err(error) = self.commit(pending, History::New("导入参考音频".into()), false) {
+            let _ = std::fs::remove_file(&asset);
+            return Err(error);
+        }
+        Ok(created)
+    }
+
+    pub fn stop(&mut self, position: Option<f64>) -> Result<()> {
+        self.difference.cancel();
+        self.engine.play(false, position)?;
+        if self.audition.is_some() {
+            self.engine.set_metronome(self.metronome)?;
+        }
+        if self
+            .audition
+            .as_ref()
+            .is_some_and(|audition| audition.candidate || self.audition_solo)
+        {
+            self.sync_committed()?;
+        } else if self.audition.take().is_some() {
+            self.refresh_loop()?;
+        }
+        Ok(())
+    }
+
+    fn audio_references(&self) -> Result<BTreeSet<String>> {
+        let mut files = BTreeSet::new();
+        for song in std::iter::once(&self.project).chain(self.undo.iter().chain(&self.redo).map(|(song, _)| song)) {
+            for track in &song.tracks {
+                files.extend(track.audio_clips.iter().map(|item| item.file.clone()));
+                files.extend(track.user_sfz.as_ref().map(|preset| preset.sfz_bundle.clone()));
+                files.extend(track.frozen.as_ref().map(|item| item.audio.file.clone()));
+                files.extend(track.drum_pads.values().map(|item| item.file.clone()));
+            }
+        }
+        gather_audio_files(&serde_json::to_value((&self.candidate, &self.variants, &self.discarded))?, &mut files);
+        files.extend(self.pending_recording.as_ref().map(|(_, clip)| clip.file.clone()));
+        files.extend(self.humming_audio.as_ref().map(|(clip, _)| clip.file.clone()));
+        for path in [&self.path, &self.path.with_extension("agent.json")] {
+            if let Some(json) = read_project_json(path)? { gather_audio_files(&json, &mut files); }
+        }
+        Ok(files)
+    }
+
+    pub(super) fn import_user_sfz(&mut self, track: u32, path: &Path) -> Result<()> {
+        let mut pending = self.project.clone();
+        let target = pending.track_mut(track)?;
+        ensure(target.kind == TrackKind::Midi && target.frozen.is_none(), "请选择未冻结的 MIDI 轨道")?;
+        let folder = self.path.with_extension("barstride-audio");
+        let (stage, source) = super::user_sfz::UserSfz::stage(path, &folder)?;
+        target.instrument = None;
+        target.instrument_uid = None;
+        target.instrument_state = None;
+        target.builtin_instrument = super::song::BuiltinInstrument::Synth;
+        target.builtin_preset = None;
+        target.instrument_macros.clear();
+        target.reset_plugin_settings(0);
+        target.user_sfz = Some(source);
+        self.commit(pending, History::New("导入 SFZ 音色".into()), true)
+            .map_err(|error| format!("无法加载 SFZ。请检查采样和 include 是否与入口同目录或位于子目录：{error}"))?;
+        let _ = stage.keep();
+        Ok(())
+    }
+
+    pub(super) fn clean_project_assets(&mut self) -> Result<u32> {
+        let folder = self.path.with_extension("barstride-audio");
+        let Some(entries) = read_asset_folder(&folder)? else { return Ok(0); };
+        let used = self.audio_references()?;
+        let mut unused = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.to_str().is_some_and(|name| managed_audio_entry(name) && !used.contains(name)) && entry.file_type()?.is_file() {
+                unused.push(entry.path());
+            }
+        }
+        if unused.is_empty() { return Ok(0); }
+        self.stop(None)?;
+        self.playback_revision = None;
+        self.engine.release_audio_file_paths(&unused)?;
+        let mut deleted = 0;
+        for path in unused {
+            match std::fs::remove_file(&path) {
+                Ok(()) => deleted += 1,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(error) => return Err(format!("无法清理 {}：{error}", path.display()).into()),
+            }
+        }
+        Ok(deleted)
+    }
+
+    pub(super) fn collect_project(&self, directory: &Path, include_session:bool) -> Result<(u32,serde_json::Value)> {
+        let target = std::path::absolute(directory)?;
+        ensure(!target.try_exists()?, "请为归集工程选择一个新目录")?;
+        let parent = target.parent().filter(|path| path.is_dir()).ok_or("归集目录的上级目录不可用")?;
+        let stage = tempfile::Builder::new().prefix(".barstride-collect-").tempdir_in(parent)?;
+        let path = stage.path().join(self.path.file_name().ok_or("工程文件名无效")?);
+        let mut current = self.project.clone();
+        let mut scan = AssetScan::new(&self.engine, &self.path);
+        scan.update(&mut current, true);
+        self.write_project(&path, &current, None)?;
+        let agent = self.path.with_extension("agent.json");
+        let session_included=include_session && agent.try_exists()?;
+        if session_included { std::fs::copy(&agent, path.with_extension("agent.json"))?; }
+        let mut files = BTreeSet::new();
+        for entry in [&path, &path.with_extension("agent.json")] {
+            if let Some(json) = read_project_json(entry)? { gather_audio_files(&json, &mut files); }
+        }
+        let folder = path.with_extension("barstride-audio");
+        for (song, _) in self.undo.iter().chain(&self.redo) {
+            scan.include_history(song);
+        }
+        let mut skipped=Vec::new();
+        for file in &files {
+            if let Some(issue)=scan.copy(file, &folder)? {skipped.push(issue);}
+        }
+        let copied=(files.len()-skipped.len()) as u32;
+        publish_collection(stage.path(), &target)?;
+        Ok((copied,serde_json::json!({"complete":skipped.is_empty(),"skipped":skipped,
+            "copied":copied,"session_included":session_included})))
+    }
+
+    pub(super) fn refresh_assets(&mut self) -> Result<()> {
+        let mut scan = AssetScan::new(&self.engine, &self.path);
+        scan.update(&mut self.project, true);
+        for (song, _) in self.undo.iter_mut().chain(&mut self.redo) {
+            scan.update(song, true);
+        }
+        if self.autosave {
+            self.save()?;
+        }
+        self.sync_committed()
+    }
+
+    pub(super) fn relink_asset(&mut self, id: &str, source: &Path) -> Result<()> {
+        let asset = self.project.assets.iter().find(|entry| entry.id() == id)
+            .ok_or("工程未引用该素材，请重新读取素材清单")?.clone();
+        let folder = self.path.with_extension("barstride-audio");
+        self.stop(None)?;
+        asset.restore(&self.engine, &folder, source)?;
+        self.refresh_assets()
+    }
+
+    pub(super) fn clean_stretch_cache(&mut self) -> Result<()> {
+        self.stop(None)?;
+        self.playback_revision = None;
+        self.engine.clean_stretch_cache()?;
+        super::drum_pads::clean_mapping_cache(&self.path.with_extension("barstride-audio"))
+    }
+
+    pub fn seek(&mut self, tick: f64) -> Result<()> {
+        self.difference.background();
+        self.engine.seek(tick)?;
+        if self.audition.is_none() {
+            self.playback_anchor = tick;
+        }
+        Ok(())
+    }
+
+    pub fn export_wav(&mut self, output: &Path) -> Result<()> {
+        super::render::ExportJob::export_wav(self, output)
+    }
+
+    pub fn render_excerpt(
+        &self,
+        clip_id: u32,
+        request: ExcerptRequest,
+        output: &Path,
+    ) -> Result<Excerpt> {
+        Self::validate_wav_output(output)?;
+        let (excerpt, edited) = self.excerpt(clip_id, request)?;
+        self.render_window(&excerpt, edited.as_ref().unwrap_or(&self.project), output)?;
+        Ok(excerpt)
+    }
+
+    pub(super) fn validate_wav_output(output: &Path) -> Result<()> {
+        ensure(
+            output.is_absolute()
+                && output
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+                && !output.as_os_str().as_encoded_bytes().contains(&0),
+            "请输入有效的 WAV 输出路径",
+        )
+    }
+
+    pub fn candidate_version_id(&self) -> Result<Option<String>> {
+        self.candidate
+            .as_ref()
+            .map(|candidate| self.version_for_candidate(candidate))
+            .transpose()
+    }
+
+    pub(super) fn version_for_candidate(&self, candidate: &Candidate) -> Result<String> {
+        let variant = if self.candidate.is_some() { self.variant } else { 0 };
+        Ok(analysis::content_id(
+            "candidate",
+            &serde_json::to_vec(&(variant, candidate))?,
+        ))
+    }
+
+    pub fn analyze_mix_evidence(
+        &self,
+        request: MixAnalysisRequest,
+        output: Option<&Path>,
+        expected_projection: Option<&str>,
+        expected_candidate: Option<&str>,
+    ) -> Result<MixAnalysis> {
+        analysis::analyze_mix(
+            self,
+            request,
+            output,
+            expected_projection,
+            expected_candidate,
+        )
+    }
+
+    pub fn analyze_excerpt(
+        &self,
+        clip_id: u32,
+        request: ExcerptRequest,
+        measure_audio: bool,
+    ) -> Result<Analysis> {
+        let (excerpt, edited) = self.excerpt(clip_id, request)?;
+        let song = edited.as_ref().unwrap_or(&self.project);
+        self.measure_song(song, excerpt, measure_audio)
+    }
+
+    pub(super) fn analyze_staged(
+        &self,
+        song: &Song,
+        clip: u32,
+        first: u32,
+        last: u32,
+        measure_audio: bool,
+    ) -> Result<Analysis> {
+        let excerpt = Self::clip_excerpt(
+            song,
+            clip,
+            ExcerptRequest {
+                first_bar: first,
+                last_bar: last,
+                source: ExcerptSource::Candidate,
+            },
+        )?;
+        self.measure_song(song, excerpt, measure_audio)
+    }
+
+    pub(super) fn render_staged(
+        &self,
+        song: &Song,
+        clip: u32,
+        request: ExcerptRequest,
+        path: &Path,
+    ) -> Result<Excerpt> {
+        let excerpt = Self::clip_excerpt(song, clip, request)?;
+        self.render_window(&excerpt, song, path)?;
+        Ok(excerpt)
+    }
+
+    fn clip_excerpt(song: &Song, clip: u32, request: ExcerptRequest) -> Result<Excerpt> {
+        let context = ClipContext::capture(song, clip)?;
+        let timing = song.timing();
+        let ExcerptRequest {
+            first_bar: first,
+            last_bar: last,
+            source,
+        } = request;
+        let scope = context.bars(first, last).ok_or("指定小节超出片段")?;
+        let start = context.start + scope.start;
+        let end = context.start + scope.end;
+        let prior = timing.clip_bar(context.start, first.saturating_sub(2));
+        let preroll = if first == 1 {
+            timing.bar_len_at(start)
+        } else {
+            scope.start - prior
+        };
+        Ok(Excerpt {
+            clip,
+            revision: song.revision,
+            source,
+            start,
+            end,
+            audio_start: start.saturating_sub(preroll),
+            timing,
+        })
+    }
+
+    fn measure_song(&self, song: &Song, excerpt: Excerpt, measure_audio: bool) -> Result<Analysis> {
+        let mut report = analysis::inspect(song, excerpt)?;
+        if measure_audio {
+            let result = self
+                .render_measurement(&report.excerpt, song)
+                .and_then(|pcm| analysis::measure(&pcm, &report.excerpt));
+            match result {
+                Ok(levels) => report.audio = Some(levels),
+                Err(error) => report.audio_error = Some(error.to_string()),
+            }
+        }
+        Ok(report)
+    }
+
+    pub(super) fn render_window(
+        &self,
+        excerpt: &Excerpt,
+        song: &Song,
+        output: &Path,
+    ) -> Result<()> {
+        self.render_measurement(excerpt, song)?.write_audition(output)
+    }
+
+    pub(super) fn render_measurement(
+        &self,
+        excerpt: &Excerpt,
+        song: &Song,
+    ) -> Result<analysis::Measurement> {
+        ensure(
+            song.timing().seconds(excerpt.end) - song.timing().seconds(excerpt.audio_start) <= 30.0,
+            "渲染文件含预卷最多 30 秒，请缩短范围",
+        )?;
+        let started = Instant::now();
+        let result = self.engine.render_measurement(
+            song,
+            self.path.parent().ok_or("工程缺少目录")?,
+            excerpt.audio_start..excerpt.end,
+        );
+        let (count, elapsed) = self.excerpt_renders.get();
+        self.excerpt_renders
+            .set((count + 1, elapsed + started.elapsed()));
+        result
+    }
+
+    pub(super) fn excerpt_render_stats(&self) -> (u64, Duration) {
+        self.excerpt_renders.get()
+    }
+
+    fn excerpt(&self, clip_id: u32, request: ExcerptRequest) -> Result<(Excerpt, Option<Song>)> {
+        let edited = if request.source == ExcerptSource::Candidate {
+            let candidate = self
+                .candidate
+                .as_ref()
+                .filter(|candidate| candidate.groups.iter().any(|group| group.enabled))
+                .ok_or("没有可试听的候选")?;
+            Some(self.candidate_preview(candidate)?)
+        } else {
+            None
+        };
+        let excerpt =
+            Self::clip_excerpt(edited.as_ref().unwrap_or(&self.project), clip_id, request)?;
+        Ok((excerpt, edited))
+    }
+}
+
+pub(super) enum History {
+    New(String),
+    Undo(usize),
+    Redo(usize),
+}
+
+fn navigate_history<T, L>(
+    from: &mut Vec<(T, L)>,
+    to: &mut Vec<(T, L)>,
+    mut current: T,
+    index: usize,
+) {
+    while from.len() > index {
+        let (next, label) = from.pop().expect("存在目标修订");
+        to.push((current, label));
+        current = next;
+    }
+}
+
+fn change_label(change: &Change) -> &'static str {
+    match change {
+        Change::AddTrack => "新增轨道",
+        Change::AddBus => "新增 Bus",
+        Change::AddAudioTrack => "新增音频轨",
+        Change::AddAudioClip { .. } => "添加音频片段",
+        Change::TrimAudioClip { .. } => "剪裁录音",
+        Change::SplitAudioClip { .. } => "拆分音频片段",
+        Change::SetAudioStretch { .. } => "设置音频拉伸与移调",
+        Change::SetAudioClipGain { .. } => "设置片段增益",
+        Change::SetAudioClipLoop { .. } => "调整音频循环长度",
+        Change::SetAudioClipFades { .. } => "设置片段淡化",
+        Change::CrossfadeAudioClips { .. } => "交叉淡化",
+        Change::SetTrackOutput { .. } => "更改轨道输出",
+        Change::SetTrackSend { .. } => "更改轨道发送",
+        Change::SetSidechain { .. } => "更改效果器侧链",
+        Change::DeleteTrack { .. } => "删除轨道",
+        Change::SetTrack { .. } => "编辑轨道信息",
+        Change::AddClip { .. } => "新增片段",
+        Change::DeleteClip { .. } => "删除片段",
+        Change::DuplicateClip { .. } => "复制片段",
+        Change::ResizeClip { .. } => "调整片段长度",
+        Change::MoveClip { .. } | Change::MoveClipToTrack { .. } => "移动片段",
+        Change::InsertNote { .. } => "新增音符",
+        Change::EditNote(_) => "编辑音符",
+        Change::DeleteNote { .. } => "删除音符",
+        Change::Mix { .. } => "调整轨道混音",
+        Change::SetMaster { .. } => "调整主音量",
+        Change::SetTiming { .. } => "调整速度或拍号",
+        Change::SetTimingChange(_) | Change::SetTimingPoints(_) => "调整速度或拍号变点",
+        Change::SetTrackInstrument { .. } => "更换内置音色",
+        Change::SetInstrumentMacro { .. } => "调整乐器宏控制",
+        Change::Plugin { .. } | Change::SetBuiltinEffect { .. } => "更换插件",
+        Change::AddEffect { .. } => "添加效果器",
+        Change::MoveEffect { .. } => "移动效果器",
+        Change::RemoveEffect { .. } => "移除效果器",
+        Change::PluginState { .. } | Change::PluginParameter { .. } => "编辑插件参数",
+        Change::SetAutomation { .. } | Change::SetMixAutomation { .. } => "编辑自动化",
+        Change::SetMidiControls { .. } | Change::ReplaceMidiControlRange { .. } => "编辑 MIDI 控制点",
+        Change::SetSectionChords { .. } => "编辑段落和弦",
+        Change::SetMemory { .. }
+        | Change::UpsertSection { .. }
+        | Change::DeleteSection { .. }
+        | Change::Batch { .. } => "编辑工程信息",
+    }
+}
+
+#[cfg(all(test, barstride_local_verify))]
+pub(super) static HOSTED_ENGINE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(all(test, barstride_local_verify))]
+mod recording_tests {
+    use super::*;
+
+    #[test]
+    #[cfg(barstride_local_verify)]
+    fn midi_take_commits_once_and_survives_reopen() -> Result<()> {
+        let _engine = HOSTED_ENGINE_TEST.lock().unwrap_or_else(|error| error.into_inner());
+        let folder = tempfile::tempdir_in(std::path::absolute(".barstride")?)?;
+        let path = folder.path().join("键盘.json");
+        let mut bench = Workbench::open(path.clone(), true)?;
+        let track = bench.dispatch(Command::Edit(Change::AddTrack))?.unwrap();
+        let device = (0..10).find_map(|_| {
+            bench.engine.pump_messages();
+            let result = bench.engine.midi_inputs().ok()?.into_iter()
+                .find(|input| input.id != "computer-keyboard");
+            if result.is_none() { std::thread::sleep(std::time::Duration::from_millis(25)); }
+            result
+        }).ok_or("托管 MIDI 输入未就绪")?;
+        let before = bench.project.revision;
+        bench.start_take(track, 960, Some(&device.id), false)?;
+        for _ in 0..8 { bench.engine.test_midi_message(0, 0, 0); }
+        bench.engine.test_midi_message(0xb0, 64, 127);
+        bench.engine.test_midi_message(0x90, 67, 104);
+        for _ in 0..20 { bench.engine.test_midi_message(0, 0, 0); }
+        bench.engine.test_midi_message(0x80, 67, 0);
+        bench.engine.test_midi_message(0xb0, 64, 0);
+        for _ in 0..8 { bench.engine.test_midi_message(0, 0, 0); }
+        assert_eq!(bench.project.revision, before);
+        let clip = bench.stop_recording()?.expect("MIDI 片段已保存");
+        assert_eq!(bench.project.revision, before + 1);
+        let pattern = bench.project.pattern(bench.project.clip(clip).unwrap().1);
+        assert_eq!((pattern.notes[0].pitch, pattern.notes[0].velocity), (67, 104));
+        assert_eq!(pattern.midi_controls.iter().map(|event| event.value).collect::<Vec<_>>(), [127, 0]);
+        bench.dispatch(Command::Undo)?;
+        assert!(bench.project.clip(clip).is_none());
+        bench.dispatch(Command::Redo)?;
+        drop(bench);
+        let restored = Workbench::open(path, true)?;
+        assert_eq!(restored.project.clip(clip).unwrap().1.start, 960);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(barstride_local_verify)]
+    fn microphone_pitch_is_staged_before_acceptance() -> Result<()> {
+        let _engine = HOSTED_ENGINE_TEST.lock().unwrap_or_else(|error| error.into_inner());
+        let folder = tempfile::tempdir_in(std::path::absolute(".barstride")?)?;
+        let mut bench = Workbench::open(folder.path().join("哼唱.json"), true)?;
+        bench.count_in = false;
+        bench.start_humming(0, None)?;
+        for _ in 0..90 { bench.engine.test_block(); }
+        bench.stop_recording()?;
+        for _ in 0..200 {
+            bench.poll_humming()?;
+            if !bench.humming_processing() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(bench.project.revision, 0);
+        let candidate = bench.candidate.as_ref().expect("麦克风音高已生成候选");
+        assert_eq!(candidate.groups[0].edits[0].after.pitch, 78);
+        bench.accept()?;
+        assert_eq!(bench.project.revision, 1);
+        bench.dispatch(Command::Undo)?;
+        assert!(bench.project.tracks.is_empty());
+        let audio = bench.humming_audio.as_ref().unwrap().0.clone();
+        let source = bench.path.with_extension("barstride-audio").join(&audio.file);
+        for temporary in [false, true] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(Ok(Vec::new()))?;
+            bench.humming_audio = Some((audio.clone(), temporary));
+            bench.humming_analysis = Some(rx);
+            assert!(bench.poll_humming().unwrap_err().to_string().contains("稳定的单声部音高"));
+            assert!(bench.humming_audio.is_none() && !bench.humming_processing());
+            assert_eq!(source.is_file(), !temporary);
+        }
+        Ok(())
+    }
+
+    fn pcm(wav: &[u8]) -> &[u8] {
+        let mut offset = 12;
+        while offset + 8 <= wav.len() {
+            let size = u32::from_le_bytes(wav[offset + 4..offset + 8].try_into().unwrap()) as usize;
+            if &wav[offset..offset + 4] == b"data" {
+                return &wav[offset + 8..offset + 8 + size];
+            }
+            offset += 8 + size + (size % 2);
+        }
+        panic!("WAV 没有采样数据");
+    }
+
+    #[test]
+    fn records_and_trims_source_samples() -> Result<()> {
+        let _engine = HOSTED_ENGINE_TEST.lock().unwrap_or_else(|error| error.into_inner());
+        let temp = tempfile::tempdir_in(std::path::absolute(".barstride")?)?;
+        let folder = temp.path();
+        let path = folder.join("project.json");
+        let mut bench = Workbench::open(path.clone(), true)?;
+        let track = bench
+            .dispatch(Command::Edit(Change::AddAudioTrack))?
+            .unwrap();
+        let start = 240;
+        bench.start_recording(track, start)?;
+        let before = bench.project.revision;
+        for _ in 0..300 {
+            bench.engine.test_block();
+        }
+        assert_eq!(bench.project.revision, before);
+        assert!(
+            bench.transport().tick > 2400.0,
+            "{}",
+            bench.transport().tick
+        );
+        let id = bench.stop_recording()?.unwrap();
+        assert_eq!(bench.project.revision, before + 1);
+        let original = bench.project.audio_clip(id).unwrap().1.clone();
+        assert_eq!(original.start, start);
+        assert_eq!(original.sample_rate, 48000);
+        assert!(original.frames > 64000);
+        let source = path.with_extension("barstride-audio").join(&original.file);
+        let wav = std::fs::read(&source)?;
+        bench.export_wav(&folder.join("original.wav"))?;
+
+        let (trim_start, trim_end) = (start + 960, start + 2400);
+        bench.dispatch(Command::Edit(Change::TrimAudioClip {
+            clip: id,
+            start: trim_start,
+            end: trim_end,
+        }))?;
+        let trimmed = bench.project.audio_clip(id).unwrap().1.clone();
+        assert_eq!(
+            (trimmed.start, trimmed.offset, trimmed.frames),
+            (trim_start, original.offset + 24000, 36000)
+        );
+        assert!(std::fs::read(&source)? == wav, "剪裁修改了源 WAV");
+        bench.export_wav(&folder.join("trimmed.wav"))?;
+        let rendered = std::fs::read(folder.join("trimmed.wav"))?;
+        let samples = pcm(&rendered);
+        let start_frame = 30000;
+        assert_eq!(samples.len(), (start_frame + 36000) * 6);
+        assert!(samples[..start_frame * 6].iter().all(|sample| *sample == 0));
+        assert!(samples[start_frame * 6..].iter().any(|sample| *sample != 0));
+        bench.dispatch(Command::Undo)?;
+        assert_eq!(bench.project.audio_clip(id).unwrap().1, &original);
+        bench.dispatch(Command::Redo)?;
+        drop(bench);
+
+        let mut reopened = Workbench::open(path, true)?;
+        assert_eq!(reopened.project.audio_clip(id).unwrap().1, &trimmed);
+        reopened.start(f64::from(trimmed.start))?;
+        assert!(
+            (0..40)
+                .map(|_| reopened.engine.test_block())
+                .any(|rms| rms > 0.01)
+        );
+        reopened.stop(None)?;
+        reopened.export_wav(&folder.join("reopened.wav"))?;
+        assert!(
+            samples == pcm(&std::fs::read(folder.join("reopened.wav"))?),
+            "重开后导出采样不一致"
+        );
+        let mut pending = reopened.project.clone();
+        pending.set_audio_stretch(id, Some(3.0), 3)?;
+        reopened.commit(pending, History::New("测试音频拉伸".into()), false)?;
+        let revision = reopened.project.revision;
+        let cache = reopened.path.with_extension("barstride-stretch-cache");
+        let processed = std::fs::read_dir(&cache)?.next().unwrap()?.path();
+        let unrelated = cache.join("other.wav");
+        std::fs::write(&unrelated, b"unrelated")?;
+        let clip = reopened.project.audio_clip(id).unwrap().1;
+        reopened.engine.audio_waveform(clip, &reopened.project.timing())?;
+        reopened.export_wav(&folder.join("stretched.wav"))?;
+        reopened.start(f64::from(trimmed.start))?;
+        assert!((0..40).any(|_| reopened.engine.test_block() > 0.01));
+        reopened.clean_stretch_cache()?;
+        assert!(!processed.exists() && unrelated.is_file() && source.is_file());
+        assert_eq!(reopened.playback_revision, None);
+        reopened.start(f64::from(trimmed.start))?;
+        assert!(processed.is_file());
+        assert_eq!(reopened.playback_revision, Some(revision));
+        assert_eq!(reopened.project.revision, revision);
+        assert!((0..40).any(|_| {
+            reopened.engine.pump_messages();
+            std::thread::sleep(Duration::from_millis(5));
+            reopened.engine.test_block() > 0.01
+        }));
+        reopened.stop(None)?;
+        reopened.export_wav(&folder.join("rebuilt.wav"))?;
+        assert_eq!(pcm(&std::fs::read(folder.join("stretched.wav"))?), pcm(&std::fs::read(folder.join("rebuilt.wav"))?));
+        Ok(())
+    }
+}
+
+#[cfg(all(test, barstride_local_verify))]
+#[path = "../../fixtures/recovery_tests.rs"]
+mod recovery_tests;

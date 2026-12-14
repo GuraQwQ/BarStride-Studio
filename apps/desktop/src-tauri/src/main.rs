@@ -1,0 +1,341 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::{cell::RefCell, path::PathBuf};
+
+use barstride_studio::studio::{
+    session::{Action, StudioSession, TransportView, installed_data_directory},
+    song::{InstrumentMacro, Mix},
+};
+use serde_json::{Value, json};
+
+mod projects;
+mod resources;
+
+struct Desktop {
+    data: PathBuf,
+    project: PathBuf,
+    opened: Option<StudioSession>,
+    recent: projects::RecentProjects,
+}
+
+thread_local! {
+    static SESSION: RefCell<Option<Desktop>> = const { RefCell::new(None) };
+}
+
+fn with_desktop<T>(action: impl FnOnce(&mut Desktop) -> Result<T, String>) -> Result<T, String> {
+    SESSION.with(|session| {
+        let mut session = session.try_borrow_mut().map_err(|_| "工作台正在处理另一操作")?;
+        action(session.as_mut().ok_or("工作台尚未启动")?)
+    })
+}
+
+fn with_session<T>(action: impl FnOnce(&mut StudioSession) -> Result<T, String>) -> Result<T, String> {
+    with_desktop(|desktop| {
+        if desktop.opened.is_none() {
+            let opened = StudioSession::open(desktop.project.clone()).map_err(|error| error.to_string())?;
+            let _ = desktop.recent.remember(opened.project_file());
+            desktop.project = opened.project_file().to_path_buf();
+            desktop.opened = Some(opened);
+        }
+        action(desktop.opened.as_mut().expect("工程已打开"))
+    })
+}
+
+#[tauri::command]
+fn studio_app_info() -> Result<Value, String> {
+    with_desktop(|desktop| {
+        Ok(json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "dataDirectory": desktop.data.to_string_lossy(),
+        }))
+    })
+}
+
+#[tauri::command]
+fn studio_open_data_directory() -> Result<String, String> {
+    let dir = with_desktop(|desktop| Ok(desktop.data.clone()))?;
+    std::fs::create_dir_all(&dir).map_err(|error| format!("无法准备数据目录：{error}"))?;
+    #[cfg(target_os = "windows")]
+    std::process::Command::new("explorer.exe")
+        .arg(&dir)
+        .spawn()
+        .map_err(|error| format!("无法打开数据目录：{error}"))?;
+    #[cfg(target_os = "macos")]
+    std::process::Command::new("open")
+        .arg(&dir)
+        .spawn()
+        .map_err(|error| format!("无法打开数据目录：{error}"))?;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    std::process::Command::new("xdg-open")
+        .arg(&dir)
+        .spawn()
+        .map_err(|error| format!("无法打开数据目录：{error}"))?;
+    Ok(dir.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn studio_list_recent_projects() -> Result<Vec<PathBuf>, String> {
+    with_desktop(|desktop| Ok(desktop.recent.available()))
+}
+
+#[tauri::command]
+fn studio_choose_project(window: tauri::WebviewWindow, create: bool) -> Result<Option<PathBuf>, String> {
+    let directory = with_desktop(|desktop| Ok(desktop.project.parent().map(PathBuf::from)))?;
+    projects::choose(&window, directory.as_deref(), create).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn studio_switch_project(path: PathBuf, create: bool, save_changes: Option<bool>) -> Result<Value, String> {
+    with_desktop(|desktop| {
+        if let Some(opened) = &mut desktop.opened {
+            if !create && std::fs::canonicalize(&path).is_ok_and(|target| target == opened.project_file()) {
+                return Ok(opened.snapshot());
+            }
+            opened.prepare_project_switch(save_changes).map_err(|error| error.to_string())?;
+        }
+        let mut next = StudioSession::open_project(path, create).map_err(|error| error.to_string())?;
+        if let Some(mut previous) = desktop.opened.take() {
+            previous.close();
+            drop(previous);
+            next.restore_project_device();
+        }
+        desktop.project = next.project_file().to_path_buf();
+        let _ = desktop.recent.remember(&desktop.project);
+        let snapshot = next.snapshot();
+        desktop.opened = Some(next);
+        Ok(snapshot)
+    })
+}
+
+// 同步命令在桌面主线程执行，Tracktion 的 Edit 和设备由同一线程管理。
+#[tauri::command]
+fn studio_snapshot() -> Result<Value, String> {
+    with_session(|session| {
+        session.refresh_instruments();
+        Ok(session.snapshot())
+    })
+}
+
+#[tauri::command]
+fn studio_transport() -> Result<TransportView, String> {
+    with_session(|session| {
+        session.poll();
+        Ok(session.transport())
+    })
+}
+
+#[tauri::command]
+fn studio_analyze_section_harmony(section: u32) -> Result<Value, String> {
+    with_session(|session| {
+        session
+            .analyze_section_harmony(section)
+            .map_err(|error| error.to_string())
+    })
+}
+
+#[tauri::command]
+fn studio_audio_waveform(clip: u32) -> Result<Value, String> {
+    with_session(|session| {
+        session
+            .audio_waveform(clip)
+            .map_err(|error| error.to_string())
+    })
+}
+
+#[tauri::command]
+fn studio_dispatch(action: Action) -> Result<Value, String> {
+    with_session(|session| {
+        let created = session
+            .dispatch(action)
+            .map_err(|error| error.to_string())?;
+        Ok(json!({ "snapshot": session.snapshot(), "created": created }))
+    })
+}
+
+#[tauri::command]
+fn studio_drop_drum_pad(request: tauri::ipc::Request<'_>) -> Result<Value, String> {
+    let field = |field: &str| request.headers().get(field).and_then(|value| value.to_str().ok()).ok_or("鼓垫缺少录入参数");
+    let track = field("x-barstride-track")?.parse().map_err(|_| "轨道 ID 无效")?;
+    let key = field("x-barstride-key")?.parse().map_err(|_| "鼓垫音高无效")?;
+    let name: String = serde_json::from_str(field("x-barstride-name")?).map_err(|_| "采样文件名无效")?;
+    let tauri::ipc::InvokeBody::Raw(wav) = request.body() else { return Err("需要 WAV 文件内容".into()); };
+    with_session(|session| {
+        session.set_drum_pad_bytes(track, key, &name, wav).map_err(|error| error.to_string())?;
+        Ok(session.snapshot())
+    })
+}
+
+#[tauri::command]
+fn studio_preview_note(track: u32, pitch: u32, velocity: u32) -> Result<(), String> {
+    with_session(|session| session.dispatch(Action::PreviewNote { track, pitch, velocity })
+        .map(|_| ())
+        .map_err(|error| error.to_string()))
+}
+
+#[tauri::command]
+fn studio_computer_midi_note(track: u32, pitch: u32, velocity: u32) -> Result<(), String> {
+    with_session(|session| session.computer_midi_note(track, pitch, velocity).map_err(|error| error.to_string()))
+}
+
+#[tauri::command]
+fn studio_choose_vst3() -> Result<Option<String>, String> {
+    with_session(|session| session.choose_vst3().map_err(|error| error.to_string()))
+}
+
+#[tauri::command]
+async fn studio_vst3_presence(paths: Vec<String>) -> Result<Vec<&'static str>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        paths
+            .iter()
+            .map(|value| {
+                let path = std::path::Path::new(value);
+                if !path.is_absolute()
+                    || !path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("vst3"))
+                {
+                    return "unreadable";
+                }
+                match path.metadata() {
+                    Ok(meta) if meta.is_file() || meta.is_dir() => "present",
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => "missing",
+                    _ => "unreadable",
+                }
+            })
+            .collect()
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn studio_import_midi(path: std::path::PathBuf, start: u32) -> Result<serde_json::Value, String> {
+    with_session(|session| session.import_midi(&path, start).map_err(|error| error.to_string()))
+}
+
+#[tauri::command]
+fn studio_choose_midi() -> Result<Option<String>, String> {
+    with_session(|session| session.choose_media("midi").map_err(|error| error.to_string()))
+}
+
+#[tauri::command]
+fn studio_choose_audio() -> Result<Option<String>, String> {
+    with_session(|session| session.choose_media("audio").map_err(|error| error.to_string()))
+}
+
+#[tauri::command]
+fn studio_choose_stems_directory() -> Result<Option<String>, String> {
+    with_session(|session| session.choose_media("stems").map_err(|error| error.to_string()))
+}
+
+#[tauri::command]
+fn studio_choose_sfz() -> Result<Option<String>, String> {
+    with_session(|session| session.choose_media("sfz").map_err(|error| error.to_string()))
+}
+
+#[tauri::command]
+fn studio_choose_wav() -> Result<Option<String>, String> {
+    with_session(|session| session.choose_wav().map_err(|error| error.to_string()))
+}
+
+#[tauri::command]
+fn studio_preview_mix(track: u32, mix: Mix) -> Result<(), String> {
+    with_session(|session| {
+        session
+            .preview_mix(track, mix)
+            .map_err(|error| error.to_string())
+    })
+}
+
+#[tauri::command]
+fn studio_surge_patches(search: String, offset: usize) -> Result<Value, String> {
+    use barstride_studio::studio::surge;
+    surge::list(surge::Query { search: Some(search), offset: Some(offset), limit: Some(32) })
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn studio_instrument_preview(profile_id: Option<String>, vst3_path: Option<String>) -> Result<(), String> {
+    with_session(|session| session.play_instrument_preview(profile_id.as_deref(), vst3_path.as_deref()).map_err(|error| error.to_string()))
+}
+
+#[tauri::command]
+fn studio_stop_instrument_preview() -> Result<(), String> {
+    with_session(|session| { session.stop_instrument_preview(); Ok(()) })
+}
+
+#[tauri::command]
+fn studio_preview_instrument_macro(track: u32, macro_id: InstrumentMacro, value: Option<u8>) -> Result<(), String> {
+    with_session(|session| session.preview_instrument_macro(track, macro_id, value).map_err(|error| error.to_string()))
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args_os().skip(1);
+    let first = args.next();
+    if first.as_deref().is_some_and(|arg| arg == "--barstride-difference") {
+        return barstride_studio::studio::workbench::run_difference_worker();
+    }
+    if first.as_deref().is_some_and(|arg| arg == "--barstride-vst3-probe") {
+        let path = PathBuf::from(args.next().ok_or("请指定 VST3 文件")?);
+        let result = barstride_studio::studio::engine::Engine::probe_vst3(&path)?;
+        println!("{}", serde_json::to_string(&result)?);
+        return Ok(());
+    }
+    let data = std::path::absolute(installed_data_directory().unwrap_or_else(|| PathBuf::from(".barstride")))?;
+    let recent = projects::RecentProjects::new(&data);
+    let project = first.map(PathBuf::from).or_else(|| recent.available().into_iter().next())
+        .unwrap_or_else(|| data.join("studio/project.bar"));
+    let project = std::path::absolute(project)?;
+    let profile = std::path::absolute(data.join("webview-data"))?;
+    let app = tauri::Builder::default()
+        .setup(move |app| {
+            SESSION.with(|slot| *slot.borrow_mut() = Some(Desktop {
+                data, project, opened: None, recent,
+            }));
+            tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
+                .data_directory(profile.clone())
+                .build()?;
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            studio_app_info,
+            resources::studio_resources,
+            resources::studio_cancel_download,
+            studio_open_data_directory,
+            studio_snapshot,
+            studio_list_recent_projects,
+            studio_choose_project,
+            studio_switch_project,
+            studio_transport,
+            studio_analyze_section_harmony,
+            studio_audio_waveform,
+            studio_dispatch,
+            studio_drop_drum_pad,
+            studio_preview_note,
+            studio_computer_midi_note,
+            studio_choose_vst3,
+            studio_vst3_presence,
+            studio_choose_wav,
+            studio_choose_sfz,
+            studio_choose_midi,
+            studio_import_midi,
+            studio_choose_audio,
+            studio_choose_stems_directory,
+            studio_preview_mix,
+            studio_surge_patches,
+            studio_instrument_preview,
+            studio_stop_instrument_preview,
+            studio_preview_instrument_macro,
+        ])
+        .build(tauri::generate_context!())?;
+    app.run(|_, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            SESSION.with(|slot| {
+                if let Some(Desktop { opened: Some(mut session), .. }) = slot.borrow_mut().take() {
+                    session.close();
+                }
+            });
+        }
+    });
+    Ok(())
+}

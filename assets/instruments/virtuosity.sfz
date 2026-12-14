@@ -1,0 +1,43 @@
+// Virtuosity Drums · Versilian Studios、Karoryfer Lecolds、Austin McMahon · CC0 1.0
+// 以 48 kHz 起音窗口逐件配平三层，保留力度曲线并以等功率过渡。
+<global> loop_mode=one_shot
+<group> key=36
+<region> lovel=1 hivel=53 xfout_lovel=38 xfout_hivel=53 volume=35.9 sample=samples/oh_kick_snon_vl1_rr1.flac
+<region> lovel=38 hivel=96 xfin_lovel=38 xfin_hivel=53 xfout_lovel=81 xfout_hivel=96 volume=28.4 sample=samples/oh_kick_snon_vl2_rr1.flac
+<region> lovel=81 hivel=127 xfin_lovel=81 xfin_hivel=96 volume=9.8 sample=samples/oh_kick_snon_vl4_rr1.flac
+<group> key=37
+<region> lovel=1 hivel=53 xfout_lovel=38 xfout_hivel=53 volume=22.6 sample=samples/oh_snare_crossstick_vl1.flac
+<region> lovel=38 hivel=96 xfin_lovel=38 xfin_hivel=53 xfout_lovel=81 xfout_hivel=96 volume=13.8 sample=samples/oh_snare_crossstick_vl4.flac
+<region> lovel=81 hivel=127 xfin_lovel=81 xfin_hivel=96 volume=9.8 sample=samples/oh_snare_crossstick_vl7.flac
+<group> key=38
+<region> lovel=1 hivel=53 xfout_lovel=38 xfout_hivel=53 volume=16.6 sample=samples/oh_snare_center_vl4.flac
+<region> lovel=38 hivel=96 xfin_lovel=38 xfin_hivel=53 xfout_lovel=81 xfout_hivel=96 volume=4.4 sample=samples/oh_snare_center_vl18.flac
+<region> lovel=81 hivel=127 xfin_lovel=81 xfin_hivel=96 volume=-5.0 sample=samples/oh_snare_center_vl34.flac
+<group> key=42 group=1
+<region> lovel=1 hivel=53 xfout_lovel=38 xfout_hivel=53 volume=21.8 sample=samples/oh_hh_closed_vl1_rr1.flac
+<region> lovel=38 hivel=96 xfin_lovel=38 xfin_hivel=53 xfout_lovel=81 xfout_hivel=96 volume=14.3 sample=samples/oh_hh_closed_vl2_rr1.flac
+<region> lovel=81 hivel=127 xfin_lovel=81 xfin_hivel=96 volume=-1.1 sample=samples/oh_hh_closed_vl4_rr1.flac
+<group> key=44 group=1
+<region> lovel=1 hivel=53 xfout_lovel=38 xfout_hivel=53 volume=10.8 sample=samples/oh_hh_pedal_vl1_rr1.flac
+<region> lovel=38 hivel=96 xfin_lovel=38 xfin_hivel=53 xfout_lovel=81 xfout_hivel=96 volume=4.4 sample=samples/oh_hh_pedal_vl2_rr1.flac
+<region> lovel=81 hivel=127 xfin_lovel=81 xfin_hivel=96 volume=3.2 sample=samples/oh_hh_pedal_vl3_rr1.flac
+<group> key=45
+<region> lovel=1 hivel=53 xfout_lovel=38 xfout_hivel=53 volume=14.5 sample=samples/oh_ltom_center_vl2.flac
+<region> lovel=38 hivel=96 xfin_lovel=38 xfin_hivel=53 xfout_lovel=81 xfout_hivel=96 volume=2.8 sample=samples/oh_ltom_center_vl8.flac
+<region> lovel=81 hivel=127 xfin_lovel=81 xfin_hivel=96 volume=-4.8 sample=samples/oh_ltom_center_vl16.flac
+<group> key=46 group=1 off_by=1 off_mode=fast
+<region> lovel=1 hivel=53 xfout_lovel=38 xfout_hivel=53 volume=16.5 sample=samples/oh_hh_open_vl1_rr1.flac
+<region> lovel=38 hivel=96 xfin_lovel=38 xfin_hivel=53 xfout_lovel=81 xfout_hivel=96 volume=12.3 sample=samples/oh_hh_open_vl2_rr1.flac
+<region> lovel=81 hivel=127 xfin_lovel=81 xfin_hivel=96 volume=-5.1 sample=samples/oh_hh_open_vl4_rr1.flac
+<group> key=49
+<region> lovel=1 hivel=53 xfout_lovel=38 xfout_hivel=53 volume=3.4 sample=samples/oh_crash_crash_vl1_rr1.flac
+<region> lovel=38 hivel=96 xfin_lovel=38 xfin_hivel=53 xfout_lovel=81 xfout_hivel=96 volume=2.2 sample=samples/oh_crash_crash_vl2_rr1.flac
+<region> lovel=81 hivel=127 xfin_lovel=81 xfin_hivel=96 volume=0.0 sample=samples/oh_crash_crash_vl3_rr1.flac
+<group> key=50
+<region> lovel=1 hivel=53 xfout_lovel=38 xfout_hivel=53 volume=6.4 sample=samples/oh_htom_center_vl2.flac
+<region> lovel=38 hivel=96 xfin_lovel=38 xfin_hivel=53 xfout_lovel=81 xfout_hivel=96 volume=-2.9 sample=samples/oh_htom_center_vl8.flac
+<region> lovel=81 hivel=127 xfin_lovel=81 xfin_hivel=96 volume=-7.4 sample=samples/oh_htom_center_vl16.flac
+<group> key=51
+<region> lovel=1 hivel=53 xfout_lovel=38 xfout_hivel=53 volume=19.6 sample=samples/oh_ride_ride_vl1_rr1.flac
+<region> lovel=38 hivel=96 xfin_lovel=38 xfin_hivel=53 xfout_lovel=81 xfout_hivel=96 volume=8.6 sample=samples/oh_ride_ride_vl2_rr1.flac
+<region> lovel=81 hivel=127 xfin_lovel=81 xfin_hivel=96 volume=6.2 sample=samples/oh_ride_ride_vl3_rr1.flac

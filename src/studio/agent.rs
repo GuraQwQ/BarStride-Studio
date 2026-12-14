@@ -1,0 +1,1749 @@
+use std::{
+    fs,
+    hash::{DefaultHasher, Hash, Hasher},
+    path::{Path, PathBuf},
+    sync::mpsc::TryRecvError,
+    time::{Duration, Instant},
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::project::{Result, ensure, write_file};
+
+use super::{
+    agent_tools::{Sandbox, overview},
+    agent_worker::{Event, ListeningLevel, Worker},
+    agent_workflow::{
+        ArrangementStyle, Control, Goal, GoalStatus, GoalSteering, Mode, ModelSelection, Plan,
+        PlanSpec, PlanStatus, ToolCatalog, valid_text,
+    },
+    candidate::Candidate,
+    candidate_review::{self, ModelReview, ReviewTarget},
+    song::Song,
+    workbench::{ClipContext, Excerpt, ExcerptRequest, Workbench, bar_span_at},
+};
+
+#[path = "agent_control.rs"]
+mod controls;
+use controls::PendingQuestion;
+#[path = "agent_threads.rs"]
+mod threads;
+pub(super) use threads::Conversations;
+use threads::{SharedStore, ThreadState};
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct RunOptions {
+    pub mode: Mode,
+    #[serde(flatten)]
+    pub model: ModelSelection,
+    #[serde(default)]
+    pub(super) compact: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_catalog: Option<ToolCatalog>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub music_skills: Option<bool>,
+    #[serde(skip)]
+    pub(super) review: Option<ReviewTarget>,
+    #[serde(skip)]
+    pub(super) review_groups: (Vec<u32>,usize),
+    #[serde(skip)]
+    pub(super) review_windows: Vec<candidate_review::ReviewWindow>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    User,
+    Assistant,
+    Activity,
+    Result,
+    Error,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Entry {
+    pub role: Role,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<TaskTarget>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anchors: Vec<TaskTarget>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proposal_summary: Vec<ProposalSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_revision: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    options: Option<RunOptions>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct TaskTarget {
+    pub clip: u32,
+    pub track: usize,
+    pub start: u32,
+    pub length: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<u32>,
+    #[serde(default, rename = "firstBar", skip_serializing_if = "Option::is_none")]
+    pub first_bar: Option<u32>,
+    #[serde(default, rename = "lastBar", skip_serializing_if = "Option::is_none")]
+    pub last_bar: Option<u32>,
+    #[serde(default, rename = "noteIds", skip_serializing_if = "Vec::is_empty")]
+    pub note_ids: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bar_ticks: Option<u32>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ProposalSummary {
+    title: String,
+    rationale: String,
+    start: u32,
+    end: u32,
+}
+
+impl TaskTarget {
+    pub fn label(&self) -> String {
+        let bars = if let Some((first, last)) = self.first_bar.zip(self.last_bar) {
+            super::workbench::bar_span_numbers(first, last)
+        } else {
+            bar_span_at(self.start..self.start.saturating_add(self.length), self.bar_ticks.unwrap_or(super::song::BAR))
+        };
+        if self.section.is_some() {
+            format!("曲式段落 · {bars}")
+        } else {
+            format!("MIDI 轨 {} · 全曲{bars}", self.track)
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ReviewDraft {
+    revision: u32,
+    version: String,
+    selected: usize,
+    variants: Vec<(String, Candidate)>,
+    single: bool,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Transcript {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    draft: Option<ReviewDraft>,
+    #[serde(default)]
+    perception_assist: super::agent_workflow::PerceptionAssist,
+    entries: Vec<Entry>,
+    in_progress: bool,
+    last_clip: Option<u32>,
+    #[serde(default)]
+    summary: Vec<String>,
+    #[serde(default)]
+    pending_review: Option<usize>,
+    #[serde(default)]
+    usage: Vec<Value>,
+    #[serde(default)]
+    trace: Vec<TaskTrace>,
+    #[serde(default)]
+    model_review: Option<ModelReview>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    scripts:Vec<Value>,
+    #[serde(default)]
+    context: Value,
+    #[serde(default)]
+    compactions: u32,
+    #[serde(default)]
+    plan: Option<Plan>,
+    #[serde(default)]
+    goal: Option<Goal>,
+    #[serde(default)]
+    past_goals: Vec<Goal>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum StopReason {
+    Completed,
+    Cancelled,
+    Error,
+    Timeout,
+    RenderBudget,
+    TokenBudget,
+    TimeBudget,
+    CostBudget,
+    NoProgress,
+    RepeatedToolFailure,
+    Steered,
+    Interrupted,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct TaskTrace {
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    perception: Value,
+    task_id: usize,
+    mode: Mode,
+    goal_id: Option<u32>,
+    start_revision: Option<u32>,
+    end_revision: Option<u32>,
+    elapsed_ms: u64,
+    stop_reason: Option<StopReason>,
+    tool_calls: Vec<ToolTrace>,
+    candidate_groups: Vec<TraceGroup>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ToolTrace {
+    call_id: String,
+    request_id: Option<String>,
+    name: String,
+    state: ToolState,
+    revision: u32,
+    elapsed_ms: u64,
+    renders: u64,
+    render_ms: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ToolState {
+    Ok,
+    Error,
+    Waiting,
+    Interrupted,
+}
+
+impl ToolState {
+    fn result(ok: bool) -> Self {
+        if ok { Self::Ok } else { Self::Error }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct TraceGroup {
+    id: u32,
+    clip: u32,
+    track: u32,
+    start: u32,
+    end: u32,
+}
+
+impl TaskTrace {
+    fn push_tool(&mut self, tool: ToolTrace) {
+        if self.tool_calls.len() == 48 {
+            self.tool_calls.remove(0);
+        }
+        self.tool_calls.push(tool);
+    }
+
+    fn stop(&mut self, reason: StopReason) {
+        self.stop_reason = Some(reason);
+        for tool in &mut self.tool_calls {
+            if matches!(tool.state, ToolState::Waiting) {
+                tool.state = ToolState::Interrupted;
+            }
+        }
+    }
+}
+
+pub struct Conversation {
+    file: PathBuf,
+    id: String,
+    store: SharedStore,
+    transcript: ThreadState,
+    pub error: Option<String>,
+    pub interrupted: bool,
+    load_failed: bool,
+    running: Option<Run>,
+    pending_task: Option<usize>,
+    pending_plan: Option<u32>,
+    idle: Option<Worker>,
+    stopping: Option<(Worker, usize, Instant)>,
+    recovery: Option<(&'static str, usize)>,
+    question: Option<PendingQuestion>,
+}
+
+fn memory_view(mut overview: Value, enabled: bool) -> Value {
+    if !enabled {
+        overview["memory"] = json!([]);
+    }
+    overview
+}
+
+impl Conversation {
+    #[cfg(barstride_local_verify)]
+    pub fn open(project_path: &Path) -> Self {
+        Conversations::open(project_path).into_active()
+    }
+
+    fn from_thread(file: PathBuf, store: SharedStore, id: String, mut transcript: ThreadState, load_failed: bool) -> Self {
+        if transcript.trace.iter().any(|task| task.stop_reason.is_none()) {
+            for task in transcript.trace.iter_mut().filter(|task| task.stop_reason.is_none()) {
+                task.stop(StopReason::Interrupted);
+            }
+        }
+        for index in 0..transcript.entries.len() {
+            let entry = &transcript.entries[index];
+            if entry.role != Role::Activity || entry.task.is_some() {
+                continue;
+            }
+            let role = if ["已暂存", "已提交候选", "已放弃候选", "任务已停止"]
+                .iter()
+                .any(|s| entry.text.starts_with(s))
+            {
+                Some(Role::Result)
+            } else if ["候选未暂存", "任务超过", "限流", "配额", "请求失败", "连接中断"]
+                .iter()
+                .any(|s| entry.text.contains(s))
+            {
+                Some(Role::Error)
+            } else {
+                None
+            };
+            if let Some(role) = role {
+                transcript.entries[index].role = role;
+            }
+        }
+        if let Some(goal) = transcript.goal.as_mut() {
+            if goal.attempts.is_empty() && (goal.tokens_used > 0 || !goal.checkpoints.is_empty() || goal.status == GoalStatus::Running) {
+                goal.prior_cost_unknown = true;
+            }
+            if let Some(attempt) = goal.attempts.last_mut().filter(|a| a.stop_reason.is_none()) {
+                attempt.stop_reason = Some(StopReason::Interrupted);
+                attempt.cost_unknown = true;
+            }
+        }
+        let goal_interrupted = transcript
+            .goal
+            .as_ref()
+            .is_some_and(|goal| goal.status == GoalStatus::Running);
+        if goal_interrupted {
+            let goal = transcript.goal.as_mut().expect("Goal 已存档");
+            goal.status = GoalStatus::Paused;
+            goal.error = Some("上一次制作中断，可从存档继续。".into());
+            transcript.in_progress = false;
+        }
+        if transcript.in_progress
+            && transcript.trace.last().is_some_and(|task| task.mode == Mode::Review)
+        {
+            transcript.in_progress = false;
+        }
+        let interrupted = transcript.in_progress && !goal_interrupted;
+        let recovery = if interrupted {
+            transcript
+                .entries
+                .iter()
+                .rposition(|entry| entry.role == Role::User)
+                .map(|index| ("interrupted", index))
+        } else if transcript.draft.is_some() {
+            None
+        } else {
+            transcript.pending_review.map(|index| ("expired", index))
+        };
+        if interrupted {
+            transcript.entries.push(Entry {
+                role: Role::Activity,
+                text: "上一次任务中断，可重新发起。".to_owned(),
+                target: None,
+                anchors: Vec::new(),
+                proposal_summary: Vec::new(),
+                base_revision: None,
+                task: None,
+                options: None,
+            });
+        }
+        Self {
+            file,
+            id,
+            store,
+            transcript,
+            interrupted,
+            load_failed,
+            error: load_failed.then(|| "无法读取会话记录，请检查会话文件。".to_owned()),
+            running: None,
+            pending_task: None,
+            pending_plan: None,
+            idle: None,
+            stopping: None,
+            recovery,
+            question: None,
+        }
+    }
+
+    pub fn entries(&self) -> &[Entry] {
+        &self.transcript.entries
+    }
+
+    pub(super) fn perception(&self) -> Value {
+        let mut view = json!({"requested":self.transcript.perception_assist, "effective":null,
+            "reason":"unbound", "can_listen":null, "audio_delivered":false, "sources":[]});
+        if let Some(task) = self.transcript.trace.last().filter(|t| !t.perception.is_null()) {
+            let sources: std::collections::BTreeSet<_> = task.tool_calls.iter()
+                .filter(|call| matches!(call.state, ToolState::Ok) && (read_only_tool(&call.name) || matches!(call.name.as_str(), "review_pair" | "review_reveal" | "review_groups"))
+                    && (call.name != "listen_excerpt" || task.perception["audio_delivered"] == true))
+                .map(|call| &call.name).collect();
+            let mut last = task.perception.clone();
+            last["sources"] = json!(sources);
+            last["task_id"] = json!(task.task_id);
+            if self.active_task() == Some(task.task_id) {
+                last["next_requested"] = view["requested"].take();
+                return last;
+            }
+            view["last_task"] = last;
+        }
+        view
+    }
+
+    pub fn last_clip(&self) -> Option<u32> {
+        self.transcript.last_clip
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.is_some()
+    }
+
+    pub fn active_task(&self) -> Option<usize> {
+        self.running.as_ref().map(|run| run.task)
+    }
+
+    pub fn pending_task(&self) -> Option<usize> {
+        self.pending_task
+    }
+
+    pub fn recovery_view(&self, song: &Song) -> Option<Value> {
+        let (kind, index) = self.recovery?;
+        let entry = self.transcript.entries.get(index)?;
+        let clip = entry
+            .target
+            .as_ref()
+            .and_then(|target| (target.clip != 0).then_some(target.clip));
+        let valid = clip.is_none_or(|id| song.clip(id).is_some());
+        let section = entry.target.as_ref().and_then(|target| target.section);
+        Some(
+            json!({"kind":kind, "text":entry.text, "clip":clip, "section":section,
+            "anchorValid":valid && section.is_none_or(|id| song.section(id).is_ok())}),
+        )
+    }
+
+    pub fn resume(
+        &mut self,
+        song: &Song,
+        selected: Option<u32>,
+        selected_section: Option<u32>,
+    ) -> Result<()> {
+        let (_, index) = self.recovery.ok_or("没有可继续的任务")?;
+        let prior = self
+            .transcript
+            .entries
+            .get(index)
+            .ok_or("无法读取原始制作指令")?;
+        let prompt = prior.text.clone();
+        let anchor = prior.target.clone();
+        let old_clip = anchor
+            .as_ref()
+            .and_then(|target| (target.clip != 0).then_some(target.clip));
+        let clip = match old_clip {
+            Some(id) if song.clip(id).is_none() => {
+                Some(selected.ok_or("原片段已移除，请选择要继续编辑的片段")?)
+            }
+            _ => old_clip,
+        }
+        .map(|id| ClipContext::capture(song, id))
+        .transpose()?;
+        let companions = clip
+            .as_ref()
+            .map_or_else(Vec::new, |clip| clip.companions(song));
+        let note_ids = anchor
+            .as_ref()
+            .filter(|target| Some(target.clip) == clip.as_ref().map(|clip| clip.clip))
+            .map_or_else(Vec::new, |target| target.note_ids.clone());
+        ensure(
+            note_ids.is_empty()
+                || clip.as_ref().is_some_and(|clip| {
+                    note_ids
+                        .iter()
+                        .all(|id| clip.notes.iter().any(|note| note.id == *id))
+                }),
+            "原音符选区已变化，请选择当前音符重新发起任务",
+        )?;
+        let range = anchor
+            .and_then(|target| target.first_bar.zip(target.last_bar))
+            .filter(|(first, last)| {
+                *first > 0
+                    && *first <= *last
+                    && *last <= song.timing().last_bar()
+            });
+        let section = if let Some(id) = prior.target.as_ref().and_then(|target| target.section) {
+            Some(if song.section(id).is_ok() {
+                id
+            } else {
+                selected_section.ok_or("原段落已移除，请选择当前段落")?
+            })
+        } else {
+            None
+        };
+        let options = prior.options.clone().unwrap_or_default();
+        self.start_project(
+            song, clip, companions, range, section, note_ids, &prompt, false, options,
+        )
+    }
+
+    #[cfg(barstride_local_verify)]
+    pub fn start(
+        &mut self,
+        clip: impl Into<Option<ClipContext>>,
+        companions: Vec<ClipContext>,
+        prompt: &str,
+        replace: bool,
+    ) -> Result<()> {
+        self.start_inner(
+            None,
+            clip.into(),
+            companions,
+            None,
+            None,
+            Vec::new(),
+            prompt,
+            replace,
+            RunOptions::default(),
+            None,
+        )
+    }
+
+    pub fn start_project(
+        &mut self,
+        project: &Song,
+        clip: Option<ClipContext>,
+        companions: Vec<ClipContext>,
+        anchor: Option<(u32, u32)>,
+        section: Option<u32>,
+        note_ids: Vec<u32>,
+        prompt: &str,
+        replace: bool,
+        options: RunOptions,
+    ) -> Result<()> {
+        self.start_inner(
+            Some(project),
+            clip,
+            companions,
+            anchor,
+            section,
+            note_ids,
+            prompt,
+            replace,
+            options,
+            None,
+        )
+    }
+
+    pub(super) fn review_candidate(
+        &mut self,
+        workbench: &Workbench,
+        focus: Option<&str>,
+        model: ModelSelection,
+        listen: bool,
+    ) -> Result<()> {
+        ensure(!self.goal_running(), "请先暂停当前 Goal")?;
+        let (target, report) = candidate_review::inspect(workbench)?;
+        let intent = if self.goal_review_open() {
+            self.transcript.goal.as_ref().map_or(Value::Null, |goal| {
+                json!({"plan":goal.plan.spec,"guidance":goal.guidance,"protected_clips":goal.protected_clips})
+            })
+        } else {
+            self.pending_task
+                .and_then(|index| self.transcript.entries.get(index))
+                .filter(|entry| entry.role == Role::User)
+                .map_or(Value::Null, |entry| json!({"prompt":entry.text,"selection":entry.target}))
+        };
+        let review_windows = if report["projectable"] == true { candidate_review::windows(workbench, listen) } else { vec![] };
+        let (prompt,ids,total) = candidate_review::prompt(focus, intent, report)?;
+        self.start_inner(
+            Some(&workbench.project),
+            None,
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+            &prompt,
+            false,
+            RunOptions { mode: Mode::Review, model, review: Some(target), review_groups:(ids,total), review_windows, ..RunOptions::default() },
+            None,
+        )
+    }
+
+    pub(super) fn record_script(&mut self,record:Value){
+        self.transcript.scripts.retain(|item| item["change_set_id"] != record["change_set_id"]);
+        if self.transcript.scripts.len()>=4 { self.transcript.scripts.remove(0); }
+        self.transcript.scripts.push(record);
+    }
+    pub(super) fn scripts(&self) -> &[Value] { &self.transcript.scripts }
+
+    pub(super) fn save_external_review(&mut self, review:ModelReview) -> Result<()> {
+        let previous=self.transcript.model_review.replace(review);
+        if let Err(error)=self.save() {
+            self.transcript.model_review=previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(super) fn candidate_review_view(&self, workbench: &Workbench) -> Value {
+        self.transcript.model_review.as_ref().map_or(Value::Null, |report| {
+            let fresh = report.target.revision == workbench.project.revision
+                && ReviewTarget::current(workbench).is_ok_and(|target| target == report.target);
+            json!({"target":report.target,"task_id":report.task_id,"text":report.text,"fresh":fresh,"evidence":report.evidence})
+        })
+    }
+
+    fn start_inner(
+        &mut self,
+        project: Option<&Song>,
+        clip: Option<ClipContext>,
+        companions: Vec<ClipContext>,
+        anchor: Option<(u32, u32)>,
+        section: Option<u32>,
+        note_ids: Vec<u32>,
+        prompt: &str,
+        replace: bool,
+        options: RunOptions,
+        goal_candidate: Option<Candidate>,
+    ) -> Result<()> {
+        ensure(!self.is_running(), "当前任务仍在运行")?;
+        ensure(!self.load_failed, "先恢复会话文件，再发起任务")?;
+        let prompt = prompt.trim();
+        ensure(!prompt.is_empty(), "请输入制作指令")?;
+        self.poll_stopping();
+        let is_goal = goal_candidate.is_some();
+        let isolated = is_goal || options.mode == Mode::Review;
+        let memory_enabled = !self.store.borrow().memory_disabled;
+        let memory = project.filter(|_| memory_enabled).map(|song| song.memory.as_slice()).unwrap_or_default();
+        let memory_id = {
+            use sha2::{Digest, Sha256};
+            super::tool_contract::version_id("memory", &Sha256::digest(serde_json::to_vec(memory)?))
+        };
+        // 旧工程索引和工具回执也含记忆，变动后只从可见对话重建上下文。
+        let replay = !isolated && self.transcript.context["memory_id"].as_str() == Some(&memory_id);
+        let history: Vec<_> = self
+            .transcript
+            .entries
+            .iter()
+            .filter(|e| {
+                !replay
+                    && !isolated
+                    && matches!(e.role, Role::User | Role::Assistant)
+                    && e.task.is_none_or(|task| {
+                        !self.transcript.trace.iter().any(|trace| trace.task_id == task && trace.mode == Mode::Review)
+                    })
+            })
+            .collect();
+        let nearby: Vec<_> = companions
+            .iter()
+            .map(|item| {
+                serde_json::json!({
+                    "clip": item.clip, "track": item.track, "track_number": item.track_number,
+                    "start": item.start, "length": item.length, "note_count": item.notes.len()
+                })
+            })
+            .collect();
+        let task = self.transcript.entries.len();
+        let bar_ticks = project
+            .map(Song::bar_ticks)
+            .or_else(|| clip.as_ref().map(|clip| clip.bar_ticks))
+            .unwrap_or(super::song::BAR);
+        let selected_section = section
+            .map(|id| project.ok_or("请先打开工程")?.section(id))
+            .transpose()?;
+        let anchor = selected_section
+            .map(|section| section.bar_range())
+            .or(anchor);
+        let anchor_ticks = anchor.map(|(first, last)| {
+            project.map_or_else(
+                || (first - 1) * bar_ticks..last * bar_ticks,
+                |song| song.timing().bars(first, last),
+            )
+        });
+        let selection = anchor_ticks
+            .as_ref()
+            .map(|range| (range.start, range.end - range.start));
+        let target = if clip.is_some() || selection.is_some() {
+            let (start, length) = selection.unwrap_or_else(|| {
+                clip.as_ref()
+                    .map_or((0, 0), |clip| (clip.start, clip.length))
+            });
+            Some(TaskTarget {
+                clip: clip.as_ref().map_or(0, |clip| clip.clip),
+                track: clip.as_ref().map_or(0, |clip| clip.track_number),
+                start,
+                length,
+                section,
+                first_bar: anchor.map(|pair| pair.0),
+                last_bar: anchor.map(|pair| pair.1),
+                note_ids: note_ids.clone(),
+                bar_ticks: Some(bar_ticks),
+            })
+        } else {
+            None
+        };
+        let mut session = DefaultHasher::new();
+        self.file.hash(&mut session);
+        if self.id != "default" {
+            self.id.hash(&mut session);
+        }
+        let remaining_tokens = self
+            .transcript
+            .goal
+            .as_ref()
+            .filter(|_| is_goal)
+            .and_then(|goal| {
+                goal.token_budget
+                    .map(|budget| budget.saturating_sub(goal.tokens_used))
+            });
+        let precision = super::transcription::precision(prompt);
+        let request = json!({ "precision":precision, "rpc":"start", "task_id": task, "prompt": prompt,
+            "clip": clip.as_ref().map(|clip| json!({"clip": clip.clip,"track": clip.track,"length": clip.length,"bar_ticks":clip.bar_ticks,"bar_count":clip.bar_count(),"note_count": clip.notes.len(),"agent_locked": clip.agent_locked})),
+            "history": history, "summary": if isolated { &[][..] } else { &self.transcript.summary[..] }, "companions": nearby, "anchor": anchor, "anchor_ticks": anchor_ticks.filter(|_| project.is_some_and(|song| !song.timing_points.is_empty())).map(|range| [range.start, range.end]), "note_ids": note_ids, "section": selected_section,
+            "context": if replay { &self.transcript.context } else { &Value::Null },
+            "session_id": if options.mode == Mode::Review { format!("barstride-{:016x}-review-{task}", session.finish()) } else { format!("barstride-{:016x}", session.finish()) },
+            "mode": options.mode, "connection": options.model.connection, "model": options.model.model,
+            "thinking": options.model.thinking, "compact": options.compact,
+            "perception_assist": self.transcript.perception_assist, "review_window": options.review_windows.first(), "review_windows": options.review_windows, "review_pages":options.review_groups.1>16,
+            "tool_catalog": options.tool_catalog, "music_skills": options.music_skills,
+            "remaining_tokens": remaining_tokens,
+            "remaining_cost_usd": self.transcript.goal.as_ref().filter(|_| is_goal)
+                .and_then(|goal| goal.cost_budget_usd.map(|limit| limit - goal.cost_usd())),
+            "project": project.filter(|_| options.mode != Mode::Review).map(|song| memory_view(overview(song), memory_enabled)), "bar_ticks": bar_ticks }).to_string();
+        let worker = if self.idle.as_mut().is_some_and(Worker::alive) {
+            self.idle.take().expect("工作进程可用")
+        } else {
+            Worker::spawn()?
+        };
+        let sandbox = project.filter(|_| options.mode != Mode::Review).map(|project| {
+            let mut sandbox = Sandbox::new(project, clip.as_ref().map(|clip| clip.clip), anchor, note_ids.clone(), section);
+            sandbox.auto_assist = self.transcript.perception_assist == super::agent_workflow::PerceptionAssist::Auto;
+            if !isolated && !options.compact { sandbox.record_user_text(prompt); }
+            sandbox
+        });
+        let audio_listening = worker.audio_listening;
+        let started = Instant::now();
+        let run = Run {
+            memory_id,
+            memory_enabled,
+            worker,
+            clip,
+            task,
+            replace,
+            started,
+            deadline: started + Duration::from_secs(120),
+            scratch: None,
+            excerpts: Vec::new(),
+            listening: Vec::new(),
+            review_evidence: (0..options.review_windows.len().max(1)).map(|_|candidate_review::ReviewEvidence::new(&options.review_groups)).collect(),
+            sandbox,
+            anchor,
+            options: options.clone(),
+            goal_candidate,
+            goal_exclusions: Vec::new(),
+            plan: None,
+            audio_listening,
+            reference_notes: note_ids,
+            response: String::new(),
+            script:None,
+            last_tool: None,
+        };
+        let old_clip = self.transcript.last_clip;
+        let old_review = self.transcript.pending_review;
+        if let Some(clip) = &run.clip {
+            self.transcript.last_clip = Some(clip.clip);
+        }
+        self.transcript.in_progress = true;
+        if self.recovery.is_some() && self.pending_task.is_none() {
+            self.transcript.pending_review = None;
+        }
+        self.transcript.entries.push(Entry {
+            role: if isolated || options.compact {
+                Role::Activity
+            } else {
+                Role::User
+            },
+            text: if is_goal {
+                "检查制作里程碑".into()
+            } else if options.mode == Mode::Review {
+                "独立复核候选".into()
+            } else if options.compact {
+                "压缩对话上下文".into()
+            } else {
+                prompt.to_owned()
+            },
+            target,
+            anchors: Vec::new(),
+            proposal_summary: Vec::new(),
+            base_revision: project.map(|song| song.revision),
+            task: None,
+            options: Some(options),
+        });
+        let oldest_trace =
+            (self.transcript.trace.len() == 32).then(|| self.transcript.trace.remove(0));
+        let goal_id = self.transcript.goal.as_ref().filter(|_| is_goal).map(|goal| goal.id);
+        if is_goal && let Some(goal) = self.transcript.goal.as_mut() {
+            goal.start_attempt(task);
+        }
+        let requested = self.transcript.perception_assist;
+        self.transcript.trace.push(TaskTrace {
+            perception: json!({"requested":requested}),
+            task_id: task,
+            mode: run.options.mode,
+            goal_id,
+            start_revision: project.map(|song| song.revision),
+            end_revision: project.map(|song| song.revision),
+            elapsed_ms: 0,
+            stop_reason: None,
+            tool_calls: Vec::new(),
+            candidate_groups: Vec::new(),
+        });
+        if let Err(error) = self.save() {
+            self.transcript.entries.pop();
+            self.transcript.trace.pop();
+            if is_goal && let Some(goal) = self.transcript.goal.as_mut() {
+                goal.attempts.pop();
+            }
+            if let Some(oldest) = oldest_trace {
+                self.transcript.trace.insert(0, oldest);
+            }
+            self.transcript.last_clip = old_clip;
+            self.transcript.pending_review = old_review;
+            self.transcript.in_progress = self.interrupted;
+            return Err(error);
+        }
+        self.interrupted = false;
+        self.recovery = None;
+        self.error = None;
+        if run.worker.input.send(request).is_err() {
+            self.finish_trace(&run, StopReason::Error, project.map(|song| song.revision));
+            self.transcript.in_progress = false;
+            self.save()?;
+            return Err("Agent 与工作台连接中断，可以重试。".into());
+        }
+        self.running = Some(run);
+        Ok(())
+    }
+
+    pub fn cancel(&mut self) {
+        if let Some(run) = self.running.take() {
+            if run.goal_candidate.is_some()
+                && let Some(goal) = self.transcript.goal.as_mut()
+            {
+                goal.status = GoalStatus::Paused;
+            }
+            self.record(Role::Result, "任务已停止。".into(), Some(run.task));
+            self.finish_trace(&run, StopReason::Cancelled, None);
+            self.stop_worker(run);
+            if self.save().is_err() {
+                self.error = Some("会话记录写入失败。".into());
+            }
+        }
+    }
+
+    fn stop_worker(&mut self, run: Run) {
+        let _ = run
+            .worker
+            .input
+            .send(json!({"rpc":"cancel","task_id":run.task}).to_string());
+        self.stopping = Some((
+            run.worker,
+            run.task,
+            Instant::now() + Duration::from_secs(2),
+        ));
+        self.question = None;
+        self.transcript.in_progress = false;
+    }
+
+    fn trace_mut(&mut self, task: usize) -> Option<&mut TaskTrace> {
+        self.transcript
+            .trace
+            .iter_mut()
+            .rev()
+            .find(|item| item.task_id == task)
+    }
+
+    fn finish_trace(&mut self, run: &Run, reason: StopReason, revision: Option<u32>) {
+        if run.options.mode == Mode::Goal && let Some(goal) = self.transcript.goal.as_mut()
+            && let Some(a) = goal.attempts.last_mut().filter(|a| a.task_id == run.task)
+        {
+            a.elapsed_ms = milliseconds(run.started.elapsed());
+            a.stop_reason = Some(reason);
+            a.cost_unknown |= a.requests == 0;
+        }
+        if let Some(trace) = self.trace_mut(run.task) {
+            trace.elapsed_ms = milliseconds(run.started.elapsed());
+            trace.end_revision = revision.or(trace.end_revision);
+            trace.stop(reason);
+        }
+    }
+
+    fn trace_candidate(&mut self, task: usize, candidate: &Candidate) {
+        if let Some(trace) = self.trace_mut(task) {
+            trace.candidate_groups = candidate
+                .groups
+                .iter()
+                .map(|group| {
+                    let range = group.range();
+                    TraceGroup {
+                        id: group.id,
+                        clip: group.clip,
+                        track: group.track,
+                        start: range.start,
+                        end: range.end,
+                    }
+                })
+                .collect();
+        }
+    }
+
+    fn poll_stopping(&mut self) {
+        let Some((worker, task, timeout)) = self.stopping.take() else {
+            return;
+        };
+        let mut done = false;
+        let mut usage_updated = false;
+        while let Ok(message) = worker.events.try_recv() {
+            if message.task_id != task {
+                continue;
+            }
+            match message.event {
+                Event::Usage { data } => {
+                    self.record_usage(task, data);
+                    usage_updated = true;
+                }
+                Event::Cancelled | Event::Done | Event::Error { .. } => {
+                    done = true;
+                    break;
+                }
+                _ => (),
+            }
+        }
+        if done {
+            if self.idle.is_none() {
+                self.idle = Some(worker);
+            }
+        } else if Instant::now() < timeout {
+            self.stopping = Some((worker, task, timeout));
+        }
+        if usage_updated && self.save().is_err() {
+            self.error = Some("会话记录写入失败。".into());
+        }
+    }
+
+    pub fn poll(&mut self, workbench: &mut Workbench) {
+        self.poll_stopping();
+        if self.goal_running()
+            && self
+                .transcript
+                .goal
+                .as_ref()
+                .is_some_and(|goal| goal.steering.is_some())
+        {
+            let stopped = match self.apply_goal_steering(workbench) {
+                Ok(()) => StopReason::Steered,
+                Err(error) => {
+                    self.error = Some(error.to_string());
+                    if let Some(goal) = self.transcript.goal.as_mut() {
+                        goal.status = GoalStatus::Paused;
+                        goal.error = self.error.clone();
+                    }
+                    StopReason::Error
+                }
+            };
+            if let Some(run) = self.running.take() {
+                self.finish_trace(&run, stopped, Some(workbench.project.revision));
+                self.stop_worker(run);
+            }
+            if self.save().is_err() {
+                self.error = Some("会话记录写入失败。".into());
+            }
+            return;
+        }
+        let Some(mut run) = self.running.take() else {
+            self.advance_goal(workbench);
+            return;
+        };
+        let goal_run = run.options.mode == Mode::Goal;
+        if run.sandbox.is_none() && run.options.review.is_none() {
+            run.sandbox = Some(Sandbox::new(
+                &workbench.project,
+                run.clip.as_ref().map(|clip| clip.clip),
+                run.anchor,
+                Vec::new(),
+                None,
+            ));
+        }
+        let mut stopped = None;
+        let mut reusable = false;
+        let mut cancel_worker = false;
+        let mut changed = false;
+        for _ in 0..128 {
+            if goal_run && let Some(goal) = self.transcript.goal.as_mut() {
+                if let Some(a) = goal.attempts.last_mut() {
+                    let elapsed = milliseconds(run.started.elapsed());
+                    changed |= elapsed / 1000 != a.elapsed_ms / 1000;
+                    a.elapsed_ms = elapsed;
+                }
+                if goal.time_reached() {
+                    goal.status = GoalStatus::BudgetLimited;
+                    goal.error = Some(goal.budget_message().into());
+                    stopped = Some(StopReason::TimeBudget);
+                    cancel_worker = true;
+                    break;
+                }
+            }
+            let mut completed=None;
+            let event = if let Some((event,started,mut job))=run.script.take(){
+                match job.tick(workbench) {
+                    Ok(false)=>{run.script=Some((event,started,job));break;}
+                    result=>{
+                        let data=result.and_then(|_|run.sandbox.as_mut().expect("已有脚本工作副本").finish_script(workbench,job));
+                        completed=Some((started,data));
+                    }
+                }
+                event
+            }else{match run.worker.events.try_recv() {
+                Ok(message) if message.task_id == run.task => message.event,
+                Ok(_) => continue,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => Event::Error {
+                    text: run.worker.failure_hint(&self.file),
+                },
+            }};
+            changed |= !matches!(event, Event::Listening { .. });
+            match event {
+                Event::Listening { levels } => run.listening = levels,
+                Event::Text { text } => {
+                    if run.goal_candidate.is_some() || run.options.review.is_some() {
+                        run.response.push_str(&text);
+                    }
+                    if let Some(last) =
+                        self.transcript.entries.last_mut().filter(|last| {
+                            last.role == Role::Assistant && last.task == Some(run.task)
+                        })
+                    {
+                        last.text.push_str(&text);
+                    } else {
+                        self.record(Role::Assistant, text, Some(run.task));
+                    }
+                }
+                Event::Activity { text } => self.record(Role::Activity, text, Some(run.task)),
+                Event::Capabilities { audio_listening, audio_delivered, delivered_calls, precision, profile, transport_supported, model, provider, protocol, effective, reason } => {
+                    run.audio_listening = audio_listening;
+                    if let Some(sandbox)=run.sandbox.as_mut() {
+                        use super::agent_workflow::PerceptionAssist::*;
+                        sandbox.assist = match effective {
+                            Some(Light) => "light", Some(Standard) => "standard", Some(Enhanced) => "enhanced", _ => "auto",
+                        };
+                    }
+                    for evidence in &mut run.review_evidence { evidence.delivered(&delivered_calls); }
+                    if let Some(trace) = self.trace_mut(run.task) {
+                        let delivered: Vec<_> = run.excerpts.iter()
+                            .filter(|(id, _)| delivered_calls.contains(id))
+                            .map(|(id, excerpt)| json!({"call_id":id, "excerpt":excerpt})).collect();
+                        trace.perception = json!({
+                            "delivered":delivered, "precision":precision, "profile":profile, "transport_supported":transport_supported,
+                            "delivered_calls":delivered_calls,
+                            "requested": trace.perception["requested"], "effective": effective, "reason": reason,
+                            "can_listen": audio_listening, "audio_delivered": audio_delivered,
+                            "provider": provider, "model": model, "protocol": protocol
+                        });
+                    }
+                }
+                Event::Usage { data } => self.record_usage(run.task, data),
+                Event::LocalTool {
+                    call_id,
+                    name,
+                    request_id,
+                    ok,
+                    elapsed_ms,
+                } => {
+                    if let Some(trace) = self.trace_mut(run.task) {
+                        trace.push_tool(ToolTrace {
+                            call_id,
+                            request_id,
+                            name,
+                            state: ToolState::result(ok),
+                            revision: workbench.project.revision,
+                            elapsed_ms,
+                            renders: 0,
+                            render_ms: 0,
+                        });
+                    }
+                }
+                Event::Context { mut state, compactions } => {
+                    if run.goal_candidate.is_none() && run.options.review.is_none() {
+                        if state.is_object() { state["memory_id"] = json!(run.memory_id); }
+                        self.transcript.context = state;
+                        self.transcript.compactions = compactions;
+                    }
+                }
+                Event::Connection { .. } | Event::AuthPrompt { .. } => {}
+                Event::ToolCall {
+                    call_id,
+                    name,
+                    args,
+                    request_id,
+                } => {
+                    let started = completed.as_ref().map_or_else(Instant::now,|c|c.0);
+                    let revision = workbench.project.revision;
+                    if name == "ask_user" && run.options.review.is_none() {
+                        let state = match PendingQuestion::new(run.task, call_id.clone(), args) {
+                            Ok(question) if self.question.is_none() => {
+                                run.deadline = Instant::now() + Duration::from_secs(20 * 60);
+                                self.question = Some(question);
+                                ToolState::Waiting
+                            }
+                            _ => {
+                                let _ = run.tool_reply(&call_id, json!({"ok":false,"text":"无法登记问题，请一次提出一个有效的问题。"}));
+                                ToolState::Error
+                            }
+                        };
+                        if let Some(trace) = self.trace_mut(run.task) {
+                            trace.push_tool(ToolTrace {
+                                call_id,
+                                request_id,
+                                name,
+                                state,
+                                revision,
+                                elapsed_ms: milliseconds(started.elapsed()),
+                                renders: 0,
+                                render_ms: 0,
+                            });
+                        }
+                        continue;
+                    }
+                    let budget_exhausted = goal_run
+                        && (matches!(
+                            name.as_str(),
+                            "analyze_mix" | "analyze_rendered_audio" | "listen_excerpt"
+                        ) || name == "analyze_excerpt"
+                            && args["measure_audio"].as_bool() == Some(true))
+                        && self
+                            .transcript
+                            .goal
+                            .as_ref()
+                            .is_some_and(Goal::render_budget_reached);
+                    let render_stats = workbench.excerpt_render_stats();
+                    let failure_args = goal_run.then(|| args.clone());
+                    let result = if let Some((_,result))=completed {
+                        result
+                    } else if let Some(target) = &run.options.review {
+                        let index=args["window_index"].as_u64().unwrap_or_default() as usize;
+                        match run.review_evidence.get_mut(index) {
+                            Some(evidence)=>evidence.call(workbench, target, run.options.review_windows.get(index).copied(),
+                                run.audio_listening, &call_id, &name, args),
+                            None=>Err("超出已授权审查窗口".into()),
+                        }
+                    } else if budget_exhausted {
+                        Err("已达到 Goal 渲染预算，请提高预算后继续。".into())
+                    } else if name=="inspect_music_script" && matches!(run.options.mode,Mode::Ask|Mode::Edit) {
+                        let sandbox=run.sandbox.as_mut().expect("已有脚本工作副本");
+                        match sandbox.start_script(workbench,args,run.options.mode==Mode::Edit,run.deadline) {
+                            Ok(job)=>{
+                                run.script=Some((Event::ToolCall{call_id,name,args:Value::Null,request_id},started,job));
+                                break;
+                            }
+                            Err(e)=>Err(e),
+                        }
+                    } else if name == "propose_project_memory" && !run.memory_enabled {
+                        Err("本工程已关闭记忆，请勿提出记忆建议。".into())
+                    } else if name == "submit_plan" && run.options.mode == Mode::Plan {
+                        self.draft_plan(&mut run, workbench, args)
+                    } else if run.options.mode != Mode::Edit && !read_only_tool(&name) {
+                        Err("当前模式只允许读取工程和分析音乐".into())
+                    } else if name == "listen_excerpt" && args["audio_clip"].is_u64() {
+                        run.listen_reference(workbench, &call_id, args)
+                    } else if name == "listen_excerpt" {
+                        serde_json::from_value(args)
+                            .map_err(Into::into)
+                            .and_then(|request| run.listen_excerpt(workbench, request))
+                            .map(|(path, excerpt)| {
+                                let data = json!({"path":path, "excerpt":excerpt});
+                                run.excerpts.push((call_id.clone(), json!(excerpt)));
+                                data
+                            })
+                    } else {
+                        run.sandbox
+                            .as_mut()
+                            .expect("已载入工作副本")
+                            .call(workbench, &name, args)
+                            .map(|value| if name == "inspect_song_overview" {
+                                memory_view(value, run.memory_enabled)
+                            } else { value })
+                    };
+                    let elapsed_ms = milliseconds(started.elapsed());
+                    let (render_count, render_total) = workbench.excerpt_render_stats();
+                    let renders = render_count.saturating_sub(render_stats.0);
+                    let render_ms = milliseconds(render_total.saturating_sub(render_stats.1));
+                    if goal_run && let Some(goal) = self.transcript.goal.as_mut() {
+                        goal.renders_used = goal.renders_used.saturating_add(renders);
+                        if let Some(a) = goal.attempts.last_mut() {
+                            a.renders = a.renders.saturating_add(renders);
+                        }
+                    }
+                    let repeated = failure_args
+                        .is_some_and(|args| run.repeated_call(&name, args, result.is_ok()));
+                    let no_progress = repeated && result.is_ok();
+                    let label = tool_label(&name);
+                    if let Some(trace) = self.trace_mut(run.task) {
+                        trace.push_tool(ToolTrace {
+                            call_id: call_id.clone(),
+                            request_id,
+                            name,
+                            state: ToolState::result(result.is_ok()),
+                            revision,
+                            elapsed_ms,
+                            renders,
+                            render_ms,
+                        });
+                    }
+                    let reply = match result {
+                        Ok(value) => {
+                            self.record(Role::Activity, label.into(), Some(run.task));
+                            json!({"ok":true,"data":value})
+                        }
+                        Err(error) => {
+                            self.record(
+                                Role::Activity,
+                                format!("{label} · {error}"),
+                                Some(run.task),
+                            );
+                            json!({"ok":false,"text":error.to_string(),
+                                "error_info":super::tool_contract::error_info(error.as_ref())})
+                        }
+                    };
+                    // 停止时直接取消，先发工具结果会让 Worker 抢先发起下一次请求。
+                    if !budget_exhausted && !repeated && run.tool_reply(&call_id, reply).is_err() {
+                        self.error = Some("Agent 与工作台连接中断，可以重试。".into());
+                        stopped = Some(StopReason::Error);
+                    }
+                    if budget_exhausted || repeated {
+                        let (reason, status, message) = if budget_exhausted {
+                            (
+                                StopReason::RenderBudget,
+                                GoalStatus::BudgetLimited,
+                                "已达到 Goal 渲染预算，请提高预算后继续。",
+                            )
+                        } else if no_progress {
+                            (StopReason::NoProgress, GoalStatus::Paused, "连续三次重复同一查询，没有新进展，已保留最近有效存档。")
+                        } else {
+                            (
+                                StopReason::RepeatedToolFailure,
+                                GoalStatus::Paused,
+                                "同一工具和参数连续失败三次，已保留最近有效存档。",
+                            )
+                        };
+                        if let Some(goal) = self.transcript.goal.as_mut() {
+                            goal.status = status;
+                            goal.error = Some(message.into());
+                        }
+                        self.record(Role::Result, message.into(), Some(run.task));
+                        stopped = Some(reason);
+                        cancel_worker = true;
+                    }
+                }
+                Event::Done => {
+                    stopped = Some(StopReason::Completed);
+                    if let Some(target) = run.options.review.take() {
+                        let text = std::mem::take(&mut run.response);
+                        let fresh = ReviewTarget::current(workbench).is_ok_and(|current| current == target);
+                        if text.trim().is_empty() {
+                            self.error = Some("模型未返回候选复核意见，可以重试。".into());
+                            stopped = Some(StopReason::Error);
+                        } else {
+                            self.transcript.model_review = Some(ModelReview { target, task_id: Some(run.task), text,
+                                evidence: {
+                                    let mut view = run.review_evidence[0].view(run.options.review_windows.first().copied());
+                                    view["windows"] = json!(run.review_evidence.iter().zip(&run.options.review_windows)
+                                        .map(|(e,w)|e.view(Some(*w))).collect::<Vec<_>>());
+                                    view
+                                } });
+                            let message = if fresh { "候选复核完成" } else { "候选已变化，复核意见记录在原候选版本" };
+                            self.record(Role::Result, message.into(), Some(run.task));
+                        }
+                        reusable = true;
+                        break;
+                    }
+                    if let Some(candidate) = run.goal_candidate.take() {
+                        let goal = self.transcript.goal.as_mut().expect("Goal 已存档");
+                        if let Some(a) = goal.attempts.last_mut() {
+                            a.cost_unknown |= a.requests == 0;
+                        }
+                        if run.response.trim().is_empty() {
+                            let (status, reason, message) = if goal.budget_reached() {
+                                (GoalStatus::BudgetLimited, goal.budget_stop(), goal.budget_message())
+                            } else {
+                                (GoalStatus::Paused, StopReason::NoProgress, "里程碑未返回核对意见，已保留最近有效存档。")
+                            };
+                            goal.status = status;
+                            goal.error = Some(message.into());
+                            stopped = Some(reason);
+                            reusable = true;
+                            break;
+                        }
+                        if self.finish_goal_step(
+                            workbench,
+                            candidate,
+                            &run.response,
+                            std::mem::take(&mut run.goal_exclusions),
+                        ) {
+                            let goal = self.transcript.goal.as_ref().expect("Goal 已存档");
+                            if goal.status == GoalStatus::BudgetLimited {
+                                stopped = Some(goal.budget_stop());
+                            }
+                            let candidate = goal.candidate();
+                            self.trace_candidate(run.task, &candidate);
+                        } else {
+                            stopped = Some(StopReason::Error);
+                        }
+                        reusable = true;
+                        break;
+                    }
+                    if let Some(plan) = run.plan.take() {
+                        self.record(Role::Result, "制作计划待审阅。".into(), Some(run.task));
+                        self.transcript.plan = Some(plan);
+                    } else if run.options.mode == Mode::Plan {
+                        let text = "这轮没有提交可审阅的制作计划，可以补充要求后重试。".to_owned();
+                        self.error = Some(text.clone());
+                        self.record(Role::Error, text, Some(run.task));
+                        stopped = Some(StopReason::Error);
+                    }
+                    let mut sandbox=run.sandbox.take().expect("已载入工作副本");
+                    let scripts=std::mem::take(&mut sandbox.script_records);
+                    let variants=sandbox.finish();
+                    if !variants.is_empty() {
+                        let groups = &variants[0].1.groups;
+                        let summary = if let [group] = groups.as_slice()
+                            && !group.edits.is_empty()
+                            && group.edits.iter().all(|edit| edit.before.is_none())
+                        {
+                            format!("新增 {} 个音符", group.edits.len())
+                        } else {
+                            format!("{} 组改动", groups.len())
+                        };
+                        match workbench.install_variants(variants, run.replace) {
+                            Ok(()) => {
+                                for script in scripts {self.record_script(script);}
+                                workbench.candidate_thread = Some(self.id.clone());
+                                self.pending_plan = None;
+                                if let Some(previous) = self
+                                    .pending_task
+                                    .replace(run.task)
+                                    .filter(|previous| *previous != run.task)
+                                {
+                                    self.record(Role::Result, "候选已替换".into(), Some(previous));
+                                }
+                                self.transcript.pending_review = Some(run.task);
+                                if let Err(e) = self.capture_draft(workbench) {
+                                    self.error = Some(e.to_string());
+                                }
+                                let range =
+                                    workbench.candidate.as_ref().expect("刚生成候选").range();
+                                self.record(
+                                    Role::Result,
+                                    format!(
+                                        "已暂存 · {summary} · 全曲{}",
+                                        workbench.project.bar_span(range)
+                                    ),
+                                    Some(run.task),
+                                );
+                                let candidate = workbench.candidate.as_ref().expect("刚生成候选");
+                                self.trace_candidate(run.task, candidate);
+                                let timing = workbench.project.timing();
+                                self.transcript
+                                    .entries
+                                    .last_mut()
+                                    .expect("已记录候选")
+                                    .anchors = candidate
+                                    .groups
+                                    .iter()
+                                    .map(|group| {
+                                        let range = group.range();
+                                        TaskTarget {
+                                            section: group.section_id(),
+                                            clip: group.clip,
+                                            track: workbench
+                                                .project
+                                                .tracks
+                                                .iter()
+                                                .position(|track| track.id == group.track)
+                                                .map_or(0, |index| index + 1),
+                                            start: range.start,
+                                            length: range.end - range.start,
+                                            first_bar: Some(timing.bar_at(range.start)),
+                                            last_bar: Some(timing.bar_at(
+                                                range.end.saturating_sub(1).max(range.start),
+                                            )),
+                                            bar_ticks: Some(timing.bar_ticks()),
+                                            note_ids: Vec::new(),
+                                        }
+                                    })
+                                    .collect();
+                                self.transcript
+                                    .entries
+                                    .last_mut()
+                                    .expect("已记录候选")
+                                    .proposal_summary = candidate
+                                    .groups
+                                    .iter()
+                                    .map(|group| {
+                                        let range = group.range();
+                                        ProposalSummary {
+                                            title: group.title.clone(),
+                                            rationale: group.rationale.clone(),
+                                            start: range.start,
+                                            end: range.end,
+                                        }
+                                    })
+                                    .collect();
+                            }
+                            Err(error) => {
+                                self.record(
+                                    Role::Error,
+                                    format!("候选未暂存 · {error}"),
+                                    Some(run.task),
+                                );
+                                stopped = Some(StopReason::Error);
+                            }
+                        }
+                    }
+                    reusable = true;
+                }
+                Event::Cancelled => {
+                    reusable = true;
+                    stopped = Some(StopReason::Cancelled);
+                }
+                Event::Error { text } => {
+                    self.error = Some(text.clone());
+                    self.record(Role::Error, text, Some(run.task));
+                    stopped = Some(StopReason::Error);
+                }
+            }
+            if stopped.is_some() {
+                break;
+            }
+        }
+        if stopped.is_none() && Instant::now() >= run.deadline {
+            let error = "任务超过 120 秒，可以重新运行。".to_owned();
+            self.error = Some(error.clone());
+            self.record(Role::Error, error, Some(run.task));
+            stopped = Some(StopReason::Timeout);
+            cancel_worker = true;
+        }
+        if let Some(reason) = stopped {
+            self.finish_trace(&run, reason, Some(workbench.project.revision));
+            if cancel_worker {
+                self.stop_worker(run);
+            } else if reusable {
+                self.idle = Some(run.worker);
+            }
+            self.transcript.in_progress = false;
+            self.question = None;
+            if let Some(goal) = self
+                .transcript
+                .goal
+                .as_mut()
+                .filter(|goal| goal.status == GoalStatus::Running)
+                && (!reusable || matches!(reason, StopReason::Cancelled))
+                && goal_run
+            {
+                goal.status = GoalStatus::Paused;
+                goal.error = self.error.clone();
+            }
+        } else {
+            if changed && let Some(trace) = self.trace_mut(run.task) {
+                trace.elapsed_ms = milliseconds(run.started.elapsed());
+                trace.end_revision = Some(workbench.project.revision);
+            }
+            self.running = Some(run);
+        }
+        if (changed || stopped.is_some()) && self.save().is_err() {
+            self.error = Some("会话记录写入失败。".into());
+        }
+    }
+
+    fn record(&mut self, role: Role, text: String, task: Option<usize>) {
+        self.transcript.entries.push(Entry {
+            role,
+            text,
+            target: None,
+            anchors: Vec::new(),
+            proposal_summary: Vec::new(),
+            base_revision: None,
+            task,
+            options: None,
+        });
+    }
+
+    // 仅保留本会话最后一次待审状态，Goal 继续使用独立里程碑。
+    fn capture_draft(&mut self, wb: &Workbench) -> Result<()> {
+        let candidate = wb.candidate.as_ref().ok_or("没有待审候选")?;
+        let mut variants = wb.variants.clone();
+        let single = variants.is_empty();
+        if single {
+            variants.push((String::new(), candidate.clone()));
+        } else {
+            variants[wb.variant].1 = candidate.clone();
+        }
+        self.transcript.draft = Some(ReviewDraft {
+            revision: wb.project.revision,
+            version: wb.candidate_version_id()?.ok_or("缺少候选版本")?,
+            selected: wb.variant, variants, single,
+        });
+        Ok(())
+    }
+
+    pub(super) fn save_draft(&mut self, wb: &Workbench) -> Result<()> {
+        if self.goal_review_open() { return Ok(()); }
+        self.capture_draft(wb)?;
+        self.save().map_err(|e| format!("候选已暂存但会话保存失败，关闭前请重试：{e}").into())
+    }
+
+    pub(super) fn draft_label(&self) -> Option<String> {
+        let d = self.transcript.draft.as_ref()?;
+        Some(format!("应用候选改动 · {} · r{} · {}", self.id, d.revision, d.version))
+    }
+
+    pub(super) fn draft_view(&self, wb: &Workbench) -> Option<Value> {
+        let d = self.transcript.draft.as_ref()?;
+        let candidate = &d.variants.get(d.selected)?.1;
+        wb.candidate.is_none().then(|| json!({"version":d.version,"revision":d.revision,
+            "groups":candidate.groups.len(),"variants":d.variants.len()}))
+    }
+
+    pub(super) fn restore_draft(&mut self, wb: &mut Workbench) -> Result<()> {
+        ensure(wb.candidate.is_none(), "请先审查当前候选")?;
+        let Some(d) = self.transcript.draft.as_ref() else { return wb.restore_candidate() };
+        let candidate = &d.variants.get(d.selected).ok_or("候选方案编号无效")?.1;
+        ensure(!candidate.groups.is_empty() && (!d.single || d.variants.len() == 1), "候选存档无效")?;
+        let version = super::analysis::content_id("candidate", &serde_json::to_vec(&(d.selected, candidate))?);
+        ensure(version == d.version, "候选存档校验失败，请重新生成")?;
+        for (_, plan) in &d.variants {
+            wb.group_limits.check(&plan.groups, 0, [0,0])?;
+        }
+        for group in candidate.groups.iter().filter(|g| g.enabled) {
+            super::transcription::check_source(wb, group)?;
+        }
+        // 允许不相干的手动修改。重新投影时逐组检查引用、授权、锁与时间范围。
+        wb.stage_batch(candidate.clone())?;
+        wb.variants = if d.single { Vec::new() } else { d.variants.clone() };
+        wb.variant = d.selected;
+        wb.candidate_thread = Some(self.id.clone());
+        self.pending_task = self.transcript.pending_review;
+        Ok(())
+    }
+
+    pub fn finish_candidate(&mut self, text: String) {
+        self.transcript.draft = None;
+        self.pending_plan = None;
+        let task = self.pending_task.take();
+        self.transcript.pending_review = None;
+        self.record(Role::Result, text, task);
+        if self.save().is_err() {
+            self.error = Some("会话记录写入失败。".into());
+        }
+    }
+
+    pub(super) fn detach_candidate(&mut self) {
+        self.pending_plan = None;
+        if self.pending_task.is_some() || self.transcript.draft.is_some() {
+            self.finish_candidate("候选已替换".to_owned());
+        }
+    }
+
+    pub fn save(&self) -> Result<()> {
+        ensure(!self.load_failed, "会话文件无法读取")?;
+        threads::save_thread(&self.store, &self.file, &self.id, &self.transcript)
+    }
+}
+
+fn tool_label(name: &str) -> &'static str {
+    if name=="inspect_music_script" {return "预演音乐脚本";}
+    if name=="propose_music_script" {return "暂存脚本改动";}
+    if name == "inspect_arrangement" { return "分段检查编曲"; }
+    if name == "inspect_music_blocks" { return "读取音符块"; }
+    if name == "inspect_resources" { return "核对读取范围"; }
+    match name {
+        "propose_section_arrangement" => "生成段落编曲方案",
+        "propose_sections_arrangement" => "生成联合编曲方案",
+        "propose_drum_fill" => "生成段落鼓组填花",
+        "propose_bass_transition" => "生成段落贝斯连接音",
+        "propose_voice_leading" => "生成和弦声部进行",
+        "propose_melody_variation" => "生成旋律变奏",
+        "propose_rhythm_variation" => "生成反拍变奏",
+        "propose_track_output" => "暂存轨道输出",
+        "propose_track_send" => "暂存轨道发送",
+        "inspect_routing" => "读取混音路由",
+        "propose_sidechain" => "暂存侧链连接",
+        "list_instruments" => "读取可用乐器与预设",
+        "propose_track_instrument" => "暂存轨道音色",
+        "propose_midi_cc" => "暂存 MIDI 控制点",
+        "time_map" => "换算工程时间",
+        "inspect_song_overview" => "读取工程编排",
+        "read_clip_notes" => "读取片段音符",
+        "read_clip_notes_batch" => "读取多个音符范围",
+        "analyze_harmony_and_scale" => "分析和声与调性",
+        "analyze_section_harmony" => "读取段落和声建议",
+        "find_motif" => "查找音乐动机",
+        "analyze_excerpt" | "analyze_rendered_audio" => "分析指定片段",
+        "analyze_audio_clip" => "分析音频片段",
+        "compare_reference" => "比较参考音频与混音",
+        "propose_audio_stretch" => "暂存音频跟速",
+        "check_audio_hypotheses" => "核对局部听辨与音高冲突",
+        "analyze_transcription" => "分析声部、音高与节奏",
+        "verify_transcription" => "核对转录事件",
+        "propose_audio_transcription" => "暂存音频转录",
+        "analyze_mix" => "测量选区混音",
+        "lint_candidate" => "检查已暂存的候选",
+        "propose_effect_chain" => "暂存效果链改动",
+        "propose_bus" => "暂存总线路由",
+        "propose_project_memory" => "建议记入工程偏好",
+        "listen_excerpt" => "已渲染听音片段",
+        "review_pair" => "同窗复核测量",
+        "review_reveal" => "核对复核证据",
+        "review_groups" => "展开候选组详情",
+        "propose_track_and_clip" => "暂存编排改动",
+        "propose_mix_adjust" => "暂存混音改动",
+        "propose_mix_gain" => "测量并暂存轨道增益",
+        "refine_mix_gain" => "精修并暂存轨道增益",
+        "inspect_plugin_parameters" => "读取插件参数",
+        "propose_mix_automation" => "暂存混音自动化",
+        "propose_plugin_parameter" => "暂存插件参数改动",
+        "propose_variants" => "暂存多个方案",
+        "submit_plan" => "提交制作计划",
+        _ => "暂存 MIDI 改动",
+    }
+}
+
+fn read_only_tool(name: &str) -> bool {
+    if matches!(name,"inspect_resources"|"inspect_music_blocks"|"inspect_arrangement") { return true; }
+    matches!(
+        name,
+        "time_map"
+            | "inspect_song_overview"
+            | "inspect_routing"
+            | "read_clip_notes"
+            | "read_clip_notes_batch"
+            | "analyze_harmony_and_scale"
+            | "analyze_section_harmony"
+            | "find_motif"
+            | "analyze_excerpt"
+            | "analyze_rendered_audio"
+            | "analyze_mix"
+            | "analyze_audio_clip"
+            | "analyze_transcription"
+            | "check_audio_hypotheses"
+            | "verify_transcription"
+            | "compare_reference"
+            | "listen_excerpt"
+            | "inspect_plugin_parameters"
+    )
+}
+
+fn milliseconds(duration: Duration) -> u64 {
+    duration.as_millis().try_into().unwrap_or(u64::MAX)
+}
+
+struct Run {
+    memory_enabled: bool,
+    memory_id: String,
+    worker: Worker,
+    clip: Option<ClipContext>,
+    task: usize,
+    replace: bool,
+    started: Instant,
+    deadline: Instant,
+    scratch: Option<tempfile::TempDir>,
+    excerpts: Vec<(String, Value)>,
+    listening: Vec<ListeningLevel>,
+    review_evidence: Vec<candidate_review::ReviewEvidence>,
+    sandbox: Option<Sandbox>,
+    anchor: Option<(u32, u32)>,
+    options: RunOptions,
+    goal_candidate: Option<Candidate>,
+    goal_exclusions: Vec<String>,
+    plan: Option<Plan>,
+    audio_listening: bool,
+    reference_notes: Vec<u32>,
+    response: String,
+    script:Option<(Event,Instant,super::agent_tools::script::Job)>,
+    last_tool: Option<(String, Value, bool, u8)>,
+}
+
+impl Run {
+    fn repeated_call(&mut self, name: &str, args: Value, ok: bool) -> bool {
+        let count = self.last_tool.as_ref()
+            .filter(|(prev, params, result, _)| prev == name && *params == args && *result == ok)
+            .map_or(1, |(_, _, _, count)| count + 1);
+        self.last_tool = Some((name.into(), args, ok, count));
+        count >= 3
+    }
+
+    fn tool_reply(&self, call: &str, reply: Value) -> Result<()> {
+        self.worker.input.send(
+            json!({"rpc":"tool_reply","task_id":self.task,"call_id":call,"reply":reply})
+                .to_string(),
+        )?;
+        Ok(())
+    }
+
+    fn listen_reference(&mut self, wb: &Workbench, id: &str, mut args:Value)->Result<Value>{
+        ensure(self.audio_listening && self.clip.is_none(),"请在音频范围内开启听音")?;
+        ensure(self.excerpts.len()<2,"每轮最多渲染两段音频")?;
+        ensure(self.sandbox.as_ref().is_some_and(|s|s.revision()==wb.project.revision),"工程已修改，请重新选择音频")?;
+        ensure(args["source"]!="candidate","原素材试听请指定 original")?;
+        args["clip"]=args["audio_clip"].take();
+        let request:super::transcription::Listen=serde_json::from_value(args)?;
+        if self.scratch.is_none(){
+            self.scratch=Some(tempfile::tempdir_in(wb.path.parent().ok_or("工程缺少目录")?)?);
+        }
+        let path=self.scratch.as_ref().unwrap().path().join(format!("{}.wav",self.excerpts.len()));
+        let mut excerpt=request.render(wb,&path)?;
+        excerpt.as_object_mut().unwrap().remove("path");
+        if let Some((a,b))=self.anchor{
+            let range=wb.project.timing().bars(a,b);
+            ensure(excerpt["start"].as_u64()>=Some(range.start.into()) && excerpt["end"].as_u64()<=Some(range.end.into()),"试听窗口超出选择范围")?;
+        }
+        self.excerpts.push((id.into(),excerpt.clone()));
+        Ok(json!({"path":path,"excerpt":excerpt}))
+    }
+
+    fn listen_excerpt(
+        &mut self,
+        workbench: &Workbench,
+        request: ExcerptRequest,
+    ) -> Result<(PathBuf, Excerpt)> {
+        ensure(self.audio_listening, "模型听音未启用，请使用本地片段分析")?;
+        let clip = self.clip.as_ref().ok_or("请先选择 MIDI 片段")?;
+        ensure(
+            workbench.project.revision == clip.revision,
+            "工程已修改，请基于最新修订重新发送",
+        )?;
+        ensure(self.excerpts.len() < 2, "每轮最多渲染两段音频")?;
+        if self.scratch.is_none() {
+            let folder = workbench.path.parent().ok_or("工程缺少目录")?;
+            self.scratch = Some(
+                tempfile::Builder::new()
+                    .prefix(".barstride-listen-")
+                    .tempdir_in(folder)?,
+            );
+        }
+        let folder = self.scratch.as_ref().expect("已创建试听目录");
+        let path = folder.path().join(format!("{}.wav", self.excerpts.len()));
+        let staged = self.sandbox.as_ref().and_then(Sandbox::staged_song);
+        let excerpt = if request.source == super::workbench::ExcerptSource::Candidate
+            && let Some(song) = staged
+        {
+            workbench.render_staged(song, clip.clip, request, &path)?
+        } else {
+            workbench.render_excerpt(clip.clip, request, &path)?
+        };
+        Ok((path, excerpt))
+    }
+}

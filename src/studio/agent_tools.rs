@@ -1,0 +1,2043 @@
+use std::{
+    hash::{BuildHasher, Hasher, RandomState},
+    ops::Range,
+};
+
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+
+use crate::project::{Result, ensure};
+
+use super::{
+    agent_evidence::{ClipRead, ReadEvidence},
+    analysis::{self, MixAnalysis, MixAnalysisRequest, measure_mix, mix_gain_is_safe, try_mix_gain},
+    arrangement::{
+        SectionArrangement, SectionTransition, SectionsArrangement, TransitionKind,
+        analyze_section_harmony,
+    },
+    candidate::{Variation, indexed},
+    transcription::Proposal as AudioProposal,
+    candidate_lint,
+    engine::PluginParameter,
+    instrument::{self, InstrumentMacro},
+    music,
+    song::{AutomationPoint, ParamRef, ParamTarget, BuiltinEffect, Change, EffectSource, MidiControlPoint, MidiController, Mix, Note, NoteEdit, PluginParameterValue, Song, Track, TrackRole},
+    workbench::{
+        Candidate, CandidateGroup, ClipContext, ExcerptRequest, ExcerptSource, PlannedGroup,
+        PlannedVariant, VariationSelection, Workbench,
+    },
+};
+
+#[path = "music_script.rs"]
+pub mod script;
+#[path = "batch.rs"]
+mod batch;
+pub use batch::{BATCH_TOOLS, BatchError, BatchGroup, BatchRequest, batch_schema};
+
+fn overview_header(song: &Song) -> Value {
+    let mut overview = json!({"revision": song.revision, "bpm_tenths": song.bpm_tenths, "time_sig_num": song.time_sig_num,
+        "time_sig_den": song.time_sig_den, "bar_ticks": song.bar_ticks(), "end": song.end(),
+        "key_signature": song.key_signature, "sections": song.sections, "memory": song.memory });
+    overview["creative_rules"] = json!(song.creative_rules);
+    overview["master_db"] = json!(song.master_db);
+    overview["master_effects"] = json!(song.master_effects);
+    overview["timeline_end"] = json!(song.timing().end_tick());
+    overview["timing_points"] = json!(song.timing_points);
+    overview["micros_per_quarter"] = json!(song.timing().micros_per_quarter);
+    overview
+}
+
+fn overview_track(
+    song: &Song,
+    track: &Track,
+    range: Option<&Range<u32>>,
+    page: Option<(usize, usize)>,
+) -> Value {
+    let (offset, limit) = page.unwrap_or((0, usize::MAX));
+    let overlaps = |start: u32, length: u64| {
+        range.is_none_or(|range| {
+            start < range.end && u64::from(start) + length > u64::from(range.start)
+        })
+    };
+    let midi = track.clips.iter().filter_map(|clip| {
+        let pattern = song.pattern(clip);
+        overlaps(clip.start, u64::from(pattern.length)).then_some((clip, pattern))
+    });
+    let audio = track.audio_clips.iter().filter_map(|clip| {
+        let length = clip.length(&song.timing());
+        overlaps(clip.start, length).then_some((clip, length))
+    });
+    let midi_total = if range.is_some() {
+        midi.clone().count()
+    } else {
+        track.clips.len()
+    };
+    let clips = midi
+        .skip(offset)
+        .take(limit)
+        .map(|(clip, pattern)| {
+            json!({
+                "id":clip.id, "start":clip.start, "length":pattern.length,
+                "note_count":pattern.notes.len(), "agent_locked":song.clip_agent_locked(clip.id),
+            })
+        })
+        .collect::<Vec<_>>();
+    let audio_clips = audio
+        .clone()
+        .skip(offset.saturating_sub(midi_total))
+        .take(limit - clips.len())
+        .map(|(clip, length)| json!({"id":clip.id, "start":clip.start, "length":length, "duration_s":clip.frames as f64/clip.sample_rate as f64, "raw":clip.stretch_ticks.is_none() && clip.semitones==0 && clip.loop_ticks.is_none()}))
+        .collect::<Vec<_>>();
+    let mut result = json!({"id": track.id, "name": track.name, "role":track.role, "kind": track.kind,
+        "output_bus": track.output_bus, "sends":track.sends, "mix": track.mix,
+        "builtin_instrument": track.builtin_instrument, "instrument_loaded": track.instrument.is_some(),
+        "effect_loaded": !track.effects.is_empty(),
+        "user_sfz": track.user_sfz.as_ref().map(|source| &source.entry),
+        "effects": track.effects.iter().map(|effect| json!({ "id": effect.id, "source": effect.source, "sidechain":effect.sidechain })).collect::<Vec<_>>(),
+        "clips": clips, "audio_clips": audio_clips,
+    });
+    if let Some(preset) = track.builtin_preset {
+        result["builtin_preset"] = json!(preset);
+    }
+    if let Some((offset, limit)) = page {
+        let audio_total = if range.is_some() {
+            audio.count()
+        } else {
+            track.audio_clips.len()
+        };
+        let total = midi_total + audio_total;
+        let next = offset.saturating_add(limit);
+        result["instrument_profile"] = json!(instrument::track_profile(track));
+        result["instrument_macros"] = json!(instrument::macro_values(track));
+        result["clip_count"] = json!(total);
+        result["next_clip_offset"] = json!((next < total).then_some(next));
+    }
+    result
+}
+
+pub(super) fn overview(song: &Song) -> Value {
+    let mut result = overview_header(song);
+    result["tracks"] = json!(
+        song.tracks
+            .iter()
+            .map(|track| overview_track(song, track, None, None))
+            .collect::<Vec<_>>()
+    );
+    result
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct OverviewQuery {
+    track: Option<u32>,
+    section: Option<u32>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    clip_offset: Option<usize>,
+    clip_limit: Option<usize>,
+}
+
+impl OverviewQuery {
+    pub(super) fn page(self, song: &Song) -> Result<Value> {
+        if let Some(track) = self.track {
+            ensure(
+                song.tracks.iter().any(|item| item.id == track),
+                "未找到音轨",
+            )?;
+        }
+        let range = self
+            .section
+            .map(|id| song.section(id).map(|section| section.ticks(song)))
+            .transpose()?;
+        let offset = self.offset.unwrap_or_default();
+        let limit = self.limit.unwrap_or(8).clamp(1, 16);
+        let clip_offset = self.track.and(self.clip_offset).unwrap_or_default();
+        let clip_limit = if self.track.is_some() {
+            self.clip_limit.unwrap_or(16).clamp(1, 32)
+        } else {
+            8
+        };
+        let mut tracks = Vec::new();
+        let mut total = 0;
+        for track in &song.tracks {
+            if self.track.is_some_and(|id| id != track.id) {
+                continue;
+            }
+            let matches_range = range.as_ref().is_none_or(|range| {
+                track.clips.iter().any(|clip| {
+                    clip.start < range.end && clip.start + song.pattern(clip).length > range.start
+                }) || track.audio_clips.iter().any(|clip| {
+                    clip.start < range.end
+                        && u64::from(clip.start) + clip.length(&song.timing())
+                            > u64::from(range.start)
+                })
+            });
+            if self.track.is_none() && !matches_range {
+                continue;
+            }
+            if total >= offset && tracks.len() < limit {
+                tracks.push(overview_track(
+                    song,
+                    track,
+                    range.as_ref(),
+                    Some((clip_offset, clip_limit)),
+                ));
+            }
+            total += 1;
+        }
+        let next = offset.saturating_add(tracks.len());
+        let mut result = overview_header(song);
+        result["tracks"] = json!(tracks);
+        result["tracks_total"] = json!(total);
+        result["next_offset"] = json!((next < total).then_some(next));
+        Ok(result)
+    }
+}
+
+pub(super) struct Sandbox {
+    preview:Option<script::Preview>,
+    pub(super) script_records:Vec<Value>,
+    base: Song,
+    song: Song,
+    groups: Vec<CandidateGroup>,
+    alternatives: Vec<(String, Candidate)>,
+    clip: Option<u32>,
+    anchor: Option<Range<u32>>,
+    section: Option<u32>,
+    selected_notes: Vec<u32>,
+    write_scope: Option<super::candidate::WriteScope>,
+    pub(super) assist: &'static str,
+    pub(super) auto_assist: bool,
+    calls: u32,
+    read_nonce: u64,
+    readings: Vec<(String, ReadEvidence)>,
+    user_text: Vec<String>,
+}
+
+impl Sandbox {
+    pub(super) fn new(
+        song: &Song,
+        clip: Option<u32>,
+        anchor: Option<(u32, u32)>,
+        selected_notes: Vec<u32>,
+        section: Option<u32>,
+    ) -> Self {
+        let range = anchor.map(|(first, last)| song.timing().bars(first, last));
+        let write_scope = (clip.is_some() || range.is_some() || !selected_notes.is_empty()).then(|| {
+            super::candidate::WriteScope {
+                track: clip.and_then(|id| song.clip(id).map(|(t, _)| t.id)),
+                clip, range: range.clone(), notes: selected_notes.clone(),
+            }
+        });
+        Self {
+            write_scope, preview:None,script_records:Vec::new(),
+            base: song.clone(),
+            song: song.clone(),
+            groups: Vec::new(),
+            alternatives: Vec::new(),
+            clip,
+            anchor: range,
+            section,
+            selected_notes,
+            assist: "auto",
+            auto_assist: true,
+            calls: 0,
+            read_nonce: RandomState::new().build_hasher().finish(),
+            readings: Vec::new(),
+            user_text: Vec::new(),
+        }
+    }
+
+    pub(super) fn revision(&self) -> u32 { self.base.revision }
+
+    pub(super) fn record_user_text(&mut self, text: &str) {
+        self.user_text.push(text.to_owned());
+    }
+
+    pub(super) fn finish(self) -> Vec<(String, Candidate)> {
+        if !self.alternatives.is_empty() {
+            return self.alternatives;
+        }
+        if self.groups.is_empty() {
+            return Vec::new();
+        }
+        vec![(
+            "主方案".into(),
+            Candidate {
+                groups: self.groups,
+            },
+        )]
+    }
+
+    pub(super) fn staged_song(&self) -> Option<&Song> {
+        (!self.groups.is_empty()).then_some(&self.song)
+    }
+
+    fn context(&self, clip: Option<u32>) -> Result<ClipContext> {
+        ClipContext::capture(&self.song, clip.or(self.clip).ok_or("请指定 MIDI 片段")?)
+    }
+
+    fn group(&mut self, plan: PlannedGroup) -> Result<Value> {
+        ensure(self.alternatives.is_empty(), "替代方案已建立，请结束这一轮")?;
+        let before = self.song.next_id;
+        Workbench::append_group(&mut self.song, &mut self.groups, plan)?;
+        Ok(
+            json!({"group": self.groups.len(), "created_ids": (before..self.song.next_id).collect::<Vec<_>>(), "preview_only": true}),
+        )
+    }
+
+    fn note_group(
+        &mut self,
+        title: &str,
+        rationale: String,
+        changes: Vec<Change>,
+        depends_on: Vec<u32>,
+    ) -> Result<Value> {
+        self.group(PlannedGroup {
+            title: title.into(),
+            rationale,
+            depends_on,
+            changes,
+        })
+    }
+
+    fn refresh_read_view(&mut self, workbench: &Workbench) {
+        let current = &workbench.project;
+        if self.base.revision == current.revision || !self.alternatives.is_empty() {
+            return;
+        }
+        // 保留本轮已告知模型的暂存 ID，避免在正式工程分配新 ID 后换绑。
+        if self.song.next_id != self.base.next_id && current.next_id != self.base.next_id {
+            return;
+        }
+        self.song = if self.groups.is_empty() {
+            current.clone()
+        } else {
+            let Ok(projected) = workbench.candidate_preview(&Candidate {
+                groups: self.groups.clone(),
+            }) else {
+                return;
+            };
+            projected
+        };
+        self.base = current.clone();
+    }
+
+    fn register_read(&mut self, song: &Song, evidence: ReadEvidence) -> Option<String> {
+        if evidence.check(song).is_err() {
+            return None;
+        }
+        let id = format!("{:016x}-{}", self.read_nonce, self.readings.len());
+        self.readings.push((id.clone(), evidence));
+        Some(id)
+    }
+
+    fn note_evidence(
+        &self,
+        song: &Song,
+        references: &[String],
+        clip: u32,
+        changes: &[Change],
+    ) -> Result<Vec<ReadEvidence>> {
+        let mut used = Vec::new();
+        for id in references {
+            let index = self
+                .readings
+                .iter()
+                .position(|(known, _)| known == id)
+                .ok_or("读取引用不属于本轮或已过期，请重新读取相关片段或段落和声")?;
+            used.push(index);
+        }
+        for change in changes {
+            let (note, after) = match change {
+                Change::InsertNote { note, .. } | Change::DeleteNote { note, .. } => (*note, None),
+                Change::EditNote(edit) => (edit.before, Some(edit.after)),
+                _ => continue,
+            };
+            for note in std::iter::once(note).chain(after) {
+                if let Some(index) = self
+                    .readings
+                    .iter()
+                    .rposition(|(_, read)| read.covers(clip, note))
+                {
+                    used.push(index);
+                }
+            }
+        }
+        used.sort_unstable();
+        used.dedup();
+        used.into_iter()
+            .map(|index| {
+                let read = &self.readings[index].1;
+                read.check(song)?;
+                Ok(read.clone())
+            })
+            .collect()
+    }
+
+    fn note_page(&mut self, original: &Song, query: ReadNotes, max_notes: usize) -> Result<Value> {
+        let clip = self.context(query.clip)?;
+        let range = bars(&clip, query.first_bar, query.last_bar)?;
+        let evidence = ClipRead::capture(&self.song, clip.clip, range.clone())?;
+        let total = evidence.notes.len();
+        let limit = query.limit.unwrap_or(max_notes).clamp(1, max_notes);
+        let notes = evidence
+            .notes
+            .iter()
+            .skip(query.offset)
+            .take(limit)
+            .copied()
+            .collect::<Vec<_>>();
+        let next = query.offset.saturating_add(notes.len());
+        let reference = self.register_read(original, ReadEvidence::Clip(evidence));
+        let (source, revision) = if reference.is_some() {
+            ("original", original.revision)
+        } else {
+            ("candidate", clip.revision)
+        };
+        Ok(json!({"clip": clip.clip, "agent_locked": clip.agent_locked, "start": range.start,
+            "end": range.end, "total": total, "notes": notes, "next_offset": (next < total).then_some(next),
+            "source": source, "revision": revision, "evidence_ref": reference}))
+    }
+
+    fn count_call(&mut self) -> Result<()> {
+        self.calls += 1;
+        ensure(self.calls <= 12, "本轮已达到 12 次工具调用")
+    }
+
+    pub(super) fn call(&mut self, workbench: &Workbench, name: &str, args: Value) -> Result<Value> {
+        self.count_call()?;
+        if name=="propose_music_script" {return self.propose_script(workbench,args);}
+        if self.section.is_some()
+            && (name.starts_with("propose_")
+                && !matches!(
+                    name,
+                    "propose_section_arrangement"
+                        | "propose_audio_transcription"
+                        | "propose_sections_arrangement"
+                        | "propose_drum_fill"
+                        | "propose_bass_transition"
+                        | "propose_voice_leading"
+                        | "propose_mix_gain"
+                        | "propose_track_instrument"
+                        | "propose_midi_cc"
+                        | "propose_mix_automation"
+                        | "propose_plugin_parameter"
+                        | "propose_project_memory"
+                )
+                || name == "generate_accompaniment")
+        {
+            return Err("在曲式段落中使用段落编曲工具，按声部选择伴奏".into());
+        }
+        let before = (self.groups.len(), self.alternatives.len());
+        let mut reply = self.execute(workbench, name, args)?;
+        if before != (self.groups.len(), self.alternatives.len()) {
+            reply["lint"] = self.lint(workbench, false, None, None, None)
+                .unwrap_or_else(|error| json!({"unavailable":error.to_string()}));
+        }
+        Ok(reply)
+    }
+
+    fn execute(&mut self, workbench: &Workbench, name: &str, mut args: Value) -> Result<Value> {
+        if name == "inspect_arrangement" {
+            let query = read::<super::arrangement_review::Query>(args)?;
+            let song = match query.source {
+                ExcerptSource::Original => &workbench.project,
+                ExcerptSource::Candidate => self.staged_song().ok_or("没有暂存方案")?,
+            };
+            return super::arrangement_review::inspect(song, query);
+        }
+        if name == "inspect_music_blocks" {
+            return read::<super::resource::MusicBlocks>(args)?.read(&workbench.project);
+        }
+        if name == "inspect_resources" {
+            return super::resource::capture(workbench, serde_json::from_value(args["scopes"].clone())?);
+        }
+        if !(name.starts_with("propose_") || matches!(name, "generate_accompaniment" | "refine_mix_gain")) {
+            return self.execute_inner(workbench, name, args);
+        }
+        let input=super::tool_contract::cost(name,&args,0);
+        workbench.group_limits.check(&self.groups,1,input)?;
+        let reads: Vec<super::resource::EvidenceRef> = args.as_object_mut().and_then(|obj| obj.remove("read_set"))
+            .map(serde_json::from_value).transpose()?.unwrap_or_default();
+        ensure(reads.len()<=32, "读取引用最多 32 个")?;
+        for reference in &reads {reference.check(&workbench.project)?;}
+        let scope = self.write_scope.clone();
+        // 同时覆盖直接提案、批量组、衍生变奏和多方案。失败仅撤销本次工具调用。
+        let prior = self.song.clone();
+        let count = self.groups.len();
+        let alternatives = self.alternatives.clone();
+        let bind = |group: &mut CandidateGroup| -> Result<()> {
+            if let Some(scope)=&scope {group.write_scope = Some(scope.clone());}
+            group.read_evidence.extend(reads.iter().cloned().map(ReadEvidence::Resource));
+            group.check_scope(&prior)
+        };
+        let result = self.execute_inner(workbench, name, args).and_then(|reply| {
+            let added=&mut self.groups[count..];
+            super::tool_contract::budget("batch_groups",0,added.len(),workbench.group_limits.batch)?;
+            for (i,group) in added.iter_mut().enumerate() {
+                bind(group)?;
+                group.charge(if i==0 {input} else {[0,0]});
+            }
+            workbench.group_limits.check(&self.groups,0,[0,0])?;
+            for (_, variant) in &mut self.alternatives {
+                for group in &mut variant.groups { bind(group)?; }
+                if let Some(group)=variant.groups.first_mut(){group.charge(input);}
+                super::tool_contract::budget("batch_groups",0,variant.groups.len(),workbench.group_limits.batch)?;
+                workbench.group_limits.check(&variant.groups,0,[0,0])?;
+            }
+            Ok(reply)
+        });
+        if result.is_err() {
+            self.groups.truncate(count);
+            self.song = prior;
+            self.alternatives = alternatives;
+        }
+        result
+    }
+
+    fn execute_inner(&mut self, workbench: &Workbench, name: &str, args: Value) -> Result<Value> {
+        match name {
+            "time_map" => {
+                self.refresh_read_view(workbench);
+                self.song.timing().query(read(args)?)
+            }
+            "inspect_song_overview" => {
+                let query: OverviewQuery = read(args)?;
+                self.refresh_read_view(workbench);
+                query.page(&self.song)
+            }
+            "inspect_routing" => {
+                self.refresh_read_view(workbench);
+                let mut routing = self.song.routing_view();
+                let mut ports = Vec::new();
+                for track in &self.song.tracks {
+                    for effect in &track.effects {
+                        if matches!(effect.source, EffectSource::Vst3 { .. }) {
+                            if let Ok(info) = workbench.engine.plugin_info(track.id, effect.id) {
+                                ports.push(json!({"track":track.id,"effect_id":effect.id,"inputs":info["inputs"]}));
+                            }
+                        }
+                    }
+                }
+                for (slot, _, _) in self.song.master_vst3_slots() {
+                    if let Ok(info) = workbench.engine.plugin_info(0, slot) {
+                        ports.push(json!({"track":0,"effect_id":slot,"inputs":info["inputs"]}));
+                    }
+                }
+                routing["vst3_inputs"] = json!(ports);
+                routing["vst3_effects"] = json!(workbench.engine.vst3_effects());
+                Ok(routing)
+            }
+            "list_surge_patches" => super::surge::list(read(args)?),
+            "list_instruments" => instrument::catalog(&workbench.engine),
+            "propose_track_instrument" => {
+                let input: InstrumentChoice = read(args)?;
+                let track = self.song.tracks.iter().find(|track| track.id == input.track).ok_or("未找到目标轨道")?;
+                if let Some(clip) = self.clip {
+                    ensure(track.clips.iter().any(|item| item.id == clip), "请选择当前片段所在轨道")?;
+                } else if let Some(anchor) = &self.anchor {
+                    ensure(track.clips.iter().any(|clip| clip.start < anchor.end && clip.start + self.song.pattern(clip).length > anchor.start),
+                        "目标轨道在选区内没有片段")?;
+                }
+                let mut unique = std::collections::BTreeSet::new();
+                ensure(input.macros.iter().all(|value| unique.insert(value.id)), "同一个宏只能设置一次")?;
+                let key = input.instrument.trim();
+                let builtin = key.starts_with("builtin:") || key.starts_with("surge:");
+                let selection = instrument::selection(&workbench.engine, input.track, builtin.then_some(key), (!builtin).then_some(key))?;
+                let mut changes = vec![selection];
+                changes.extend(input.macros.into_iter().map(|value| Change::SetInstrumentMacro {
+                    track: input.track, r#macro: value.id, value: value.value,
+                }));
+                self.note_group("更换轨道音色", input.rationale, changes, input.depends_on)
+            }
+            "propose_midi_cc" => {
+                let input: MidiCc = read(args)?;
+                let target = self.context(input.clip)?;
+                ensure(self.clip.is_none_or(|clip| clip == target.clip), "请选择当前 MIDI 片段")?;
+                ensure(!target.agent_locked, "该 MIDI 片段已锁定 Agent 编辑")?;
+                ensure(input.points.len() <= 128, "每组最多支持 128 个控制点")?;
+                let mut range = bars(&target, input.first_bar, input.last_bar)?;
+                if let Some(anchor) = &self.anchor {
+                    range.start = range.start.max(anchor.start.saturating_sub(target.start));
+                    range.end = range.end.min(anchor.end.saturating_sub(target.start));
+                }
+                ensure(range.start < range.end && input.points.iter().all(|point| range.contains(&point.tick)), "MIDI 控制点超出用户选区")?;
+                let title = format!("编辑 {}", input.controller.label());
+                self.note_group(&title, input.rationale, vec![Change::ReplaceMidiControlRange {
+                    clip: target.clip, controller: input.controller, range, points: input.points,
+                }], input.depends_on)
+            }
+            "find_motif" => Ok(serde_json::to_value(music::find_motif(
+                &workbench.project,
+                read(args)?,
+            )?)?),
+            "analyze_section_harmony" => {
+                #[derive(Deserialize)]
+                struct Target {
+                    section: u32,
+                }
+                let target: Target = read(args)?;
+                self.refresh_read_view(workbench);
+                let mut report = analyze_section_harmony(&self.song, target.section)?;
+                let evidence = ReadEvidence::harmony(&self.song, target.section, &report)?;
+                let reference = self.register_read(&workbench.project, evidence);
+                report["evidence_ref"] = json!(reference);
+                report["source"] = json!(if reference.is_some() {
+                    "original"
+                } else {
+                    "candidate"
+                });
+                if reference.is_some() {
+                    report["revision"] = json!(workbench.project.revision);
+                }
+                Ok(report)
+            }
+            "read_clip_notes" => {
+                let query = read(args)?;
+                self.refresh_read_view(workbench);
+                self.note_page(&workbench.project, query, 128)
+            }
+            "read_clip_notes_batch" => {
+                #[derive(Deserialize)]
+                struct Batch {
+                    ranges: Vec<ReadNotes>,
+                }
+                let Batch { ranges } = read(args)?;
+                ensure((2..=4).contains(&ranges.len()), "请提供 2–4 个音符读取范围")?;
+                let additional = ranges.len() as u32 - 1;
+                ensure(self.calls + additional <= 12, "本轮已达到 12 次工具调用")?;
+                self.calls += additional;
+                self.refresh_read_view(workbench);
+                let page_limit = 128 / ranges.len();
+                let pages = ranges
+                    .into_iter()
+                    .map(|range| {
+                        self.note_page(&workbench.project, range, page_limit)
+                            .unwrap_or_else(|error| json!({"error": error.to_string()}))
+                    })
+                    .collect::<Vec<_>>();
+                Ok(json!({"ranges": pages}))
+            }
+            "analyze_harmony_and_scale" => {
+                let args: ReadNotes = read(args)?;
+                let clip = self.context(args.clip)?;
+                let range = bars(&clip, args.first_bar, args.last_bar)?;
+                let bars = (clip.bar_of_offset(range.start)..=clip.bar_of_offset(range.end - 1))
+                    .filter_map(|bar| clip.bars(bar, bar));
+                Ok(serde_json::to_value(music::analyze(&clip.notes, range, bars))?)
+            }
+            "analyze_excerpt" | "analyze_rendered_audio" => {
+                let args: Analyze = read(args)?;
+                let clip = args.clip.or(self.clip).ok_or("请指定 MIDI 片段")?;
+                let measure = args.measure_audio || name == "analyze_rendered_audio";
+                let report =
+                    if args.request.source == ExcerptSource::Candidate && !self.groups.is_empty() {
+                        workbench.analyze_staged(
+                            &self.song,
+                            clip,
+                            args.request.first_bar,
+                            args.request.last_bar,
+                            measure,
+                        )?
+                    } else {
+                        ensure(
+                            workbench.project.revision == self.base.revision,
+                            "工程已修改，请重新发送分析请求",
+                        )?;
+                        workbench.analyze_excerpt(clip, args.request, measure)?
+                    };
+                Ok(serde_json::to_value(report)?)
+            }
+            "analyze_audio_clip" => {
+                #[derive(Deserialize)]
+                struct Query { clip: u32 }
+                let args: Query = read(args)?;
+                self.refresh_read_view(workbench);
+                Ok(serde_json::to_value(analysis::analyze_audio_clip(workbench, &self.song, args.clip)?)?)
+            }
+            "compare_reference" => {
+                #[derive(Deserialize)]
+                struct Query { clip: u32, #[serde(flatten)] request: MixAnalysisRequest }
+                let args: Query = read(args)?;
+                ensure(workbench.project.revision == self.base.revision, "工程已修改，请重新发送分析请求")?;
+                let projection;
+                let song = if args.request.source == ExcerptSource::Original { &self.base } else {
+                    ensure(!self.groups.is_empty() && self.alternatives.is_empty(), "请指定含单个已暂存版本的候选")?;
+                    projection = workbench.candidate_preview(&Candidate { groups: self.groups.clone() })?;
+                    &projection
+                };
+                Ok(serde_json::to_value(analysis::compare_reference(workbench, song, args.clip, args.request)?)?)
+            }
+            "propose_audio_stretch" => {
+                #[derive(Deserialize)]
+                struct Request { clip: u32, beats: Option<f64>, source_bpm: Option<f64>, semitones: Option<i32>, rationale: String }
+                let args: Request = read(args)?;
+                let (_, clip) = self.song.audio_clip(args.clip).ok_or("未找到音频片段")?;
+                let timing = self.song.timing();
+                self.check_span(clip.start, clip.length(&timing) as u32)?;
+                ensure(self.clip.is_none() && self.selected_notes.is_empty(), "请选全曲或音频所在时间范围")?;
+                ensure(clip.loop_ticks.is_none(), "请先选择未循环的音频片段")?;
+                let beats = match (args.beats, args.source_bpm) {
+                    (Some(beats), None) => beats,
+                    (None, Some(bpm)) if (20.0..=400.0).contains(&bpm) => clip.frames as f64 * bpm / (60.0 * f64::from(clip.sample_rate)),
+                    _ => return Err("请提供拍数或 20–400 BPM 的源速度之一".into()),
+                };
+                let ticks = (beats * f64::from(crate::project::TICKS_PER_BEAT)).round();
+                ensure((1.0..=f64::from(timing.end_tick() - clip.start)).contains(&ticks), "拉伸超出时间轴")?;
+                self.check_span(clip.start, ticks as u32)?;
+                self.group(PlannedGroup { title: "音频片段跟速".into(), rationale: args.rationale,
+                    depends_on: Vec::new(), changes: vec![Change::SetAudioStretch { clip: args.clip, ticks: ticks as u32,
+                        semitones: args.semitones.unwrap_or(clip.semitones) }] })
+            }
+            "check_audio_hypotheses" => {
+                let check:super::transcription::Check=read(args)?;
+                check.analyze(workbench,&self.song,if self.auto_assist {"auto"} else {self.assist})
+            }
+            "analyze_transcription" => {
+                let query:super::transcription::Query=read(args)?;
+                query.analyze(workbench,&self.song, self.assist, self.auto_assist)
+            }
+            "verify_transcription" => {
+                let request:super::transcription::Verify=read(args)?;
+                request.compare(workbench,&Candidate{groups:self.groups.clone()})
+            }
+            "propose_audio_transcription" => {
+                ensure(self.clip.is_none() && self.selected_notes.is_empty() && self.alternatives.is_empty(), "请选全曲或音频所在时间范围")?;
+                let request:super::transcription::Proposal=read(args)?;
+                let group=request.build(workbench,&self.song)?;
+                self.check_span(group.clip_start,group.range().len() as u32)?;
+                let mut report=super::transcription::summary(&group);
+                let start_id=self.song.next_id;
+                Workbench::append_built_group(&mut self.song,&mut self.groups,group)?;
+                if let Some((track,clip))=self.song.tracks.iter().find_map(|track| track.clips.iter().find(|c|c.id>=start_id).map(|c|(track.id,c.id))) {
+                    report["clip"]=json!(clip);
+                    report["track"]=json!(track);
+                }
+                report["group"]=json!(self.groups.len());
+                report["preview_only"]=json!(true);
+                Ok(report)
+            }
+            "propose_project_memory" => {
+                #[derive(Deserialize)]
+                struct Preference { text: String, quote: String }
+                let preference: Preference = read(args)?;
+                let text = preference.text.trim();
+                let quote = preference.quote.trim();
+                ensure(!text.is_empty() && text.chars().count() <= 512, "请将单条工程偏好整理在 512 字内")?;
+                ensure(!quote.is_empty() && self.user_text.iter().any(|message| message.contains(quote)),
+                    "请引用本次制作指令或提问回答中的用户原话")?;
+                if self.song.memory.iter().any(|item| item.trim() == text) {
+                    return Ok(json!({"already_recorded":true}));
+                }
+                let plan = |song: &Song, groups: &[CandidateGroup]| {
+                    let mut memory = song.memory.clone();
+                    memory.push(text.to_owned());
+                    PlannedGroup {
+                        title: "记入工程偏好".into(), rationale: format!("用户原话：{}", quote.chars().take(380).collect::<String>()),
+                        depends_on: groups.iter().filter(|group| group.is_memory_suggestion()).map(|group| group.id).collect(),
+                        changes: vec![Change::SetMemory { key_signature: song.key_signature.clone(), memory }],
+                    }
+                };
+                if self.alternatives.is_empty() {
+                    return self.group(plan(&self.song, &self.groups));
+                }
+                ensure(workbench.project.revision == self.base.revision, "工程已修改，请重新生成候选")?;
+                let mut alternatives = self.alternatives.clone();
+                for (_, candidate) in &mut alternatives {
+                    let mut projected = workbench.candidate_preview(candidate)?;
+                    if projected.memory.iter().any(|item| item.trim() == text) { continue; }
+                    let proposal = plan(&projected, &candidate.groups);
+                    Workbench::append_group(&mut projected, &mut candidate.groups, proposal)?;
+                }
+                self.alternatives = alternatives;
+                Ok(json!({"variants":self.alternatives.len(), "preview_only":true}))
+            }
+            "lint_candidate" => {
+                #[derive(Deserialize)]
+                struct Query { variant: Option<usize>, measure_audio: Option<bool>, first_bar: Option<u32>, last_bar: Option<u32> }
+                let args: Query = read(args)?;
+                self.lint(workbench, args.measure_audio.unwrap_or(false), args.variant, args.first_bar, args.last_bar)
+            }
+            "analyze_mix" => {
+                let request: MixAnalysisRequest = read(args)?;
+                ensure(
+                    workbench.project.revision == self.base.revision,
+                    "工程已修改，请重新发送分析请求",
+                )?;
+                let song = match request.source {
+                    ExcerptSource::Original => &self.base,
+                    ExcerptSource::Candidate => self.staged_song().ok_or("没有已暂存的候选")?,
+                };
+                Ok(serde_json::to_value(measure_mix(
+                    workbench, song, request,
+                )?)?)
+            }
+            "propose_studio_pass" => {
+                ensure(self.groups.is_empty() && self.alternatives.is_empty() && self.write_scope.is_none()
+                    && self.section.is_none() && self.base.revision==workbench.project.revision,
+                    "请在当前整个工程中单独生成制作方案")?;
+                let pass:super::production::Pass=read(args)?;
+                let (plans,report)=pass.build(workbench)?;
+                self.alternatives=plans;
+                Ok(report)
+            }
+            "propose_mix_gain" => self.propose_mix_gain(workbench, read(args)?),
+            "refine_mix_gain" => self.refine_mix_gain(workbench, read(args)?),
+            "propose_note_batch" => {
+                let args: NoteBatch = read(args)?;
+                let clip = self.context(args.clip)?;
+                let to_change = |edit| -> Result<Change> {
+                    let change = match edit {
+                        Edit::Insert { mut note } => {
+                            note.id = 0;
+                            self.check_note(&clip, note)?;
+                            Change::InsertNote {
+                                clip: clip.clip,
+                                note,
+                            }
+                        }
+                        Edit::Delete { id } => {
+                            let note = find_note(&clip, id)?;
+                            self.check_note(&clip, note)?;
+                            Change::DeleteNote {
+                                clip: clip.clip,
+                                note,
+                            }
+                        }
+                        Edit::Edit {
+                            id,
+                            pitch,
+                            start,
+                            length,
+                            velocity,
+                        } => {
+                            let before = find_note(&clip, id)?;
+                            let after = Note {
+                                id,
+                                pitch: pitch.unwrap_or(before.pitch),
+                                start: start.unwrap_or(before.start),
+                                length: length.unwrap_or(before.length),
+                                velocity: velocity.unwrap_or(before.velocity),
+                            };
+                            self.check_note(&clip, before)?;
+                            self.check_note(&clip, after)?;
+                            Change::EditNote(NoteEdit {
+                                clip: clip.clip,
+                                before,
+                                after,
+                            })
+                        }
+                    };
+                    Ok(change)
+                };
+                let changes = args.operations.into_iter().enumerate()
+                    .map(|(index, edit)| indexed(index, read::<Edit>(edit).and_then(&to_change)))
+                    .collect::<Result<Vec<_>>>()?;
+                let evidence = self.note_evidence(
+                    &workbench.project,
+                    &args.evidence_refs,
+                    clip.clip,
+                    &changes,
+                )?;
+                let reply =
+                    self.note_group(&args.title, args.rationale, changes, args.depends_on)?;
+                self.groups
+                    .last_mut()
+                    .expect("刚已暂存改动组")
+                    .read_evidence = evidence;
+                Ok(reply)
+            }
+            "propose_melody_variation" | "propose_rhythm_variation" => {
+                ensure(self.alternatives.is_empty(), "替代方案已建立，请结束这一轮")?;
+                let variation = if name == "propose_melody_variation" {
+                    Variation::Melody(read(
+                        args.get("steps").cloned().ok_or("请指定移动的音级数")?,
+                    )?)
+                } else {
+                    Variation::Offbeat
+                };
+                let mut plan: VariationSelection = read(args)?;
+                let clip = self.context(plan.clip)?;
+                if !self.selected_notes.is_empty() {
+                    ensure(self.clip == Some(clip.clip), "请对用户选中的音符变奏")?;
+                    if plan.note_ids.is_none() {
+                        plan.note_ids = Some(self.selected_notes.clone());
+                    }
+                }
+                let group = plan.group(&self.song, &clip, variation, self.anchor.as_ref())?;
+                ensure(
+                    self.anchor.as_ref().is_none_or(|anchor| {
+                        let range = group.range();
+                        anchor.start <= range.start && range.end <= anchor.end
+                    }),
+                    "变奏超出用户的时间选区",
+                )?;
+                for edit in &group.edits {
+                    if let Some(before) = edit.before {
+                        self.check_note(&clip, before)?;
+                    }
+                    self.check_note(&clip, edit.after)?;
+                }
+                let rationale = group.rationale.clone();
+                Workbench::append_built_group(&mut self.song, &mut self.groups, group)?;
+                Ok(
+                    json!({"group": self.groups.len(), "rationale": rationale, "preview_only": true}),
+                )
+            }
+            "propose_midi_transform" => {
+                let args: Transform = read(args)?;
+                let clip = self.context(args.range.clip)?;
+                let range = bars(&clip, args.range.first_bar, args.range.last_bar)?;
+                let selected_only = self.clip == Some(clip.clip) && !self.selected_notes.is_empty();
+                if args.kind == "transpose" && !selected_only {
+                    ensure(self.alternatives.is_empty(), "替代方案已建立，请结束这一轮")?;
+                    self.check_span(clip.start + range.start, range.end - range.start)?;
+                    let mut group = Workbench::transpose_group(
+                        &clip,
+                        clip.bar_of_offset(range.start),
+                        clip.bar_of_offset(range.end - 1),
+                        args.amount,
+                    )?;
+                    group.title = args.title;
+                    group.rationale = args.rationale;
+                    group.depends_on = args.depends_on;
+                    Workbench::append_built_group(&mut self.song, &mut self.groups, group)?;
+                    return Ok(json!({"group": self.groups.len(), "preview_only": true}));
+                }
+                let changes = clip
+                    .notes
+                    .iter()
+                    .filter(|note| {
+                        range.contains(&note.start)
+                            && (!selected_only || self.selected_notes.contains(&note.id))
+                    })
+                    .map(|&before| {
+                        let mut after = before;
+                        let delta = i64::from(args.amount);
+                        match args.kind.as_str() {
+                            "transpose" => {
+                                let pitch = i64::from(before.pitch) + delta;
+                                ensure(
+                                    (-24..=24).contains(&args.amount)
+                                        && args.amount != 0
+                                        && (0..128).contains(&pitch),
+                                    "移调幅度或 MIDI 音高超出范围",
+                                )?;
+                                after.pitch = pitch as u32;
+                            }
+                            "quantize" => {
+                                let grid = u32::try_from(args.amount)?;
+                                ensure((1..=clip.bar_ticks).contains(&grid), "吸附网格超出范围")?;
+                                after.start = ((before.start + grid / 2) / grid * grid)
+                                    .min(clip.length - before.length);
+                            }
+                            "velocity" => {
+                                after.velocity =
+                                    (i64::from(before.velocity) + delta).clamp(1, 127) as u32
+                            }
+                            "length" => {
+                                after.length = (i64::from(before.length) + delta)
+                                    .clamp(1, i64::from(clip.length - before.start))
+                                    as u32
+                            }
+                            "humanize" => {
+                                let amplitude = delta.unsigned_abs().min(120) as i64;
+                                let noise = i64::from(before.id.wrapping_mul(2654435761))
+                                    % (2 * amplitude + 1)
+                                    - amplitude;
+                                after.start = (i64::from(before.start) + noise).clamp(
+                                    i64::from(range.start),
+                                    i64::from((clip.length - before.length).min(range.end - 1))
+                                        .max(i64::from(range.start)),
+                                ) as u32;
+                            }
+                            _ => Err("未知的 MIDI 变换")?,
+                        }
+                        self.check_note(&clip, before)?;
+                        self.check_note(&clip, after)?;
+                        Ok(Change::EditNote(NoteEdit {
+                            clip: clip.clip,
+                            before,
+                            after,
+                        }))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let changes = changes.into_iter().filter(|change| matches!(change, Change::EditNote(note) if note.before != note.after)).collect();
+                self.note_group(&args.title, args.rationale, changes, args.depends_on)
+            }
+            "propose_track_and_clip" => {
+                let args: Arrange = read(args)?;
+                let mut changes = Vec::new();
+                let mut track = args.track;
+                if args.operation == "add_track"
+                    || (args.operation == "add_clip" && track.is_none())
+                {
+                    track = Some(self.song.next_id);
+                    changes.push(Change::AddTrack);
+                    if let Some(name) = args.name {
+                        changes.push(Change::SetTrack {
+                            track: self.song.next_id,
+                            name,
+                            color: 0,
+                            role: args.role,
+                        });
+                    }
+                }
+                let start = args
+                    .start
+                    .unwrap_or_else(|| self.anchor.as_ref().map_or(0, |r| r.start));
+                let length = args
+                    .length
+                    .unwrap_or_else(|| self.song.timing().clip_bar(start, 4));
+                match args.operation.as_str() {
+                    "add_track" => (),
+                    "add_clip" => {
+                        self.check_span(start, length)?;
+                        changes.push(Change::AddClip {
+                            track: track.ok_or("请指定轨道")?,
+                            start,
+                            length,
+                        });
+                    }
+                    "move_clip" | "resize_clip" | "duplicate_clip" | "delete_clip" => {
+                        let clip = self.context(args.clip)?;
+                        self.check_span(clip.start, clip.length)?;
+                        match args.operation.as_str() {
+                            "move_clip" => {
+                                self.check_span(start, clip.length)?;
+                                changes.push(if let Some(track) = track {
+                                    Change::MoveClipToTrack {
+                                        clip: clip.clip,
+                                        track,
+                                        start,
+                                    }
+                                } else {
+                                    Change::MoveClip {
+                                        clip: clip.clip,
+                                        start,
+                                    }
+                                });
+                            }
+                            "resize_clip" => {
+                                self.check_span(clip.start, length)?;
+                                changes.push(Change::ResizeClip {
+                                    clip: clip.clip,
+                                    length,
+                                });
+                            }
+                            "duplicate_clip" => {
+                                let start = args.start.unwrap_or(clip.start + clip.length);
+                                self.check_span(start, clip.length)?;
+                                changes.push(Change::DuplicateClip {
+                                    clip: clip.clip,
+                                    track,
+                                    start: Some(start),
+                                    shared_pattern: false,
+                                });
+                            }
+                            _ => changes.push(Change::DeleteClip { clip: clip.clip }),
+                        }
+                    }
+                    _ => Err("未知编排动作")?,
+                }
+                self.note_group(&args.title, args.rationale, changes, args.depends_on)
+            }
+            "propose_effect_chain" => {
+                let args: EffectChain = read(args)?;
+                if args.track == 0 {
+                    ensure(self.anchor.is_none() && self.clip.is_none() && self.section.is_none(), "请选全曲后调整主输出效果链")?;
+                } else {
+                    self.check_mix_track(args.track)?;
+                }
+                ensure((1..=12).contains(&args.operations.len()), "每次暂存 1–12 个效果操作")?;
+                let to_change = |operation| -> Result<Change> { Ok(match operation {
+                    EffectOperation::Add { effect } => Change::AddEffect {
+                        track: args.track, source: EffectSource::Builtin { effect },
+                    },
+                    EffectOperation::AddVst3 { path, class_uid } => {
+                        let item = workbench.engine.vst3_effects().into_iter().find(|v|
+                            v.class_uid.eq_ignore_ascii_case(&class_uid) && v.path.eq_ignore_ascii_case(&path))
+                            .ok_or("请通过 inspect_routing.vst3_effects 选择已扫描的效果器及类 UID")?;
+                        Change::AddEffect { track:args.track, source:EffectSource::Vst3 {
+                            path:item.path, class_uid:Some(item.class_uid),
+                        }}
+                    }
+                    EffectOperation::Remove { effect_id } => Change::RemoveEffect { track: args.track, effect_id },
+                    EffectOperation::Move { effect_id, index } => Change::MoveEffect { track: args.track, effect_id, index },
+                }) };
+                let changes = args.operations.into_iter().enumerate()
+                    .map(|(index, op)| indexed(index, read::<EffectOperation>(op).and_then(&to_change)))
+                    .collect::<Result<Vec<_>>>()?;
+                self.note_group("调整轨道效果链", args.rationale, changes, args.depends_on)
+            }
+            "propose_bus" => {
+                ensure(self.anchor.is_none() && self.clip.is_none() && self.section.is_none(), "请选择整个工程后新建 Bus")?;
+                let args: BusProposal = read(args)?;
+                ensure((1..=12).contains(&args.routes.len()) && args.effects.len() <= 8,
+                    "新 Bus 需要 1–12 条来源轨路由，最多 8 个效果器")?;
+                let name = args.name.trim();
+                ensure(!name.is_empty(), "请填写 Bus 名称")?;
+                let bus = self.song.next_id;
+                let mut changes = vec![Change::AddBus, Change::SetTrack {
+                    track: bus, name: name.into(), color: 0, role: None,
+                }];
+                changes.extend(args.effects.into_iter().map(|effect| Change::AddEffect {
+                    track: bus, source: EffectSource::Builtin { effect },
+                }));
+                let mut tracks = std::collections::HashSet::new();
+                for route in args.routes {
+                    let track = route.track;
+                    ensure(tracks.insert(track), "同一条轨道只能指定一种 Bus 路由")?;
+                    self.check_mix_track(track)?;
+                    changes.push(match route.send_db {
+                        Some(db) => Change::SetTrackSend { track, bus, db: Some(db), tap: route.tap },
+                        None => Change::SetTrackOutput { track, bus: Some(bus) },
+                    });
+                }
+                let mut reply = self.note_group("新建 Bus 与路由", args.rationale, changes, args.depends_on)?;
+                reply["bus"] = json!(bus);
+                Ok(reply)
+            }
+            "propose_track_output" => {
+                let args: TrackOutput = read(args)?;
+                ensure(
+                    self.anchor.is_none() && self.clip.is_none() && self.section.is_none(),
+                    "请选择整个工程后调整轨道输出",
+                )?;
+                self.note_group(
+                    "调整轨道输出",
+                    String::new(),
+                    vec![Change::SetTrackOutput {
+                        track: args.track,
+                        bus: (args.bus != 0).then_some(args.bus),
+                    }],
+                    Vec::new(),
+                )
+            }
+            "propose_track_send" => {
+                let args: SendChange = read(args)?;
+                ensure(
+                    self.anchor.is_none() && self.clip.is_none() && self.section.is_none(),
+                    "请选择整个工程后调整轨道发送",
+                )?;
+                self.note_group(
+                    "调整轨道发送",
+                    String::new(),
+                    vec![Change::SetTrackSend {
+                        track: args.track,
+                        bus: args.bus,
+                        db: args.db,
+                        tap: args.tap,
+                    }],
+                    Vec::new(),
+                )
+            }
+            "propose_sidechain" => {
+                ensure(self.anchor.is_none() && self.clip.is_none() && self.section.is_none(), "请选择整个工程后调整侧链")?;
+                let SidechainProposal { track, effect_id, source, port, depends_on } = read(args)?;
+                let sidechain = (source != 0).then_some(super::song::Sidechain { source, port: port.unwrap_or(1) });
+                workbench.check_sidechain_port(&self.song, track, effect_id, sidechain)?;
+                self.note_group("调整侧链", String::new(), vec![Change::SetSidechain {
+                    track, effect_id, sidechain,
+                }], depends_on)
+            }
+            "propose_mix_adjust" => {
+                let args: MixAdjust = read(args)?;
+                if args.track == 0 {
+                    ensure(self.anchor.is_none() && self.clip.is_none() && self.section.is_none(), "请选择整个工程后调整主输出")?;
+                    ensure(args.pan.is_none() && args.solo.is_none() && args.muted.is_none(), "主输出支持调整音量")?;
+                    return self.note_group("调整主音量", args.rationale,
+                        vec![Change::SetMaster { db: args.db.ok_or("请指定主音量")? }], args.depends_on);
+                }
+                let mix = self
+                    .song
+                    .tracks
+                    .iter()
+                    .find(|track| track.id == args.track)
+                    .ok_or("未找到目标轨道")?
+                    .mix;
+                let mix = Mix {
+                    db: args.db.unwrap_or(mix.db),
+                    pan: args.pan.unwrap_or(mix.pan),
+                    muted: args.muted.unwrap_or(mix.muted),
+                    solo: args.solo.unwrap_or(mix.solo),
+                };
+                self.note_group(
+                    "调整混音",
+                    args.rationale,
+                    vec![Change::Mix {
+                        track: args.track,
+                        mix,
+                    }],
+                    args.depends_on,
+                )
+            }
+            "generate_accompaniment" => {
+                let args: Accompaniment = read(args)?;
+                let clip = self.context(args.clip)?;
+                let last = args
+                    .first_bar
+                    .saturating_add(args.chords.len().saturating_sub(1) as u32);
+                bars(&clip, Some(args.first_bar), Some(last))?;
+                let timing = self.song.timing();
+                let bars = (args.first_bar..=last)
+                    .filter_map(|bar| clip.bars(bar, bar))
+                    .map(|span| {
+                        (
+                            span.start,
+                            span.end - span.start,
+                            timing.beat_ticks_at(clip.start + span.start),
+                        )
+                    });
+                let notes = music::generate(&args.chords, args.part, bars)?;
+                for &note in &notes {
+                    self.check_note(&clip, note)?;
+                }
+                let changes: Vec<_> = notes
+                    .into_iter()
+                    .map(|note| Change::InsertNote {
+                        clip: clip.clip,
+                        note,
+                    })
+                    .collect();
+                ensure(self.alternatives.is_empty(), "替代方案已建立，请结束这一轮")?;
+                let mut pending = self.song.clone();
+                let mut groups = self.groups.clone();
+                let before = groups.len();
+                for changes in changes.chunks(128) {
+                    Workbench::append_group(
+                        &mut pending,
+                        &mut groups,
+                        PlannedGroup {
+                            title: "生成伴奏".into(),
+                            rationale: args.rationale.clone(),
+                            depends_on: args.depends_on.clone(),
+                            changes: changes.to_vec(),
+                        },
+                    )?;
+                }
+                self.song = pending;
+                self.groups = groups;
+                Ok(
+                    json!({"groups": (before + 1..=self.groups.len()).collect::<Vec<_>>(), "preview_only": true}),
+                )
+            }
+            "inspect_plugin_parameters" => {
+                let args: PluginQuery = read(args)?;
+                args.page(&self.song, |track, id| self.plugin_parameters(workbench, track, id))
+            }
+            "propose_mix_automation" => {
+                let args: MixCurve = read(args)?;
+                ensure(!matches!(args.reference.target, ParamTarget::Plugin { .. }), "插件参数请用 propose_plugin_parameter")?;
+                let change = self.automation_change(args.reference, args.points)?;
+                self.note_group("混音自动化", args.rationale, vec![change], args.depends_on)
+            }
+            "propose_plugin_parameter" => {
+                let args: PluginChange = read(args)?;
+                let slot = self.song.plugin_slot(
+                    args.slot.track,
+                    args.slot.instrument,
+                    args.slot.effect_id,
+                )?;
+                let effect_id = (slot != 0).then_some(slot);
+                let mut parameters = self.plugin_parameters(workbench, args.slot.track, slot)?;
+                let profile = super::plugin_profile::describe(&self.song, args.slot.track, slot, &mut parameters)?;
+                ensure(args.expected_profile.as_ref().is_none_or(|id| profile["profile_id"] == *id),
+                    "插件档案已变化，请重新查询参数")?;
+                let parameter = PluginParameter::resolve(
+                    &parameters,
+                    args.parameter,
+                    args.parameter_id.as_deref(),
+                )?;
+                ensure(parameter.writable, "该插件参数只读")?;
+                let physical = args.value_physical.is_some() || args.points_physical.is_some() || args.choice.is_some();
+                ensure(!physical || (args.expected_profile.is_some() && args.parameter_id.is_some()),
+                    "物理值和枚举需要 parameter_id 与 expected_profile")?;
+                ensure(profile["source"] != "user" || (args.value_hz.is_none() && args.points_hz.is_none()),
+                    "用户档案请传 expected_profile、unit 和物理值")?;
+                let mut value = args.value;
+                let mut points = args.points;
+                if let Some(number) = args.value_physical {
+                    ensure(value.is_none(), "不能重复指定参数值")?;
+                    value = Some(parameter.physical(number, args.unit.as_deref().unwrap_or(""))?);
+                }
+                if let Some(choice) = args.choice {
+                    let n = parameter.choices.len();
+                    ensure(value.is_none() && n > 1 && choice < n, "请选择已公布的枚举下标")?;
+                    value = Some((choice as f64 * f64::from(super::song::PARAMETER_SCALE) / (n-1) as f64).round() as u32);
+                }
+                if let Some(curve) = args.points_physical {
+                    ensure(points.is_none() && !curve.is_empty(), "物理值曲线必须非空且只能提供一次")?;
+                    points = Some(curve.into_iter().map(|p| Ok(super::song::AutomationPoint {
+                        tick:p.tick, value:parameter.physical(p.value, args.unit.as_deref().unwrap_or(""))?,
+                        curve:p.curve, bend:p.bend.unwrap_or(50),
+                    })).collect::<Result<Vec<_>>>()?);
+                }
+                let (value, points) = match (value, args.value_hz, points, args.points_hz)
+                {
+                    (Some(value), None, None, None) => (Some(value), None),
+                    (None, Some(hz), None, None) => (Some(parameter.hz(hz)?), None),
+                    (None, None, Some(points), None) => (None, Some(points)),
+                    (None, None, None, Some(hz_points)) => (
+                        None,
+                        Some(
+                            hz_points
+                                .into_iter()
+                                .map(|point| {
+                                    Ok(super::song::AutomationPoint {
+                                        tick: point.tick,
+                                        value: parameter.hz(point.hz)?,
+                                        curve: point.curve,
+                                        bend: point.bend.unwrap_or(50),
+                                    })
+                                })
+                                .collect::<Result<Vec<_>>>()?,
+                        ),
+                    ),
+                    _ => return Err("请选择一种参数值或自动化点表示".into()),
+                };
+                ensure(points.is_some() || self.section.is_none(), "段落选区仅可编辑自动化，请传入曲线点")?;
+                let suffix = if points.is_some() {
+                    "自动化"
+                } else {
+                    "参数"
+                };
+                let change = if let Some(points) = points {
+                    ensure(
+                        points.is_empty() || parameter.automatable,
+                        "该插件参数未公开自动化能力",
+                    )?;
+                    self.automation_change(ParamRef {
+                        track: args.slot.track,
+                        target: ParamTarget::Plugin { effect_id, parameter: parameter.index },
+                    }, points)?
+                } else {
+                    Change::PluginParameter {
+                        track: args.slot.track,
+                        value: PluginParameterValue {
+                            instrument: args.slot.instrument,
+                            effect_id,
+                            parameter: parameter.index,
+                            value: value.ok_or("请给出参数值")?,
+                        },
+                    }
+                };
+                let title = format!(
+                    "{} · {suffix}",
+                    parameter.name.chars().take(70).collect::<String>()
+                );
+                let mut reply =
+                    self.note_group(&title, args.rationale, vec![change], args.depends_on)?;
+                reply["parameter"] = serde_json::to_value(parameter)?;
+                reply["profile"] = profile;
+                Ok(reply)
+            }
+            "propose_variants" => {
+                ensure(
+                    self.groups.is_empty() && self.alternatives.is_empty(),
+                    "请在普通暂存操作之前生成多方案",
+                )?;
+                let plans: Alternatives = read(args)?;
+                ensure((2..=3).contains(&plans.variants.len()), "请提供 2–3 个方案")?;
+                for variant in &plans.variants {
+                    for group in &variant.groups {
+                        for change in &group.changes {
+                            let (clip, notes) = match change {
+                                Change::InsertNote { clip, note }
+                                | Change::DeleteNote { clip, note } => (*clip, vec![*note]),
+                                Change::EditNote(edit) => {
+                                    (edit.clip, vec![edit.before, edit.after])
+                                }
+                                Change::Mix { .. } => continue,
+                                _ => Err("多方案支持音符与混音改动")?,
+                            };
+                            let clip = self.context(Some(clip))?;
+                            for note in notes {
+                                self.check_note(&clip, note)?;
+                            }
+                        }
+                    }
+                }
+                self.alternatives = workbench.build_variants(&self.base, plans.variants)?;
+                Ok(json!({"variants": self.alternatives.len(), "preview_only": true}))
+            }
+            "propose_section_arrangement"
+            | "propose_sections_arrangement"
+            | "propose_drum_fill"
+            | "propose_bass_transition"
+            | "propose_voice_leading" => {
+                ensure(
+                    self.groups.is_empty() && self.alternatives.is_empty(),
+                    "请在暂存其他改动前生成段落方案",
+                )?;
+                ensure(
+                    self.clip.is_none() && self.selected_notes.is_empty(),
+                    "请切换到曲式段落或整个工程，再编排伴奏",
+                )?;
+                let mut reply = match name {
+                    "propose_drum_fill" | "propose_bass_transition" | "propose_voice_leading" => {
+                        let plan: SectionTransition = read(args)?;
+                        let kind = match name {
+                            "propose_drum_fill" => TransitionKind::DrumFill,
+                            "propose_bass_transition" => TransitionKind::Bass,
+                            _ => TransitionKind::VoiceLeading,
+                        };
+                        self.alternatives =
+                            plan.variants(&self.base, self.anchor.as_ref(), kind)?;
+                        json!({"sections": plan.sections})
+                    }
+                    "propose_sections_arrangement" => {
+                        ensure(
+                            self.section.is_none(),
+                            "联合编曲需要选择覆盖两段的范围或整个工程",
+                        )?;
+                        let plan: SectionsArrangement = read(args)?;
+                        self.alternatives = plan.variants(&self.base, self.anchor.as_ref())?;
+                        json!({"sections": plan.sections})
+                    }
+                    _ => {
+                        let plan: SectionArrangement = read(args)?;
+                        ensure(
+                            self.section.is_none_or(|id| id == plan.section),
+                            "请选择当前段落的 ID",
+                        )?;
+                        self.alternatives = plan.variants(&self.base, self.anchor.as_ref())?;
+                        json!({"section": plan.section})
+                    }
+                };
+                let summary = self.alternatives.iter().map(|(title, candidate)| {
+                    json!({"title": title, "parts": candidate.groups.iter().map(|group| &group.title).collect::<Vec<_>>()})
+                }).collect::<Vec<_>>();
+                reply["variants"] = json!(summary);
+                reply["preview_only"] = json!(true);
+                Ok(reply)
+            }
+            _ => Err("未知的音乐工具")?,
+        }
+    }
+
+    fn automation_change(&self, reference: ParamRef, mut points: Vec<AutomationPoint>) -> Result<Change> {
+        if let Some(clip) = self.clip {
+            ensure(self.song.clip(clip).is_some_and(|(track, _)| track.id == reference.track),
+                "请在片段所在轨道暂存自动化")?;
+        }
+        if let Some(range) = &self.anchor {
+            ensure(points.iter().all(|point| range.contains(&point.tick)), "自动化点超出所选小节")?;
+            let (plugins, mix) = if reference.track == 0 {
+                (&self.song.master_automation, &self.song.master_mix_automation)
+            } else {
+                let track = self.song.tracks.iter().find(|t| t.id == reference.track).ok_or("未找到轨道")?;
+                (&track.automation, &track.mix_automation)
+            };
+            let prior = plugins.iter().map(|lane| (lane.target(), &lane.points))
+                .chain(mix.iter().map(|lane| (lane.target, &lane.points)))
+                .find(|(target, _)| *target == reference.target);
+            if let Some((_, prior)) = prior {
+                points.extend(prior.iter().filter(|point| !range.contains(&point.tick)).copied());
+                points.sort_unstable_by_key(|p| p.tick);
+            }
+        }
+        Ok(reference.change(points))
+    }
+
+    fn plugin_parameters(&self, workbench: &Workbench, track: u32, slot: u32) -> Result<Vec<PluginParameter>> {
+        let effect = |song: &Song| {
+            let effects = if track == 0 { Some(&song.master_effects) } else {
+                song.tracks.iter().find(|item| item.id == track).map(|item| &item.effects)
+            };
+            effects.and_then(|effects| effects.iter().find(|effect| effect.id == slot)).map(|effect| effect.source.clone())
+        };
+        if slot == 0 { return instrument::parameters(workbench, &self.song, track); }
+        if slot != 0 && effect(&self.base).is_none() {
+            return match effect(&self.song) {
+                Some(EffectSource::Builtin { effect }) => workbench.engine.builtin_effect_parameters(effect),
+                Some(EffectSource::Vst3 { path, class_uid:Some(uid) }) => workbench.engine.vst3_parameters(&path, &uid),
+                _ => Err("候选效果器缺少有效的插件类".into()),
+            };
+        }
+        workbench.engine.plugin_parameters(track, slot)
+    }
+
+    fn lint(&self, workbench: &Workbench, audio: bool, variant: Option<usize>, first: Option<u32>, last: Option<u32>) -> Result<Value> {
+        ensure(workbench.project.revision == self.base.revision, "工程已修改，请重新生成候选")?;
+        let measure = |song: &Song| -> Result<Value> {
+            let midi = candidate_lint::inspect(&self.base, song);
+            let output = if audio && song.end() > 0 {
+                let timing = song.timing();
+                let first_bar = first.unwrap_or_else(|| self.anchor.as_ref().map_or(1, |range| timing.bar_at(range.start)));
+                let max_end = timing.tick_at_seconds(timing.seconds(timing.before_bar(first_bar.saturating_sub(1))) + 30.0);
+                let last_complete = timing.bar_at(max_end).saturating_sub(1).max(first_bar);
+                let request = MixAnalysisRequest {
+                    output: Default::default(),
+                    first_bar,
+                    last_bar: last.unwrap_or_else(|| last_complete.min(timing.bar_at(song.end() - 1))),
+                    track: None,
+                    source: ExcerptSource::Candidate,
+                };
+                let report = measure_mix(workbench, song, request)?;
+                let peak = report.audio.true_peak_dbtp;
+                json!({"measured":true,"start":report.start,"end":report.end,"true_peak_dbtp":peak,
+                    "clipped_samples": report.audio.clipped_samples, "above_headroom": peak.is_some_and(|value| value > -1.0),
+                    "true_peak_clipping":peak.is_some_and(|value| value >= 0.0),
+                    "covers_full_project":report.start == 0 && report.end == song.end(), "evidence":report.evidence})
+            } else {
+                json!({"measured":false,"reason":if audio { "empty_project" } else { "render_not_requested" }})
+            };
+            Ok(json!({"midi":midi,"mix":output}))
+        };
+        if self.alternatives.is_empty() {
+            ensure(variant.is_none_or(|id| id == 1), "没有该候选方案")?;
+            if audio && !self.groups.is_empty() {
+                return measure(&workbench.candidate_preview(&Candidate { groups: self.groups.clone() })?);
+            }
+            ensure(!audio, "没有已暂存的候选")?;
+            return measure(&self.song);
+        }
+        ensure(variant.is_none_or(|id| (1..=self.alternatives.len()).contains(&id)), "没有该候选方案")?;
+        ensure(!audio || variant.is_some() || self.alternatives.len() == 1, "请指定要渲染的方案编号")?;
+        let variants = self.alternatives.iter().enumerate()
+            .filter(|(index, _)| variant.is_none_or(|id| id == index + 1))
+            .map(|(index, (title, candidate))| -> Result<Value> {
+                let song = workbench.candidate_preview(candidate)?;
+                Ok(json!({"variant":index + 1, "title":title, "report":measure(&song)?}))
+            }).collect::<Result<Vec<_>>>()?;
+        Ok(json!({"variants":variants}))
+    }
+
+    fn check_mix_track(&self, id: u32) -> Result<()> {
+        let track = self.song.tracks.iter().find(|track| track.id == id).ok_or("未找到目标轨道")?;
+        ensure(self.selected_notes.is_empty() && self.clip.is_none_or(|id| {
+            track.clips.iter().any(|clip| clip.id == id) || track.audio_clips.iter().any(|clip| clip.id == id)
+        }), "请选择目标轨道或整个工程后调整效果链")?;
+        ensure(self.anchor.as_ref().is_none_or(|range| {
+            let overlaps = |start, length| start < range.end && u64::from(start) + length > u64::from(range.start);
+            track.clips.iter().any(|clip| overlaps(clip.start, u64::from(self.song.pattern(clip).length)))
+                || track.audio_clips.iter().any(|clip| overlaps(clip.start, clip.length(&self.song.timing())))
+        }), "目标轨道在选区内没有片段")
+    }
+
+    fn propose_mix_gain(&mut self, workbench: &Workbench, args: MixGain) -> Result<Value> {
+        ensure(
+            (-6..=6).contains(&args.delta_db) && args.delta_db != 0,
+            "请选择 1 至 6 dB 的增益调整幅度",
+        )?;
+        let (range, mix, track, before, request) = self.mix_input(workbench, args.scope)?;
+        let change = Change::Mix {
+            track: args.scope.track,
+            mix: Mix {
+                db: mix.db + args.delta_db,
+                ..mix
+            },
+        };
+        let mut pending = self.song.clone();
+        pending.apply(change.clone())?;
+        let after = measure_mix(workbench, &pending, request)?;
+        ensure(
+            mix_gain_is_safe(args.delta_db, &before.audio, &after.audio),
+            "主混音余量不足，请减小增益调整或降低轨道电平",
+        )?;
+        self.stage_mix_gain(change, range, &track, &before, &after, "")?;
+        Ok(
+            json!({"group": 1, "track": track, "before": before, "after": after, "preview_only": true}),
+        )
+    }
+
+    fn refine_mix_gain(&mut self, workbench: &Workbench, args: RefineMixGain) -> Result<Value> {
+        let target = args.target_peak_dbtp;
+        ensure(
+            (-24.0..=-1.0).contains(&target),
+            "主输出真峰值目标须在 −24 至 −1 dBTP",
+        )?;
+        let (range, mix, track, before, request) = self.mix_input(workbench, args.scope)?;
+        let (trials, best) = try_mix_gain(
+            workbench,
+            &self.song,
+            args.scope.track,
+            mix,
+            &before,
+            request,
+            target,
+        )?;
+        let peak = best.map_or(before.audio.true_peak_dbtp, |index| {
+            trials[index].measurement.audio.true_peak_dbtp
+        });
+        let reached = peak.is_some_and(|peak| (target - peak).abs() <= 0.5);
+        let mut reply = json!({"track":track, "before":before, "target_peak_dbtp":target,
+            "trials":trials, "selected_trial":best, "target_reached":reached, "preview_only":true});
+        if let Some(index) = best {
+            let best = &trials[index];
+            let change = Change::Mix {
+                track: args.scope.track,
+                mix: Mix {
+                    db: mix.db + best.delta_db,
+                    ..mix
+                },
+            };
+            let note = format!(
+                "评估 {} 次，真峰值目标 {target:.1} dBTP，{}。",
+                trials.len(),
+                if reached {
+                    "已达到"
+                } else {
+                    "保留最接近的一版"
+                }
+            );
+            self.stage_mix_gain(change, range, &track, &before, &best.measurement, &note)?;
+            reply["group"] = json!(1);
+            reply["after"] = json!(best.measurement);
+        }
+        reply["stop_reason"] = json!(if reached {
+            "target_reached"
+        } else if best.is_some() {
+            "best_trial"
+        } else {
+            "no_improvement"
+        });
+        Ok(reply)
+    }
+
+    fn mix_input(
+        &self,
+        workbench: &Workbench,
+        scope: MixGainScope,
+    ) -> Result<(
+        Range<u32>,
+        Mix,
+        MixAnalysis,
+        MixAnalysis,
+        MixAnalysisRequest,
+    )> {
+        ensure(
+            workbench.project.revision == self.base.revision,
+            "工程已修改，请重新发送混音请求",
+        )?;
+        ensure(
+            self.groups.is_empty() && self.alternatives.is_empty(),
+            "请在当前轮单独暂存轨道增益",
+        )?;
+        let request = MixAnalysisRequest {
+            output: Default::default(),
+            first_bar: scope.first_bar,
+            last_bar: scope.last_bar,
+            track: Some(scope.track),
+            source: ExcerptSource::Original,
+        };
+        let range = request.range(&self.song)?;
+        self.check_span(range.start, range.end - range.start)?;
+        if let Some(section) = self.section {
+            let span = self.song.section(section)?.ticks(&self.song);
+            ensure(
+                range.start >= span.start && range.end <= span.end,
+                "请选择当前段落内的全曲小节",
+            )?;
+        }
+        let mix = self
+            .song
+            .tracks
+            .iter()
+            .find(|track| track.id == scope.track)
+            .ok_or("未找到目标轨道")?
+            .mix;
+        let track = measure_mix(workbench, &self.song, request)?;
+        ensure(track.audio.rms_dbfs.is_some(), "目标轨在选区内没有可测信号")?;
+        let master = MixAnalysisRequest {
+            track: None,
+            ..request
+        };
+        let before = measure_mix(workbench, &self.song, master)?;
+        Ok((
+            range,
+            mix,
+            track,
+            before,
+            MixAnalysisRequest {
+                source: ExcerptSource::Candidate,
+                ..master
+            },
+        ))
+    }
+
+    fn stage_mix_gain(
+        &mut self,
+        change: Change,
+        range: Range<u32>,
+        track: &MixAnalysis,
+        before: &MixAnalysis,
+        after: &MixAnalysis,
+        refinement: &str,
+    ) -> Result<()> {
+        let track_id = track.track.ok_or("请指定来源轨")?;
+        let track_rms = track.audio.rms_dbfs.ok_or("目标轨在选区内没有可测信号")?;
+        let level = |value: Option<f64>, unit: &str| {
+            value.map_or_else(|| "未检出".into(), |db| format!("{db:.1} {unit}"))
+        };
+        let rationale = format!(
+            "{}，修订 {}。轨道 #{track_id} 独听 RMS {track_rms:.1} dBFS。主输出真峰值 {} → {}，响度 {} → {}，满幅样本 {} → {}。增益应用于整轨。{refinement}",
+            self.song.bar_span(range.clone()),
+            self.base.revision,
+            level(before.audio.true_peak_dbtp, "dBTP"),
+            level(after.audio.true_peak_dbtp, "dBTP"),
+            level(before.audio.integrated_lufs, "LUFS"),
+            level(after.audio.integrated_lufs, "LUFS"),
+            before.audio.clipped_samples,
+            after.audio.clipped_samples,
+        );
+        let mut group = Workbench::build_group(
+            &self.song,
+            PlannedGroup {
+                title: "调整轨道增益".into(),
+                rationale,
+                depends_on: Vec::new(),
+                changes: vec![change],
+            },
+            1,
+        )?;
+        group.set_mix_window(range, &self.song);
+        Workbench::append_built_group(&mut self.song, &mut self.groups, group)
+    }
+
+    fn check_span(&self, start: u32, length: u32) -> Result<()> {
+        let end = start.checked_add(length).ok_or("时间范围超出时间轴")?;
+        ensure(
+            self.anchor
+                .as_ref()
+                .is_none_or(|anchor| anchor.start <= start && end <= anchor.end),
+            "改动超出用户选定的全曲小节范围",
+        )
+    }
+
+    fn check_note(&self, clip: &ClipContext, note: Note) -> Result<()> {
+        ensure(
+            note.id == 0
+                || self.clip != Some(clip.clip)
+                || self.selected_notes.is_empty()
+                || self.selected_notes.contains(&note.id),
+            "该音符不在用户的音符选区内",
+        )?;
+        ensure(note.pitch < 128 && (1..=127).contains(&note.velocity), "音高须在 0–127，力度须在 1–127")?;
+        let start = clip.start.checked_add(note.start).ok_or("音符超出时间轴")?;
+        ensure(
+            note.length > 0
+                && note
+                    .start
+                    .checked_add(note.length)
+                    .is_some_and(|end| end <= clip.length),
+            "音符超出 MIDI 片段",
+        )?;
+        self.check_span(start, note.length)
+    }
+}
+
+fn find_note(clip: &ClipContext, id: u32) -> Result<Note> {
+    clip.notes
+        .iter()
+        .copied()
+        .find(|note| note.id == id)
+        .ok_or_else(|| "未找到目标音符".into())
+}
+
+fn read<T: DeserializeOwned>(args: Value) -> Result<T> {
+    Ok(serde_json::from_value(args)?)
+}
+
+fn bars(clip: &ClipContext, first: Option<u32>, last: Option<u32>) -> Result<Range<u32>> {
+    clip.bars(first.unwrap_or(1), last.unwrap_or_else(|| clip.bar_count()))
+        .ok_or_else(|| "指定小节超出片段".into())
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct ReadNotes {
+    #[schemars(required)]
+    clip: Option<u32>,
+    first_bar: Option<u32>,
+    last_bar: Option<u32>,
+    #[serde(default)]
+    offset: usize,
+    limit: Option<usize>,
+}
+#[derive(Deserialize)]
+struct Analyze {
+    clip: Option<u32>,
+    #[serde(default)]
+    measure_audio: bool,
+    #[serde(flatten)]
+    request: ExcerptRequest,
+}
+#[derive(Deserialize, schemars::JsonSchema)]
+struct MacroValue { id: InstrumentMacro, value: u8 }
+#[derive(Deserialize, schemars::JsonSchema)]
+struct InstrumentChoice {
+    track: u32,
+    instrument: String,
+    #[serde(default)] macros: Vec<MacroValue>,
+    #[serde(default)] rationale: String,
+    #[serde(default)] depends_on: Vec<u32>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct MidiCc {
+    #[schemars(required)]
+    clip: Option<u32>,
+    controller: MidiController,
+    points: Vec<MidiControlPoint>,
+    first_bar: Option<u32>,
+    last_bar: Option<u32>,
+    #[serde(default)] rationale: String,
+    #[serde(default)] depends_on: Vec<u32>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct SidechainProposal {
+    track: u32, effect_id: u32, source: u32, port: Option<u32>,
+    #[serde(default)] depends_on: Vec<u32>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct NoteBatch {
+    #[schemars(required)]
+    clip: Option<u32>,
+    title: String,
+    #[serde(default)]
+    rationale: String,
+    #[serde(default)]
+    depends_on: Vec<u32>,
+    #[serde(default)]
+    evidence_refs: Vec<String>,
+    #[schemars(with = "Vec<Edit>")]
+    operations: Vec<Value>,
+}
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Edit {
+    Insert {
+        #[schemars(schema_with = "batch::insert_note_schema")]
+        note: Note,
+    },
+    Delete {
+        id: u32,
+    },
+    Edit {
+        id: u32,
+        pitch: Option<u32>,
+        start: Option<u32>,
+        length: Option<u32>,
+        velocity: Option<u32>,
+    },
+}
+#[derive(Deserialize, schemars::JsonSchema)]
+struct Transform {
+    #[serde(flatten)]
+    range: ReadNotes,
+    /// 支持 transpose、quantize、velocity、length、humanize。
+    kind: String,
+    amount: i32,
+    title: String,
+    #[serde(default)]
+    rationale: String,
+    #[serde(default)]
+    depends_on: Vec<u32>,
+}
+#[derive(Deserialize, schemars::JsonSchema)]
+struct Arrange {
+    /// 支持 add_track、add_clip、move_clip、resize_clip、duplicate_clip、delete_clip。
+    operation: String,
+    title: String,
+    #[serde(default)]
+    rationale: String,
+    #[serde(default)]
+    depends_on: Vec<u32>,
+    clip: Option<u32>,
+    track: Option<u32>,
+    name: Option<String>,
+    role: Option<TrackRole>,
+    start: Option<u32>,
+    length: Option<u32>,
+}
+#[derive(Deserialize, schemars::JsonSchema)]
+struct EffectChain {
+    track: u32,
+    #[schemars(with = "Vec<EffectOperation>")]
+    operations: Vec<Value>,
+    #[serde(default)]
+    rationale: String,
+    #[serde(default)]
+    depends_on: Vec<u32>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum EffectOperation {
+    AddVst3 { path: String, class_uid: String },
+    Add { effect: BuiltinEffect },
+    Remove { effect_id: u32 },
+    Move { effect_id: u32, index: usize },
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct BusProposal {
+    name: String,
+    routes: Vec<BusRoute>,
+    #[serde(default)]
+    effects: Vec<BuiltinEffect>,
+    #[serde(default)]
+    rationale: String,
+    #[serde(default)]
+    depends_on: Vec<u32>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct BusRoute {
+    tap: Option<super::song::SendTap>,
+    track: u32,
+    send_db: Option<i32>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct MixAdjust {
+    track: u32,
+    #[serde(default)]
+    rationale: String,
+    #[serde(default)]
+    depends_on: Vec<u32>,
+    db: Option<i32>,
+    pan: Option<i32>,
+    muted: Option<bool>,
+    solo: Option<bool>,
+}
+#[derive(Deserialize)]
+struct MixGain {
+    #[serde(flatten)]
+    scope: MixGainScope,
+    delta_db: i32,
+}
+#[derive(Deserialize)]
+struct RefineMixGain {
+    #[serde(flatten)]
+    scope: MixGainScope,
+    target_peak_dbtp: f64,
+}
+#[derive(Clone, Copy, Deserialize)]
+struct MixGainScope {
+    track: u32,
+    first_bar: u32,
+    last_bar: u32,
+}
+#[derive(Deserialize)]
+struct Accompaniment {
+    clip: Option<u32>,
+    part: music::Part,
+    chords: Vec<String>,
+    first_bar: u32,
+    #[serde(default)]
+    rationale: String,
+    #[serde(default)]
+    depends_on: Vec<u32>,
+}
+#[derive(Deserialize, schemars::JsonSchema)]
+struct TrackOutput {
+    track: u32,
+    bus: u32,
+}
+#[derive(Deserialize, schemars::JsonSchema)]
+struct SendChange {
+    tap: Option<super::song::SendTap>,
+    track: u32,
+    bus: u32,
+    db: Option<i32>,
+}
+#[derive(Deserialize, schemars::JsonSchema)]
+struct PluginSlot {
+    track: u32,
+    instrument: bool,
+    effect_id: Option<u32>,
+}
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct PluginQuery {
+    #[serde(flatten)]
+    slot: PluginSlot,
+    parameter_id: Option<String>,
+    name: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+impl PluginQuery {
+    pub(super) fn page(self, song: &Song, fetch: impl FnOnce(u32, u32) -> Result<Vec<PluginParameter>>) -> Result<Value> {
+        let slot = self.slot;
+        let id = song.plugin_slot(slot.track, slot.instrument, slot.effect_id)?;
+        let name = self
+            .name
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase();
+        let mut parameters = fetch(slot.track, id)?;
+        let profile = super::plugin_profile::describe(song, slot.track, id, &mut parameters)?;
+        parameters.retain(|parameter| {
+            self.parameter_id
+                .as_ref()
+                .is_none_or(|id| parameter.parameter_id.as_ref() == Some(id))
+                && (name.is_empty() || parameter.name.to_lowercase().contains(&name))
+        });
+        let total = parameters.len();
+        let offset = self.offset.unwrap_or_default().min(total);
+        let limit = self.limit.unwrap_or(16).clamp(1, 32);
+        let next = offset.saturating_add(limit).min(total);
+        Ok(json!({
+            "parameters": &parameters[offset..next],
+            "profile":profile, "revision":song.revision,
+            "total": total,
+            "next_offset": (next < total).then_some(next),
+        }))
+    }
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct PluginChange {
+    #[serde(flatten)]
+    slot: PluginSlot,
+    parameter: Option<u32>,
+    parameter_id: Option<String>,
+    expected_profile: Option<String>,
+    value_physical: Option<f64>,
+    unit: Option<String>,
+    choice: Option<usize>,
+    points_physical: Option<Vec<PhysicalPoint>>,
+    value: Option<u32>,
+    value_hz: Option<f64>,
+    points: Option<Vec<super::song::AutomationPoint>>,
+    points_hz: Option<Vec<FrequencyPoint>>,
+    #[serde(default)]
+    rationale: String,
+    #[serde(default)]
+    depends_on: Vec<u32>,
+}
+#[derive(Deserialize, schemars::JsonSchema)]
+struct MixCurve {
+    #[serde(flatten)]
+    reference: ParamRef,
+    points: Vec<AutomationPoint>,
+    #[serde(default)]
+    rationale: String,
+    #[serde(default)]
+    depends_on: Vec<u32>,
+}
+#[derive(Deserialize, schemars::JsonSchema)]
+struct PhysicalPoint {
+    tick: u32,
+    value: f64,
+    #[serde(default)]
+    curve: super::song::AutomationCurve,
+    bend: Option<i32>,
+}
+#[derive(Deserialize, schemars::JsonSchema)]
+struct FrequencyPoint {
+    tick: u32,
+    hz: f64,
+    #[serde(default)]
+    curve: super::song::AutomationCurve,
+    bend: Option<i32>,
+}
+#[derive(Deserialize)]
+struct Alternatives {
+    variants: Vec<PlannedVariant>,
+}

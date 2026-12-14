@@ -1,0 +1,27 @@
+[package]
+name = "barstride-studio"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "AGPL-3.0-only"
+
+[[bin]]
+name = "barstride"
+path = "src/studio/cli.rs"
+
+[[bin]]
+name = "barstride-verify"
+path = "src/studio/verify_main.rs"
+
+[dependencies]
+libloading = "0.8"
+rustfft = "6"
+pitch-estimate = "0.1"
+symphonia = { version = "0.6", default-features = false, features = ["flac", "id3v2", "mp3", "ogg", "pcm", "vorbis", "wav"] }
+quick-xml = { version = "0.39", features = ["serialize"] }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+# 与 Tauri 复用同一套派生宏，CLI 按真实请求类型生成 JSON Schema。
+schemars = "0.8"
+sha2 = "0.11"
+tempfile = "3"

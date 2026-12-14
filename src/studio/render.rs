@@ -1,0 +1,580 @@
+//! 离线导出使用开始时的工程快照。所有分轨共用总混解析出的尾音和时间窗口。
+use super::{
+    analysis::content_id,
+    engine::{Engine, RenderOptions},
+    session::StudioSession,
+    song::{ParamTarget, Song, TrackKind},
+    workbench::Workbench,
+};
+use crate::project::{Result, ensure};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::{
+    collections::HashSet,
+    fs,
+    io::{Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+enum Stem {
+    Dry,
+    Isolated,
+    PreFader,
+    PostFader,
+    Bus,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum Automatic {
+    Auto,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, JsonSchema)]
+#[serde(untagged)]
+enum Tail {
+    Milliseconds(u32),
+    Automatic(Automatic),
+}
+
+#[derive(Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct RenderSpec {
+    pub(super) format: Option<AudioFormat>,
+    sample_rate: u32,
+    bits: u32,
+    dither: bool,
+    start_tick: u32,
+    end_tick: Option<u32>,
+    tail_ms: Tail,
+    include_master: bool,
+    stems: Vec<Stem>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum AudioFormat {
+    Wav,
+    Flac,
+}
+
+impl AudioFormat {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Wav => "wav",
+            Self::Flac => "flac",
+        }
+    }
+}
+
+impl Default for RenderSpec {
+    fn default() -> Self {
+        Self {
+            format: None,
+            sample_rate: 48000,
+            bits: 24,
+            dither: false,
+            start_tick: 0,
+            end_tick: None,
+            tail_ms: Tail::Milliseconds(0),
+            include_master: true,
+            stems: vec![Stem::Isolated],
+        }
+    }
+}
+
+impl RenderSpec {
+    pub(super) fn measurement(start: u32, end: u32) -> Self {
+        Self {
+            bits: 32,
+            start_tick: start,
+            end_tick: Some(end),
+            stems: vec![],
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn audition(start: u32, end: u32) -> Self {
+        Self {
+            bits: 16,
+            ..Self::measurement(start, end)
+        }
+    }
+
+    pub(super) fn window(start: u32, end: u32, freeze: bool) -> RenderOptions {
+        let mut spec = Self::measurement(start, end);
+        spec.include_master = !freeze;
+        spec.native(end, 0)
+    }
+
+    fn native(&self, end: u32, tail_ms: u32) -> RenderOptions {
+        RenderOptions {
+            start: self.start_tick,
+            end,
+            bits: self.bits,
+            sample_rate: self.sample_rate,
+            dither: self.dither.into(),
+            include_master: self.include_master.into(),
+            tail_ms,
+        }
+    }
+
+    fn options(&self, song: &Song) -> Result<RenderOptions> {
+        ensure(
+            matches!(
+                self.sample_rate,
+                44100 | 48000 | 88200 | 96000 | 176400 | 192000
+            ),
+            "请选择 44.1、48、88.2、96、176.4 或 192 kHz",
+        )?;
+        ensure(
+            matches!(self.bits, 16 | 24 | 32),
+            "请选择 16、24 位 PCM 或 32 位浮点",
+        )?;
+        ensure(
+            self.format != Some(AudioFormat::Flac) || self.bits != 32,
+            "FLAC 仅支持 16 或 24 位，请用 WAV 保存浮点信号",
+        )?;
+        ensure(self.bits != 32 || !self.dither, "浮点 WAV 请关闭抖动")?;
+        let end = self.end_tick.unwrap_or_else(|| song.end());
+        ensure(
+            self.start_tick < end && end <= song.end(),
+            "导出范围应位于工程内，结束点须晚于起点",
+        )?;
+        let tail_ms = match self.tail_ms {
+            Tail::Automatic(_) => u32::MAX,
+            Tail::Milliseconds(n) => {
+                ensure(n <= 60000, "尾音请指定 0 到 60000 毫秒")?;
+                n
+            }
+        };
+        Ok(self.native(end, tail_ms))
+    }
+}
+
+fn stem_song(source: &Song, id: u32, tap: Stem) -> Song {
+    let mut song = source.clone();
+    if tap == Stem::Isolated {
+        Workbench::isolate_tracks(&mut song, &HashSet::from([id]));
+        song.tracks
+            .iter_mut()
+            .find(|t| t.id == id)
+            .unwrap()
+            .mix
+            .muted = false;
+        song.master_effects.clear();
+        song.master_parameters.clear();
+        song.master_automation.clear();
+        song.master_mix_automation.clear();
+        song.master_db = 0;
+        return song;
+    }
+    // 直出保留上游和检测信号，截断目标轨道的输出 Bus 与发送。
+    song.prepare_stem(id);
+    if tap == Stem::Dry {
+        song.tracks.retain(|track| track.id == id);
+    }
+    let track = song.tracks.iter_mut().find(|t| t.id == id).unwrap();
+    if matches!(tap, Stem::PreFader | Stem::Dry) {
+        track.mix.db = 0;
+        track.mix.pan = 0;
+        track.mix_automation.retain(|lane| {
+            !matches!(
+                lane.target,
+                ParamTarget::Volume | ParamTarget::Pan | ParamTarget::Mute
+            )
+        });
+    }
+    if tap == Stem::Dry {
+        track.frozen = None;
+        track.effects.clear();
+        track.plugin_parameters.retain(|p| p.instrument);
+        track.automation.retain(|p| p.instrument);
+        track
+            .mix_automation
+            .retain(|p| matches!(p.target, ParamTarget::Macro { .. }));
+    }
+    song
+}
+
+#[derive(Serialize)]
+struct FileEntry {
+    file: String,
+    track: Option<u32>,
+    tap: Option<Stem>,
+    include_master: bool,
+    frames: u64,
+}
+
+struct Pending {
+    source: Song,
+    staged: tempfile::TempDir,
+    stems: bool,
+    overwrite: bool,
+    index: usize,
+    options: RenderOptions,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ExportJob {
+    pub(super) running: bool,
+    progress: f32,
+    error: Option<String>,
+    path: PathBuf,
+    manifest: Option<PathBuf>,
+    warnings: Vec<String>,
+    revision: u32,
+    spec: RenderSpec,
+    files: Vec<FileEntry>,
+    #[serde(skip)]
+    pending: Option<Pending>,
+}
+
+// 从已关闭的 WAV 校验实际规格，跳过 JUCE 添加的元数据块，不将长工程读入内存。
+fn inspect(path: &Path, spec: &RenderSpec) -> Result<u64> {
+    let mut file = fs::File::options().read(true).write(true).open(path)?;
+    file.sync_all()?;
+    if spec.format == Some(AudioFormat::Flac) {
+        // STREAMINFO 的连续 64 位分别记录采样率、声道数减一、位深减一及总帧数。
+        let mut info = [0u8; 42];
+        file.read_exact(&mut info)?;
+        let fields = u64::from_be_bytes(info[18..26].try_into()?);
+        let frames = fields & ((1u64 << 36) - 1);
+        ensure(
+            &info[..4] == b"fLaC"
+                && info[4] & 127 == 0
+                && info[5..8] == [0, 0, 34]
+                && fields >> 44 == u64::from(spec.sample_rate)
+                && (fields >> 41) & 7 == 1
+                && ((fields >> 36) & 31) + 1 == u64::from(spec.bits)
+                && frames > 0
+                && file.metadata()?.len() > 42,
+            "FLAC 规格或长度与请求不符",
+        )?;
+        return Ok(frames);
+    }
+    let mut header = [0; 12];
+    file.read_exact(&mut header)?;
+    ensure(
+        &header[..4] == b"RIFF" && &header[8..] == b"WAVE",
+        "导出文件不是有效 WAV",
+    )?;
+    let mut checked = false;
+    loop {
+        let mut chunk = [0; 8];
+        file.read_exact(&mut chunk)?;
+        let size = u64::from(u32::from_le_bytes(chunk[4..].try_into()?));
+        let at = file.stream_position()?;
+        if &chunk[..4] == b"fmt " && size >= 16 {
+            let mut fmt = [0; 40];
+            file.read_exact(&mut fmt[..size.min(40) as usize])?;
+            let code = if fmt[..2] == [254, 255] {
+                &fmt[24..26]
+            } else {
+                &fmt[..2]
+            };
+            checked = code == [if spec.bits == 32 { 3 } else { 1 }, 0]
+                && fmt[2..4] == [2, 0]
+                && fmt[4..8] == spec.sample_rate.to_le_bytes()
+                && fmt[14..16] == (spec.bits as u16).to_le_bytes();
+        } else if &chunk[..4] == b"data" {
+            let stride = u64::from(spec.bits / 4);
+            ensure(
+                checked
+                    && size > 0
+                    && size.is_multiple_of(stride)
+                    && at + size <= file.metadata()?.len(),
+                "导出 WAV 的格式或长度与请求不符",
+            )?;
+            return Ok(size / stride);
+        }
+        file.seek(SeekFrom::Start(at + size + size % 2))?;
+    }
+}
+
+fn manifest_path(path: &Path, stems: bool) -> PathBuf {
+    if stems {
+        path.join("manifest.json")
+    } else {
+        path.with_added_extension("manifest.json")
+    }
+}
+
+impl ExportJob {
+    pub(super) fn export_wav(wb: &Workbench, output: &Path) -> Result<()> {
+        Workbench::validate_wav_output(output)?;
+        let mut job = Self::start(wb, output.to_owned(), RenderSpec::default(), false, true)?;
+        while job.running {
+            wb.engine.pump_messages();
+            if let Err(error) = job.step(&wb.engine) {
+                job.abort(&wb.engine, error.to_string());
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn start(
+        wb: &Workbench,
+        path: PathBuf,
+        mut spec: RenderSpec,
+        stems: bool,
+        overwrite: bool,
+    ) -> Result<Self> {
+        let path = std::path::absolute(path)?;
+        let parent = path.parent().ok_or("请选择有效的输出目录")?;
+        ensure(parent.is_dir(), "输出位置的上级目录不可用")?;
+        let source = &wb.project;
+        let format = spec.format.unwrap_or_else(|| {
+            if !stems
+                && path
+                    .extension()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("flac"))
+            {
+                AudioFormat::Flac
+            } else {
+                AudioFormat::Wav
+            }
+        });
+        spec.format = Some(format);
+        let extension = format.extension();
+        let options = spec.options(source)?;
+        spec.end_tick = Some(options.end);
+        let mut warnings = Vec::new();
+        let unavailable = source.assets.iter().filter(|a| !a.ready()).count();
+        if unavailable != 0 {
+            warnings.push(format!(
+                "有 {unavailable} 项素材不可用，导出采用当前播放占位。请在工程素材中核对。"
+            ));
+        }
+        if stems {
+            ensure(!path.try_exists()?, "请为分轨选择新目录")?;
+            ensure(!spec.stems.is_empty(), "请选择分轨类型")?;
+            warnings
+                .push("分轨绕过主链，共享发送、侧链和非线性处理会使分轨之和与总混不同。".into());
+        } else {
+            ensure(
+                path.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
+                    && !path.as_os_str().as_encoded_bytes().contains(&0),
+                "文件扩展名与导出格式不符",
+            )?;
+            ensure(
+                overwrite || (!path.try_exists()? && !manifest_path(&path, false).try_exists()?),
+                "音频或清单已存在，请确认覆盖",
+            )?;
+            spec.stems.clear();
+        }
+        let mut files = vec![FileEntry {
+            file: if stems {
+                format!("总混.{extension}")
+            } else {
+                path.file_name()
+                    .ok_or("请填写音频文件名")?
+                    .to_string_lossy()
+                    .into_owned()
+            },
+            track: None,
+            tap: None,
+            include_master: spec.include_master,
+            frames: 0,
+        }];
+        let mut seen = HashSet::new();
+        spec.stems.retain(|tap| seen.insert(*tap));
+        for &tap in &spec.stems {
+            let label = match tap {
+                Stem::Isolated => "独奏",
+                Stem::Dry => "干声",
+                Stem::PreFader => "推子前",
+                Stem::PostFader => "推子后",
+                Stem::Bus => "总线",
+            };
+            let count = files.len();
+            for track in &source.tracks {
+                if (track.kind == TrackKind::Bus) != (tap == Stem::Bus)
+                    || (tap != Stem::Bus && track.clips.is_empty() && track.audio_clips.is_empty())
+                {
+                    continue;
+                }
+                let name = track
+                    .name
+                    .chars()
+                    .filter(|ch| !ch.is_control() && !"<>:\"/\\|?*".contains(*ch))
+                    .take(48)
+                    .collect::<String>();
+                files.push(FileEntry {
+                    file: format!(
+                        "{:03}-{label}-{}.{extension}",
+                        track.id,
+                        name.trim().trim_end_matches('.')
+                    ),
+                    track: Some(track.id),
+                    tap: Some(tap),
+                    include_master: false,
+                    frames: 0,
+                });
+            }
+            if count == files.len() {
+                warnings.push(format!("工程中没有可导出的{label}轨道"));
+            }
+        }
+        ensure(!stems || files.len() > 1, "所选分轨类型没有可导出的轨道")?;
+        let staged = tempfile::Builder::new()
+            .prefix(".barstride-export-")
+            .tempdir_in(parent)?;
+        let mut pending = Pending {
+            source: source.clone(),
+            staged,
+            stems,
+            overwrite,
+            index: 0,
+            options,
+        };
+        wb.engine.start_render(
+            source,
+            &pending.staged.path().join(&files[0].file),
+            &mut pending.options,
+        )?;
+        if matches!(spec.tail_ms, Tail::Automatic(_)) {
+            warnings.push(format!(
+                "自动保留 {} 毫秒尾音，最长 60 秒。按插件报告估算，内置混响按 5 秒、延迟按反馈衰减至 -80 dB 计算。",
+                pending.options.tail_ms
+            ));
+        }
+        Ok(Self {
+            running: true,
+            progress: 0.0,
+            error: None,
+            path,
+            manifest: None,
+            warnings,
+            revision: source.revision,
+            spec,
+            files,
+            pending: Some(pending),
+        })
+    }
+
+    fn step(&mut self, engine: &Engine) -> Result<()> {
+        let Some(pending) = &mut self.pending else {
+            return Ok(());
+        };
+        if let Some(progress) = engine.step_wav_export()? {
+            self.progress = (pending.index as f32 + progress) / self.files.len() as f32;
+            return Ok(());
+        }
+        let folder = pending.staged.path();
+        let current = &mut self.files[pending.index];
+        current.frames = inspect(&folder.join(&current.file), &self.spec)?;
+        pending.index += 1;
+        if let Some(next) = self.files.get(pending.index) {
+            self.progress = pending.index as f32 / self.files.len() as f32;
+            let song = stem_song(&pending.source, next.track.unwrap(), next.tap.unwrap());
+            pending.options.include_master = 0;
+            return engine.start_render(&song, &folder.join(&next.file), &mut pending.options);
+        }
+        let timing = pending.source.timing();
+        let start = timing.frame(pending.options.start, self.spec.sample_rate);
+        let end = timing.frame(pending.options.end, self.spec.sample_rate);
+        let expected = end - start
+            + (u64::from(pending.options.tail_ms) * u64::from(self.spec.sample_rate) + 500) / 1000;
+        ensure(
+            self.files.iter().all(|file| {
+                file.frames == self.files[0].frames && file.frames.abs_diff(expected) <= 1
+            }),
+            "实际导出帧数与选区和尾音不符",
+        )?;
+        let report = json!({
+            "version":1,"revision":self.revision,"spec":self.spec,"channels":2,"normalization":"none",
+            "encoding":if self.spec.format == Some(AudioFormat::Flac) {"flac"} else if self.spec.bits == 32 {"float"} else {"pcm"},
+            "projection_id":content_id("project",&serde_json::to_vec(&pending.source)?),
+            "spec_id":content_id("render",&serde_json::to_vec(&self.spec)?),
+            "start_frame":start,"end_frame_exclusive":end,"resolved_tail_ms":pending.options.tail_ms,
+            "routing":pending.source.routing_view()["edges"], "files":self.files,"warnings":self.warnings
+        });
+        let staged = folder.join("manifest.json");
+        let mut output = fs::File::create_new(&staged)?;
+        serde_json::to_writer_pretty(&mut output, &report)?;
+        output.sync_all()?;
+        drop(output);
+        let manifest = manifest_path(&self.path, pending.stems);
+        if pending.stems {
+            ensure(!self.path.try_exists()?, "分轨目录已存在，请选择新目录")?;
+            fs::rename(folder, &self.path)?;
+        } else {
+            ensure(
+                pending.overwrite || (!self.path.try_exists()? && !manifest.try_exists()?),
+                "导出位置已有同名文件",
+            )?;
+            let previous = folder.join("previous.json");
+            let replace = manifest.try_exists()?;
+            if replace {
+                fs::copy(&manifest, &previous)?;
+            }
+            fs::rename(staged, &manifest)?;
+            if let Err(error) = fs::rename(folder.join(&self.files[0].file), &self.path) {
+                if replace {
+                    fs::rename(previous, &manifest)?;
+                } else {
+                    fs::remove_file(&manifest)?;
+                }
+                return Err(error.into());
+            }
+        }
+        self.pending = None;
+        self.running = false;
+        self.progress = 1.0;
+        self.manifest = Some(manifest);
+        Ok(())
+    }
+
+    fn abort(&mut self, engine: &Engine, message: String) {
+        engine.cancel_wav_export();
+        self.pending = None;
+        self.running = false;
+        self.error = Some(message);
+    }
+}
+
+impl StudioSession {
+    pub(super) fn begin_render(
+        &mut self,
+        path: PathBuf,
+        spec: RenderSpec,
+        stems: bool,
+        overwrite: bool,
+        wait: bool,
+    ) -> Result<()> {
+        ensure(
+            !self.export_job.as_ref().is_some_and(|j| j.running),
+            "已有导出任务",
+        )?;
+        let job = ExportJob::start(&self.workbench, path, spec, stems, overwrite)?;
+        self.export_job = Some(job);
+        if wait {
+            while self.export_job.as_ref().is_some_and(|j| j.running) {
+                self.workbench.engine.pump_messages();
+                self.poll_render();
+            }
+            if let Some(error) = self.export_job.as_ref().and_then(|j| j.error.clone()) {
+                return Err(error.into());
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn poll_render(&mut self) {
+        if let Some(job) = self.export_job.as_mut().filter(|j| j.running)
+            && let Err(error) = job.step(&self.workbench.engine)
+        {
+            job.abort(&self.workbench.engine, error.to_string());
+        }
+    }
+    pub(super) fn cancel_render(&mut self) {
+        if let Some(job) = self.export_job.as_mut().filter(|j| j.running) {
+            job.abort(&self.workbench.engine, "已取消导出".into());
+        }
+    }
+}

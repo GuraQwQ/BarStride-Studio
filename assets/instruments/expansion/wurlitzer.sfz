@@ -1,0 +1,69 @@
+// Greg Sullivan / kinwie, CC BY 3.0
+<global> ampeg_release=0.18
+<group>
+lovel=1
+hivel=37
+group_label=pp
+<region> region_label=01 lokey=33 hikey=35 pitch_keycenter=33 volume=-3.2  tune=-5 sample=samples/a1pp.flac
+<region> region_label=02 lokey=36 hikey=38 pitch_keycenter=33 volume=-3.5  tune=-5 sample=samples/a1pp.flac
+<region> region_label=03 lokey=39 hikey=47 pitch_keycenter=44 volume=-4.2  tune=-8 sample=samples/ab2pp.flac
+<region> region_label=04 lokey=48 hikey=53 pitch_keycenter=51 volume=-4.7  tune=-10 sample=samples/eb3pp.flac
+<region> region_label=05 lokey=54 hikey=59 pitch_keycenter=56 volume=-5.5  tune=-12 sample=samples/ab3pp.flac
+<region> region_label=06 lokey=60 hikey=62 pitch_keycenter=61 volume=-5.2  tune=-2 sample=samples/db4pp.flac
+<region> region_label=07 lokey=63 hikey=68 pitch_keycenter=67 volume=-5.2  tune=-2 sample=samples/g4pp.flac
+<region> region_label=08 lokey=69 hikey=74 pitch_keycenter=73 volume=-5.4  tune=-5 sample=samples/db5pp.flac
+<region> region_label=09 lokey=75 hikey=80 pitch_keycenter=79 volume=-5.4  tune=-8 sample=samples/g5mp.flac
+<region> region_label=10 lokey=81 hikey=89 pitch_keycenter=85 volume=-5.6  tune=6 sample=samples/db6mp.flac
+<region> region_label=11 lokey=90 hikey=96 pitch_keycenter=92 volume=-5.7  tune=2 sample=samples/ab6mp.flac
+
+<group>
+lovel=38
+hivel=65
+group_label=mp
+<region> region_label=01 lokey=33 hikey=35 pitch_keycenter=33 volume=-3.8  tune=-5 sample=samples/a1mp.flac
+<region> region_label=02 lokey=36 hikey=41 pitch_keycenter=40 volume=-4.2  tune=-4 sample=samples/e2mp.flac
+<region> region_label=03 lokey=42 hikey=47 pitch_keycenter=45 volume=-4.7  tune=-2 sample=samples/a2mp.flac
+<region> region_label=04 lokey=48 hikey=53 pitch_keycenter=51 volume=-5.1  tune=-9 sample=samples/eb3mp.flac
+<region> region_label=05 lokey=54 hikey=59 pitch_keycenter=56 volume=-5.3  tune=-8 sample=samples/ab3mp.flac
+<region> region_label=06 lokey=60 hikey=62 pitch_keycenter=61 volume=-5.3  tune=4 sample=samples/db4mp.flac
+<region> region_label=07 lokey=63 hikey=68 pitch_keycenter=66 volume=-5.4  tune=7 sample=samples/gb4mp.flac
+<region> region_label=08 lokey=69 hikey=71 pitch_keycenter=71 volume=-5.2  tune=-5 sample=samples/b4mp.flac
+<region> region_label=09 lokey=72 hikey=74 pitch_keycenter=73 volume=-5.4  tune=3 sample=samples/db5mp.flac
+<region> region_label=10 lokey=75 hikey=80 pitch_keycenter=79 volume=-5.4  tune=-8 sample=samples/g5mp.flac
+<region> region_label=11 lokey=81 hikey=89 pitch_keycenter=85 volume=-5.6  tune=6 sample=samples/db6mp.flac
+<region> region_label=12 lokey=90 hikey=96 pitch_keycenter=92 volume=-5.7  tune=2 sample=samples/ab6mp.flac
+
+<group>
+lovel=66
+hivel=89
+group_label=f
+<region> region_label=01 lokey=33 hikey=35 pitch_keycenter=33 volume=-4.7  tune=-5 sample=samples/a1f.flac
+<region> region_label=02 lokey=36 hikey=38 pitch_keycenter=36 volume=-5.0  tune=-7 sample=samples/c2f.flac
+<region> region_label=03 lokey=39 hikey=44 pitch_keycenter=41 volume=-4.7  tune=-6 sample=samples/f2f.flac
+<region> region_label=04 lokey=45 hikey=50 pitch_keycenter=47 volume=-5.0  tune=-8 sample=samples/b2f.flac
+<region> region_label=05 lokey=51 hikey=53 pitch_keycenter=52 volume=-4.7  tune=-4 sample=samples/e3f.flac
+<region> region_label=06 lokey=54 hikey=59 pitch_keycenter=56 volume=-4.8  tune=-11 sample=samples/ab3f.flac
+<region> region_label=07 lokey=60 hikey=65 pitch_keycenter=61 volume=-4.8  tune=-2 sample=samples/db4f.flac
+<region> region_label=08 lokey=66 hikey=71 pitch_keycenter=68 volume=-5.0  sample=samples/ab4f.flac
+<region> region_label=09 lokey=72 hikey=77 pitch_keycenter=73 volume=-6.0  tune=3 sample=samples/db5f.flac
+<region> region_label=10 lokey=78 hikey=80 pitch_keycenter=79 volume=-5.9  tune=-7 sample=samples/g5f.flac
+<region> region_label=11 lokey=81 hikey=89 pitch_keycenter=85 volume=-5.9  sample=samples/db6f.flac
+<region> region_label=12 lokey=90 hikey=96 pitch_keycenter=92 volume=-5.9  sample=samples/ab6f.flac
+
+<group>
+lovel=90
+hivel=127
+group_label=ff
+<region> region_label=01 lokey=33 hikey=35 pitch_keycenter=33 volume=-5.3  tune=-5 sample=samples/a1ff.flac
+<region> region_label=02 lokey=36 hikey=38 pitch_keycenter=36 volume=-5.3  tune=-7 sample=samples/c2ff.flac
+<region> region_label=03 lokey=39 hikey=44 pitch_keycenter=41 volume=-5.4  tune=-6 sample=samples/f2ff.flac
+<region> region_label=04 lokey=45 hikey=50 pitch_keycenter=47 volume=-5.4  tune=-8 sample=samples/b2ff.flac
+<region> region_label=05 lokey=51 hikey=53 pitch_keycenter=52 volume=-5.4  tune=-2 sample=samples/e3ff.flac
+<region> region_label=06 lokey=54 hikey=59 pitch_keycenter=56 volume=-5.4  tune=-8 sample=samples/ab3ff.flac
+<region> region_label=07 lokey=60 hikey=62 pitch_keycenter=61 volume=-5.4  tune=2 sample=samples/db4ff.flac
+<region> region_label=08 lokey=63 hikey=65 pitch_keycenter=64 volume=-5.4  tune=-3 sample=samples/e4ff.flac
+<region> region_label=09 lokey=66 hikey=68 pitch_keycenter=67 volume=-5.4  tune=3 sample=samples/g4ff.flac
+<region> region_label=10 lokey=69 hikey=77 pitch_keycenter=73 volume=-3.5  tune=-1 sample=samples/db5ff.flac
+<region> region_label=11 lokey=78 hikey=80 pitch_keycenter=79 volume=-4.9  tune=-7 sample=samples/g5ff.flac
+<region> region_label=12 lokey=81 hikey=89 pitch_keycenter=85 volume=-5.5  sample=samples/db6f.flac
+<region> region_label=13 lokey=90 hikey=96 pitch_keycenter=92 volume=-6.0  sample=samples/ab6f.flac

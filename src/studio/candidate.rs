@@ -1,0 +1,1543 @@
+use std::{borrow::Cow, collections::BTreeMap, ops::Range, sync::Arc};
+
+use crate::project::{Result, ensure};
+
+#[path = "impact.rs"]
+mod impact;
+pub(super) use impact::WriteScope;
+use serde::{Deserialize, Serialize};
+
+use super::{
+    agent_evidence::ReadEvidence,
+    music::Part,
+    song::{
+        BuiltinInstrument, Change, MidiControlPoint, MidiController, Mix, Note, NoteEdit, Section, SectionClip, Song, TimeMap,
+        TimingPoint, Track, TrackRole,
+    },
+    workbench::Workbench,
+};
+
+#[derive(schemars::JsonSchema, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NoteOperation {
+    Insert { note: Note },
+    Edit { before: Note, after: Note },
+    Delete { note: Note },
+}
+
+#[derive(Debug)]
+pub(super) struct OperationError {
+    pub index: usize,
+    pub cause: Box<dyn std::error::Error>,
+}
+
+impl std::fmt::Display for OperationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "操作 {}：{}", self.index, self.cause)
+    }
+}
+
+impl std::error::Error for OperationError {}
+
+pub(super) fn indexed<T>(index: usize, result: Result<T>) -> Result<T> {
+    result.map_err(|cause| OperationError { index: index + 1, cause }.into())
+}
+
+pub(super) fn apply_notes(
+    song: &mut Song,
+    clip: u32,
+    operations: impl IntoIterator<Item = NoteOperation>,
+) -> Result<()> {
+    for (index, operation) in operations.into_iter().enumerate() {
+        let change = match operation {
+            NoteOperation::Insert { note } => Change::InsertNote { clip, note },
+            NoteOperation::Edit { before, after } => Change::EditNote(NoteEdit {
+                clip,
+                before,
+                after,
+            }),
+            NoteOperation::Delete { note } => Change::DeleteNote { clip, note },
+        };
+        indexed(index, song.apply(change))?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Candidate {
+    pub groups: Vec<CandidateGroup>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CandidateGroup {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) batch_cost: Option<[usize;2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) write_scope: Option<WriteScope>,
+    pub id: u32,
+    pub title: String,
+    pub rationale: String,
+    pub enabled: bool,
+    pub depends_on: Vec<u32>,
+    pub clip: u32,
+    pub track: u32,
+    pub edits: Vec<CandidateEdit>,
+    scope: Range<u32>,
+    before: Vec<Note>,
+    pub clip_start: u32,
+    clip_length: u32,
+    timing: (u32, u32),
+    #[serde(default, skip_serializing_if = "<[TimingPoint]>::is_empty")]
+    timing_points: std::rc::Rc<[TimingPoint]>,
+    changes: Vec<Change>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) humming: Option<HummingTarget>,
+    dependency: Option<GroupDependency>,
+    section: Option<(Section, TrackRole, SectionClip)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    section_pedal: Option<SectionPedal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) arrangement_progression: Option<String>,
+    transition_target: Option<TransitionTarget>,
+    variation: Option<VariationTarget>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    staged_section_target: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    staged_notes: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) read_evidence: Vec<ReadEvidence>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct HummingTarget {
+    pub track: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) audio_source: Option<super::song::AudioClip>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) transcription: Option<Arc<super::transcription::Evidence>>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct SectionPedal {
+    before: Vec<MidiControlPoint>,
+    after: Vec<MidiControlPoint>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct VariationTarget {
+    window: Range<u32>,
+    by_id: bool,
+    evidence: VariationEvidence,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+enum VariationEvidence {
+    Melody(Vec<i32>),
+    Offbeat,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct TransitionTarget {
+    section: u32,
+    start_bar: u32,
+    evidence: TransitionEvidence,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) enum TransitionEvidence {
+    Position,
+    Basses((u32, u32)),
+    Voices {
+        source: Vec<u32>,
+        slash_bass: Option<u32>,
+    },
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+enum GroupDependency {
+    Mix {
+        before: Mix,
+        measured: Option<Arc<Song>>,
+    },
+    Project(Song),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateEdit {
+    pub before: Option<Note>,
+    pub after: Note,
+    pub deleted: bool,
+}
+
+type GroupProjection = std::result::Result<Option<(u32, u32)>, String>;
+
+impl Candidate {
+    pub(super) fn has_transition(&self) -> bool {
+        self.groups
+            .iter()
+            .any(|group| group.enabled && group.transition_target.is_some())
+    }
+
+    pub(super) fn measured_mix(&self) -> bool {
+        self.groups.iter().any(|group| {
+            group.enabled
+                && matches!(
+                    &group.dependency,
+                    Some(GroupDependency::Mix { measured: Some(_), .. })
+                )
+        })
+    }
+
+    pub(super) fn needs_plugin_check(&self) -> bool {
+        self.groups
+            .iter()
+            .filter(|group| group.enabled)
+            .any(|group| {
+                matches!(group.section, Some((_, _, SectionClip::OnNewTrack)))
+                    || group.changes.iter().any(needs_plugin_check)
+            })
+    }
+    pub fn range(&self) -> Range<u32> {
+        self.groups
+            .iter()
+            .filter(|g| g.enabled)
+            .map(CandidateGroup::range)
+            .reduce(|a, b| a.start.min(b.start)..a.end.max(b.end))
+            .unwrap_or_else(|| self.groups[0].range())
+    }
+}
+
+impl CandidateGroup {
+    pub(super) fn charge(&mut self, input:[usize;2]) {
+        let actual=self.cost();
+        self.batch_cost=Some([input[0].max(actual[0]),input[1].max(actual[1])]);
+    }
+    pub(super) fn cost(&self) -> [usize;2] {
+        // 只计编辑载荷，避免重复计算重基用的工程快照。
+        self.batch_cost.unwrap_or_else(||super::tool_contract::cost(&self.title,
+            &serde_json::json!({"edits":self.edits,"changes":self.changes,"rationale":self.rationale}),self.depends_on.len()))
+    }
+
+    pub(super) fn mark_staged_references(&mut self, base: &Song) {
+        if let Some((_, _, target)) = &self.section {
+            self.staged_section_target = match target {
+                SectionClip::OnTrack(id) => !base.tracks.iter().any(|track| track.id == *id),
+                SectionClip::Existing(id) => base.clip(*id).is_none(),
+                SectionClip::OnNewTrack => false,
+            };
+            self.staged_notes = self.before.iter().filter(|note| note.id >= base.next_id)
+                .map(|note| note.id).collect();
+        }
+    }
+
+    pub(super) fn relies_on_created_track(&self, earlier: &Self) -> bool {
+        self.staged_section_target && self.section.as_ref().is_some_and(|(_, role, _)| {
+            earlier.section.as_ref().is_some_and(|(_, earlier_role, _)| earlier_role == role)
+        })
+    }
+
+    fn resolve_staged_references(&self, song: &Song) -> Result<Cow<'_, Self>> {
+        if !self.staged_section_target && self.staged_notes.is_empty() {
+            return Ok(Cow::Borrowed(self));
+        }
+        let mut group = self.clone();
+        let Some((section, role, target)) = &self.section else {
+            return Err("存档缺少对应段落".into());
+        };
+        if self.staged_section_target {
+            let resolved = song.section_clip(*role, &self.range())?;
+            match (*target, resolved) {
+                (SectionClip::OnTrack(_), SectionClip::OnTrack(track)) => group.track = track,
+                (SectionClip::Existing(_), SectionClip::Existing(clip)) => {
+                    group.clip = clip;
+                    group.track = song.clip(clip).ok_or("存档依赖的候选片段不存在")?.0.id;
+                }
+                _ => return Err("存档依赖的候选轨道或片段已变化".into()),
+            }
+            group.section = Some((section.clone(), *role, resolved));
+        }
+        if !self.staged_notes.is_empty() {
+            let (_, clip) = song.clip(group.clip).ok_or("存档依赖的候选片段不存在")?;
+            let current = notes_overlapping(&song.pattern(clip).notes, &group.scope);
+            ensure(current.len() == group.before.len(), "存档依赖的音符范围已变化")?;
+            let mut remapped = BTreeMap::new();
+            for (expected, actual) in group.before.iter_mut().zip(current) {
+                if self.staged_notes.contains(&expected.id) {
+                    ensure(Note { id: actual.id, ..*expected } == actual, "存档依赖的候选音符已变化")?;
+                    remapped.insert(expected.id, actual.id);
+                    expected.id = actual.id;
+                }
+            }
+            for edit in &mut group.edits {
+                if let Some(before) = &mut edit.before
+                    && let Some(&id) = remapped.get(&before.id)
+                {
+                    before.id = id;
+                    edit.after.id = id;
+                }
+            }
+        }
+        Ok(Cow::Owned(group))
+    }
+
+    pub(super) fn limit_to_section(
+        &mut self,
+        section: &Section,
+        role: TrackRole,
+        context: &ClipContext,
+    ) {
+        self.section = Some((section.clone(), role, SectionClip::Existing(context.clip)));
+        self.before = notes_overlapping(&context.notes, &self.scope);
+    }
+
+    pub(super) fn humming(song: &Song, target: Option<u32>, start: u32, length: u32, notes: Vec<Note>) -> Self {
+        Self {
+            batch_cost: None, write_scope: None,
+            id: 1, title: "哼唱旋律".into(), rationale: "根据麦克风音高和原始节奏生成".into(), enabled: true,
+            depends_on: Vec::new(), clip: 0, track: target.unwrap_or(0),
+            edits: notes.into_iter().map(|after| CandidateEdit { before: None, after, deleted: false }).collect(),
+            scope: 0..length, before: Vec::new(), clip_start: start, clip_length: length,
+            timing: (song.time_sig_num, song.time_sig_den), timing_points: song.timing_points.clone(), changes: Vec::new(),
+            humming: Some(HummingTarget { track: target, audio_source: None, transcription: None }), dependency: None, section: None, section_pedal: None, arrangement_progression: None,
+            transition_target: None, variation: None, staged_section_target: false, staged_notes: Vec::new(), read_evidence: Vec::new(),
+        }
+    }
+
+    pub(super) fn new_section_clip(
+        song: &Song,
+        section: &Section,
+        role: TrackRole,
+        target: SectionClip,
+        range: Range<u32>,
+        edits: Vec<CandidateEdit>,
+    ) -> Self {
+        let length = range.end - range.start;
+        let track = match target {
+            SectionClip::OnTrack(id) => id,
+            _ => 0,
+        };
+        Self {
+            batch_cost: None, write_scope: None,
+            id: 0,
+            title: String::new(),
+            rationale: String::new(),
+            enabled: true,
+            depends_on: Vec::new(),
+            clip: 0,
+            track,
+            edits,
+            scope: 0..length,
+            before: Vec::new(),
+            clip_start: range.start,
+            clip_length: length,
+            timing: (song.time_sig_num, song.time_sig_den),
+            timing_points: song.timing_points.clone(),
+            changes: Vec::new(),
+            humming: None,
+            dependency: None,
+            section: Some((section.clone(), role, target)),
+            section_pedal: None,
+            arrangement_progression: None,
+            transition_target: None,
+            variation: None,
+            staged_section_target: false,
+            staged_notes: Vec::new(),
+            read_evidence: Vec::new(),
+        }
+    }
+
+    pub(super) fn set_section_pedal(&mut self, song: &Song, mut points: Vec<MidiControlPoint>) {
+        for point in &mut points {
+            point.tick += self.scope.start;
+        }
+        self.section_pedal = Some(SectionPedal {
+            before: self.pedal_points(song, self.clip).filter(|point| self.scope.contains(&point.tick)).collect(),
+            after: points,
+        });
+    }
+
+    fn pedal_points<'a>(&self, song: &'a Song, clip: u32) -> impl Iterator<Item = MidiControlPoint> + 'a {
+        song.clip(clip).into_iter().flat_map(|(_, clip)| &song.pattern(clip).midi_controls)
+            .filter(|event| event.controller == MidiController::Cc64)
+            .map(|event| MidiControlPoint { tick: event.tick, value: event.value })
+    }
+
+    pub(super) fn section_id(&self) -> Option<u32> {
+        self.section.as_ref().map(|(section, _, _)| section.id)
+    }
+
+    pub(super) fn arrangement_target(&self) -> Option<(u32, &str, Part)> {
+        let (section, role, _) = self.section.as_ref()?;
+        let part = [Part::Chords, Part::Bass, Part::Drums]
+            .into_iter()
+            .find(|part| part.role() == *role)?;
+        (self.transition_target.is_none() && self.enabled)
+            .then_some((section.id, section.name.as_str(), part))
+    }
+
+    pub(super) fn replace_arrangement(&mut self, replacement: Self) -> Result<()> {
+        let inserted = |edit: &&CandidateEdit| edit.before.is_none();
+        ensure(
+            !self.edits.iter().filter(inserted).eq(replacement.edits.iter().filter(inserted)),
+            "这个声部已采用所选律动，请选择另一种律动",
+        )?;
+        self.edits.retain(|edit| edit.before.is_some());
+        self.edits.extend(
+            replacement.edits.into_iter().filter(|edit| edit.before.is_none()),
+        );
+        self.rationale = replacement.rationale;
+        self.section_pedal = replacement.section_pedal;
+        Ok(())
+    }
+
+    pub(super) fn limit_arrangement_redo(&mut self, range: Range<u32>) -> Result<()> {
+        let whole = self.range();
+        ensure(whole.start <= range.start && range.start < range.end && range.end <= whole.end,
+            "请输入该伴奏声部内的全曲小节")?;
+        let scope = range.start - self.clip_start..range.end - self.clip_start;
+        let fits = |note: Note| scope.contains(&note.start) && note.start + note.length <= scope.end;
+        self.edits.retain(|edit| fits(edit.after) && edit.before.is_none_or(fits));
+        if let Some(pedal) = &mut self.section_pedal {
+            let prior = pedal.before.iter().rfind(|point| point.tick < scope.end).map_or(0, |point| point.value);
+            pedal.after.retain(|point| scope.contains(&point.tick));
+            let next = pedal.after.last().map_or_else(|| {
+                pedal.before.iter().rfind(|point| point.tick < scope.start).map_or(0, |point| point.value)
+            }, |point| point.value);
+            pedal.after.extend(pedal.before.iter().copied().filter(|point| !scope.contains(&point.tick)));
+            if prior != next && scope.end < self.scope.end && !pedal.after.iter().any(|point| point.tick == scope.end) {
+                pedal.after.push(MidiControlPoint { tick: scope.end, value: prior });
+            }
+            pedal.after.sort_unstable_by_key(|point| point.tick);
+        }
+        ensure(!self.edits.is_empty(), "所选小节没有可重做的完整音符")
+    }
+
+    pub(super) fn section_name(&self) -> Option<&str> {
+        self.section
+            .as_ref()
+            .map(|(section, _, _)| section.name.as_str())
+    }
+
+    pub(super) fn set_transition_target(
+        &mut self,
+        section: &Section,
+        evidence: TransitionEvidence,
+    ) {
+        self.transition_target = Some(TransitionTarget {
+            section: section.id,
+            start_bar: section.start_bar,
+            evidence,
+        });
+    }
+
+    pub(super) fn is_memory_suggestion(&self) -> bool {
+        matches!(self.changes.as_slice(), [Change::SetMemory { .. }])
+    }
+
+    pub fn details(&self) -> Vec<String> {
+        if let Some((_, _, target)) = &self.section {
+            match target {
+                SectionClip::OnNewTrack => {
+                    return vec!["新增伴奏 MIDI 片段".into()];
+                }
+                SectionClip::OnTrack(_) => return vec!["在现有轨道新增 MIDI 片段".into()],
+                SectionClip::Existing(_) => (),
+            }
+        }
+        self.changes
+            .iter()
+            .filter_map(|change| match change {
+                Change::AddTrack => Some("新增 MIDI 轨道".into()),
+                Change::AddBus => Some("新增 Bus".into()),
+                Change::AddEffect { track, source } => Some(match source {
+                    super::song::EffectSource::Builtin { effect } => format!("轨道 #{track} 添加 {}", effect.label()),
+                    super::song::EffectSource::Vst3 { path, .. } => format!("轨道 #{track} 添加 {}", std::path::Path::new(path).file_stem().unwrap_or_default().to_string_lossy()),
+                }),
+                Change::MoveEffect { track, effect_id, index } => Some(format!("轨道 #{track} 将效果器 #{effect_id} 移至第 {} 位", index + 1)),
+                Change::RemoveEffect { track, effect_id } => Some(format!("轨道 #{track} 移除效果器 #{effect_id}")),
+                Change::SetTrack { name, .. } => Some(format!("设置轨道名称 {name}")),
+                Change::SetAudioStretch { clip, ticks, semitones } => Some(format!("音频片段 #{clip} · 跟速至 {ticks} tick · 移调 {semitones} 半音")),
+                Change::SetMemory { memory, .. } => memory.last().map(|text| format!("工程偏好 · {text}")),
+                Change::DeleteTrack { track } => Some(format!("移除轨道 #{track}")),
+                Change::SetTrackOutput { track, bus } => Some(match bus {
+                    Some(bus) => format!("轨道 #{track} → Bus #{bus}"),
+                    None => format!("轨道 #{track} → 主输出"),
+                }),
+                Change::SetMaster { db } => Some(format!("主输出 · {db} dB")),
+                Change::SetSidechain { track, effect_id, sidechain } => Some(match sidechain {
+                    Some(link) => format!("轨道 #{} → 通道 #{track} 效果器 #{effect_id} 侧链输入 {}", link.source, link.port),
+                    None => format!("断开通道 #{track} 效果器 #{effect_id} 的侧链"),
+                }),
+                Change::SetTrackSend { track, bus, db, tap } => Some(match db {
+                    Some(db) => {
+                        use super::song::SendTap::*;
+                        let stage = match tap {
+                            Some(PreFx) => "效果前", Some(PreFader) => "推子前", Some(PostFader) => "推子后", None => "",
+                        };
+                        format!("轨道 #{track} {stage}发送至 Bus #{bus} · {db} dB")
+                    }
+                    None => format!("移除轨道 #{track} 至 Bus #{bus} 的发送"),
+                }),
+                Change::AddClip { start, length, .. } => {
+                    Some(format!("在 {start} tick 新增 {length} ticks 的 MIDI 片段"))
+                }
+                Change::MoveClip { clip, start } | Change::MoveClipToTrack { clip, start, .. } => {
+                    Some(format!("移动片段 #{clip} 到 {start} tick"))
+                }
+                Change::ResizeClip { clip, length } => {
+                    Some(format!("将片段 #{clip} 时长设为 {length} ticks"))
+                }
+                Change::DuplicateClip { clip, .. } => Some(format!("复制片段 #{clip}")),
+                Change::DeleteClip { clip } => Some(format!("删除片段 #{clip}")),
+                Change::PluginParameter { track, value } => Some(format!(
+                    "轨道 #{track} 参数 {} 调至 {:.3}",
+                    value.parameter,
+                    f64::from(value.value) / f64::from(super::song::PARAMETER_SCALE)
+                )),
+                Change::SetTrackInstrument { builtin, preset, .. } => Some(format!("音色 → {}", super::instrument::name(*builtin, *preset))),
+                Change::Plugin { patch: Some((name,_)), .. } => Some(format!("音色 → {name}")),
+                Change::Plugin { instrument: true, path: Some(path), .. } => Some(format!("音色 → {}", std::path::Path::new(path).file_stem().unwrap_or_default().to_string_lossy())),
+                Change::SetInstrumentMacro { r#macro, value, .. } => Some(format!("{} → {value}", r#macro.label())),
+                Change::SetMidiControls { clip, controller, points }
+                | Change::ReplaceMidiControlRange { clip, controller, points, .. } => Some(format!(
+                    "片段 #{clip} · {} · {} 个控制点", controller.label(), points.len()
+                )),
+                Change::SetAutomation { track, lane } => Some(automation_summary(*track, lane.target(), lane.points.len())),
+                Change::SetMixAutomation { track, lane } => Some(automation_summary(*track, lane.target, lane.points.len())),
+                _ => None,
+            })
+            .collect()
+    }
+    pub fn mixes(&self) -> Option<(Mix, Mix)> {
+        match (&self.dependency, self.changes.as_slice()) {
+            (Some(GroupDependency::Mix { before, .. }), [Change::Mix { mix, .. }]) => {
+                Some((*before, *mix))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn range(&self) -> Range<u32> {
+        self.clip_start + self.scope.start..self.clip_start + self.scope.end
+    }
+
+    pub(super) fn set_mix_window(&mut self, range: Range<u32>, measured_song: &Song) {
+        self.scope = range;
+        if let Some(GroupDependency::Mix { measured, .. }) = &mut self.dependency {
+            *measured = Some(Arc::new(measured_song.clone()));
+        }
+    }
+
+    fn project(&self, song: &Song) -> Result<(Song, Option<(u32, u32)>)> {
+        self.check_scope(song)?;
+        let mut pending = song.clone();
+        let created = self.apply(&mut pending)?;
+        song.check_candidate_protection(&pending)?;
+        Ok((pending, created))
+    }
+
+    fn apply(&self, song: &mut Song) -> Result<Option<(u32, u32)>> {
+        if let Some(humming) = &self.humming {
+            let track = if let Some(id) = humming.track { id } else {
+                let (instrument, role) = humming.transcription.as_ref().map_or((BuiltinInstrument::Synth,TrackRole::Lead), |e| e.instrument());
+                let id = song.add_track(instrument)?;
+                song.apply(Change::SetTrack { track: id, name: self.title.clone(), color: 0, role: Some(role) })?;
+                id
+            };
+            let clip = song.add_midi_take(track, self.clip_start, self.clip_length,
+                self.edits.iter().map(|edit| edit.after).collect(), Vec::new())?;
+            return Ok(Some((track, clip)));
+        }
+        if !self.changes.is_empty() {
+            return song
+                .apply(Change::Batch {
+                    changes: self.changes.clone(),
+                })
+                .map(|_| None);
+        }
+        let mut created = None;
+        let mut clip = self.clip;
+        if let Some((_, role, target)) = self.section.as_ref()
+            && !matches!(target, SectionClip::Existing(_))
+        {
+            // 在本次投影中新建的同角色轨道也可供下一段复用。
+            let resolved = if *target == SectionClip::OnNewTrack {
+                song.section_clip(*role, &self.range())?
+            } else {
+                *target
+            };
+            let track = match resolved {
+                SectionClip::OnTrack(id) => id,
+                SectionClip::Existing(_) => return Err("已有片段占用该段落".into()),
+                SectionClip::OnNewTrack => {
+                    let instrument = match role {
+                        TrackRole::Drums => BuiltinInstrument::AcousticDrums,
+                        TrackRole::Chords => BuiltinInstrument::Piano,
+                        TrackRole::Bass => BuiltinInstrument::ElectricBass,
+                        _ => BuiltinInstrument::Synth,
+                    };
+                    let id = song.add_track(instrument)?;
+                    song.apply(Change::SetTrack {
+                        track: id,
+                        name: match role {
+                            TrackRole::Drums => "鼓组".into(),
+                            TrackRole::Bass => "贝斯".into(),
+                            _ => self.title.clone(),
+                        },
+                        color: 0,
+                        role: Some(*role),
+                    })?;
+                    id
+                }
+            };
+            clip = song
+                .apply(Change::AddClip {
+                    track,
+                    start: self.clip_start,
+                    length: self.clip_length,
+                })?
+                .ok_or("未创建伴奏片段")?;
+            created = Some((track, clip));
+        }
+        let operations = self.edits.iter().map(
+            |&CandidateEdit {
+                 before,
+                 after,
+                 deleted,
+             }| match before {
+                Some(note) if deleted => NoteOperation::Delete { note },
+                Some(before) => NoteOperation::Edit { before, after },
+                None => NoteOperation::Insert { note: after },
+            },
+        );
+        apply_notes(song, clip, operations)?;
+        if let Some(pedal) = &self.section_pedal {
+            let points = self.pedal_points(song, clip)
+                .filter(|point| !self.scope.contains(&point.tick))
+                .chain(pedal.after.iter().copied())
+                .collect();
+            song.apply(Change::SetMidiControls { clip, controller: MidiController::Cc64, points })?;
+        }
+        Ok(created)
+    }
+}
+
+pub(super) fn needs_plugin_check(change: &Change) -> bool {
+    match change {
+        Change::Plugin { path: Some(_), .. } | Change::AddEffect { .. } | Change::SetTrackInstrument { .. } => true,
+        Change::Batch { changes } => changes.iter().any(needs_plugin_check),
+        _ => false,
+    }
+}
+
+#[derive(schemars::JsonSchema, Deserialize)]
+pub struct ArrangementInsert {
+    pub clip: u32,
+    pub notes: Vec<Note>,
+}
+
+#[derive(schemars::JsonSchema, Deserialize)]
+pub struct PlannedGroup {
+    pub title: String,
+    #[serde(default)]
+    pub rationale: String,
+    #[serde(default)]
+    pub depends_on: Vec<u32>,
+    pub changes: Vec<Change>,
+}
+
+#[derive(schemars::JsonSchema, Deserialize)]
+pub struct PlannedVariant {
+    pub title: String,
+    pub groups: Vec<PlannedGroup>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct ClipContext {
+    pub clip: u32,
+    pub track: u32,
+    pub track_number: usize,
+    pub start: u32,
+    pub length: u32,
+    pub revision: u32,
+    pub notes: Vec<Note>,
+    pub agent_locked: bool,
+    pub bar_ticks: u32,
+    #[serde(skip)]
+    timing: TimeMap,
+}
+
+impl ClipContext {
+    pub fn capture(project: &Song, id: u32) -> Result<Self> {
+        let (track, clip) = project.clip(id).ok_or("选中的 MIDI 片段已移除")?;
+        let pattern = project.pattern(clip);
+        Ok(Self {
+            clip: id,
+            track: track.id,
+            track_number: project
+                .tracks
+                .iter()
+                .position(|t| t.id == track.id)
+                .unwrap_or_default()
+                + 1,
+            start: clip.start,
+            length: pattern.length,
+            revision: project.revision,
+            notes: pattern.notes.clone(),
+            agent_locked: project.clip_agent_locked(id),
+            bar_ticks: project.timing().bar_len_at(clip.start),
+            timing: project.timing(),
+        })
+    }
+
+    pub(super) fn bar_count(&self) -> u32 {
+        self.timing.clip_bars(self.start, self.length)
+    }
+
+    pub(super) fn bar_of_offset(&self, tick: u32) -> u32 {
+        self.timing.clip_bars(self.start, tick + 1)
+    }
+
+    pub(super) fn bars(&self, first: u32, last: u32) -> Option<Range<u32>> {
+        (first > 0 && first <= last && last <= self.bar_count()).then(|| {
+            self.timing.clip_bar(self.start, first - 1)
+                ..self.timing.clip_bar(self.start, last).min(self.length)
+        })
+    }
+
+    pub fn companions(&self, song: &Song) -> Vec<Self> {
+        song.tracks
+            .iter()
+            .filter(|track| track.id != self.track)
+            .flat_map(|track| &track.clips)
+            .filter(|clip| {
+                clip.start < self.start + self.length
+                    && self.start < clip.start + song.pattern(clip).length
+            })
+            .map(|clip| Self::capture(song, clip.id).expect("工程内的片段可读取"))
+            .collect()
+    }
+
+    pub(super) fn group(&self, scope: Range<u32>, edits: Vec<CandidateEdit>) -> CandidateGroup {
+        CandidateGroup {
+            batch_cost: None, write_scope: None,
+            id: 0,
+            title: "编辑 MIDI 音符".into(),
+            rationale: String::new(),
+            enabled: true,
+            depends_on: Vec::new(),
+            clip: self.clip,
+            track: self.track,
+            edits,
+            before: notes_in(&self.notes, &scope),
+            scope,
+            clip_start: self.start,
+            clip_length: self.length,
+            timing: (self.timing.numerator, self.timing.denominator),
+            timing_points: self.timing.points.clone(),
+            changes: Vec::new(),
+            humming: None,
+            dependency: None,
+            section: None,
+            section_pedal: None,
+            arrangement_progression: None,
+            transition_target: None,
+            variation: None,
+            staged_section_target: false,
+            staged_notes: Vec::new(),
+            read_evidence: Vec::new(),
+        }
+    }
+
+    pub(super) fn insertion(&self, mut notes: Vec<Note>) -> Result<CandidateGroup> {
+        ensure(
+            (1..=128).contains(&notes.len()),
+            "每个片段可新增 1–128 个音符",
+        )?;
+        notes.sort_by_key(|note| (note.start, note.pitch));
+        let start = notes[0].start;
+        let end = notes
+            .iter()
+            .map(|note| note.start.saturating_add(note.length))
+            .max()
+            .unwrap_or(start);
+        ensure(end <= self.length, "新增音符超出当前 MIDI 片段")?;
+        let edits = notes
+            .into_iter()
+            .map(|after| CandidateEdit {
+                before: None,
+                after: Note { id: 0, ..after },
+                deleted: false,
+            })
+            .collect();
+        Ok(self.group(start..end, edits))
+    }
+}
+
+impl Workbench {
+    pub fn build_group(song: &Song, plan: PlannedGroup, id: u32) -> Result<CandidateGroup> {
+        ensure(
+            !plan.title.trim().is_empty()
+                && plan.title.chars().count() <= 80
+                && plan.rationale.chars().count() <= 400,
+            "请填写组名，理由最多 400 字",
+        )?;
+        ensure(
+            (1..=128).contains(&plan.changes.len()),
+            "每组支持 1–128 条命令",
+        )?;
+        ensure(
+            plan.depends_on
+                .iter()
+                .all(|dependency| (1..id).contains(dependency)),
+            "候选组只能依赖前面的组",
+        )?;
+        let mut note_clip = None;
+        let mut edits = Vec::new();
+        for change in &plan.changes {
+            let (clip, edit) = match change {
+                Change::InsertNote { clip, note } => (
+                    *clip,
+                    CandidateEdit {
+                        before: None,
+                        after: *note,
+                        deleted: false,
+                    },
+                ),
+                Change::EditNote(note) => (
+                    note.clip,
+                    CandidateEdit {
+                        before: Some(note.before),
+                        after: note.after,
+                        deleted: false,
+                    },
+                ),
+                Change::DeleteNote { clip, note } => (
+                    *clip,
+                    CandidateEdit {
+                        before: Some(*note),
+                        after: *note,
+                        deleted: true,
+                    },
+                ),
+                _ => break,
+            };
+            if note_clip.is_some_and(|prior| prior != clip) {
+                break;
+            }
+            note_clip = Some(clip);
+            edits.push(edit);
+        }
+        let mut group = if edits.len() == plan.changes.len() {
+            let context = ClipContext::capture(song, note_clip.ok_or("候选缺少目标片段")?)?;
+            let range = edits
+                .iter()
+                .flat_map(|edit| edit.before.into_iter().chain([edit.after]))
+                .try_fold(context.length..0, |range, note| {
+                    let end = note.start.checked_add(note.length).ok_or("音符超出片段")?;
+                    ensure(end <= context.length, "音符超出片段")?;
+                    Ok::<_, Box<dyn std::error::Error>>(
+                        range.start.min(note.start)..range.end.max(end),
+                    )
+                })?;
+            context.group(range, edits)
+        } else {
+            let (mut track, mut clip, mut clip_start, mut clip_length) = (0, 0, 0, 0);
+            let mut scope = None;
+            match plan.changes.first() {
+                Some(Change::ReplaceMidiControlRange { clip: id, range, .. }) => {
+                    let target = ClipContext::capture(song, *id)?;
+                    (track, clip, clip_start, clip_length) = (target.track, *id, target.start, target.length);
+                    scope = Some(range.clone());
+                }
+                Some(Change::SetTrackInstrument { track: id, .. } | Change::Plugin { track: id, instrument: true, .. }
+                | Change::SetTrackOutput { track: id, .. } | Change::SetTrackSend { track: id, .. }
+                | Change::SetSidechain { track: id, .. }
+                | Change::AddEffect { track: id, .. } | Change::MoveEffect { track: id, .. } | Change::RemoveEffect { track: id, .. }) => {
+                    track = *id;
+                }
+                _ => {}
+            }
+            let dependency = if let [Change::Mix { track: target, .. }] = plan.changes.as_slice() {
+                track = *target;
+                GroupDependency::Mix {
+                    before: song
+                        .tracks
+                        .iter()
+                        .find(|t| t.id == track)
+                        .ok_or("未找到轨道")?
+                        .mix,
+                    measured: None,
+                }
+            } else {
+                GroupDependency::Project(song.clone())
+            };
+            let mut pending = song.clone();
+            for (index, change) in plan.changes.iter().enumerate() {
+                indexed(index, pending.apply(change.clone()))?;
+            }
+            pending.validate()?;
+            CandidateGroup {
+                batch_cost: None, write_scope: None,
+                id,
+                title: String::new(),
+                rationale: String::new(),
+                enabled: true,
+                depends_on: Vec::new(),
+                clip,
+                track,
+                edits: Vec::new(),
+                scope: scope.unwrap_or(0..song.end().max(pending.end())),
+                before: Vec::new(),
+                clip_start,
+                clip_length,
+                timing: (song.time_sig_num, song.time_sig_den),
+                timing_points: song.timing_points.clone(),
+                changes: plan.changes,
+                humming: None,
+                dependency: Some(dependency),
+                section: None,
+                section_pedal: None,
+                arrangement_progression: None,
+                transition_target: None,
+                variation: None,
+                staged_section_target: false,
+                staged_notes: Vec::new(),
+                read_evidence: Vec::new(),
+            }
+        };
+        group.id = id;
+        group.title = plan.title;
+        group.rationale = plan.rationale;
+        group.depends_on = plan.depends_on;
+        Ok(group)
+    }
+
+    pub fn append_group(
+        song: &mut Song,
+        groups: &mut Vec<CandidateGroup>,
+        plan: PlannedGroup,
+    ) -> Result<()> {
+        super::tool_contract::budget("candidate_groups",groups.len(),1,super::tool_contract::MAX_GROUPS)?;
+        let group = Self::build_group(song, plan, groups.len() as u32 + 1)?;
+        Self::append_built_group(song, groups, group)
+    }
+
+    pub fn append_built_group(
+        song: &mut Song,
+        groups: &mut Vec<CandidateGroup>,
+        mut group: CandidateGroup,
+    ) -> Result<()> {
+        super::tool_contract::budget("candidate_groups",groups.len(),1,super::tool_contract::MAX_GROUPS)?;
+        group.id = groups.len() as u32 + 1;
+        ensure(
+            !group.title.trim().is_empty()
+                && group.title.chars().count() <= 80
+                && group.rationale.chars().count() <= 400,
+            "请填写组名，理由最多 400 字",
+        )?;
+        ensure(
+            group
+                .depends_on
+                .iter()
+                .all(|dependency| (1..group.id).contains(dependency)),
+            "候选组只能依赖前面的组",
+        )?;
+        let (pending, _) = group.project(song)?;
+        pending.validate()?;
+        *song = pending;
+        groups.push(group);
+        Ok(())
+    }
+
+    pub fn build_variants(
+        &self, base: &Song,
+        plans: Vec<PlannedVariant>,
+    ) -> Result<Vec<(String, Candidate)>> {
+        ensure((1..=3).contains(&plans.len()), "请提供 1–3 个方案")?;
+        plans
+            .into_iter()
+            .map(|plan| {
+                ensure(
+                    !plan.title.trim().is_empty()
+                        && plan.title.chars().count() <= 80
+                        && !plan.groups.is_empty(),
+                    "方案须包含名称和改动",
+                )?;
+                super::tool_contract::budget("batch_groups",0,plan.groups.len(),self.group_limits.batch)?;
+                let mut song = base.clone();
+                let mut groups = Vec::new();
+                for group in plan.groups {
+                    Self::append_group(&mut song, &mut groups, group)?;
+                }
+                Ok((plan.title, Candidate { groups }))
+            })
+            .collect()
+    }
+
+    pub fn candidate_preview(&self, candidate: &Candidate) -> Result<Song> {
+        self.project_candidate(candidate).1
+    }
+
+    pub(super) fn project_candidate(
+        &self,
+        candidate: &Candidate,
+    ) -> (Vec<GroupProjection>, Result<Song>) {
+        let mut song = self.project.clone();
+        let mut available = Vec::new();
+        let statuses: Vec<GroupProjection> = candidate
+            .groups
+            .iter()
+            .map(|group| {
+                if !group.depends_on.iter().all(|id| available.contains(id)) {
+                    return Err("候选依赖的段落、片段、音符或改动组已变化".into());
+                }
+                for evidence in &group.read_evidence {
+                    evidence.check(&self.project).map_err(|error| error.to_string())?;
+                }
+                let group = group.resolve_staged_references(&song).map_err(|error| error.to_string())?;
+                if !self.group_matches(&song, &group) {
+                    return Err("候选依赖的段落、片段、音符或改动组已变化".into());
+                }
+                if !group.enabled {
+                    return Ok(None);
+                }
+                let (pending, created) = group.project(&song).map_err(|error| error.to_string())?;
+                available.push(group.id);
+                song = pending;
+                Ok(created.or_else(|| (group.staged_section_target && group.clip != 0).then_some((group.track, group.clip))))
+            })
+            .collect();
+        let error = candidate
+            .groups
+            .iter()
+            .zip(&statuses)
+            .filter(|(group, _)| group.enabled)
+            .find_map(|(_, status)| status.as_ref().err());
+        song.invalidate_freezes(&self.project);
+        let preview = match error {
+            Some(error) => Err(error.clone().into()),
+            None => song.validate().map(|_| song),
+        };
+        (statuses, preview)
+    }
+
+    fn group_matches(&self, song: &Song, group: &CandidateGroup) -> bool {
+        if song.timing_points != group.timing_points {
+            return false;
+        }
+        if let Some(humming) = &group.humming {
+            return (song.time_sig_num, song.time_sig_den) == group.timing
+                && humming.transcription.as_ref().is_none_or(|e| e.bpm_tenths == song.bpm_tenths)
+                && humming.audio_source.as_ref().is_none_or(|source| song.audio_clip(source.id).is_some_and(|(_, current)| source == current))
+                && humming.track.is_none_or(|id| song.tracks.iter().any(|track| track.id == id && track.kind == super::song::TrackKind::Midi && track.frozen.is_none()));
+        }
+        if let Some((section, role, target)) = &group.section {
+            if (song.time_sig_num, song.time_sig_den) != group.timing
+                || !song.section(section.id).is_ok_and(|current| {
+                    current.bar_range() == section.bar_range()
+                        && section
+                            .chords
+                            .as_ref()
+                            .is_none_or(|chords| current.chords.as_ref() == Some(chords))
+                        && group.transition_target.as_ref().is_none_or(|transition| {
+                            song.section(transition.section).is_ok_and(|other| {
+                                match &transition.evidence {
+                                    TransitionEvidence::Position => {
+                                        other.start_bar == transition.start_bar
+                                    }
+                                    TransitionEvidence::Basses(expected) => {
+                                        other.start_bar == transition.start_bar
+                                            && super::music::boundary_basses(current, other)
+                                                .is_ok_and(|actual| actual == *expected)
+                                    }
+                                    TransitionEvidence::Voices { source, slash_bass } => {
+                                        other.start_bar + other.bars == current.start_bar
+                                            && super::music::opening_slash_bass(current)
+                                                == *slash_bass
+                                            && super::arrangement::departing_voicing(
+                                                song,
+                                                group.track,
+                                                current.ticks(song).start,
+                                            ) == *source
+                                    }
+                                }
+                            })
+                        })
+                })
+                || !(self.project.section_clip(*role, &group.range()).is_ok_and(|current| current == *target)
+                    || !group.depends_on.is_empty()
+                        && song.section_clip(*role, &group.range()).is_ok_and(|current| current == *target))
+            {
+                return false;
+            }
+            if let Some(pedal) = &group.section_pedal {
+                if !super::arrangement::section_uses_piano(song, *target)
+                    || !group.pedal_points(song, group.clip).filter(|point| group.scope.contains(&point.tick))
+                        .eq(pedal.before.iter().copied())
+                {
+                    return false;
+                }
+            }
+            if !matches!(target, SectionClip::Existing(_)) {
+                return true;
+            }
+        }
+        match &group.dependency {
+            Some(GroupDependency::Mix { before, measured }) => {
+                song.tracks
+                    .iter()
+                    .any(|track| track.id == group.track && track.mix == *before)
+                    && measured
+                        .as_ref()
+                        .is_none_or(|reference| mix_source_matches(reference, song))
+            }
+            Some(GroupDependency::Project(before)) => group
+                .changes
+                .iter()
+                .all(|change| project_dependency(before, song, change)),
+            None => {
+                (song.time_sig_num, song.time_sig_den) == group.timing
+                    && song.clip(group.clip).is_some_and(|(track, clip)| {
+                        let pattern = song.pattern(clip);
+                        track.id == group.track
+                            && clip.start == group.clip_start
+                            && pattern.length == group.clip_length
+                            && if group.section.is_some() {
+                                notes_overlapping(&pattern.notes, &group.scope) == group.before
+                            } else if let Some(target) = &group.variation {
+                                let complete_only =
+                                    matches!(target.evidence, VariationEvidence::Melody(_));
+                                let mut current =
+                                    variation_notes(&pattern.notes, &target.window, complete_only);
+                                if target.by_id {
+                                    current.retain(|note| {
+                                        group
+                                            .before
+                                            .binary_search_by_key(&note.id, |n| n.id)
+                                            .is_ok()
+                                    });
+                                }
+                                current == group.before
+                                    && match &target.evidence {
+                                        VariationEvidence::Melody(scale) => {
+                                            super::music::has_melodic_pitch(song, track.id)
+                                                && super::music::variation_scale(
+                                                    song, clip.start, &current,
+                                                ) == *scale
+                                        }
+                                        VariationEvidence::Offbeat => {
+                                            offbeat_edits(
+                                                song,
+                                                track,
+                                                clip.start,
+                                                &target.window,
+                                                &current,
+                                            ) == group.edits
+                                        }
+                                    }
+                            } else {
+                                notes_in(&pattern.notes, &group.scope) == group.before
+                            }
+                    })
+            }
+        }
+    }
+}
+
+#[derive(schemars::JsonSchema, Deserialize)]
+pub struct VariationSelection {
+    pub(super) clip: Option<u32>,
+    #[serde(alias = "firstBar")]
+    first_bar: Option<u32>,
+    #[serde(alias = "lastBar")]
+    last_bar: Option<u32>,
+    #[serde(alias = "noteIds")]
+    pub(super) note_ids: Option<Vec<u32>>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Variation {
+    Melody(i32),
+    Offbeat,
+}
+
+impl VariationSelection {
+    pub(super) fn group(
+        &self,
+        song: &Song,
+        clip: &ClipContext,
+        variation: Variation,
+        anchor: Option<&Range<u32>>,
+    ) -> Result<CandidateGroup> {
+        ensure(!clip.agent_locked, "该 MIDI 片段已锁定 Agent 编辑")?;
+        let count = clip.bar_count();
+        let first = self.first_bar.unwrap_or(1);
+        let last = self.last_bar.unwrap_or(count);
+        let mut window = clip.bars(first, last).ok_or("指定小节超出片段")?;
+        if let (Variation::Offbeat, Some(anchor)) = (variation, anchor) {
+            window.start = window.start.max(anchor.start.saturating_sub(clip.start));
+            window.end = window.end.min(anchor.end.saturating_sub(clip.start));
+        }
+        ensure(window.start < window.end, "变奏超出用户的时间选区")?;
+        let mut notes = variation_notes(
+            &clip.notes,
+            &window,
+            matches!(variation, Variation::Melody(_)),
+        );
+        if let Some(ids) = &self.note_ids {
+            let ids: std::collections::HashSet<_> = ids.iter().copied().collect();
+            notes.retain(|note| ids.contains(&note.id));
+            ensure(notes.len() == ids.len(), "所选音符已变化或超出指定小节")?;
+        }
+        ensure(!notes.is_empty(), "所选范围没有可变奏的完整音符")?;
+        let (edits, evidence, title, rationale) = match variation {
+            Variation::Melody(steps) => {
+                ensure(
+                    (-7..=7).contains(&steps) && steps != 0,
+                    "变奏须移动 1–7 个音级",
+                )?;
+                ensure(
+                    super::music::has_melodic_pitch(song, clip.track),
+                    "鼓组片段请使用节奏编辑",
+                )?;
+                let scale = super::music::variation_scale(song, clip.start, &notes);
+                let edits = notes
+                    .iter()
+                    .map(|&note| {
+                        let pitch = super::music::scale_step(note.pitch, steps, &scale)?;
+                        Ok(CandidateEdit {
+                            before: Some(note),
+                            after: Note { pitch, ..note },
+                            deleted: false,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let direction = if steps > 0 { "上行" } else { "下行" };
+                (
+                    edits,
+                    VariationEvidence::Melody(scale),
+                    "旋律变奏",
+                    format!("音阶内{direction} {} 级", steps.abs()),
+                )
+            }
+            Variation::Offbeat => {
+                let (track, _) = song.clip(clip.clip).ok_or("选中的 MIDI 片段已移除")?;
+                let edits = offbeat_edits(song, track, clip.start, &window, &notes);
+                ensure(!edits.is_empty(), "所选范围没有可移到反拍的短音")?;
+                let rationale = format!("{} 个拍头音符推迟半拍", edits.len());
+                (edits, VariationEvidence::Offbeat, "反拍变奏", rationale)
+            }
+        };
+        let scope = if self.note_ids.is_some() {
+            let start = edits
+                .iter()
+                .filter_map(|edit| edit.before.map(|note| note.start))
+                .min()
+                .unwrap();
+            let end = edits
+                .iter()
+                .map(|edit| edit.after.start + edit.after.length)
+                .max()
+                .unwrap();
+            start..end
+        } else {
+            window.clone()
+        };
+        let mut group = clip.group(scope, edits);
+        group.before = notes;
+        group.variation = Some(VariationTarget {
+            window,
+            by_id: self.note_ids.is_some(),
+            evidence,
+        });
+        group.title = title.into();
+        group.rationale = rationale;
+        Ok(group)
+    }
+}
+
+fn variation_notes(notes: &[Note], scope: &Range<u32>, complete_only: bool) -> Vec<Note> {
+    let mut selected = notes_in(notes, scope);
+    if complete_only {
+        selected.retain(|note| note.start + note.length <= scope.end);
+    }
+    selected
+}
+
+fn offbeat_edits(
+    song: &Song,
+    track: &Track,
+    origin: u32,
+    window: &Range<u32>,
+    notes: &[Note],
+) -> Vec<CandidateEdit> {
+    let timing = song.timing();
+    let mut onsets = BTreeMap::<_, Vec<_>>::new();
+    for &note in notes {
+        let absolute = origin + note.start;
+        let bar_start = timing.before_bar(timing.bar_at(absolute));
+        if (absolute - bar_start).is_multiple_of(timing.beat_ticks_at(absolute)) {
+            onsets.entry(note.start).or_default().push(note);
+        }
+    }
+
+    let mut occupied: [Vec<(u32, u32)>; 128] = std::array::from_fn(|_| Vec::new());
+    for clip in &track.clips {
+        let pattern = song.pattern(clip);
+        if clip.start >= origin + window.end || clip.start + pattern.length <= origin + window.start
+        {
+            continue;
+        }
+        for note in &pattern.notes {
+            let start = clip.start + note.start;
+            let end = start + note.length;
+            if start < origin + window.end && end > origin + window.start {
+                occupied[note.pitch as usize].push((start, end));
+            }
+        }
+    }
+    for spans in &mut occupied {
+        spans.sort_unstable();
+        let mut latest_end = 0;
+        for (_, end) in spans {
+            latest_end = latest_end.max(*end);
+            *end = latest_end;
+        }
+    }
+
+    let mut edits = Vec::new();
+    for (start, group) in onsets {
+        let delay = timing.beat_ticks_at(origin + start) / 2;
+        let shifted = start + delay;
+        if !group.iter().all(|note| {
+            if note.length > delay || shifted + note.length > window.end {
+                return false;
+            }
+            // 可移动的音符都在同一拍内结束，所以只需检查工程原有的占用。
+            let spans = &occupied[note.pitch as usize];
+            let index = spans.partition_point(|&(tick, _)| tick < origin + shifted + note.length);
+            index == 0 || spans[index - 1].1 <= origin + shifted
+        }) {
+            continue;
+        }
+        edits.extend(group.into_iter().map(|note| CandidateEdit {
+            before: Some(note),
+            after: Note {
+                start: shifted,
+                ..note
+            },
+            deleted: false,
+        }));
+    }
+    edits
+}
+
+fn notes_overlapping(notes: &[Note], scope: &Range<u32>) -> Vec<Note> {
+    let mut notes: Vec<_> = notes
+        .iter()
+        .copied()
+        .filter(|note| note.start < scope.end && note.start + note.length > scope.start)
+        .collect();
+    notes.sort_unstable_by_key(|note| note.id);
+    notes
+}
+
+fn automation_summary(track: u32, target: super::song::ParamTarget, count: usize) -> String {
+    use super::song::ParamTarget::*;
+    let owner = if track == 0 { "主输出".to_owned() } else { format!("轨道 #{track}") };
+    let name = match target {
+        Volume => "音量".into(), Pan => "声像".into(), Mute => "静音".into(),
+        Send { bus } => format!("发送至 Bus #{bus}"),
+        Bypass { effect_id } => format!("效果 #{effect_id} 旁路"),
+        Macro { id } => id.label().into(),
+        Plugin { effect_id, parameter } => match effect_id {
+            Some(id) => format!("效果 #{id} 参数 {parameter}"),
+            None => format!("乐器参数 {parameter}"),
+        },
+    };
+    format!("{owner} · {name} 自动化 · {count} 个点")
+}
+
+fn mix_source_matches(before: &Song, current: &Song) -> bool {
+    before.timing() == current.timing()
+        && before.master_db == current.master_db
+        && before.master_effects == current.master_effects
+        && before.master_parameters == current.master_parameters
+        && before.master_automation == current.master_automation
+        && before.master_mix_automation == current.master_mix_automation
+        && before.tracks.len() == current.tracks.len()
+        && before
+            .tracks
+            .iter()
+            .zip(&current.tracks)
+            .all(|(prior, track)| {
+                if prior != track {
+                    let mut audible = prior.clone();
+                    audible.name.clone_from(&track.name);
+                    audible.color = track.color;
+                    audible.role = track.role;
+                    if audible != *track {
+                        return false;
+                    }
+                }
+                track
+                    .clips
+                    .iter()
+                    .all(|clip| before.pattern(clip) == current.pattern(clip))
+            })
+}
+
+fn project_dependency(before: &Song, current: &Song, change: &Change) -> bool {
+    let track = |id| {
+        before.tracks.iter().find(|t| t.id == id) == current.tracks.iter().find(|t| t.id == id)
+    };
+    let clip = |id| match (before.clip(id), current.clip(id)) {
+        (Some((a, x)), Some((b, y))) => {
+            a.id == b.id && x == y && before.pattern(x) == current.pattern(y)
+        }
+        (None, None) => true,
+        _ => false,
+    };
+    let same_instrument = |id| {
+        let find = |song: &Song| song.tracks.iter().position(|track| track.id == id);
+        match (find(before), find(current)) {
+            (Some(a), Some(b)) => {
+                let (a, b) = (&before.tracks[a], &current.tracks[b]);
+                a.kind == b.kind && a.instrument == b.instrument && a.instrument_uid == b.instrument_uid && a.instrument_state == b.instrument_state && a.user_sfz == b.user_sfz
+                    && a.builtin_instrument == b.builtin_instrument && a.builtin_preset == b.builtin_preset
+                    && a.instrument_macros == b.instrument_macros
+                    && a.mix_automation.iter().filter(|lane| matches!(lane.target, super::song::ParamTarget::Macro { .. }))
+                        .eq(b.mix_automation.iter().filter(|lane| matches!(lane.target, super::song::ParamTarget::Macro { .. })))
+                    && a.automation.iter().filter(|param| param.instrument).eq(b.automation.iter().filter(|param| param.instrument))
+                    && a.plugin_parameters.iter().filter(|param| param.instrument).eq(b.plugin_parameters.iter().filter(|param| param.instrument))
+            }
+            _ => false,
+        }
+    };
+    match change {
+        Change::SetTrackInstrument { track, .. } | Change::SetInstrumentMacro { track, .. }
+        | Change::Plugin { track, instrument: true, .. } => same_instrument(*track),
+        Change::ReplaceMidiControlRange { clip, controller, range, .. } => {
+            match (before.clip(*clip), current.clip(*clip)) {
+                (Some((a, x)), Some((b, y))) => {
+                    let (old, now) = (before.pattern(x), current.pattern(y));
+                    let in_scope = |event: &&super::song::MidiControlEvent| event.controller == *controller && range.contains(&event.tick);
+                    a.id == b.id && x.start == y.start && old.length == now.length
+                        && before.timing() == current.timing()
+                        && old.midi_controls.iter().filter(in_scope).eq(now.midi_controls.iter().filter(in_scope))
+                }
+                _ => false,
+            }
+        }
+        Change::Batch { changes } => changes
+            .iter()
+            .all(|change| project_dependency(before, current, change)),
+        Change::AddTrack | Change::AddBus | Change::AddAudioTrack => {
+            before.next_id == current.next_id
+        }
+        Change::SetAudioStretch { clip, .. } => before.audio_clip(*clip).map(|(track, clip)| (track.id, clip)) == current.audio_clip(*clip).map(|(track, clip)| (track.id, clip)),
+        Change::AddAudioClip { .. }
+        | Change::TrimAudioClip { .. }
+        | Change::SplitAudioClip { .. }
+        | Change::SetAudioClipGain { .. }
+        | Change::SetAudioClipLoop { .. }
+        | Change::SetAudioClipFades { .. }
+        | Change::CrossfadeAudioClips { .. } => false,
+        Change::SetTrackOutput { track: id, bus } => {
+            let routing = |song: &Song, id| {
+                song.tracks
+                    .iter()
+                    .find(|track| track.id == id)
+                    .map(|track| (track.kind, track.output_bus))
+            };
+            routing(before, *id) == routing(current, *id)
+                && bus.is_none_or(|id| routing(before, id) == routing(current, id))
+        }
+        Change::SetSidechain { track: id, sidechain, .. } => {
+            (if *id == 0 { before.master_effects == current.master_effects } else { track(*id) })
+                && sidechain.is_none_or(|link| track(link.source))
+        }
+        Change::SetTrackSend { track: id, bus, .. } => {
+            let send = |song: &Song| {
+                song.tracks
+                    .iter()
+                    .find(|track| track.id == *id)
+                    .map(|track| {
+                        (
+                            track.kind,
+                            track.sends.iter().find(|send| send.bus == *bus).copied(),
+                        )
+                    })
+            };
+            send(before) == send(current)
+        }
+        Change::AddClip { track: id, .. } => track(*id) && before.next_id == current.next_id,
+        Change::DeleteTrack { track: id } => {
+            track(*id)
+                && before
+                    .tracks
+                    .iter()
+                    .find(|t| t.id == *id)
+                    .is_some_and(|t| t.clips.iter().all(|c| clip(c.id)))
+        }
+        Change::AddEffect { track: 0, .. } => before.next_id == current.next_id
+            && before.master_effects == current.master_effects,
+        Change::MoveEffect { track: 0, .. } | Change::RemoveEffect { track: 0, .. }
+        | Change::SetAutomation { track: 0, .. } | Change::SetMixAutomation { track: 0, .. }
+        | Change::PluginParameter { track: 0, .. } => before.master_effects == current.master_effects
+            && before.master_parameters == current.master_parameters && before.master_automation == current.master_automation
+            && before.master_mix_automation == current.master_mix_automation && before.master_db == current.master_db,
+        Change::AddEffect { track: id, .. } => before.next_id == current.next_id && track(*id),
+        Change::SetTrack { track: id, .. }
+        | Change::Mix { track: id, .. }
+        | Change::Plugin { track: id, .. }
+        | Change::SetBuiltinEffect { track: id, .. }
+        | Change::MoveEffect { track: id, .. }
+        | Change::RemoveEffect { track: id, .. }
+        | Change::PluginState { track: id, .. }
+        | Change::PluginParameter { track: id, .. }
+        | Change::SetAutomation { track: id, .. }
+        | Change::SetMixAutomation { track: id, .. } => track(*id),
+        Change::MoveClip { clip: id, .. }
+        | Change::ResizeClip { clip: id, .. }
+        | Change::DeleteClip { clip: id }
+        | Change::InsertNote { clip: id, .. }
+        | Change::DeleteNote { clip: id, .. }
+        | Change::SetMidiControls { clip: id, .. } => clip(*id),
+        Change::DuplicateClip {
+            clip: id,
+            track: destination,
+            ..
+        } => clip(*id) && destination.is_none_or(track) && before.next_id == current.next_id,
+        Change::MoveClipToTrack {
+            clip: id,
+            track: destination,
+            ..
+        } => clip(*id) && track(*destination),
+        Change::EditNote(edit) => clip(edit.clip),
+        Change::SetTiming { .. } | Change::SetTimingChange(_) | Change::SetTimingPoints(_) => {
+            before.timing() == current.timing()
+        }
+        Change::SetMaster { .. } => before.master_db == current.master_db,
+        Change::UpsertSection { .. } | Change::DeleteSection { .. } => {
+            before.sections == current.sections
+        }
+        Change::SetSectionChords { id, .. } => {
+            before.section(*id).ok() == current.section(*id).ok()
+        }
+        Change::SetMemory { .. } => {
+            before.key_signature == current.key_signature && before.memory == current.memory
+        }
+    }
+}
+
+pub(super) fn notes_in(notes: &[Note], scope: &Range<u32>) -> Vec<Note> {
+    let mut scoped: Vec<_> = notes
+        .iter()
+        .copied()
+        .filter(|n| scope.contains(&n.start))
+        .collect();
+    scoped.sort_unstable_by_key(|n| n.id);
+    scoped
+}

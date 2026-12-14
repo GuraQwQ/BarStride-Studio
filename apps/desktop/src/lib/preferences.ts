@@ -1,0 +1,114 @@
+export type DefaultView = 'agent' | 'editor' | 'mixer';
+export type ThemePreference = 'system' | 'light' | 'dark';
+export type MotionPreference = 'system' | 'full' | 'reduced';
+export type DensityPreference = 'comfortable' | 'compact';
+
+export interface AppPreferences {
+  defaultView: DefaultView;
+  keyboardOctave: number;
+  keyboardVelocity: number;
+  theme: ThemePreference;
+  motion: MotionPreference;
+  density: DensityPreference;
+}
+
+const STORAGE_KEY = 'barstride.preferences.v1';
+
+export const DEFAULT_PREFERENCES: AppPreferences = {
+  defaultView: 'agent',
+  keyboardOctave: 4,
+  keyboardVelocity: 96,
+  theme: 'system',
+  motion: 'system',
+  density: 'comfortable',
+};
+
+function clampInt(value: unknown, min: number, max: number, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(value)));
+}
+
+export function normalizePreferences(raw: unknown): AppPreferences {
+  const data = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const defaultView: DefaultView =
+    data.defaultView === 'editor' || data.defaultView === 'mixer' ? data.defaultView : 'agent';
+  const theme: ThemePreference =
+    data.theme === 'light' || data.theme === 'dark' ? data.theme : 'system';
+  const motion: MotionPreference =
+    data.motion === 'full' || data.motion === 'reduced' ? data.motion : 'system';
+  const density: DensityPreference =
+    data.density === 'compact' ? 'compact' : 'comfortable';
+  return {
+    defaultView,
+    keyboardOctave: clampInt(data.keyboardOctave, 0, 6, DEFAULT_PREFERENCES.keyboardOctave),
+    keyboardVelocity: clampInt(data.keyboardVelocity, 1, 127, DEFAULT_PREFERENCES.keyboardVelocity),
+    theme,
+    motion,
+    density,
+  };
+}
+
+export function loadPreferences(): AppPreferences {
+  try {
+    const text = window.localStorage.getItem(STORAGE_KEY);
+    if (!text) return { ...DEFAULT_PREFERENCES };
+    return normalizePreferences(JSON.parse(text));
+  } catch {
+    return { ...DEFAULT_PREFERENCES };
+  }
+}
+
+export function savePreferences(preferences: AppPreferences): void {
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(preferences));
+  } catch {
+    // 忽略受限存储环境写入失败，当前会话仍保持已应用状态。
+  }
+}
+
+export function resolveTheme(theme: ThemePreference): 'light' | 'dark' {
+  if (theme === 'light' || theme === 'dark') return theme;
+  return typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
+let activeThemePreference: ThemePreference = 'system';
+let systemThemeBound = false;
+
+function syncDocumentTheme() {
+  if (typeof document === 'undefined') return;
+  const resolved = resolveTheme(activeThemePreference);
+  if (document.documentElement.getAttribute('data-theme') !== resolved) {
+    document.documentElement.setAttribute('data-theme', resolved);
+    if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('barstride-theme', { detail: resolved }));
+  }
+}
+
+export function applyAppearance(preferences: Pick<AppPreferences, 'theme' | 'motion' | 'density'>): void {
+  const root = document.documentElement;
+  activeThemePreference = preferences.theme;
+  syncDocumentTheme();
+  if (!systemThemeBound && typeof window !== 'undefined') {
+    systemThemeBound = true;
+    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+      if (activeThemePreference === 'system') syncDocumentTheme();
+    });
+  }
+
+  if (preferences.motion === 'system') root.removeAttribute('data-motion');
+  else root.setAttribute('data-motion', preferences.motion);
+
+  if (preferences.density === 'compact') root.setAttribute('data-density', 'compact');
+  else root.removeAttribute('data-density');
+}
+
+export function isMotionReduced(): boolean {
+  if (typeof document === 'undefined') return false;
+  const override = document.documentElement.getAttribute('data-motion');
+  if (override === 'reduced') return true;
+  if (override === 'full') return false;
+  return typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+export function motionDuration(ms: number): number {
+  return isMotionReduced() ? 0 : ms;
+}

@@ -1,0 +1,11 @@
+<global> amp_veltrack=75 ampeg_release=0.22
+<region> lokey=60 hikey=62 pitch_keycenter=60 volume=20.18 sample=samples/LDFlute_susvib_C3_v1_1.wav
+<region> lokey=63 hikey=66 pitch_keycenter=64 volume=16.50 sample=samples/LDFlute_susvib_E3_v1_1.wav
+<region> lokey=67 hikey=70 pitch_keycenter=69 volume=13.19 sample=samples/LDFlute_susvib_A3_v1_1.wav
+<region> lokey=71 hikey=74 pitch_keycenter=72 volume=12.63 sample=samples/LDFlute_susvib_C4_v1_1.wav
+<region> lokey=75 hikey=78 pitch_keycenter=76 volume=8.69 sample=samples/LDFlute_susvib_E4_v1_1.wav
+<region> lokey=79 hikey=82 pitch_keycenter=81 volume=6.97 sample=samples/LDFlute_susvib_A4_v1_1.wav
+<region> lokey=83 hikey=86 pitch_keycenter=84 volume=3.01 sample=samples/LDFlute_susvib_C5_v1_1.wav
+<region> lokey=87 hikey=90 pitch_keycenter=88 volume=1.19 sample=samples/LDFlute_susvib_E5_v1_1.wav
+<region> lokey=91 hikey=94 pitch_keycenter=93 volume=0.44 sample=samples/LDFlute_susvib_A5_v1_1.wav
+<region> lokey=95 hikey=96 pitch_keycenter=96 volume=-5.10 sample=samples/LDFlute_susvib_C6_v1_1.wav

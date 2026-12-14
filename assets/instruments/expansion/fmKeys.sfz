@@ -1,0 +1,67 @@
+<global> amp_veltrack=75 ampeg_release=0.24
+<region> lokey=12 hikey=14 pitch_keycenter=12 xfout_lovel=35 xfout_hivel=49 volume=6.20 sample=samples/FMPiano_C0_vl1.wav
+<region> lokey=12 hikey=14 pitch_keycenter=12 xfin_lovel=35 xfin_hivel=49 xfout_lovel=78 xfout_hivel=92 volume=3.39 sample=samples/FMPiano_C0_vl2.wav
+<region> lokey=12 hikey=14 pitch_keycenter=12 xfin_lovel=78 xfin_hivel=92 volume=3.50 sample=samples/FMPiano_C0_vl3.wav
+<region> lokey=15 hikey=18 pitch_keycenter=16 xfout_lovel=35 xfout_hivel=49 volume=5.34 sample=samples/FMPiano_E0_vl1.wav
+<region> lokey=15 hikey=18 pitch_keycenter=16 xfin_lovel=35 xfin_hivel=49 xfout_lovel=78 xfout_hivel=92 volume=3.06 sample=samples/FMPiano_E0_vl2.wav
+<region> lokey=15 hikey=18 pitch_keycenter=16 xfin_lovel=78 xfin_hivel=92 volume=3.39 sample=samples/FMPiano_E0_vl3.wav
+<region> lokey=19 hikey=22 pitch_keycenter=20 xfout_lovel=35 xfout_hivel=49 volume=4.58 sample=samples/FMPiano_Gs0_vl1.wav
+<region> lokey=19 hikey=22 pitch_keycenter=20 xfin_lovel=35 xfin_hivel=49 xfout_lovel=78 xfout_hivel=92 volume=2.72 sample=samples/FMPiano_Gs0_vl2.wav
+<region> lokey=19 hikey=22 pitch_keycenter=20 xfin_lovel=78 xfin_hivel=92 volume=3.28 sample=samples/FMPiano_Gs0_vl3.wav
+<region> lokey=23 hikey=26 pitch_keycenter=24 xfout_lovel=35 xfout_hivel=49 volume=3.87 sample=samples/FMPiano_C1_vl1.wav
+<region> lokey=23 hikey=26 pitch_keycenter=24 xfin_lovel=35 xfin_hivel=49 xfout_lovel=78 xfout_hivel=92 volume=2.31 sample=samples/FMPiano_C1_vl2.wav
+<region> lokey=23 hikey=26 pitch_keycenter=24 xfin_lovel=78 xfin_hivel=92 volume=3.09 sample=samples/FMPiano_C1_vl3.wav
+<region> lokey=27 hikey=30 pitch_keycenter=28 xfout_lovel=35 xfout_hivel=49 volume=3.58 sample=samples/FMPiano_E1_vl1.wav
+<region> lokey=27 hikey=30 pitch_keycenter=28 xfin_lovel=35 xfin_hivel=49 xfout_lovel=78 xfout_hivel=92 volume=2.23 sample=samples/FMPiano_E1_vl2.wav
+<region> lokey=27 hikey=30 pitch_keycenter=28 xfin_lovel=78 xfin_hivel=92 volume=3.14 sample=samples/FMPiano_E1_vl3.wav
+<region> lokey=31 hikey=34 pitch_keycenter=32 xfout_lovel=35 xfout_hivel=49 volume=3.45 sample=samples/FMPiano_Gs1_vl1.wav
+<region> lokey=31 hikey=34 pitch_keycenter=32 xfin_lovel=35 xfin_hivel=49 xfout_lovel=78 xfout_hivel=92 volume=2.25 sample=samples/FMPiano_Gs1_vl2.wav
+<region> lokey=31 hikey=34 pitch_keycenter=32 xfin_lovel=78 xfin_hivel=92 volume=3.26 sample=samples/FMPiano_Gs1_vl3.wav
+<region> lokey=35 hikey=38 pitch_keycenter=36 xfout_lovel=35 xfout_hivel=49 volume=3.24 sample=samples/FMPiano_C2_vl1.wav
+<region> lokey=35 hikey=38 pitch_keycenter=36 xfin_lovel=35 xfin_hivel=49 xfout_lovel=78 xfout_hivel=92 volume=2.09 sample=samples/FMPiano_C2_vl2.wav
+<region> lokey=35 hikey=38 pitch_keycenter=36 xfin_lovel=78 xfin_hivel=92 volume=3.18 sample=samples/FMPiano_C2_vl3.wav
+<region> lokey=39 hikey=42 pitch_keycenter=40 xfout_lovel=35 xfout_hivel=49 volume=3.37 sample=samples/FMPiano_E2_vl1.wav
+<region> lokey=39 hikey=42 pitch_keycenter=40 xfin_lovel=35 xfin_hivel=49 xfout_lovel=78 xfout_hivel=92 volume=2.30 sample=samples/FMPiano_E2_vl2.wav
+<region> lokey=39 hikey=42 pitch_keycenter=40 xfin_lovel=78 xfin_hivel=92 volume=3.46 sample=samples/FMPiano_E2_vl3.wav
+<region> lokey=43 hikey=46 pitch_keycenter=44 xfout_lovel=35 xfout_hivel=49 volume=3.49 sample=samples/FMPiano_Gs2_vl1.wav
+<region> lokey=43 hikey=46 pitch_keycenter=44 xfin_lovel=35 xfin_hivel=49 xfout_lovel=78 xfout_hivel=92 volume=2.45 sample=samples/FMPiano_Gs2_vl2.wav
+<region> lokey=43 hikey=46 pitch_keycenter=44 xfin_lovel=78 xfin_hivel=92 volume=3.64 sample=samples/FMPiano_Gs2_vl3.wav
+<region> lokey=47 hikey=50 pitch_keycenter=48 xfout_lovel=35 xfout_hivel=49 volume=3.42 sample=samples/FMPiano_C3_vl1.wav
+<region> lokey=47 hikey=50 pitch_keycenter=48 xfin_lovel=35 xfin_hivel=49 xfout_lovel=78 xfout_hivel=92 volume=2.41 sample=samples/FMPiano_C3_vl2.wav
+<region> lokey=47 hikey=50 pitch_keycenter=48 xfin_lovel=78 xfin_hivel=92 volume=3.63 sample=samples/FMPiano_C3_vl3.wav
+<region> lokey=51 hikey=54 pitch_keycenter=52 xfout_lovel=35 xfout_hivel=49 volume=3.65 sample=samples/FMPiano_E3_vl1.wav
+<region> lokey=51 hikey=54 pitch_keycenter=52 xfin_lovel=35 xfin_hivel=49 xfout_lovel=78 xfout_hivel=92 volume=2.66 sample=samples/FMPiano_E3_vl2.wav
+<region> lokey=51 hikey=54 pitch_keycenter=52 xfin_lovel=78 xfin_hivel=92 volume=3.90 sample=samples/FMPiano_E3_vl3.wav
+<region> lokey=55 hikey=58 pitch_keycenter=56 xfout_lovel=35 xfout_hivel=49 volume=4.02 sample=samples/FMPiano_Gs3_vl1.wav
+<region> lokey=55 hikey=58 pitch_keycenter=56 xfin_lovel=35 xfin_hivel=49 xfout_lovel=78 xfout_hivel=92 volume=3.04 sample=samples/FMPiano_Gs3_vl2.wav
+<region> lokey=55 hikey=58 pitch_keycenter=56 xfin_lovel=78 xfin_hivel=92 volume=4.25 sample=samples/FMPiano_Gs3_vl3.wav
+<region> lokey=59 hikey=62 pitch_keycenter=60 xfout_lovel=35 xfout_hivel=49 volume=4.01 sample=samples/FMPiano_C4_vl1.wav
+<region> lokey=59 hikey=62 pitch_keycenter=60 xfin_lovel=35 xfin_hivel=49 xfout_lovel=78 xfout_hivel=92 volume=3.03 sample=samples/FMPiano_C4_vl2.wav
+<region> lokey=59 hikey=62 pitch_keycenter=60 xfin_lovel=78 xfin_hivel=92 volume=4.28 sample=samples/FMPiano_C4_vl3.wav
+<region> lokey=63 hikey=66 pitch_keycenter=64 xfout_lovel=35 xfout_hivel=49 volume=4.42 sample=samples/FMPiano_E4_vl1.wav
+<region> lokey=63 hikey=66 pitch_keycenter=64 xfin_lovel=35 xfin_hivel=49 xfout_lovel=78 xfout_hivel=92 volume=3.49 sample=samples/FMPiano_E4_vl2.wav
+<region> lokey=63 hikey=66 pitch_keycenter=64 xfin_lovel=78 xfin_hivel=92 volume=4.76 sample=samples/FMPiano_E4_vl3.wav
+<region> lokey=67 hikey=70 pitch_keycenter=68 xfout_lovel=35 xfout_hivel=49 volume=4.78 sample=samples/FMPiano_Gs4_vl1.wav
+<region> lokey=67 hikey=70 pitch_keycenter=68 xfin_lovel=35 xfin_hivel=49 xfout_lovel=78 xfout_hivel=92 volume=3.83 sample=samples/FMPiano_Gs4_vl2.wav
+<region> lokey=67 hikey=70 pitch_keycenter=68 xfin_lovel=78 xfin_hivel=92 volume=5.09 sample=samples/FMPiano_Gs4_vl3.wav
+<region> lokey=71 hikey=74 pitch_keycenter=72 xfout_lovel=35 xfout_hivel=49 volume=4.77 sample=samples/FMPiano_C5_vl1.wav
+<region> lokey=71 hikey=74 pitch_keycenter=72 xfin_lovel=35 xfin_hivel=49 xfout_lovel=78 xfout_hivel=92 volume=3.85 sample=samples/FMPiano_C5_vl2.wav
+<region> lokey=71 hikey=74 pitch_keycenter=72 xfin_lovel=78 xfin_hivel=92 volume=5.16 sample=samples/FMPiano_C5_vl3.wav
+<region> lokey=75 hikey=78 pitch_keycenter=76 xfout_lovel=35 xfout_hivel=49 volume=5.16 sample=samples/FMPiano_E5_vl1.wav
+<region> lokey=75 hikey=78 pitch_keycenter=76 xfin_lovel=35 xfin_hivel=49 xfout_lovel=78 xfout_hivel=92 volume=4.28 sample=samples/FMPiano_E5_vl2.wav
+<region> lokey=75 hikey=78 pitch_keycenter=76 xfin_lovel=78 xfin_hivel=92 volume=5.62 sample=samples/FMPiano_E5_vl3.wav
+<region> lokey=79 hikey=82 pitch_keycenter=80 xfout_lovel=35 xfout_hivel=49 volume=5.73 sample=samples/FMPiano_Gs5_vl1.wav
+<region> lokey=79 hikey=82 pitch_keycenter=80 xfin_lovel=35 xfin_hivel=49 xfout_lovel=78 xfout_hivel=92 volume=4.84 sample=samples/FMPiano_Gs5_vl2.wav
+<region> lokey=79 hikey=82 pitch_keycenter=80 xfin_lovel=78 xfin_hivel=92 volume=6.22 sample=samples/FMPiano_Gs5_vl3.wav
+<region> lokey=83 hikey=86 pitch_keycenter=84 xfout_lovel=35 xfout_hivel=49 volume=5.75 sample=samples/FMPiano_C6_vl1.wav
+<region> lokey=83 hikey=86 pitch_keycenter=84 xfin_lovel=35 xfin_hivel=49 xfout_lovel=78 xfout_hivel=92 volume=4.90 sample=samples/FMPiano_C6_vl2.wav
+<region> lokey=83 hikey=86 pitch_keycenter=84 xfin_lovel=78 xfin_hivel=92 volume=6.32 sample=samples/FMPiano_C6_vl3.wav
+<region> lokey=87 hikey=90 pitch_keycenter=88 xfout_lovel=35 xfout_hivel=49 volume=6.36 sample=samples/FMPiano_E6_vl1.wav
+<region> lokey=87 hikey=90 pitch_keycenter=88 xfin_lovel=35 xfin_hivel=49 xfout_lovel=78 xfout_hivel=92 volume=5.57 sample=samples/FMPiano_E6_vl2.wav
+<region> lokey=87 hikey=90 pitch_keycenter=88 xfin_lovel=78 xfin_hivel=92 volume=7.04 sample=samples/FMPiano_E6_vl3.wav
+<region> lokey=91 hikey=94 pitch_keycenter=92 xfout_lovel=35 xfout_hivel=49 volume=6.90 sample=samples/FMPiano_Gs6_vl1.wav
+<region> lokey=91 hikey=94 pitch_keycenter=92 xfin_lovel=35 xfin_hivel=49 xfout_lovel=78 xfout_hivel=92 volume=6.15 sample=samples/FMPiano_Gs6_vl2.wav
+<region> lokey=91 hikey=94 pitch_keycenter=92 xfin_lovel=78 xfin_hivel=92 volume=7.63 sample=samples/FMPiano_Gs6_vl3.wav
+<region> lokey=95 hikey=96 pitch_keycenter=96 xfout_lovel=35 xfout_hivel=49 volume=6.97 sample=samples/FMPiano_C7_vl1.wav
+<region> lokey=95 hikey=96 pitch_keycenter=96 xfin_lovel=35 xfin_hivel=49 xfout_lovel=78 xfout_hivel=92 volume=6.30 sample=samples/FMPiano_C7_vl2.wav
+<region> lokey=95 hikey=96 pitch_keycenter=96 xfin_lovel=78 xfin_hivel=92 volume=7.90 sample=samples/FMPiano_C7_vl3.wav

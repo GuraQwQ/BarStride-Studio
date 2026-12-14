@@ -1,0 +1,17 @@
+<global> loop_mode=one_shot
+<region> key=36 seq_length=2 seq_position=1 volume=22.16 sample=samples/Mid_ShakerDouble_Down_rr1.wav
+<region> key=36 seq_length=2 seq_position=2 volume=18.63 sample=samples/Mid_ShakerDouble_Down_rr2.wav
+<region> key=37 seq_length=2 seq_position=1 volume=29.04 sample=samples/Mid_ShakerDouble_Up_rr1.wav
+<region> key=37 seq_length=2 seq_position=2 volume=28.22 sample=samples/Mid_ShakerDouble_Up_rr2.wav
+<region> key=38 seq_length=2 seq_position=1 volume=22.24 sample=samples/Mid_ShakerHighFaster_Down_rr1.wav
+<region> key=38 seq_length=2 seq_position=2 volume=23.75 sample=samples/Mid_ShakerHighFaster_Down_rr2.wav
+<region> key=39 seq_length=2 seq_position=1 volume=14.63 sample=samples/Mid_ShakerHighFaster_Up_rr1.wav
+<region> key=39 seq_length=2 seq_position=2 volume=16.06 sample=samples/Mid_ShakerHighFaster_Up_rr2.wav
+<region> key=40 seq_length=2 seq_position=1 volume=22.24 sample=samples/Mid_ShakerLowFaster_Down_rr1.wav
+<region> key=40 seq_length=2 seq_position=2 volume=18.48 sample=samples/Mid_ShakerLowFaster_Down_rr2.wav
+<region> key=41 seq_length=2 seq_position=1 volume=16.71 sample=samples/Mid_ShakerLowFaster_Up_rr1.wav
+<region> key=41 seq_length=2 seq_position=2 volume=16.20 sample=samples/Mid_ShakerLowFaster_Up_rr2.wav
+<region> key=42 seq_length=2 seq_position=1 volume=15.97 sample=samples/Mid_Shaker_Roll_Fast_rr1.wav
+<region> key=42 seq_length=2 seq_position=2 volume=12.07 sample=samples/Mid_Shaker_Roll_Fast_rr2.wav
+<region> key=43 seq_length=2 seq_position=1 volume=21.16 sample=samples/Mid_Shaker_Slap_rr1.wav
+<region> key=43 seq_length=2 seq_position=2 volume=18.35 sample=samples/Mid_Shaker_Slap_rr2.wav

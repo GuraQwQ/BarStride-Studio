@@ -1,0 +1,97 @@
+--- a/modules/juce_audio_processors/processors/juce_PluginDescription.h
++++ b/modules/juce_audio_processors/processors/juce_PluginDescription.h
+@@ -125,6 +125,7 @@
+         @see createIdentifierString
+     */
+     int uniqueId = 0;
++    String vst3ClassUid;
+ 
+     /** True if the plug-in identifies itself as a synthesiser. */
+     bool isInstrument = false;
+--- a/modules/juce_audio_processors/processors/juce_PluginDescription.cpp
++++ b/modules/juce_audio_processors/processors/juce_PluginDescription.cpp
+@@ -39,7 +39,7 @@
+ {
+     const auto tie = [] (const PluginDescription& d)
+     {
+-        return std::tie (d.fileOrIdentifier, d.deprecatedUid, d.uniqueId);
++        return std::tie (d.fileOrIdentifier, d.deprecatedUid, d.uniqueId, d.vst3ClassUid);
+     };
+ 
+     return tie (*this) == tie (other);
+@@ -81,6 +81,7 @@
+     e->setAttribute ("manufacturer", manufacturerName);
+     e->setAttribute ("version", version);
+     e->setAttribute ("file", fileOrIdentifier);
++    e->setAttribute ("vst3ClassUid", vst3ClassUid);
+     e->setAttribute ("uniqueId", String::toHexString (uniqueId));
+     e->setAttribute ("isInstrument", isInstrument);
+     e->setAttribute ("fileTime", String::toHexString (lastFileModTime.toMilliseconds()));
+@@ -115,6 +116,7 @@
+         hasARAExtension     = xml.getBoolAttribute ("hasARAExtension", false);
+ 
+         deprecatedUid       = xml.getStringAttribute ("uid").getHexValue32();
++        vst3ClassUid        = xml.getStringAttribute ("vst3ClassUid");
+         uniqueId            = xml.getStringAttribute ("uniqueId", "0").getHexValue32();
+ 
+         return true;
+--- a/modules/juce_audio_processors/format_types/juce_VST3PluginFormat.cpp
++++ b/modules/juce_audio_processors/format_types/juce_VST3PluginFormat.cpp
+@@ -174,6 +174,14 @@
+ {
+     const FUID fuid { tuid };
+     return { { fuid.getLong1(), fuid.getLong2(), fuid.getLong3(), fuid.getLong4() } };
++}
++
++static String classUidString (const TUID& cid)
++{
++    String result;
++    for (const auto word : getNormalisedTUID (cid))
++        result += String::toHexString (word).paddedLeft ('0', 8);
++    return result.toUpperCase();
+ }
+ 
+ template <typename Range>
+@@ -238,6 +246,7 @@
+         if (! uid)
+             continue;
+ 
++        description.vst3ClassUid        = classUidString (uid->data());
+         description.deprecatedUid       = getHashForRange (uid->data());
+         description.uniqueId            = getHashForRange (getNormalisedTUID (uid->data()));
+ 
+@@ -273,6 +282,7 @@
+     description.numInputChannels    = numInputs;
+     description.numOutputChannels   = numOutputs;
+ 
++    description.vst3ClassUid        = classUidString (info.cid);
+     description.deprecatedUid       = getHashForRange (info.cid);
+     description.uniqueId            = getHashForRange (getNormalisedTUID (info.cid));
+ 
+@@ -1472,6 +1482,12 @@
+             if (std::strcmp (info.category, kVstAudioEffectClass) != 0)
+                 continue;
+ 
++            if (desc.vst3ClassUid.isNotEmpty())
++            {
++                if (classUidString (info.cid) == desc.vst3ClassUid)
++                    return i;
++                continue;
++            }
+             const auto uniqueId = getHashForRange (getNormalisedTUID (info.cid));
+             const auto deprecatedUid = getHashForRange (info.cid);
+ 
+@@ -4128,6 +4144,13 @@
+     return false;
+ }
+ 
++bool vst3ParameterWritable (const AudioProcessorParameter& parameter)
++{
++    if (auto* p = dynamic_cast<const VST3PluginInstance::VST3Parameter*> (&parameter))
++        return (p->getParameterInfo().flags & Vst::ParameterInfo::kIsReadOnly) == 0;
++    return false;
++}
++
+ void VST3PluginFormat::findAllTypesForFile (OwnedArray<PluginDescription>& results, const String& fileOrIdentifier)
+ {
+     if (! fileMightContainThisPluginType (fileOrIdentifier))

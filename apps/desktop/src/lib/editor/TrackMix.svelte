@@ -1,0 +1,223 @@
+<script lang="ts">
+  import type { Mix, StudioAction, Track } from '../studio';
+  import Knob from '../ui/Knob.svelte';
+  import LevelMeter from '../ui/LevelMeter.svelte';
+  import { hint } from '../ui/hint.svelte';
+
+  let { track, busy, onAct, onMixPreview, strip = false }: {
+    track: Track;
+    busy: boolean;
+    onAct: (action: StudioAction) => Promise<boolean>;
+    onMixPreview: (track: number, mix: Mix) => void;
+    strip?: boolean;
+  } = $props();
+
+  let dbPreview = $state<number | null>(null);
+  let panPreview = $state<number | null>(null);
+
+  const shownDb = $derived(dbPreview ?? track.mix.db);
+  const shownPan = $derived(panPreview ?? track.mix.pan);
+  const dbFill = $derived(`${Math.min(100, Math.max(0, ((shownDb + 60) / 66) * 100)).toFixed(1)}%`);
+
+  function formatPan(v: number) {
+    const rounded = Math.round(v);
+    if (rounded === 0) return 'C';
+    return rounded < 0 ? `L${Math.abs(rounded)}` : `R${rounded}`;
+  }
+
+  function mix(changes: Partial<Mix>) {
+    return onAct({ kind: 'mix', track: track.id, mix: { ...track.mix, ...changes } });
+  }
+
+  function preview(parameter: 'db' | 'pan', value: number) {
+    if (parameter === 'db') dbPreview = value;
+    else panPreview = value;
+    onMixPreview(track.id, { ...track.mix, [parameter]: value });
+  }
+
+  async function commit(parameter: 'db' | 'pan', value: number) {
+    if (!await mix({ [parameter]: value })) onMixPreview(track.id, track.mix);
+    if (parameter === 'db') dbPreview = null;
+    else panPreview = null;
+  }
+
+  function cancelPreview() {
+    dbPreview = panPreview = null;
+    onMixPreview(track.id, track.mix);
+  }
+</script>
+
+<div class="track-mix" class:strip>
+  {#if strip}
+    <div class="strip-pan">
+      <Knob
+        label="声像"
+        value={shownPan}
+        min={-100}
+        max={100}
+        step={1}
+        defaultValue={0}
+        bipolar
+        size={34}
+        disabled={busy}
+        format={formatPan}
+        tip={{ title: '声像定位 (Pan)', detail: '控制轨道在左右立体声声场中的位置（双击居中）' }}
+        onPreview={v => preview('pan', v)}
+        onCommit={v => void commit('pan', v)}
+        onCancel={cancelPreview}
+      />
+    </div>
+    <div class="strip-fader-area">
+      <div class="fader-col">
+        <div class="fader-slot">
+          <input type="range" class="fader-range" min="-60" max="6" value={shownDb} disabled={busy}
+            style:--fill={dbFill}
+            aria-label="音量" aria-valuetext={`${shownDb} dB`} aria-orientation="vertical"
+            use:hint={{ title: '轨道推子', detail: `当前音量 ${shownDb} dB（范围 -60 至 +6 dB）` }}
+            oninput={(event) => preview('db', event.currentTarget.valueAsNumber)} onpointercancel={cancelPreview}
+            onchange={(event) => void commit('db', event.currentTarget.valueAsNumber)} />
+        </div>
+      </div>
+      <div class="db-scale mono" aria-hidden="true">
+        <span>+6</span><span>0</span><span>-12</span><span>-30</span><span>-∞</span>
+      </div>
+      <div class="meter-col">
+        <LevelMeter value={track.peak} orientation="vertical" segments={18} label="轨道电平" />
+      </div>
+    </div>
+    <output class="strip-db mono">{shownDb} dB</output>
+    <div class="ms-row">
+      <button type="button" class="ms-btn mute" disabled={busy} aria-label="静音" aria-pressed={track.mix.muted}
+        use:hint={{ title: '静音 (Mute)', detail: '暂时关闭该通道的声音输出' }}
+        onclick={() => mix({ muted: !track.mix.muted })}>M</button>
+      <button type="button" class="ms-btn solo" disabled={busy} aria-label="独奏" aria-pressed={track.mix.solo}
+        use:hint={{ title: '独奏 (Solo)', detail: '仅聆听当前独奏通道，隔离其他未独奏轨道' }}
+        onclick={() => mix({ solo: !track.mix.solo })}>S</button>
+    </div>
+  {:else}
+    <div class="inspector-mix-top">
+      <label class="gain-line fader">
+        <span>音量</span>
+        <span class="fader-slot">
+          <input type="range" class="fill-range" min="-60" max="6" value={shownDb} disabled={busy}
+            style:--fill={dbFill}
+            aria-label="音量" aria-valuetext={`${shownDb} dB`}
+            oninput={(event) => preview('db', event.currentTarget.valueAsNumber)} onpointercancel={cancelPreview}
+            onchange={(event) => void commit('db', event.currentTarget.valueAsNumber)} />
+        </span>
+        <output class="mono">{shownDb} dB</output>
+      </label>
+      <div class="inspector-pan-ms">
+        <Knob
+          label="声像"
+          value={shownPan}
+          min={-100}
+          max={100}
+          step={1}
+          defaultValue={0}
+          bipolar
+          size={34}
+          disabled={busy}
+          format={formatPan}
+          tip={{ title: '声像定位 (Pan)', detail: '调节轨道在左右声场中的位置（双击居中）' }}
+          onPreview={v => preview('pan', v)}
+          onCommit={v => void commit('pan', v)}
+          onCancel={cancelPreview}
+        />
+        <div class="ms-stack">
+          <div class="ms-row">
+            <button type="button" class="ms-btn mute" disabled={busy} aria-label="静音" aria-pressed={track.mix.muted}
+              use:hint={{ title: '静音 (Mute)', detail: '暂时关闭当前轨道的声音输出' }}
+              onclick={() => mix({ muted: !track.mix.muted })}>M</button>
+            <button type="button" class="ms-btn solo" disabled={busy} aria-label="独奏" aria-pressed={track.mix.solo}
+              use:hint={{ title: '独奏 (Solo)', detail: '仅聆听当前独奏轨道' }}
+              onclick={() => mix({ solo: !track.mix.solo })}>S</button>
+          </div>
+          <div class="inspector-meter" use:hint={{ title: '轨道实时电平', detail: '分段 LED 实时显示轨道输出峰值（绿正常 · 黄预警 · 红削波）' }}>
+            <LevelMeter value={track.peak} orientation="horizontal" segments={16} label="轨道电平" />
+          </div>
+        </div>
+      </div>
+    </div>
+  {/if}
+</div>
+
+<style>
+  .track-mix { display: grid; gap: 8px; min-width: 0; }
+  .inspector-mix-top { display: grid; gap: 10px; min-width: 0; }
+  .gain-line { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--subtle); font-size: 12px; }
+  .gain-line output { min-width: 44px; text-align: right; color: var(--ink); font-size: 11.5px; }
+  .fader-slot { min-width: 0; flex: 1; display: flex; align-items: center; }
+  .fader-slot input { width: 100%; min-width: 0; }
+  .inspector-pan-ms {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    gap: 12px;
+    padding: 6px 8px;
+    border-radius: 7px;
+    background: var(--canvas);
+    border: 1px solid var(--line-soft);
+  }
+  .ms-stack { display: grid; gap: 8px; min-width: 0; }
+  .ms-row { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+  .ms-btn {
+    min-height: 24px;
+    padding: 0 6px;
+    font: 700 11px var(--mono);
+    border-radius: 5px;
+    color: var(--subtle);
+    background: var(--paper);
+    border: 1px solid var(--line);
+  }
+  .ms-btn.mute[aria-pressed="true"] {
+    background: var(--chip-warning-bg);
+    border-color: color-mix(in srgb, var(--warning) 52%, transparent);
+    color: var(--chip-warning-ink);
+  }
+  .ms-btn.solo[aria-pressed="true"] {
+    background: var(--selection);
+    border-color: var(--focus);
+    color: var(--brand-text);
+  }
+  .inspector-meter { width: 100%; }
+
+  /* 调音台垂直通道条 */
+  .strip {
+    display: grid;
+    justify-items: center;
+    gap: 8px;
+  }
+  .strip-pan { display: grid; place-items: center; }
+  .strip-fader-area {
+    display: grid;
+    grid-template-columns: 28px auto 12px;
+    align-items: center;
+    gap: 6px;
+    height: var(--fader-length);
+  }
+  .fader-col { position: relative; width: 28px; height: var(--fader-length); }
+  .strip .fader-slot { position: relative; width: 100%; height: 100%; }
+  .strip .fader-slot input {
+    position: absolute;
+    inset: 50% auto auto 50%;
+    width: var(--fader-length);
+    margin: 0;
+    transform: translate(-50%, -50%) rotate(-90deg);
+  }
+  .db-scale {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    height: calc(var(--fader-length) - 8px);
+    font-size: 9px;
+    line-height: 1;
+    color: var(--subtle);
+    opacity: 0.72;
+    text-align: right;
+    user-select: none;
+  }
+  .meter-col { display: flex; align-items: center; height: var(--fader-length); }
+  .strip-db { font-size: 11px; color: var(--subtle); }
+  .strip .ms-row { width: 100%; }
+</style>

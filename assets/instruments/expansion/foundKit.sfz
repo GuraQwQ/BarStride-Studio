@@ -1,0 +1,13 @@
+<global> loop_mode=one_shot volume=-4
+<region> key=36 sample=samples/bowlhit.wav
+<region> key=37 sample=samples/coinshake1.wav
+<region> key=38 sample=samples/coinshake2.wav
+<region> key=39 sample=samples/glass-hit.wav
+<region> key=40 sample=samples/lid-swirl.wav
+<region> key=41 sample=samples/thunder.wav
+<region> key=42 sample=samples/a-dive1.wav
+<region> key=43 sample=samples/a-dive2.wav
+<region> key=44 sample=samples/a-harm.wav
+<region> key=45 sample=samples/d-harm.wav
+<region> key=46 sample=samples/e-harm.wav
+<region> key=47 sample=samples/stringscrape.wav

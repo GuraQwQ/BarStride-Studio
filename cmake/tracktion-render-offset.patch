@@ -1,0 +1,14 @@
+--- a/modules/tracktion_engine/playback/graph/tracktion_NodeRenderContext.cpp
++++ b/modules/tracktion_engine/playback/graph/tracktion_NodeRenderContext.cpp
+@@ -283,3 +283,3 @@
+             blockSize = numSamplesDone;
+-            blockOffset = destView.getNumFrames() - blockSize;
++            blockOffset = numToDrop;
+         }
+@@ -330,5 +330,5 @@
+     auto blockSizeSamples = (int) block.getNumFrames();
+
+-    juce::AudioBuffer<float> buffer (block.data.channels, numOutputChans, blockSizeSamples);
++    juce::AudioBuffer<float> buffer (block.data.channels, numOutputChans, (int) block.data.offset, blockSizeSamples);
+
+     // Apply dithering and mag/rms analysis

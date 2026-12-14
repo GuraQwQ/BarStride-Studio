@@ -1,0 +1,35 @@
+diff --git a/modules/tracktion_engine/model/edit/tracktion_Edit.cpp b/modules/tracktion_engine/model/edit/tracktion_Edit.cpp
+index aa510af..ba499ab 100644
+--- a/modules/tracktion_engine/model/edit/tracktion_Edit.cpp
++++ b/modules/tracktion_engine/model/edit/tracktion_Edit.cpp
+@@ -2479,6 +2479,9 @@ Edit::CountIn Edit::getCountInMode() const
+
+ int Edit::getNumCountInBeats() const
+ {
++    if (countInBeatsOverride >= 0)
++        return countInBeatsOverride;
++
+     switch (getCountInMode())
+     {
+         case CountIn::none:       return 0;
+diff --git a/modules/tracktion_engine/model/edit/tracktion_Edit.h b/modules/tracktion_engine/model/edit/tracktion_Edit.h
+index e2c1d32..792862d 100644
+--- a/modules/tracktion_engine/model/edit/tracktion_Edit.h
++++ b/modules/tracktion_engine/model/edit/tracktion_Edit.h
+@@ -717,6 +717,9 @@ public:
+     /** Returns the number of beats of the count in. */
+     int getNumCountInBeats() const;
+
++    /** Overrides the transport count-in duration in timeline beats. A negative value restores the normal mode. */
++    void setCountInBeatsOverride (int beats) noexcept { countInBeatsOverride = beats; }
++
+     //==============================================================================
+     /** Sends a 'sourceMediaChanged' call to all the clips. */
+     void sendSourceFileUpdate();
+@@ -850,5 +853,6 @@ public:
+                             recordingPunchInOut,                ///< Whether recoridng only happens within the in/out markers.
+                             playInStopEnabled;                  ///< Whether the audio engine should run when playback is stopped.
+
++    int countInBeatsOverride = -1;
+     juce::CachedValue<float> clickTrackGain;        ///< The gain of the click track.
+     juce::CachedValue<ProjectItemID> videoSource;   ///< The ProjectItemID of the video source.

@@ -1,0 +1,644 @@
+import type { DeviceConfig, DeviceReport } from './AudioDevices.svelte';
+import { invoke } from '@tauri-apps/api/core';
+import type { AgentControl, AgentGoal, AgentMode, AgentPlan, AgentSettingsState, AgentTrace, AgentUsage, PerceptionState } from './agent/controls';
+
+export const TICKS_PER_BEAT = 960;
+export const TICKS_PER_BAR = 4 * TICKS_PER_BEAT;
+
+export interface Note {
+  id: number;
+  pitch: number;
+  start: number;
+  length: number;
+  velocity: number;
+}
+
+export type MidiController = 'cc64' | 'cc67' | 'cc1' | 'cc11' | 'pitch_bend';
+export type MidiControlPoint = { tick: number; value: number };
+export type MidiControlEvent = MidiControlPoint & { controller: MidiController };
+
+export interface Clip {
+  id: number;
+  start: number;
+  length: number;
+  notes: Note[];
+  midiControls?: MidiControlEvent[];
+  sharedPattern: boolean;
+  agentLocked: boolean;
+  audio?: { file: string; sampleRate: number; offset: number; frames: number; startShiftTicks: number; fadeInMs: number; fadeOutMs: number; gainDb: number; loopEnd: number | null; loopTicks: number; stretchBeats?: number | null; semitones?: number; sourceBpm?: number | null };
+}
+
+export interface AudioWaveform {
+  framesPerPeak: number;
+  peaks: number[];
+}
+
+export interface Mix {
+  db: number;
+  muted: boolean;
+  solo: boolean;
+  pan: number;
+}
+
+export const builtinEffects = {
+  low_pass: '内置低通', high_pass: '内置高通', compressor: '内置压缩器', equaliser: '内置四段均衡器',
+  reverb: '内置混响', delay: '内置延迟', chorus: '内置合唱', limiter: '内置限制器', saturation: '内置饱和',
+} as const;
+export type BuiltinEffect = keyof typeof builtinEffects;
+export type EffectSource = { type: 'builtin'; effect: BuiltinEffect } | { type: 'vst3'; path: string; class_uid?: string };
+type Sidechain = { source: number; port: number };
+export type SendTap = 'pre_fx' | 'pre_fader' | 'post_fader';
+export type TrackEffect = EffectSource & { id: number; sidechain?: Sidechain | null };
+
+type BuiltinInstrument = 'synth' | 'drum_kit' | 'piano' | 'electric_bass' | 'acoustic_drums' | 'classical_guitar' | 'solo_violin' | 'custom_drums'
+    | 'grand' | 'fm_keys' | 'ensemble' | 'spiccato' | 'celli' | 'harp' | 'flute' | 'horn' | 'marimba' | 'circuit_kit' | 'drive_kit' | 'pulse_kit'
+    | 'clean_guitar' | 'drive_guitar' | 'lately_bass' | 'wurlitzer' | 'found_kit' | 'shaker_kit';
+type BuiltinPreset = 'bright_lead' | 'electric_keys' | 'sub_bass' | 'warm_pad' | 'soft_pluck' | 'organ'
+  | 'stacked_saw' | 'pulse_arp' | 'reese_bass' | 'deep_sub' | 'garage_pluck' | 'glass_bell'
+  | 'grain_veil' | 'air_pad' | 'filter_rise' | 'chord_stab' | 'liquid_keys' | 'down_sweep';
+export interface InstrumentMacro {
+  id: string;
+  label: string;
+  min: number;
+  max: number;
+  default: number;
+}
+
+export interface InstrumentProfile {
+  id: string;
+  name: string;
+  builtinInstrument: BuiltinInstrument;
+  preset: BuiltinPreset | null;
+  sourceBank: string;
+  timbreTags: string[];
+  category: string;
+  source: 'builtin' | 'sfz';
+  macros: InstrumentMacro[];
+  supportsCc: MidiController[];
+  playableRange?: [number, number];
+  comfortRange?: [number, number];
+  drumMap?: [number, string][];
+}
+
+export interface Track {
+  userSfz?: string | null;
+  kind: 'midi' | 'audio' | 'bus';
+  frozen: boolean;
+  outputBus: number | null;
+  sends: { bus: number; db: number; tap: SendTap }[];
+  routed: boolean;
+  id: number;
+  name: string;
+  color: number;
+  role: string | null;
+  mix: Mix;
+  peak: number;
+  detachedAutomation: { target: ParamTarget; points: AutomationPoint[] }[];
+  mixAutomation: { target: MixAutomationTarget; points: AutomationPoint[] }[];
+  automation: { instrument: boolean; parameter: number; effect_id?: number; points: AutomationPoint[] }[];
+  builtinInstrument: BuiltinInstrument;
+  builtinPreset?: BuiltinPreset | null;
+  resourcePack?: string | null;
+  instrumentProfile?: InstrumentProfile | null;
+  instrumentFallback: InstrumentProfile | null;
+  instrumentMacros: Record<string, number>;
+  drumPads: Record<string, { file: string; name: string; frames: number; settings: SampleSettings }>;
+  instrument: string | null;
+  instrumentUid: string | null;
+  effects: TrackEffect[];
+  clips: Clip[];
+}
+
+export interface Transport {
+  tick: number;
+  playing: boolean;
+  deviceReady: boolean;
+  countingIn: boolean;
+  instrumentPreviewPlaying: boolean;
+  instrumentPreviewPeak: number;
+  peakLeft: number;
+  peakRight: number;
+  masterLufs: number | null;
+  peakHoldLeft: number;
+  peakHoldRight: number;
+  trackPeaks?: { id: number; peak: number }[];
+}
+
+export interface CandidateEdit {
+  before: Note | null;
+  after: Note;
+  deleted?: boolean;
+}
+
+type ReviewMeter = { audio: { integrated_lufs: number | null; true_peak_dbtp: number | null; clipped_samples: number } };
+type ReviewEvidence = {
+  windows?: ReviewEvidence[];
+  detailed_groups?: number[]; enabled_groups?: number;
+  window?: { first_bar: number; last_bar: number } | null;
+  measurements?: { difference?: {status: string; reason?: string; rms_dbfs?: number; peak_dbfs?: number; audition_gain_db?: number}; original: ReviewMeter; candidate: ReviewMeter } | null;
+  audio_delivered: boolean;
+  listening_status?: 'judged' | 'unconfirmed' | 'local_only';
+  mapping?: { A: 'original' | 'candidate' } | null;
+  judgment?: string | null;
+  issue?: string | null;
+};
+
+export interface CandidateGroup {
+  impact: {
+    level: 'note' | 'clip' | 'time_range' | 'track' | 'bus' | 'master' | 'project';
+    tracks: number[]; clips: number[]; downstream: number[]; range: { start: number; end: number } | null;
+  };
+  canRedoArrangement?: boolean;
+  memorySuggestion?: boolean;
+  transcription?: boolean;
+  transcriptionEvidence?: { low_confidence: number; start_frame: number; end_frame: number; sample_rate: number; algorithm: string } | null;
+  id: number;
+  section?: number;
+  sectionName?: string;
+  title: string;
+  rationale: string;
+  enabled: boolean;
+  fresh: boolean;
+  issue?: string;
+  dependsOn: number[];
+  details?: string[];
+  mixBefore?: Mix;
+  mixAfter?: Mix;
+  clip: number;
+  track: number;
+  clipStart: number;
+  start: number;
+  end: number;
+  edits: CandidateEdit[];
+}
+
+export interface Candidate {
+  humming?: boolean;
+  threadId?: string | null;
+  fresh: boolean;
+  start: number;
+  end: number;
+  groups: CandidateGroup[];
+  variant: number;
+  variants: { id: number; title: string }[];
+  previewTracks: Track[];
+}
+
+export interface Entry {
+  role: 'user' | 'assistant' | 'activity' | 'result' | 'error';
+  text: string;
+  target?: { clip: number; track: number; start: number; length: number; section?: number; firstBar?: number; lastBar?: number; noteIds?: number[] };
+  anchors?: NonNullable<Entry['target']>[];
+  proposal_summary?: { title: string; rationale: string; start: number; end: number }[];
+  task?: number;
+}
+
+export interface SampleSettings {
+  start_frame: number; end_frame: number | null; root: number | null;
+  low_key: number; high_key: number; low_velocity: number; high_velocity: number;
+  chromatic: boolean; reverse: boolean; gain_centidb: number; pan: number; tune_cents: number;
+  attack_ms: number; decay_ms: number; sustain: number; release_ms: number;
+  mode: 'one_shot' | 'gate' | 'loop'; polyphony: number; choke: number;
+}
+
+export interface CreativeRule {
+  track: number; preserve_melody: boolean; hold_mix: boolean;
+  pitch: [number, number] | null; max_velocity: number | null; style: string;
+}
+
+export interface ScriptRecord {
+  change_set_id: string;
+  revision: number;
+  seed: number;
+  program: { version: number; steps: {
+    op: 'select' | 'transform' | 'delete' | 'generate' | 'phrase' | 'cc' | 'mix' | 'ramp' | 'asset';
+    controller?: string; start?: number; end?: number; points?: number;
+    source?: { clip: number }; track?: number; clip?: number;
+  }[] };
+  groups: { step: number; id: number; operations: number; impact: CandidateGroup['impact'] }[];
+  cost: { edits: number; objects: number; groups: number };
+  read_set: { id: string }[];
+}
+
+export interface Conversation {
+  scripts?: ScriptRecord[];
+  script_limits: { edits: number; batch: number; revision: number };
+  script_replay?: {
+    change_set_id: string; running: boolean; error?: string; preview_id?: string;
+    completed_groups?: number; total_groups?: number;
+    sample?: { kind: string; before?: Note; after?: Note; note?: Note; mix?: Mix }[];
+  } | null;
+  listening?: { source: 'original' | 'candidate' | 'reference' | 'a' | 'b'; rms: number; peak: number }[];
+  perception: PerceptionState;
+  entries: Entry[];
+  running: boolean;
+  pendingTask: number | null;
+  activeTask: number | null;
+  interrupted: boolean;
+  lastClip: number | null;
+  error: string | null;
+  usage?: AgentUsage[];
+  trace?: AgentTrace[];
+  candidate_review?: { target: { revision: number; candidate_version: string }; task_id: number | null; text: string; fresh: boolean; evidence?: ReviewEvidence | null } | null;
+  context?: { compactions: number; has_history: boolean; summary?: string | null; sources?: unknown };
+  plan?: AgentPlan | null;
+  goal?: AgentGoal | null;
+  past_goals?: AgentGoal[];
+  question?: { id: string; question: string; options: string[] } | null;
+  settings?: AgentSettingsState;
+  recovery?: { kind: 'interrupted' | 'expired'; text: string; clip: number | null; section?: number | null; anchorValid: boolean } | null;
+}
+
+export type StudioTemplate = 'acoustic' | 'synth_pop' | 'lo_fi';
+export type TimingPoint = { tick: number; bpmTenths: number; timeSigNum: number; timeSigDen: number; microsPerQuarter?: number };
+export type Timeline = {
+  barTicks: number; timeSigNum: number; timeSigDen: number; bpmTenths: number; microsPerQuarter?: number;
+  timingPoints: (TimingPoint & { startBar: number; milliseconds: number })[];
+};
+export const defaultTimeline: Timeline = { barTicks: TICKS_PER_BAR, timeSigNum: 4, timeSigDen: 4, bpmTenths: 1200, timingPoints: [] };
+
+export interface ConversationSummary {
+  id: string;
+  title: string;
+  pinned: boolean;
+  updatedAt: number;
+  turnCount: number;
+  running: boolean;
+  hasPendingCandidate: boolean;
+  pendingCandidateGroups?: number;
+  scopeHint?: string | null;
+}
+
+export interface Conversations {
+  activeId: string;
+  items: ConversationSummary[];
+}
+
+type PluginBus = { port: number; name: string; channels: number; enabled: boolean };
+export type PluginInfo = {
+  track: number; slot: number; class_uid: string | null; pendingMigration: boolean; missing: boolean; name?: string; unavailableParameters: number[];
+  inputs: PluginBus[]; outputs: PluginBus[]; latencySamples: number; tailSeconds: number;
+};
+
+export type AssetRef = {
+  id: string; path: string; kind: 'audio' | 'recording' | 'freeze' | 'drum_pad' | 'sfz';
+  status: 'ready' | 'missing' | 'mismatch' | 'unreadable';
+  sha256: string | null; bytes: number | null; sample_rate: number | null; source_frames: number | null;
+  channels: number | null; entry: string | null; track_ids: number[]; clip_ids: number[];
+};
+
+export type RenderSpec = {
+  format?: 'wav' | 'flac';
+  sample_rate?: number; bits?: number; dither?: boolean; start_tick?: number; end_tick?: number;
+  tail_ms?: number | 'auto'; include_master?: boolean;
+  stems?: ('dry' | 'isolated' | 'pre_fader' | 'post_fader' | 'bus')[];
+};
+
+export interface Snapshot {
+  recoverableCandidate?: {version: string; revision: number; groups: number; variants: number} | null;
+  groupLimits: { batch: number; candidate: number };
+  assets: AssetRef[];
+  audioDevices: DeviceReport | null;
+  instrumentProfiles?: InstrumentProfile[];
+  history: { revision: number; saved_revision: number;
+    undo: { revision: number; label: string }[]; redo: { revision: number; label: string }[] };
+  recording: number | null;
+  recordingPending: boolean;
+  recordingKind: 'audio' | 'midi' | 'humming' | null;
+  hummingProcessing: boolean;
+  stretchProcessing?: boolean;
+  collection: { complete: boolean; skipped: { path: string; status: 'missing' | 'mismatch' | 'unreadable' }[]; copied: number; session_included: boolean } | null;
+  differenceJob: { mode: 'raw' | 'enhanced'; levels: { peak_dbfs: number; rms_dbfs: number; audition_gain_db: number } | null; running: boolean; autoplay: boolean; cached: boolean; renders: number; hits: number; error: string | null };
+  stretchError?: string | null;
+  hummingError: string | null;
+  metronome: { enabled: boolean; countIn: boolean };
+  midiInputs: { id: string; name: string }[];
+  project: { name: string; path: string; revision: number; tracks: Track[]; end: number; timelineEnd: number; autosave: boolean; keySignature: string; sections: Section[]; memory: string[]; memoryEnabled: boolean; memorySources: (string | null)[]; creativeRules: CreativeRule[]; masterDb: number; masterEffects: TrackEffect[]; masterAutomation: Track['automation']; masterMixAutomation: Track['mixAutomation']; masterDetachedAutomation: Track['detachedAutomation']; automationClips: AutomationClip[]; dirty?: boolean } & Timeline;
+  transport: Transport;
+  syncError: string | null;
+  playbackRevision: number | null;
+  canUndo: boolean;
+  canRedo: boolean;
+  undoLabel?: string | null;
+  redoLabel?: string | null;
+  candidate: Candidate | null;
+  audition: { candidate: boolean; difference?: boolean; differenceMode?: 'raw' | 'enhanced'; reference?: boolean; start: number; end: number } | null;
+  auditionConfig?: { start: number; end: number; solo: boolean } | null;
+  conversation: Conversation;
+  conversations?: Conversations;
+  loop: { enabled: boolean; start: number; end: number } | null;
+  exportJob: { manifest?: string | null; warnings?: string[]; running: boolean; progress: number; error: string | null; path: string } | null;
+  plugins: { path: string; name: string; instrument: boolean; class_uid: string; vendor: string; version: string }[];
+  pluginInfo: PluginInfo[];
+  scanFailures: string[];
+  pluginParameters: { track: number; instrument: boolean; effectId: number | null;
+    profile: { profile_id: string; source: 'builtin' | 'user' | 'host' | 'unavailable'; warning: string | null; version: string | null };
+    items: {
+    role?: string; curve?: 'linear' | 'log' | 'gain_db' | 'reciprocal'; choices?: string[];
+    index: number; name: string; value: number; writable: boolean; display?: string; parameter_id?: string; unit?: string;
+    start_display: string; end_display: string; automatable: boolean; steps?: number; physical_min?: number; physical_max?: number;
+  }[] } | null;
+}
+
+export type PluginParameter = NonNullable<Snapshot['pluginParameters']>['items'][number];
+
+export function pluginPhysical(item: PluginParameter, ratio: number) {
+  const { curve, physical_min: lo, physical_max: hi } = item;
+  if (lo == null || hi == null || !curve) return null;
+  return curve === 'log' ? lo * (hi / lo) ** ratio
+    : curve === 'gain_db' ? 20 * Math.log10(0.01 + 0.99 * ratio)
+    : curve === 'reciprocal' ? Math.min(hi, 1 / (0.95 * ratio))
+    : lo + ratio * (hi - lo);
+}
+
+export function pluginValue(item: PluginParameter, ratio: number) {
+  const { choices, unit } = item;
+  if (choices && choices.length > 1) return choices[Math.round(ratio * (choices.length - 1))];
+  const value = pluginPhysical(item, ratio);
+  if (value == null) return `${Math.round(ratio * 1000) / 10}%`;
+  return `${Math.round(value * 100) / 100} ${unit ?? ''}`.trim();
+}
+
+export function auditionSource(audition: Snapshot['audition']) {
+  if (!audition) return null;
+  if (audition.difference) return 'difference';
+  if (audition.reference) return 'reference';
+  return audition.candidate ? 'candidate' : 'original';
+}
+
+export const auditionNames = { original: '原版', candidate: '候选', difference: '差分', reference: '原录音' };
+
+export interface Section { id: number; name: string; startBar: number; bars: number; chords?: string | null }
+export type AccompanimentPart = 'chords' | 'bass' | 'drums';
+export interface SectionHarmony {
+  section: number;
+  revision: number;
+  chords: string | null;
+  bars: { bar: number; pitchClasses: string[]; matches: string[]; suggestion: string | null }[];
+}
+export interface AutomationPoint { tick: number; value: number; curve?: 'linear' | 'step' | 'bezier'; bend?: number }
+export type MixAutomationTarget = { kind: 'volume' } | { kind: 'pan' } | { kind: 'mute' } | { kind: 'send'; bus: number }
+  | { kind: 'bypass'; effect_id: number } | { kind: 'macro'; id: string };
+export type ParamTarget = MixAutomationTarget | { kind: 'plugin'; effect_id?: number; parameter: number };
+export interface ParamRef { track: number; target: ParamTarget }
+interface AutomationMapping { reference: ParamRef; start: number; low: number; high: number }
+export interface AutomationClip { id: number; name: string; points: AutomationPoint[]; links: AutomationMapping[] }
+export type AutomationClipEdit =
+  | { op: 'save'; name: string; points: AutomationPoint[] }
+  | ({ op: 'place'; id: number; linked: boolean } & AutomationMapping)
+  | { op: 'update'; id: number; points: AutomationPoint[] }
+  | { op: 'unlink'; id: number; reference: ParamRef; start: number }
+  | { op: 'remove'; id: number };
+
+export type NoteOperation =
+  | { kind: 'insert' | 'delete'; note: Note }
+  | { kind: 'edit'; before: Note; after: Note };
+
+export type StudioAction =
+  | { kind: 'add_bus' }
+  | { kind: 'add_audio_track' | 'stop_recording' }
+  | { kind: 'start_recording'; track: number; start: number; midiDevice?: string }
+  | { kind: 'set_metronome'; enabled: boolean; countIn?: boolean }
+  | { kind: 'import_midi'; path: string; start: number }
+  | { kind: 'import_audio'; path: string; track?: number; start: number }
+  | { kind: 'set_drum_pad'; track: number; key: number; path: string | null }
+  | { kind: 'slice_sample'; track: number; key: number; count: number; transient: boolean }
+  | { kind: 'configure_sample'; track: number; key: number; settings: SampleSettings }
+  | { kind: 'drop_drum_pad'; track: number; key: number; file: File }
+  | { kind: 'start_stems'; directory: string; spec?: RenderSpec }
+  | { kind: 'relink_asset'; asset_id: string; path: string }
+  | { kind: 'refresh_assets' | 'retry_projection' | 'cancel_humming' | 'cancel_stretch' | 'cancel_recording' }
+  | { kind: 'audio_devices'; probe?: DeviceConfig }
+  | { kind: 'configure_audio'; config: DeviceConfig }
+  | { kind: 'clone_track'; track: number }
+  | { kind: 'apply_template'; template: StudioTemplate }
+  | { kind: 'set_audio_stretch'; clip: number; beats?: number; semitones: number }
+  | { kind: 'clean_stretch_cache' | 'clean_project_assets' }
+  | { kind: 'set_group_limits'; limits: Snapshot['groupLimits'] }
+  | { kind: 'set_memory_enabled'; enabled: boolean }
+  | { kind: 'set_project_memory'; revision: number; memory: string[] }
+  | { kind: 'collect_project'; directory: string; include_session?: boolean }
+  | { kind: 'import_user_sfz'; track: number; path: string }
+  | { kind: 'start_humming'; start: number; track?: number }
+  | { kind: 'transcribe_humming'; clip: number }
+  | { kind: 'audition_humming' }
+  | { kind: 'edit_humming_candidate'; group: number; operations: NoteOperation[] }
+  | { kind: 'import_wav'; track: number; start: number; path: string }
+  | { kind: 'trim_audio_clip'; clip: number; start: number; end: number }
+  | { kind: 'set_audio_clip_gain'; clip: number; gain_db: number }
+  | { kind: 'set_audio_clip_loop'; clip: number; end: number }
+  | { kind: 'split_audio_clip'; clip: number; at: number }
+  | { kind: 'set_audio_clip_fades'; clip: number; fade_in_ms: number; fade_out_ms: number }
+  | { kind: 'crossfade_audio_clips'; left: number; right: number }
+  | { kind: 'set_track_frozen'; track: number; frozen: boolean }
+  | { kind: 'restore_revision'; revision: number }
+  | { kind: 'set_track_output'; track: number; bus: number | null }
+  | { kind: 'set_track_send'; track: number; bus: number; db: number | null; tap?: SendTap }
+  | { kind: 'set_sidechain'; track: number; effectId: number; sidechain: Sidechain | null }
+  | { kind: 'add_track' | 'undo' | 'redo' | 'save' | 'stop' | 'rewind' | 'accept' | 'discard' | 'cancel_agent' | 'reopen_device' | 'cancel_export' | 'restore_candidate' }
+  | { kind: 'play'; resume?: boolean }
+  | { kind: 'create_first_clip'; track?: number }
+  | { kind: 'add_clip'; track: number; start: number; length: number }
+  | { kind: 'move_clip'; clip: number; start: number }
+  | { kind: 'move_clip_to_track'; clip: number; track: number; start: number }
+  | { kind: 'resize_clip'; clip: number; length: number }
+  | { kind: 'delete_clip'; clip: number }
+  | { kind: 'set_clip_agent_lock'; clip: number; locked: boolean }
+  | { kind: 'duplicate_clip'; clip: number; track?: number; start?: number; shared?: boolean }
+  | { kind: 'set_track'; track: number; name: string; color: number; role?: string | null }
+  | { kind: 'delete_track'; track: number }
+  | { kind: 'set_timing'; bpmTenths: number; timeSigNum: number; timeSigDen: number }
+  | { kind: 'set_timing_points'; points: TimingPoint[] }
+  | { kind: 'set_creative_rules'; rules: CreativeRule[] }
+  | { kind: 'set_context'; keySignature: string; sections: Section[]; memory: string[] }
+  | { kind: 'set_section_chords'; section: number; chords: string | null }
+  | { kind: 'set_master'; db: number }
+  | { kind: 'set_autosave'; enabled: boolean }
+  | { kind: 'set_loop'; enabled: boolean; start: number; end: number }
+  | { kind: 'seek'; tick: number }
+  | { kind: 'resume_agent'; clip?: number; section?: number }
+  | { kind: 'preview_note'; track: number; pitch: number; velocity: number }
+  | { kind: 'all_notes_off'; track?: number }
+  | { kind: 'insert_note' | 'delete_note'; clip: number; note: Note }
+  | { kind: 'edit_note'; clip: number; before: Note; after: Note }
+  | { kind: 'edit_notes'; clip: number; operations: NoteOperation[] }
+  | { kind: 'set_midi_controls'; clip: number; controller: MidiController; points: MidiControlPoint[] }
+  | { kind: 'mix'; track: number; mix: Mix }
+  | { kind: 'plugin'; track: number; instrument: boolean; path: string | null; class_uid?: string }
+  | { kind: 'scan_plugins'; retry?: boolean; path?: string }
+  | { kind: 'relink_plugin'; track: number; slot: number; path: string; class_uid?: string }
+  | { kind: 'set_surge_patch'; track: number; patch: string }
+  | { kind: 'set_track_instrument'; track: number; builtin: BuiltinInstrument; preset: BuiltinPreset | null }
+  | { kind: 'set_instrument_macro'; track: number; macro: string; value: number }
+  | { kind: 'export_wav'; path: string; spec?: RenderSpec; overwrite?: boolean }
+  | { kind: 'export_midi'; path: string; overwrite: boolean }
+  | { kind: 'start_export'; path: string; overwrite?: boolean; spec?: RenderSpec }
+  | { kind: 'plugin_ui' | 'close_plugin_ui' | 'get_plugin_parameters'; track: number; instrument: boolean; effectId?: number }
+  | { kind: 'set_plugin_parameter'; track: number; instrument: boolean; effectId?: number; parameter: number; value: number; unit?: string }
+  | ({ kind: 'add_effect'; track: number } & EffectSource)
+  | { kind: 'move_effect'; track: number; effectId: number; index: number }
+  | { kind: 'remove_effect'; track: number; effectId: number }
+  | { kind: 'set_param_automation'; reference: ParamRef; points: AutomationPoint[] }
+  | { kind: 'automation_clip'; edit: AutomationClipEdit }
+  | { kind: 'set_mix_automation'; track: number; target: MixAutomationTarget; points: AutomationPoint[] }
+  | { kind: 'set_automation'; track: number; instrument: boolean; effectId?: number; parameter: number; points: AutomationPoint[] }
+  | { kind: 'audition'; candidate: boolean }
+  | { kind: 'audition_difference'; mode?: 'raw' | 'enhanced' }
+  | { kind: 'cancel_difference' }
+  | { kind: 'set_audition_solo'; enabled: boolean }
+  | { kind: 'set_audition_range'; start: number; end: number }
+  | { kind: 'toggle_audition_playback' }
+  | { kind: 'redo_candidate_arrangement'; group: number; style: import('./agent/controls').ArrangementStyle; firstBar?: number; lastBar?: number }
+  | { kind: 'replay_music_script' | 'cancel_script_replay'; change_set_id: string }
+  | { kind: 'stage_script_replay'; preview_id: string }
+  | { kind: 'toggle_candidate_group'; group: number; enabled: boolean }
+  | { kind: 'toggle_candidate_section'; section: number; enabled: boolean }
+  | { kind: 'select_variant'; variant: number }
+  | { kind: 'propose_section_arrangement'; section: number; chords?: string; parts?: AccompanimentPart[]; replace?: boolean }
+  | { kind: 'propose_melody_variation'; clip: number; noteIds: number[]; steps: number }
+  | { kind: 'propose_rhythm_variation'; clip: number; noteIds: number[] }
+  | { kind: 'propose_sections_arrangement'; sections: [number, number]; parts?: AccompanimentPart[]; replace?: boolean }
+  | { kind: 'propose_drum_fill' | 'propose_bass_transition' | 'propose_voice_leading'; sections: [number, number]; replace?: boolean }
+  | { kind: 'agent_control'; operation: AgentControl }
+  | { kind: 'review_candidate'; listen?: boolean; focus?: string; connection?: string; model?: string; thinking?: string }
+  | { kind: 'send'; clip?: number; section?: number; prompt: string; replace: boolean; firstBar?: number; lastBar?: number; noteIds?: number[];
+      mode?: AgentMode; connection?: string; model?: string; thinking?: string; toolCatalog?: 'fixed' | 'on_demand'; musicSkills?: boolean };
+
+interface MidiImportReport {
+  tracks: number[];
+  first_clip: number | null;
+  ignored_events: number;
+}
+
+export interface AppInfo {
+  version: string;
+  dataDirectory: string;
+}
+
+export const studio = {
+  appInfo: () => invoke<AppInfo>('studio_app_info'),
+  openDataDirectory: () => invoke<string>('studio_open_data_directory'),
+  snapshot: () => invoke<Snapshot>('studio_snapshot'),
+  listRecentProjects: () => invoke<string[]>('studio_list_recent_projects'),
+  chooseProject: (create: boolean) => invoke<string | null>('studio_choose_project', { create }),
+  switchProject: (path: string, create: boolean, saveChanges?: boolean) =>
+    invoke<Snapshot>('studio_switch_project', { path, create, saveChanges: saveChanges ?? null }),
+  audioWaveform: (clip: number) => invoke<AudioWaveform | null>('studio_audio_waveform', { clip }),
+  analyzeSectionHarmony: (section: number) => invoke<SectionHarmony>('studio_analyze_section_harmony', { section }),
+  transport: () => invoke<Transport>('studio_transport'),
+  dispatch: (action: StudioAction) => invoke<{ snapshot: Snapshot; created: number | null }>('studio_dispatch', { action }),
+  previewNote: (track: number, pitch: number, velocity: number) => invoke<void>('studio_preview_note', { track, pitch, velocity }),
+  computerMidiNote: (track: number, pitch: number, velocity: number) => invoke<void>('studio_computer_midi_note', { track, pitch, velocity }),
+  chooseVst3: () => invoke<string | null>('studio_choose_vst3'),
+  vst3Presence: (paths: string[]) => invoke<('present' | 'missing' | 'unreadable')[]>('studio_vst3_presence', { paths }),
+  chooseWav: () => invoke<string | null>('studio_choose_wav'),
+  dropDrumPad: async (track: number, key: number, file: File) => {
+    if (file.size > 16 * 1024 * 1024) throw new Error('请选择不超过 16 MiB 的 WAV 采样');
+    return invoke<Snapshot>('studio_drop_drum_pad', await file.arrayBuffer(), {
+      headers: { 'x-barstride-track': String(track), 'x-barstride-key': String(key), 'x-barstride-name': JSON.stringify(file.name).replace(/[^\x00-\x7f]/g, character => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`) },
+    });
+  },
+  chooseMidi: () => invoke<string | null>('studio_choose_midi'),
+  importMidi: (path: string, start: number) => invoke<MidiImportReport>('studio_import_midi', { path, start }),
+  chooseAudio: () => invoke<string | null>('studio_choose_audio'),
+  chooseSfz: () => invoke<string | null>('studio_choose_sfz'),
+  chooseStemsDirectory: () => invoke<string | null>('studio_choose_stems_directory'),
+  previewMix: (track: number, mix: Mix) => invoke<void>('studio_preview_mix', { track, mix }),
+  previewInstrumentMacro: (track: number, macroId: string, value: number | null) => invoke<void>('studio_preview_instrument_macro', { track, macroId, value }),
+  instrumentPreview: (profileId: string | null, vst3Path: string | null) => invoke<void>('studio_instrument_preview', { profileId, vst3Path }),
+  stopInstrumentPreview: () => invoke<void>('studio_stop_instrument_preview'),
+};
+
+export function pitchName(pitch: number): string {
+  const names = ['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A', 'A♯', 'B'];
+  return `${names[pitch % 12]}${Math.floor(pitch / 12) - 1}`;
+}
+
+export function lastAt<T>(items: T[], boundary: number, position: (item: T) => number): T | undefined {
+  let low = 0;
+  let high = items.length;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (position(items[middle]) <= boundary) low = middle + 1;
+    else high = middle;
+  }
+  return items[low - 1];
+}
+
+export function timingAt(tick: number, timeline: Timeline) {
+  return lastAt(timeline.timingPoints, tick, point => point.tick) ?? timeline;
+}
+
+type MeterSegment = { start: number; end: number; firstBar: number; firstBeat: number; bar: number; beat: number };
+const cachedMeters = new WeakMap<Timeline, MeterSegment[]>();
+
+export function meterSegments(timeline: Timeline): MeterSegment[] {
+  const cached = cachedMeters.get(timeline);
+  if (cached) return cached;
+  const segments: MeterSegment[] = [{ start: 0, end: Infinity, firstBar: 1, firstBeat: 0, bar: timeline.barTicks, beat: TICKS_PER_BAR / timeline.timeSigDen }];
+  let numerator = timeline.timeSigNum;
+  let denominator = timeline.timeSigDen;
+  for (const point of timeline.timingPoints) {
+    if (point.timeSigNum === numerator && point.timeSigDen === denominator) continue;
+    const previous = segments.at(-1)!;
+    const beat = TICKS_PER_BAR / point.timeSigDen;
+    previous.end = point.tick;
+    segments.push({ start: point.tick, end: Infinity, firstBar: point.startBar, firstBeat: previous.firstBeat + Math.ceil((point.tick - previous.start) / previous.beat),
+      bar: point.timeSigNum * beat, beat });
+    numerator = point.timeSigNum;
+    denominator = point.timeSigDen;
+  }
+  cachedMeters.set(timeline, segments);
+  return segments;
+}
+
+export function meterAt(tick: number, timeline: Timeline) {
+  const segments = meterSegments(timeline);
+  return lastAt(segments, tick, segment => segment.start) ?? segments[0];
+}
+
+export function barStart(bar: number, timeline: Timeline): number {
+  const segments = meterSegments(timeline);
+  const meter = lastAt(segments, bar, segment => segment.firstBar) ?? segments[0];
+  return meter.start + (bar - meter.firstBar) * meter.bar;
+}
+
+export function barNumber(tick: number, timeline: Timeline): number {
+  const meter = meterAt(tick, timeline);
+  return meter.firstBar + Math.floor((tick - meter.start) / meter.bar);
+}
+
+export function clipBarCount(start: number, length: number, timeline: Timeline): number {
+  const end = start + length;
+  const segments = meterSegments(timeline);
+  return segments.reduce((total, segment, index) => {
+    const from = Math.max(start, segment.start);
+    const to = Math.min(end, segments[index + 1]?.start ?? end);
+    return total + Math.ceil(Math.max(0, to - from) / segment.bar);
+  }, 0);
+}
+
+export function beatPosition(tick: number, timeline = defaultTimeline): string {
+  const position = Math.max(0, tick);
+  const { start, bar, beat } = meterAt(position, timeline);
+  return `${barNumber(position, timeline)}.${Math.floor((position - start) % bar / beat) + 1}`;
+}
+
+export function barSpan(start: number, end: number, timeline = defaultTimeline): string {
+  const first = barNumber(start, timeline);
+  const last = barNumber(Math.max(start, end - 1), timeline);
+  return `第 ${first === last ? first : `${first}–${last}`} 小节`;
+}
+
+const millisecondsPerTick = (timing: Pick<TimingPoint, 'bpmTenths' | 'microsPerQuarter'>) =>
+  (timing.microsPerQuarter ?? 600_000_000 / timing.bpmTenths) / (1000 * TICKS_PER_BEAT);
+
+export function millisecondsAt(tick: number, timeline: Timeline): number {
+  const point = lastAt(timeline.timingPoints, tick, point => point.tick);
+  return (point?.milliseconds ?? 0) + (tick - (point?.tick ?? 0)) * millisecondsPerTick(point ?? timeline);
+}
+
+export function tickAtMilliseconds(ms: number, timeline: Timeline): number {
+  const point = lastAt(timeline.timingPoints, ms, point => point.milliseconds);
+  return (point?.tick ?? 0) + (ms - (point?.milliseconds ?? 0)) / millisecondsPerTick(point ?? timeline);
+}

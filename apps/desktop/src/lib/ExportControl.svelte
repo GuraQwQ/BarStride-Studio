@@ -1,0 +1,255 @@
+<script lang="ts">
+  import { barNumber, barStart, studio } from './studio';
+  import type { RenderSpec, Snapshot, StudioAction, Timeline } from './studio';
+  import Icon from './ui/Icon.svelte';
+  import { hint } from './ui/hint.svelte';
+
+  let { exportJob, exportPath = $bindable(), projectName, timeline, projectEnd = 0, loopRange = null, busy, canExport, canExportMidi, onAct, error }: {
+    exportJob: Snapshot['exportJob']; exportPath: string; projectName: string; timeline: Timeline;
+    projectEnd?: number; loopRange?: { start: number; end: number } | null;
+    busy: boolean; canExport: boolean; canExportMidi: boolean; error: string;
+    onAct: (action: StudioAction) => Promise<boolean>;
+  } = $props();
+  let dialog: HTMLDialogElement;
+  let overwrite = $state(false);
+
+  let format = $state<'wav' | 'midi' | 'stems'>('wav');
+  let stemsDirectory = $state('');
+  let pickerError = $state('');
+  let choosing = $state(false);
+  let midiPath = $state('');
+  let midiExported = $state('');
+  let rate = $state(48000);
+  let codec = $state<'wav' | 'flac'>('wav');
+  function setCodec(next: 'wav' | 'flac') {
+    codec = next;
+    overwrite = false;
+    if (next === 'flac' && depth === 32) depth = 24;
+    if (exportPath) exportPath = exportPath.replace(/\.(?:wav|flac)$/i, '') + '.' + next;
+  }
+  let depth = $state(24);
+  let dither = $state(false);
+  let includeMaster = $state(true);
+  let selection = $state(false);
+  let firstBar = $state(1);
+  let lastBar = $state(4);
+  let tail = $state<'none' | 'auto' | 'fixed'>('none');
+  let duration = $state(1500);
+  let taps = $state<NonNullable<RenderSpec['stems']>>(['isolated']);
+  const kinds = [
+    ['dry', '干声 · 乐器与剪辑'],
+    ['isolated', '独奏 · 保留总线与发送'],
+    ['pre_fader', '轨道效果后 · 推子前'],
+    ['post_fader', '轨道效果后 · 推子后'],
+    ['bus', '总线与返回 · 推子后'],
+  ] as const;
+  const exportingMidi = $derived(format === 'midi');
+  const exportingStems = $derived(format === 'stems');
+  const path = $derived(exportingMidi ? midiPath : exportingStems ? stemsDirectory : exportPath);
+  const startTick = $derived(barStart(Math.max(1, Math.round(firstBar || 1)), timeline));
+  const endTick = $derived(barStart(Math.max(Math.round(firstBar || 1) + 1, Math.round(lastBar || 1) + 1), timeline));
+
+  function displayPath(raw: string) {
+    if (raw.startsWith('\\\\?\\UNC\\')) return `\\\\${raw.slice(8)}`;
+    return raw.startsWith('\\\\?\\') ? raw.slice(4) : raw;
+  }
+
+  function show() {
+    format = 'wav';
+    codec = /\.flac$/i.test(exportPath) ? 'flac' : 'wav';
+    if (codec === 'flac' && depth === 32) depth = 24;
+    overwrite = false;
+    exportPath = displayPath(exportPath);
+    midiPath = exportPath.replace(/(?:\.[^\\/.]+)?$/, '.mid');
+    midiExported = pickerError = '';
+    if (loopRange && loopRange.end > loopRange.start) {
+      firstBar = barNumber(loopRange.start, timeline);
+      lastBar = Math.max(firstBar, barNumber(loopRange.end - 1, timeline));
+    } else {
+      firstBar = 1;
+      lastBar = Math.max(1, barNumber(Math.max(0, projectEnd - 1), timeline));
+    }
+    dialog.showModal();
+  }
+
+  function applyLoopRange() {
+    if (!loopRange || loopRange.end <= loopRange.start) return;
+    firstBar = barNumber(loopRange.start, timeline);
+    lastBar = Math.max(firstBar, barNumber(loopRange.end - 1, timeline));
+  }
+
+  async function chooseDirectory() {
+    choosing = true;
+    pickerError = '';
+    try {
+      const folder = await studio.chooseStemsDirectory();
+      if (!folder) return;
+      const base = displayPath(folder).replace(/[\\/]+$/, '');
+      if (exportingStems) stemsDirectory = `${base}\\${projectName}-分轨`;
+      else if (exportingMidi) midiPath = `${base}\\${projectName}.mid`;
+      else exportPath = `${base}\\${projectName}.${codec}`;
+    } catch (cause) {
+      pickerError = String(cause);
+    } finally {
+      choosing = false;
+    }
+  }
+
+  async function start() {
+    const target = path.trim().replace(/^"(.*)"$/, '$1');
+    if (!target) return;
+    if (format === 'midi') {
+      midiExported = '';
+      if (await onAct({ kind: 'export_midi', path: target, overwrite })) midiExported = target;
+    } else {
+      const spec: RenderSpec = {
+        format: codec, sample_rate: rate, bits: depth, include_master: includeMaster, dither: depth < 32 && dither,
+        tail_ms: tail === 'auto' ? 'auto' : tail === 'fixed' ? duration : 0,
+        ...(selection && { start_tick: startTick, end_tick: endTick }),
+      };
+      if (exportingStems) void onAct({ kind: 'start_stems', directory: target, spec: { ...spec, stems: taps } });
+      else void onAct({ kind: 'start_export', path: target, overwrite, spec });
+    }
+  }
+</script>
+
+<button type="button" class="icon-btn export-trigger" class:compact-icon={!exportJob?.running} disabled={!canExport && !exportJob}
+  aria-label={exportJob?.running ? '正在导出' : '导出'}
+  use:hint={{ title: exportJob?.running ? '正在导出工程' : '导出文件', detail: '导出 WAV、FLAC、标准 MIDI 或分轨' }}
+  onclick={show}>
+  <Icon name="export" size={14} />
+  {#if exportJob?.running}<span>导出中</span>{/if}
+</button>
+<dialog bind:this={dialog} class="studio-dialog" aria-labelledby="export-title">
+  <header class="section-heading"><h2 id="export-title">导出文件</h2><form method="dialog"><button>关闭</button></form></header>
+  <form class="export-form" onsubmit={event => { event.preventDefault(); void start(); }}>
+    <div class="format-bar" role="group" aria-label="导出格式">
+      <div class="seg-group">
+        <button type="button" aria-pressed={format === 'wav'} disabled={busy || exportJob?.running}
+          onclick={() => { format = 'wav'; overwrite = false; }}>
+          <Icon name="audio" size={13} /> 立体声
+        </button>
+        <button type="button" aria-pressed={format === 'midi'} disabled={busy || exportJob?.running || !canExportMidi}
+          onclick={() => { format = 'midi'; overwrite = false; }}>
+          <Icon name="midi" size={13} /> 标准 MIDI
+        </button>
+        <button type="button" aria-pressed={format === 'stems'} disabled={busy || exportJob?.running}
+          onclick={() => { format = 'stems'; overwrite = false; }}>
+          <Icon name="bus" size={13} /> 分轨
+        </button>
+      </div>
+    </div>
+    {#if exportingMidi}
+      <div class="path-row">
+        <label>MIDI 路径 <input bind:value={midiPath} spellcheck="false" placeholder="输入 .mid 完整路径" disabled={busy} required /></label>
+        <button type="button" class="dir-icon-btn" aria-label="选择目录" disabled={busy || choosing}
+          use:hint={{ title: '选择导出目录', detail: '打开系统目录选择器并自动填入 MIDI 文件路径' }}
+          onclick={() => void chooseDirectory()}><Icon name="folder" size={14} /></button>
+      </div>
+    {:else if exportingStems}
+      <div class="path-row">
+        <label>分轨文件夹 <input bind:value={stemsDirectory} spellcheck="false" placeholder="输入新建文件夹的完整路径" disabled={busy || exportJob?.running} required /></label>
+        <button type="button" class="dir-icon-btn" aria-label="选择目录" disabled={busy || choosing || exportJob?.running}
+          use:hint={{ title: '选择导出目录', detail: '选择存放多轨分轨音频 的父文件夹' }}
+          onclick={() => void chooseDirectory()}><Icon name="folder" size={14} /></button>
+      </div>
+    {:else}
+      <div class="path-row">
+        <label>{codec.toUpperCase()} 路径 <input bind:value={exportPath} spellcheck="false" placeholder={`输入 .${codec} 完整路径`} disabled={exportJob?.running} required /></label>
+        <button type="button" class="dir-icon-btn" aria-label="选择目录" disabled={busy || choosing || exportJob?.running}
+          use:hint={{ title: '选择导出目录', detail: '打开系统目录选择器并自动填入音频文件路径' }}
+          onclick={() => void chooseDirectory()}><Icon name="folder" size={14} /></button>
+      </div>
+    {/if}
+    {#if !exportingMidi}
+      <fieldset disabled={busy || exportJob?.running}>
+        <legend>音频质量</legend>
+        <div>
+          <label>格式 <select value={codec} onchange={e => setCodec(e.currentTarget.value === 'flac' ? 'flac' : 'wav')}>
+            <option value="wav">WAV · 未压缩</option><option value="flac">FLAC · 无损压缩</option>
+          </select></label>
+          <small>{codec === 'flac' ? '保留所选位深的 PCM 数据，体积随音乐内容变化。' : '需要保留浮点余量时选择 32 位浮点。'}</small>
+        </div>
+        <div>
+          <label>采样率 <select bind:value={rate}>
+            {#each [44100, 48000, 88200, 96000, 176400, 192000] as hz}
+              <option value={hz}>{hz / 1000} kHz</option>
+            {/each}
+          </select></label>
+          <label>位深 <select bind:value={depth}>
+            <option value={16}>16 位</option><option value={24}>24 位</option>{#if codec === 'wav'}<option value={32}>32 位浮点</option>{/if}
+          </select></label>
+          {#if depth < 32}<label><input type="checkbox" bind:checked={dither} /> 抖动</label>{/if}
+        </div>
+        <div>
+          <label><input type="checkbox" bind:checked={includeMaster} /> 总混经过主输出链</label>
+          <label><input type="checkbox" bind:checked={selection} /> 自定范围</label>
+        </div>
+        {#if selection}
+          <div class="range-row">
+            <label>起始小节 <input type="number" min="1" step="1" bind:value={firstBar} required /></label>
+            <label>结束小节 <input type="number" min={Math.max(1, firstBar || 1)} step="1" bind:value={lastBar} required /></label>
+            {#if loopRange && loopRange.end > loopRange.start}
+              <button type="button" onclick={applyLoopRange}>填入循环区间</button>
+            {/if}
+            <small class="range-hint mono">第 {Math.max(1, Math.round(firstBar || 1))}–{Math.max(Math.round(firstBar || 1), Math.round(lastBar || 1))} 小节</small>
+          </div>
+        {/if}
+        <div>
+          <label>效果尾音 <select bind:value={tail}>
+            <option value="none">截止到范围末端</option>
+            <option value="auto">自动估算，最长 60 秒</option>
+            <option value="fixed">定长</option>
+          </select></label>
+          {#if tail === 'fixed'}<label><input type="number" min="1" max="60000" bind:value={duration} required /> 毫秒</label>{/if}
+        </div>
+        {#if exportingStems}
+          <div>
+            {#each kinds as [key, title]}
+              <label><input type="checkbox" value={key} bind:group={taps} /> {title}</label>
+            {/each}
+          </div>
+          <p>同时导出总混。各分轨绕过主链，含共享处理时分轨相加可能与总混不同。</p>
+        {/if}
+      </fieldset>
+    {/if}
+    {#if !exportingStems}<label class="check"><input type="checkbox" bind:checked={overwrite} disabled={exportJob?.running} /> 允许覆盖同名文件{exportingMidi ? '' : '与清单'}</label>{/if}
+    {#if exportJob?.running}
+      <label>导出进度 <progress value={exportJob.progress} max="1"></progress></label>
+      <button type="button" disabled={busy} onclick={() => void onAct({kind: 'cancel_export'})}>取消导出</button>
+    {:else}
+      {#if pickerError || error}<p class="error-text" role="alert">{pickerError || error}</p>
+      {:else if exportingMidi}
+        {#if midiExported}<p class="success-text" role="status">已导出 {midiExported}</p>{/if}
+      {:else if exportJob?.error}<p class="error-text" role="alert">{exportJob.error}</p>
+      {:else if exportJob && exportJob.progress >= 1}
+        <p class="success-text" role="status">已导出 {exportJob.path}</p>
+        {#if exportJob.manifest}<p>清单 {exportJob.manifest}</p>{/if}
+        {#each exportJob.warnings ?? [] as warning}<p>{warning}</p>{/each}
+      {/if}
+      <button class="primary" type="submit" disabled={busy || choosing || !(exportingMidi ? canExportMidi : canExport) || !path.trim() || (exportingStems && !taps.length)}>开始导出</button>
+    {/if}
+  </form>
+</dialog>
+
+<style>
+  .export-trigger { display: inline-flex; align-items: center; justify-content: center; gap: 5px; }
+  .format-bar { display: flex; align-items: center; }
+  .format-bar .seg-group { width: 100%; }
+  .format-bar .seg-group > button { flex: 1 1 0; min-height: 28px; }
+  .dir-icon-btn { display: inline-flex; align-items: center; justify-content: center; min-width: 30px; padding-inline: 7px; }
+  .export-form { display: grid; gap: 10px; margin-top: 12px; }
+  .export-form label { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+  .path-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .path-row label { flex: 1; min-width: 240px; }
+  .export-form input:not([type='checkbox']) { flex: 1; min-width: 180px; }
+  .export-form fieldset { display: grid; gap: 10px; min-width: 0; margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: 8px; }
+  .export-form legend { padding-inline: 5px; color: var(--subtle); font-size: 12px; font-weight: 600; }
+  .export-form fieldset > div { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 14px; }
+  .export-form fieldset input[type='number'] { width: 84px; min-width: 0; }
+  .range-hint { color: var(--subtle); font-size: 11.5px; }
+  .export-form button { justify-self: start; }
+  .export-form p { margin: 0; overflow-wrap: anywhere; }
+  .export-form fieldset p { color: var(--subtle); font-size: 12px; }
+  progress { flex: 1; accent-color: var(--focus); }
+</style>

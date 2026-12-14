@@ -1,0 +1,627 @@
+use std::{
+    fs::File,
+    io::{Read, Seek, Write},
+    ops::Range,
+    os::windows::process::CommandExt,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::Arc,
+    sync::mpsc::{self, Receiver, TryRecvError},
+    time::{Duration, Instant},
+};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::{Engine, Song, Workbench, analysis};
+use crate::project::{Result, ensure};
+use crate::studio::{
+    analysis::DifferenceMode,
+    project_assets::{bundle_digest, file_digest},
+};
+
+#[derive(Serialize, Deserialize)]
+struct Request {
+    original: Song,
+    candidate: Song,
+    assets: PathBuf,
+    range: Range<u32>,
+}
+
+impl Request {
+    fn start(&self) -> Result<u32> {
+        let clock = self.original.timing();
+        ensure(
+            clock == self.candidate.timing(),
+            "原版与候选的时间轴不同，无法对齐差分，请分别试听",
+        )?;
+        ensure(
+            !self.range.is_empty() && self.range.end <= clock.end_tick(),
+            "差分试听区间无效",
+        )?;
+        let start = clock.before_bar(clock.bar_at(self.range.start).saturating_sub(1));
+        ensure(
+            clock.seconds(self.range.end) - clock.seconds(start) <= 30.,
+            "渲染文件含预卷最多 30 秒，请缩短范围",
+        )?;
+        Ok(start)
+    }
+
+    fn dependencies(&self, factory: &std::path::Path) -> Vec<PathBuf> {
+        let mut files = std::collections::BTreeSet::new();
+        for song in [&self.original, &self.candidate] {
+            for track in &song.tracks {
+                files.extend(
+                    track
+                        .audio_clips
+                        .iter()
+                        .map(|clip| self.assets.join(&clip.file)),
+                );
+                files.extend(
+                    track
+                        .drum_pads
+                        .values()
+                        .map(|pad| self.assets.join(&pad.file)),
+                );
+                if let Some(frozen) = &track.frozen {
+                    files.insert(self.assets.join(&frozen.audio.file));
+                }
+                if let Some(sfz) = &track.user_sfz {
+                    files.insert(self.assets.join(&sfz.sfz_bundle));
+                }
+                if let Some(entry) =
+                    crate::studio::instrument::track_profile(track).and_then(|p| p.sfz)
+                {
+                    if let Some(folder) = crate::studio::instrument::factory_path(factory, entry).parent() {
+                        files.insert(folder.to_owned());
+                    }
+                }
+            }
+            files.extend(song.vst3_slots().map(|(_, _, path, _)| PathBuf::from(path)));
+        }
+        files.into_iter().collect()
+    }
+}
+
+fn fingerprint(files: &[PathBuf], stop: &Receiver<()>) -> Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    for path in files {
+        ensure(
+            matches!(stop.try_recv(), Err(TryRecvError::Empty)),
+            "差分任务已取消",
+        )?;
+        let (digest, _) = if path.is_dir() {
+            bundle_digest(path)
+        } else {
+            file_digest(path)
+        }
+        .map_err(|e| format!("无法核验差分依赖 {}：{e}", path.display()))?;
+        hash.update(digest);
+    }
+    Ok(hash.finalize().into())
+}
+
+#[derive(Serialize, Deserialize)]
+struct Side {
+    song: Song,
+    assets: PathBuf,
+    range: Range<u32>,
+}
+
+impl Side {
+    fn render(self, timing: &mut Timing) -> Result<Vec<u8>> {
+        self.song.validate()?;
+        let clock = self.song.timing();
+        ensure(
+            !self.range.is_empty() && self.range.end <= clock.end_tick(),
+            "差分选区无效",
+        )?;
+        let start = clock.before_bar(clock.bar_at(self.range.start).saturating_sub(1));
+        ensure(
+            clock.seconds(self.range.end) - clock.seconds(start) <= 30.,
+            "渲染文件含预卷最多 30 秒",
+        )?;
+        let folder = std::env::current_dir()?;
+        let opened = Instant::now();
+        let engine = Engine::open_render(&folder, self.assets)?;
+        timing.engine_open = micros(opened);
+        let (pcm, stages) =
+            analysis::verified_pcm(&engine, &folder, &self.song, start, self.range)?;
+        [timing.render, timing.verify] = stages;
+        let closing = Instant::now();
+        drop(engine);
+        timing.engine_close = micros(closing);
+        Ok(pcm)
+    }
+}
+
+fn micros(start: Instant) -> u64 {
+    start.elapsed().as_micros() as u64
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Timing {
+    parallel: bool,
+    prepare: u64,
+    spawn: u64,
+    engine_open: u64,
+    render: u64,
+    verify: u64,
+    subtract: u64,
+    engine_close: u64,
+    worker: u64,
+    wait_overhead: u64,
+    load: u64,
+    projection: u64,
+    total: u64,
+}
+
+// 子进程使用独立的 JUCE 消息线程及虚拟设备。只从匿名文件读取快照，不打开正式工程。
+pub fn run_difference_worker() -> Result<()> {
+    let start = Instant::now();
+    let mut timing = Timing::default();
+    let input = std::io::stdin();
+    let result = serde_json::from_reader::<_, Side>(input.lock())
+        .map_err(Into::into)
+        .and_then(|r| r.render(&mut timing));
+    timing.worker = micros(start);
+    let mut output = std::io::stdout().lock();
+    serde_json::to_writer(&mut output, &(result.is_ok(), timing))?;
+    output.write_all(b"\n")?;
+    match result {
+        Ok(wav) => output.write_all(&wav)?,
+        Err(error) => output.write_all(error.to_string().as_bytes())?,
+    }
+    Ok(())
+}
+
+// 包内任意文件发生变化后，旧通知永久失效。目录不支持通知时仍在后台校验完整内容。
+struct BundleWatch(isize);
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn FindFirstChangeNotificationW(path: *const u16, subtree: i32, filter: u32) -> isize;
+    fn FindCloseChangeNotification(handle: isize) -> i32;
+    fn WaitForSingleObject(handle: isize, milliseconds: u32) -> u32;
+}
+
+impl BundleWatch {
+    fn start(path: &PathBuf) -> Option<Self> {
+        use std::os::windows::ffi::OsStrExt;
+        if !path.is_dir() {
+            return None;
+        }
+        let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        // 文件名、目录名、属性、大小、写入时间与创建时间。
+        let handle = unsafe { FindFirstChangeNotificationW(wide.as_ptr(), 1, 0x5f) };
+        if handle == -1 {
+            None
+        } else {
+            Some(Self(handle))
+        }
+    }
+    fn unchanged(&self) -> bool {
+        unsafe { WaitForSingleObject(self.0, 0) == 258 }
+    }
+}
+impl Drop for BundleWatch {
+    fn drop(&mut self) {
+        unsafe {
+            FindCloseChangeNotification(self.0);
+        }
+    }
+}
+
+struct Audio {
+    watches: Option<Vec<BundleWatch>>,
+    key: [u8; 32],
+    fingerprint: [u8; 32],
+    raw: Vec<u8>,
+    enhanced: Vec<u8>,
+    levels: serde_json::Value,
+}
+
+impl Audio {
+    fn wav(&self, mode: DifferenceMode) -> &[u8] {
+        match mode {
+            DifferenceMode::Raw => &self.raw,
+            DifferenceMode::Enhanced => &self.enhanced,
+        }
+    }
+}
+
+struct Job {
+    key: [u8; 32],
+    checking: bool,
+    result: Receiver<std::result::Result<(Option<Timing>, Arc<Audio>), String>>,
+    // 丢弃任务即断开通道，后台线程负责中止和回收工作进程。
+    _cancel: mpsc::Sender<()>,
+    started: Instant,
+    autoplay: bool,
+    paused: bool,
+}
+
+struct Worker {
+    child: Child,
+    output: File,
+    _scratch: tempfile::TempDir,
+}
+
+impl Worker {
+    fn start(side: Side) -> Result<Self> {
+        let scratch = tempfile::tempdir_in(side.assets.parent().ok_or("工程缺少目录")?)?;
+        let mut input = tempfile::tempfile_in(scratch.path())?;
+        input.write_all(&serde_json::to_vec(&side)?)?;
+        input.rewind()?;
+        let output = tempfile::tempfile_in(scratch.path())?;
+        let child = Command::new(std::env::current_exe()?)
+            .arg("--barstride-difference")
+            .current_dir(scratch.path())
+            .stdin(input)
+            .stdout(output.try_clone()?)
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()?;
+        Ok(Self {
+            child,
+            output,
+            _scratch: scratch,
+        })
+    }
+
+    fn finish(mut self, started: Instant, stop: &Receiver<()>) -> Result<(Timing, Vec<u8>)> {
+        while self.child.try_wait()?.is_none() {
+            ensure(
+                started.elapsed() < Duration::from_secs(90),
+                "差分渲染超时，请缩短选区或分别试听",
+            )?;
+            ensure(
+                matches!(
+                    stop.recv_timeout(Duration::from_millis(10)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ),
+                "已取消差分",
+            )?;
+        }
+        ensure(
+            self.child.wait()?.success(),
+            "差分渲染进程异常退出，请检查插件或分别试听",
+        )?;
+        self.output.rewind()?;
+        let mut reader = std::io::BufReader::new(&self.output);
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut reader, &mut line)?;
+        let (ok, timing): (bool, Timing) = serde_json::from_str(&line)?;
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes)?;
+        if !ok {
+            return Err(String::from_utf8_lossy(&bytes).into_owned().into());
+        }
+        Ok((timing, bytes))
+    }
+}
+
+fn run_pair(
+    bytes: Vec<u8>,
+    started: Instant,
+    stop: Receiver<()>,
+    key: [u8; 32],
+    files: Vec<PathBuf>,
+    cached: Option<Arc<Audio>>,
+) -> Result<(Option<Timing>, Arc<Audio>)> {
+    let watches = files
+        .iter()
+        .map(BundleWatch::start)
+        .collect::<Option<Vec<_>>>();
+    let before = fingerprint(&files, &stop)?;
+    if let Some(audio) = cached
+        && audio.fingerprint == before
+    {
+        return Ok((None, audio));
+    }
+    let request: Request = serde_json::from_slice(&bytes)?;
+    let prepare = micros(started);
+    let start = request.start()?;
+    let clock = request.original.timing();
+    let origin = clock.frame(start, 48000);
+    let frame = |tick| (clock.frame(tick, 48000) - origin) as usize;
+    let window = frame(request.range.start)..frame(request.range.end);
+    // 不并发加载外部插件或大型采样库，避免双重占用和共享外部状态。
+    let parallel = std::thread::available_parallelism().is_ok_and(|n| n.get() >= 4)
+        && [&request.original, &request.candidate].iter().all(|song| {
+            song.vst3_slots().next().is_none()
+                && song.tracks.len() <= 8
+                && song.tracks.iter().all(|t| {
+                    t.user_sfz.is_none()
+                        && t.drum_pads.is_empty()
+                        && matches!(
+                            t.builtin_instrument,
+                            crate::studio::song::BuiltinInstrument::Synth
+                                | crate::studio::song::BuiltinInstrument::DrumKit
+                        )
+                })
+        });
+    let first = Worker::start(Side {
+        song: request.original,
+        assets: request.assets.clone(),
+        range: request.range.clone(),
+    })?;
+    let second = Side {
+        song: request.candidate,
+        assets: request.assets,
+        range: request.range,
+    };
+    let (a, b, spawn) = if parallel {
+        let second = Worker::start(second)?;
+        let spawn = micros(started) - prepare;
+        (
+            first.finish(started, &stop)?,
+            second.finish(started, &stop)?,
+            spawn,
+        )
+    } else {
+        let spawn = micros(started) - prepare;
+        let a = first.finish(started, &stop)?;
+        let next = Instant::now();
+        let second = Worker::start(second)?;
+        let spawn = spawn + micros(next);
+        (a, second.finish(started, &stop)?, spawn)
+    };
+    let ((a_time, a), (b_time, b)) = (a, b);
+    let subtract = Instant::now();
+    let span = window.start..window.end.min(a.len() / 8);
+    let (enhanced, levels) = analysis::subtract(&a, &b, span.clone(), DifferenceMode::Enhanced)?;
+    ensure(!enhanced.is_empty(), "试听区间内原版与候选声音相同")?;
+    let (raw, _) = analysis::subtract(&a, &b, span, DifferenceMode::Raw)?;
+    let subtract = micros(subtract);
+    ensure(
+        fingerprint(&files, &stop)? == before,
+        "差分渲染期间外部依赖已变化，请重试",
+    )?;
+    // 并行耗时按较慢的工作进程统计，串行耗时累加。
+    let mut timing = if parallel {
+        if a_time.worker > b_time.worker {
+            a_time
+        } else {
+            b_time
+        }
+    } else {
+        Timing {
+            engine_open: a_time.engine_open + b_time.engine_open,
+            engine_close: a_time.engine_close + b_time.engine_close,
+            render: a_time.render + b_time.render,
+            verify: a_time.verify + b_time.verify,
+            worker: a_time.worker + b_time.worker,
+            ..Default::default()
+        }
+    };
+    timing.parallel = parallel;
+    timing.prepare = prepare;
+    timing.spawn = spawn;
+    timing.subtract = subtract;
+    timing.total = micros(started);
+    Ok((
+        Some(timing),
+        Arc::new(Audio {
+            key,
+            fingerprint: before,
+            watches,
+            raw,
+            enhanced,
+            levels,
+        }),
+    ))
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+#[derive(Default)]
+pub(in crate::studio) struct Difference {
+    timing: Option<Timing>,
+    last_hit_us: Option<u64>,
+    job: Option<Job>,
+    // 单窗口，30 秒双声道 Float32 原始差分和 PCM16 增强副本合计不超过 16.5 MiB。
+    cache: Option<Arc<Audio>>,
+    mode: DifferenceMode,
+    error: Option<String>,
+    renders: u64,
+    hits: u64,
+}
+
+impl Difference {
+    pub(in crate::studio) fn running(&self) -> bool {
+        self.job.is_some()
+    }
+
+    pub(in crate::studio) fn status(&self) -> serde_json::Value {
+        serde_json::json!({
+            "mode":self.mode,
+            "levels":self.cache.as_ref().map(|a|serde_json::json!({
+                "peak_dbfs":a.levels["peak_dbfs"],"rms_dbfs":a.levels["rms_dbfs"],
+                "audition_gain_db":if self.mode==DifferenceMode::Raw {serde_json::json!(0)}else{a.levels["audition_gain_db"].clone()}
+            })),
+            "timing_us": self.timing, "last_hit_us": self.last_hit_us,
+            "running": self.running(), "autoplay": self.job.as_ref().is_some_and(|job| job.autoplay),
+            "cached": self.cache.is_some(), "renders": self.renders, "hits": self.hits, "error": self.error,
+        })
+    }
+
+    pub(in crate::studio) fn cancel(&mut self) {
+        self.job = None;
+        self.error = None;
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.cancel();
+        self.cache = None;
+        self.timing = None;
+        self.last_hit_us = None;
+    }
+
+    pub(super) fn background(&mut self) {
+        if let Some(job) = &mut self.job {
+            job.autoplay = false;
+        }
+        self.error = None;
+    }
+}
+
+impl Workbench {
+    fn difference_request(&self) -> Result<(Request, Vec<u8>, [u8; 32])> {
+        let (mut candidate, solo, range) = self.audition_selection()?;
+        let mut original = self.project.clone();
+        if !solo.is_empty() {
+            Self::isolate_tracks(&mut original, &solo);
+            Self::isolate_tracks(&mut candidate, &solo);
+        }
+        let request = Request {
+            original,
+            candidate,
+            range,
+            assets: self.path.with_extension("barstride-audio"),
+        };
+        let bytes = serde_json::to_vec(&request)?;
+        let key = Sha256::digest(&bytes).into();
+        Ok((request, bytes, key))
+    }
+
+    pub(in crate::studio) fn audition_difference(&mut self, mode: DifferenceMode) -> Result<()> {
+        let previous = self.difference.mode;
+        self.difference.mode = mode;
+        let result = self.request_difference(false);
+        if result.is_err() {
+            self.difference.mode = previous;
+        }
+        result
+    }
+
+    pub(super) fn wants_difference(&self) -> bool {
+        self.difference.job.as_ref().is_some_and(|job| job.autoplay)
+            || self.audition.as_ref().is_some_and(|a| a.difference)
+    }
+
+    pub(super) fn retarget_difference(&mut self) -> Result<()> {
+        let paused = self
+            .difference
+            .job
+            .as_ref()
+            .map_or_else(|| self.engine.status().playing == 0, |job| job.paused);
+        self.request_difference(paused)
+    }
+
+    fn request_difference(&mut self, paused: bool) -> Result<()> {
+        let started = Instant::now();
+        let (request, bytes, key) = self.difference_request()?;
+        let start = request.start()?;
+        self.difference.error = None;
+        if let Some(job) = &mut self.difference.job
+            && job.key == key
+        {
+            job.autoplay = true;
+            job.paused = paused;
+            return Ok(());
+        }
+        let files = request.dependencies(&self.engine.factory_folder);
+        let cached = self.difference.cache.clone().filter(|a| a.key == key);
+        if let Some(audio) = &cached
+            && audio.watches.as_ref().is_some_and(|list| {
+                list.len() == files.len() && list.iter().all(BundleWatch::unchanged)
+            })
+        {
+            self.play_difference(
+                audio.wav(self.difference.mode),
+                start,
+                request.range,
+                paused,
+            )?;
+            self.difference.hits += 1;
+            self.difference.last_hit_us = Some(micros(started));
+            return Ok(());
+        }
+        self.difference.invalidate();
+        if self.audition.as_ref().is_some_and(|a| a.difference) {
+            self.stop(None)?;
+        }
+        let checking = cached.is_some();
+        let (tx, result) = mpsc::channel();
+        let (cancel, stop) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("difference".into())
+            .spawn(move || {
+                let _ = tx.send(
+                    run_pair(bytes, started, stop, key, files, cached).map_err(|e| e.to_string()),
+                );
+            })?;
+        self.difference.job = Some(Job {
+            key,
+            checking,
+            result,
+            _cancel: cancel,
+            started,
+            autoplay: true,
+            paused,
+        });
+        if !checking {
+            self.difference.renders += 1;
+        }
+        Ok(())
+    }
+
+    pub(in crate::studio) fn poll_difference(&mut self) {
+        if let Err(error) = self.finish_difference() {
+            self.difference.cancel();
+            self.difference.error = Some(error.to_string());
+        }
+    }
+
+    fn finish_difference(&mut self) -> Result<()> {
+        let Some(job) = &mut self.difference.job else {
+            return Ok(());
+        };
+        let (timing, audio) = match job.result.try_recv() {
+            Ok(result) => result?,
+            Err(TryRecvError::Empty) => return Ok(()),
+            Err(TryRecvError::Disconnected) => return Err("差分任务意外终止".into()),
+        };
+        let job = self.difference.job.take().expect("差分任务存在");
+        let hit = timing.is_none();
+        if job.checking && !hit {
+            self.difference.renders += 1;
+        }
+        let mut timing = timing.unwrap_or_default();
+        timing.wait_overhead = micros(job.started).saturating_sub(timing.total);
+        let load = Instant::now();
+        let (request, _, key) = self.difference_request()?;
+        ensure(key == job.key, "差分渲染期间素材或工程已变化，请重新试听")?;
+
+        timing.load += micros(load);
+        let projecting = Instant::now();
+        if job.autoplay && self.recording.is_none() && !self.stretch_processing() {
+            let start = request.start()?;
+            self.play_difference(
+                audio.wav(self.difference.mode),
+                start,
+                request.range,
+                job.paused,
+            )?;
+        }
+        self.difference.cache = Some(audio);
+        if hit {
+            self.difference.hits += 1;
+
+            self.difference.last_hit_us = Some(micros(job.started));
+            return Ok(());
+        }
+        timing.projection = micros(projecting);
+        timing.total = micros(job.started);
+        self.difference.timing = Some(timing);
+        Ok(())
+    }
+}

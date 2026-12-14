@@ -1,0 +1,23 @@
+<global> amp_veltrack=75 ampeg_release=0.22
+<region> lokey=55 hikey=56 pitch_keycenter=55 xfout_lovel=57 xfout_hivel=71 volume=29.09 sample=samples/VlnEns_susVib_G2_v1.wav
+<region> lokey=55 hikey=56 pitch_keycenter=55 xfin_lovel=57 xfin_hivel=71 volume=18.69 sample=samples/VlnEns_susVib_G2_v2.wav
+<region> lokey=57 hikey=58 pitch_keycenter=57 xfout_lovel=57 xfout_hivel=71 volume=27.48 sample=samples/VlnEns_susVib_A2_v1.wav
+<region> lokey=57 hikey=58 pitch_keycenter=57 xfin_lovel=57 xfin_hivel=71 volume=18.10 sample=samples/VlnEns_susVib_A2_v2.wav
+<region> lokey=59 hikey=60 pitch_keycenter=59 xfout_lovel=57 xfout_hivel=71 volume=30.43 sample=samples/VlnEns_susVib_B2_v1.wav
+<region> lokey=59 hikey=60 pitch_keycenter=59 xfin_lovel=57 xfin_hivel=71 volume=17.92 sample=samples/VlnEns_susVib_B2_v2.wav
+<region> lokey=61 hikey=64 pitch_keycenter=62 xfout_lovel=57 xfout_hivel=71 volume=29.29 sample=samples/VlnEns_susVib_D3_v1.wav
+<region> lokey=61 hikey=64 pitch_keycenter=62 xfin_lovel=57 xfin_hivel=71 volume=17.74 sample=samples/VlnEns_susVib_D3_v2.wav
+<region> lokey=65 hikey=67 pitch_keycenter=66 xfout_lovel=57 xfout_hivel=71 volume=25.25 sample=samples/VlnEns_susVib_Fs3_v1.wav
+<region> lokey=65 hikey=67 pitch_keycenter=66 xfin_lovel=57 xfin_hivel=71 volume=14.44 sample=samples/VlnEns_susVib_Fs3_v2.wav
+<region> lokey=68 hikey=70 pitch_keycenter=69 xfout_lovel=57 xfout_hivel=71 volume=25.02 sample=samples/VlnEns_susVib_A3_v1.wav
+<region> lokey=68 hikey=70 pitch_keycenter=69 xfin_lovel=57 xfin_hivel=71 volume=14.99 sample=samples/VlnEns_susVib_A3_v2.wav
+<region> lokey=71 hikey=74 pitch_keycenter=72 xfout_lovel=57 xfout_hivel=71 volume=20.24 sample=samples/VlnEns_susVib_C4_v1.wav
+<region> lokey=71 hikey=74 pitch_keycenter=72 xfin_lovel=57 xfin_hivel=71 volume=9.42 sample=samples/VlnEns_susVib_C4_v2.wav
+<region> lokey=75 hikey=77 pitch_keycenter=76 xfout_lovel=57 xfout_hivel=71 volume=26.98 sample=samples/VlnEns_susVib_E4_v1.wav
+<region> lokey=75 hikey=77 pitch_keycenter=76 xfin_lovel=57 xfin_hivel=71 volume=15.41 sample=samples/VlnEns_susVib_E4_v2.wav
+<region> lokey=78 hikey=81 pitch_keycenter=79 xfout_lovel=57 xfout_hivel=71 volume=24.29 sample=samples/VlnEns_susVib_G4_v1.wav
+<region> lokey=78 hikey=81 pitch_keycenter=79 xfin_lovel=57 xfin_hivel=71 volume=13.80 sample=samples/VlnEns_susVib_G4_v2.wav
+<region> lokey=82 hikey=84 pitch_keycenter=83 xfout_lovel=57 xfout_hivel=71 volume=31.57 sample=samples/VlnEns_susVib_B4_v1.wav
+<region> lokey=82 hikey=84 pitch_keycenter=83 xfin_lovel=57 xfin_hivel=71 volume=16.03 sample=samples/VlnEns_susVib_B4_v2.wav
+<region> lokey=85 hikey=88 pitch_keycenter=86 xfout_lovel=57 xfout_hivel=71 volume=24.32 sample=samples/VlnEns_susVib_D5_v1.wav
+<region> lokey=85 hikey=88 pitch_keycenter=86 xfin_lovel=57 xfin_hivel=71 volume=11.96 sample=samples/VlnEns_susVib_D5_v2.wav

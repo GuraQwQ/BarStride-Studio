@@ -1,0 +1,140 @@
+use std::ops::Range;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::project::Result;
+
+use super::{
+    arrangement::analyze_section_harmony,
+    song::{Note, Song, TimingPoint},
+};
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(super) enum ReadEvidence {
+    Resource(super::resource::EvidenceRef),
+    Clip(ClipRead),
+    Section {
+        section: u32,
+        range: Range<u32>,
+        harmony: Value,
+    },
+}
+
+impl ReadEvidence {
+    pub(super) fn harmony(song: &Song, section: u32, report: &Value) -> Result<Self> {
+        Ok(Self::Section {
+            section,
+            range: song.section(section)?.ticks(song),
+            harmony: serde_json::json!({"chords": report["chords"], "bars": report["bars"]}),
+        })
+    }
+
+    pub(super) fn covers(&self, clip: u32, note: Note) -> bool {
+        matches!(self, Self::Clip(read) if read.clip == clip && overlaps(note, &read.range))
+    }
+
+    pub(super) fn check(&self, song: &Song) -> Result<()> {
+        match self {
+            Self::Resource(reference) => reference.check(song),
+            Self::Clip(read) => read.check(song),
+            Self::Section { section, .. } => {
+                let current = analyze_section_harmony(song, *section)
+                    .map_err(|_| format!("段落 #{section} 已移除，请重新读取段落和声"))?;
+                if self != &Self::harmony(song, *section, &current)? {
+                    return Err(format!(
+                        "段落 #{section} 的和弦或 MIDI 和声依据已变化，请重新读取段落和声"
+                    )
+                    .into());
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct ClipRead {
+    clip: u32,
+    track: u32,
+    pattern: u32,
+    start: u32,
+    length: u32,
+    timing: (u32, u32),
+    #[serde(default, skip_serializing_if = "<[TimingPoint]>::is_empty")]
+    timing_points: std::rc::Rc<[TimingPoint]>,
+    locked: bool,
+    range: Range<u32>,
+    pub(super) notes: Vec<Note>,
+}
+
+impl ClipRead {
+    pub(super) fn capture(song: &Song, id: u32, range: Range<u32>) -> Result<Self> {
+        let (track, clip) = song.clip(id).ok_or("未找到目标 MIDI 片段")?;
+        let pattern = song.pattern(clip);
+        Ok(Self {
+            clip: id,
+            track: track.id,
+            pattern: clip.pattern,
+            start: clip.start,
+            length: pattern.length,
+            timing: (song.time_sig_num, song.time_sig_den),
+            timing_points: song.timing_points.clone(),
+            locked: song.clip_agent_locked(id),
+            notes: overlapping(&pattern.notes, &range).collect(),
+            range,
+        })
+    }
+
+    fn check(&self, song: &Song) -> Result<()> {
+        let id = self.clip;
+        let (track, clip) = song
+            .clip(id)
+            .ok_or_else(|| format!("片段 #{id} 已移除，请重新读取工程编排"))?;
+        if self.locked != song.clip_agent_locked(id) {
+            return Err(format!("片段 #{id} 的保护状态已变化，请重新读取片段").into());
+        }
+        let pattern = song.pattern(clip);
+        if (
+            self.track,
+            self.pattern,
+            self.start,
+            self.length,
+            self.timing,
+            &self.timing_points,
+        ) != (
+            track.id,
+            clip.pattern,
+            clip.start,
+            pattern.length,
+            (song.time_sig_num, song.time_sig_den),
+            &song.timing_points,
+        ) {
+            return Err(
+                format!("片段 #{id} 的轨道、乐句实例或时间位置已变化，请重新读取片段").into(),
+            );
+        }
+        if !self
+            .notes
+            .iter()
+            .copied()
+            .eq(overlapping(&pattern.notes, &self.range))
+        {
+            return Err(format!(
+                "片段 #{id} 的 {}–{} tick 内读取过的音符已变化，请重新读取该范围",
+                self.range.start, self.range.end
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
+
+fn overlaps(note: Note, range: &Range<u32>) -> bool {
+    note.start < range.end && range.start < note.start + note.length
+}
+
+fn overlapping<'a>(notes: &'a [Note], range: &'a Range<u32>) -> impl Iterator<Item = Note> + 'a {
+    notes.iter().copied().filter(|&note| overlaps(note, range))
+}

@@ -1,0 +1,109 @@
+<script lang="ts">
+  import { assistLabels, type PerceptionAssist, type PerceptionState } from './controls';
+  import type { StudioAction } from '../studio';
+
+  let { state, assist, running, busy, threadId, audioAllowed, onAct }: {
+    state: PerceptionState;
+    assist: PerceptionAssist;
+    running: boolean;
+    busy: boolean;
+    threadId: string;
+    audioAllowed: boolean;
+    onAct: (action: StudioAction) => Promise<boolean>;
+  } = $props();
+
+  const levels = Object.keys(assistLabels) as PerceptionAssist[];
+  const hints = {
+    auto: '按子任务选档，冲突片段单独复查，结束后恢复。',
+    light: '先听选段，分开核对主线和和弦，优先提示争议位置。',
+    standard: '结合主旋律、低音和和弦估计，按需查拍点。',
+    enhanced: '细查声部、备选音高和节奏变化，定位需要复听的区间。',
+  };
+  const reasons: Record<string, string> = {
+    disabled: '连接未开启听音', no_clip: '尚无可听片段', isolated: '独立任务仅用本地证据',
+    unsupported: '连接不支持音频', permission_changed: '听音授权已变更', audio_rejected: '服务拒收音频',
+    music_input: '支持音乐输入', audio_input: '支持音频输入',
+  };
+  const issues: Record<string, string> = {
+    voice: '主副声部', octave: '八度', inversion: '转位低音', harmony: '和弦',
+    pitch: '音高', timing: '起音', weak: '弱信号', uncertain: '证据不足', none: '保留原判',
+  };
+  const tasks: Record<string, string> = {
+    listening: '听感', rhythm: '节奏', harmony: '旋律与和声', transcription: '精细转录',
+    check: '音高校验', verify: '局部复核', full: '综合分析', notes: '音符', spectrum: '频谱', measurement: '混音测量', general: '常规任务',
+  };
+  const sources: Record<string, string> = {
+    time_map: '时间图', inspect_song_overview: '工程概览', inspect_routing: '路由',
+    read_clip_notes: 'MIDI 音符', read_clip_notes_batch: 'MIDI 音符', analyze_harmony_and_scale: '和声与音阶',
+    analyze_section_harmony: '段落和声', find_motif: '旋律动机', analyze_excerpt: '片段分析',
+    analyze_rendered_audio: '渲染测量', analyze_mix: '混音测量', analyze_audio_clip: '音频分析',
+    check_audio_hypotheses: '听辨核对', analyze_transcription: '音频转录分析', verify_transcription: '转录核对',
+    compare_reference: '参考曲对比', inspect_plugin_parameters: '插件参数',
+  };
+  const task = $derived(state.last_task ?? state);
+  const evidence = $derived([...new Set(task.sources?.map(key => sources[key]).filter(Boolean))]);
+
+  function choose(value: PerceptionAssist) {
+    if (busy || value === assist) return;
+    void onAct({ kind: 'agent_control', operation: { op: 'set_perception_assist', thread_id: threadId, value } });
+  }
+</script>
+
+<section aria-label="音频辅助感知">
+  <header>音频辅助感知<span>{running ? '下次任务生效' : '仅此会话'} · {audioAllowed ? '已授权听音' : '仅本地分析'}</span></header>
+  <div class="levels" role="group" aria-label="音频辅助感知程度">
+    {#each levels as level}
+      <button type="button" aria-pressed={assist === level} aria-disabled={busy} title={hints[level]}
+        onclick={() => choose(level)}>{assistLabels[level]}</button>
+    {/each}
+  </div>
+  <p>{hints[assist]}</p>
+  {#if task.effective}
+    <div class="evidence" aria-live="polite">
+      <strong>{state.last_task ? '上次' : '本次'} · {assistLabels[task.effective]}</strong>
+      <span>{task.model}</span>
+      <p>{reasons[task.reason ?? ''] ?? '本地分析'}{#if task.audio_delivered} · 已送达{#each task.delivered ?? [] as item}
+          <span title={`片段 ${item.excerpt.clip} · ${item.excerpt.start}–${item.excerpt.end} tick`}>{item.excerpt.source === 'reference' ? (item.excerpt.role ? '分离试听' : '原素材') : item.excerpt.source === 'original' ? '原版' : '候选'}</span>{/each}
+        {:else if task.can_listen} · 尚未发送音频{/if}</p>
+      {#if task.precision && tasks[task.precision.kind]}
+        <p>任务 · {tasks[task.precision.kind]}{task.precision.measure && task.precision.kind !== 'measurement' ? ' · 混音测量' : ''}{task.precision.uncertain ? ' · 证据较弱' : ''}</p>
+      {/if}
+      {#if task.precision?.steps?.length}
+        <details>
+          <summary>分段取证 · 最近 {task.precision.steps.length} 项</summary>
+          {#each task.precision.steps as step}
+            <p>{tasks[step.task] ?? step.task} · {assistLabels[step.level]}
+              {#if issues[step.why]} · {issues[step.why]}{/if}
+              {#if step.start_s != null && step.end_s != null} · {step.start_s.toFixed(2)}–{step.end_s.toFixed(2)} 秒{/if}
+            </p>
+          {/each}
+        </details>
+      {/if}
+      {#if task.profile}
+        <p>{({ builtin: '内置档案', connection: '连接档案', default: '默认策略' })[task.profile.source]} · 建议{assistLabels[task.profile.recommended]}
+          {#if task.profile.benchmark} · {task.profile.benchmark.suite} {task.profile.benchmark.correct}/{task.profile.benchmark.total}{/if}
+        </p>
+      {/if}
+      {#if evidence.length}<p>已查阅{evidence.join('、')}</p>{/if}
+    </div>
+  {/if}
+</section>
+
+<style>
+  section { display: grid; gap: 6px; min-width: 0; font-size: 11px; color: var(--subtle); }
+  header { display: flex; justify-content: space-between; padding-inline: 4px; font-weight: 600; }
+  header span { font-weight: 400; }
+  .levels { display: grid; grid-template-columns: repeat(4, 1fr); gap: 2px; padding: 2px; background: var(--canvas); border-radius: 8px; }
+  button { border: 1px solid transparent; background: transparent; color: var(--subtle); min-height: 26px; padding: 2px; font-size: 12px; border-radius: 6px; }
+  button:hover:enabled:not([aria-pressed="true"]):not([aria-disabled="true"]) { background: var(--surface-hover); color: var(--ink); }
+  button[aria-disabled="true"] { opacity: 0.48; cursor: default; }
+  .levels button[aria-pressed="true"] { border-color: var(--selection-line); color: var(--brand-text); background: var(--selection); font-weight: 600; }
+  p { margin: 0 4px; line-height: 1.5; }
+  .evidence { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 8px; padding: 4px; }
+  .evidence strong { color: var(--ink); font-weight: 600; }
+  .evidence > span { text-align: right; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .evidence details { grid-column: 1 / -1; max-height: 112px; overflow: auto; }
+  .evidence summary { cursor: pointer; }
+  .evidence p { grid-column: 1 / -1; margin: 0; }
+  .evidence p span { margin-left: 4px; color: var(--brand-text); }
+</style>

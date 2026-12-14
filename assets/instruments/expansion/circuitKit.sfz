@@ -1,0 +1,12 @@
+<global> amp_veltrack=75 ampeg_release=0.22 loop_mode=one_shot
+<region> key=36 volume=-9.14 sample=samples/synthkit-kick.wav
+<region> key=37 volume=-9.58 sample=samples/synthkit-8bit.wav
+<region> key=38 volume=-2.91 sample=samples/synthkit-snare.wav
+<region> key=39 volume=-0.87 sample=samples/synthkit-clap.wav
+<region> key=42 group=1 off_by=1 volume=3.23 sample=samples/synthkit-hatclsd.wav
+<region> key=45 volume=-11.23 sample=samples/synthkit-lotom.wav
+<region> key=46 group=1 off_by=1 volume=-5.70 sample=samples/synthkit-hatopen.wav
+<region> key=47 volume=-10.87 sample=samples/synthkit-midtom.wav
+<region> key=49 volume=-7.72 sample=samples/synthkit-crash.wav
+<region> key=50 volume=-11.30 sample=samples/synthkit-hitom.wav
+<region> key=51 volume=-4.57 sample=samples/synthkit-ride.wav
