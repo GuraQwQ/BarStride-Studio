@@ -70,7 +70,7 @@ fn studio_open_reference(page: &str) -> Result<(), String> {
 
 #[tauri::command]
 fn studio_notify(event: &str, english: bool) -> Result<(), String> {
-    use windows::{Data::Xml::Dom::XmlDocument, UI::Notifications::{ToastNotification, ToastNotificationManager, NotificationSetting}, core::HSTRING};
+    use windows::{Data::Xml::Dom::XmlDocument, UI::Notifications::{ToastNotification, ToastNotificationManager}, core::HSTRING};
     // 通知可能出现在锁屏，只允许固定事件，不传递用户或工程内容。
     let text = match (event, english) {
         ("question", true) => "The Agent has a question for you.",
@@ -81,15 +81,14 @@ fn studio_notify(event: &str, english: bool) -> Result<(), String> {
         ("done", false) => "Agent 任务已完成。",
         _ => return Err("未知通知类型".into()),
     };
-    let show = || -> windows::core::Result<bool> {
+    let show = || -> windows::core::Result<()> {
         let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from("com.barstride.studio"))?;
-        if notifier.Setting()? != NotificationSetting::Enabled { return Ok(false); }
+        // 初次发送前系统可能尚未创建通知设置项。直接交给 Windows 按用户偏好决定是否展示。
         let xml = XmlDocument::new()?;
         xml.LoadXml(&HSTRING::from(format!(r#"<toast><visual><binding template="ToastGeneric"><text>BarStride Studio</text><text>{text}</text></binding></visual><audio silent="true"/></toast>"#)))?;
-        notifier.Show(&ToastNotification::CreateToastNotification(&xml)?)?;
-        Ok(true)
+        notifier.Show(&ToastNotification::CreateToastNotification(&xml)?)
     };
-    if show().map_err(|e| e.to_string())? { Ok(()) } else { Err("Windows 通知已关闭".into()) }
+    show().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
