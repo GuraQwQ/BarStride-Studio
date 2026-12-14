@@ -21,4 +21,4 @@
 
 出厂音色位于各版本的 `instruments`，由安装清单管理。项目内安装可用 `install.ps1 -InstrumentsOnly`，清理缓存用 `install.ps1 -CleanInstruments`。`BARSTRIDE_INSTRUMENTS` 可指向其他非 C 盘的相同出厂目录。
 
-本地包未签名。公开分发前，按 [第三方组件声明](./THIRD-PARTY-NOTICES.md) 核对许可和相应源码交付。自有代码采用 [AGPL-3.0-only](../../LICENSE)。
+安装包未签名。自选 NSIS 时请保留 makensis.exe 旁的 COPYING。公开分发前，按 [第三方组件声明](./THIRD-PARTY-NOTICES.md) 核对许可和相应源码交付。自有代码采用 [AGPL-3.0-only](../../LICENSE)。

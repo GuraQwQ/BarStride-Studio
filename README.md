@@ -8,6 +8,8 @@
 
 **Developer preview · Windows x64 · Chinese desktop UI · AGPL-3.0-only**
 
+[Windows x64 · v0.1.0-alpha.1 · unsigned](https://github.com/GuraQwQ/BarStride-Studio/releases/tag/v0.1.0-alpha.1)
+
 ![Original and proposed MIDI side by side. The proposed A5 pickup appears at the end of bar eight.](docs/screenshots/compare.png)
 
 In the included **Night Keys** example, a four-track arrangement ends with a proposed A5 pickup. The left pane shows the saved melody. The right pane includes the new note. The same proposal can start in a CLI session, survive a restart and be reviewed in the desktop app.

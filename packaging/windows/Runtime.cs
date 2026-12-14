@@ -21,7 +21,7 @@ class Runtime
     static string root, versions, stage, shortcut, previous;
     static readonly JavaScriptSerializer json = new JavaScriptSerializer();
     static readonly StringComparer Names = StringComparer.OrdinalIgnoreCase;
-    static readonly Regex Id = new Regex(@"\A\d+\.\d+\.\d+-[a-f0-9]{16}\z");
+    static readonly Regex Id = new Regex(@"\A\d+\.\d+\.\d+(?:-alpha\.\d+)?-[a-f0-9]{16}\z");
     static readonly List<string> log = new List<string>();
 
     static string Hash(Stream input)

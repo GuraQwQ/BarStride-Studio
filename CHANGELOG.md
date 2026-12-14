@@ -1,8 +1,8 @@
 # Changes
 
-## 0.1.0 · Developer preview
+## 0.1.0-alpha.1 · Windows x64
 
-Initial source publication. The Windows desktop interface is primarily in Simplified Chinese.
+First unsigned Windows installer. Verify SHA256SUMS before opening it. The Windows desktop interface is primarily in Simplified Chinese.
 
 - Multitrack editing, MIDI and audio, mixing, VST3, automation and offline exports.
 - Reviewable Agent proposals, project memory, Goal checkpoints, scoped scripts, provider adapters and production skills.

@@ -135,6 +135,8 @@ try {
 
     & $node (Join-Path $agent 'resources.mjs') list $cache | Out-Null
     if ($LASTEXITCODE) { throw '资源清单读取失败' }
+    $compiler = & (Join-Path $root 'install.ps1') -PackagingOnly
+    & "$PSScriptRoot/notices.ps1" -Root $root -Licenses $licenses -Compiler $compiler
     $inventory = [ordered]@{
         version = $version
         architecture = 'x64'
@@ -163,7 +165,6 @@ try {
 
     $payloadBytes = (Get-ChildItem -LiteralPath $payload -File -Recurse -Force | Measure-Object Length -Sum).Sum
     Write-Host "发行内容共 $payloadBytes 字节"
-    $compiler = & (Join-Path $root 'install.ps1') -PackagingOnly
     $last = Join-Path $cache 'runtime-manifest.json'
     if (!$BaseManifest -and (Test-Path -LiteralPath $last)) { $BaseManifest = $last }
     $artifacts = @(& "$PSScriptRoot/emit.ps1" -Payload $payload -Staging $staging -Compiler $compiler -BaseManifest $BaseManifest)

@@ -1,4 +1,4 @@
-# Windows x64 本地验收包的第三方组件
+# Windows x64 安装包的第三方组件
 
 BarStride Studio 自有代码采用 AGPL-3.0-only。第三方组件、补丁涉及的上游代码与素材分别遵循各自许可。分发二进制前须按实际构建内容核对许可并提供对应源码及构建说明。
 
@@ -17,9 +17,13 @@ BarStride Studio 自有代码采用 AGPL-3.0-only。第三方组件、补丁涉�
 | Microsoft Visual C++ Runtime | 附带 Visual Studio Build Tools Redist 目录中的 x64 app-local DLL，按 Microsoft 重分发条款。 |
 | Microsoft Edge WebView2 | 使用设备上已有的 Evergreen Runtime，或通过 WEBVIEW2_BROWSER_EXECUTABLE_FOLDER 指定兼容的 Fixed Version Runtime。 |
 
-本验收包中的安装程序使用 NSIS。打包器版本由项目安装脚本记录，并按 SHA-256 核对上游文件。
+本安装程序使用 NSIS，许可见 NSIS-COPYING.txt。打包器版本由项目安装脚本记录，并按 SHA-256 核对上游文件。
 
-## 内置声学音色
+This software is based in part on the work of the Independent JPEG Group.
+
+Rust、前端和 Agent 依赖的版本、许可声明及补充文本见 dependencies.txt。Agent 原始许可也保留在 agent/node_modules。Tracktion 和 JUCE 有本地修改，补丁位于对应版本源码的 cmake 目录。源码、构建脚本及第三方源码下载见 https://github.com/GuraQwQ/BarStride-Studio/releases ，请按 runtime-manifest.json 中的版本选取同名 v 标签。软件按各许可提供，不附带担保。
+
+## 基础与选装音色
 
 | 音色 | 制作与许可 |
 | --- | --- |

@@ -8,7 +8,7 @@ param(
 $ErrorActionPreference = 'Stop'
 function Read-Inventory([string]$File) {
     $m = Get-Content -LiteralPath $File -Raw -Encoding utf8 | ConvertFrom-Json -Depth 5
-    if ($m.architecture -ne 'x64' -or $m.version -notmatch '^\d+\.\d+\.\d+$' -or !$m.files.Count) {
+    if ($m.architecture -ne 'x64' -or $m.version -notmatch '^\d+\.\d+\.\d+(?:-alpha\.\d+)?$' -or !$m.files.Count) {
         throw '请指定 Windows x64 的 runtime-manifest.json'
     }
     $text = ConvertTo-Json -InputObject $m.files -Depth 5 -Compress
@@ -24,11 +24,12 @@ $csc = Join-Path $env:SystemRoot 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
 & $csc /nologo /target:winexe /r:System.Web.Extensions.dll /codepage:65001 "/out:$helper" (Join-Path $PSScriptRoot 'Runtime.cs')
 if ($LASTEXITCODE) { throw '无法生成独立安装助手' }
 $icon = [IO.Path]::GetFullPath("$PSScriptRoot/../../apps/desktop/src-tauri/icons/icon.ico")
-$full = "BarStride-Studio-$($current.version)-x64-local-evaluation-setup.exe"
+$full = "BarStride-Studio-$($current.version)-x64-setup.exe"
+$numeric = ($current.version -split '-')[0]
 $fullHash = '-'
 function Write-Installer([string]$Name, [string]$Folder, [string]$Base) {
     $output = Join-Path $Staging $Name
-    & $Compiler /V2 /INPUTCHARSET UTF8 "/DAPP_VERSION=$($current.version)" "/DRUNTIME_ID=$($current.id)" "/DBASE_ID=$Base" `
+    & $Compiler /V2 /INPUTCHARSET UTF8 "/DNUMERIC_VERSION=$numeric" "/DAPP_VERSION=$($current.version)" "/DRUNTIME_ID=$($current.id)" "/DBASE_ID=$Base" `
         "/DFULL_NAME=$full" "/DFULL_HASH=$fullHash" "/DHELPER=$helper" "/DPAYLOAD=$Folder" "/DOUTPUT=$output" "/DAPP_ICON=$icon" (Join-Path $PSScriptRoot 'installer.nsi') | Out-Host
     if ($LASTEXITCODE -or !(Test-Path -LiteralPath $output -PathType Leaf)) { throw 'Windows 安装包编译失败' }
     [PSCustomObject]@{ Name=$Name; Hash=(Get-FileHash -LiteralPath $output).Hash.ToLowerInvariant() }

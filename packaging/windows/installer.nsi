@@ -10,9 +10,9 @@ SetCompressor /SOLID lzma
 SetOverwrite try
 ShowInstDetails show
 ShowUninstDetails show
-VIProductVersion "${APP_VERSION}.0"
+VIProductVersion "${NUMERIC_VERSION}.0"
 VIAddVersionKey "ProductName" "BarStride Studio"
-VIAddVersionKey "FileDescription" "BarStride Studio Windows x64 本地验收安装包"
+VIAddVersionKey "FileDescription" "BarStride Studio Windows x64 安装包"
 VIAddVersionKey "FileVersion" "${APP_VERSION}"
 VIAddVersionKey "LegalCopyright" "BarStride Studio"
 

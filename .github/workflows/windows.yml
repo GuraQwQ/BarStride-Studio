@@ -21,11 +21,26 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $env:CMAKE_BUILD_PARALLEL_LEVEL = '2'
           $env:CARGO_BUILD_JOBS = '2'
+          $env:CMAKE_POLICY_VERSION_MINIMUM = '3.5'
           ./install.ps1
           ./studio.ps1 -BuildInstaller
           $dir = '.barstride/packaging'
           $sum, $name = (Get-Content "$dir/SHA256SUMS" -First 1) -split '  '
           if ((Get-FileHash -LiteralPath "$dir/$name").Hash -ne $sum) { throw '安装包校验失败' }
+          $target = Join-Path $env:GITHUB_WORKSPACE 'installed'
+          $process = Start-Process -FilePath "$dir/$name" -ArgumentList "/S /D=$target" -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode) { throw "安装失败 $($process.ExitCode)" }
+          $build = Get-Item "$target/versions/*/runtime-manifest.json"
+          if ((Get-FileHash $build).Hash -ne (Get-FileHash "$dir/runtime-manifest.json").Hash) { throw '安装清单不匹配' }
+          $manifest = Get-Content $build -Raw | ConvertFrom-Json
+          foreach ($f in $manifest.files) {
+            if ((Get-FileHash -LiteralPath (Join-Path $build.DirectoryName $f.path)).Hash -ne $f.sha256) { throw $f.path }
+          }
+          foreach ($file in 'AGPL-3.0.txt','GPL-3.0.txt','dependencies.txt','NSIS-COPYING.txt','Node-LICENSE.txt','JUCE-LICENSE.md','Tracktion-LICENSE.md') {
+            if ("licenses/$file" -notin $manifest.files.path) { throw "缺少许可 $file" }
+          }
+          & "$($build.DirectoryName)/barstride.exe" --help
+          if ($LASTEXITCODE) { throw 'CLI 启动失败' }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: BarStride-Studio-windows-x64

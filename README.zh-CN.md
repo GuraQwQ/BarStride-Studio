@@ -8,6 +8,8 @@
 
 **开发者预览版 · Windows x64 · 简体中文界面 · AGPL-3.0-only**
 
+[下载 Windows x64 预览版 · v0.1.0-alpha.1 · 未签名](https://github.com/GuraQwQ/BarStride-Studio/releases/tag/v0.1.0-alpha.1)
+
 ![候选对比，右侧第八小节末尾新增了一个 A5 弱起音](docs/screenshots/compare.png)
 
 随仓库提供的《Night Keys》是一份可重建的四轨编曲。左侧是工程内的原旋律，右侧多出一枚 A5。这个改动由 CLI 提出，关闭进程后仍能在桌面打开审查。
