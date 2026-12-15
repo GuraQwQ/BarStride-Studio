@@ -260,7 +260,8 @@ fn inspect(path: &Path, spec: &RenderSpec) -> Result<u64> {
     let mut header = [0; 12];
     file.read_exact(&mut header)?;
     ensure(
-        &header[..4] == b"RIFF" && &header[8..] == b"WAVE",
+        &header[..4] == b"RIFF" && &header[8..] == b"WAVE"
+            && u64::from(u32::from_le_bytes(header[4..8].try_into()?)) + 8 == file.metadata()?.len(),
         "导出文件不是有效 WAV",
     )?;
     let mut checked = false;
@@ -294,6 +295,60 @@ fn inspect(path: &Path, spec: &RenderSpec) -> Result<u64> {
         }
         file.seek(SeekFrom::Start(at + size + size % 2))?;
     }
+}
+
+fn export_frames(start: u64, end: u64, rate: u32, tail_ms: u32) -> Result<u64> {
+    let tail = (u64::from(tail_ms) * u64::from(rate) + 500) / 1000;
+    Ok(end
+        .checked_sub(start)
+        .and_then(|n| n.checked_add(tail))
+        .ok_or("导出帧数溢出")?)
+}
+
+fn wav_bytes(frames: u64, bits: u32, files: u64) -> Result<u64> {
+    // 双声道每帧均为偶数字节。为 JUCE 头、填充和附加块保守预留 4 KiB。
+    let bytes = frames
+        .checked_mul(2 * u64::from(bits / 8))
+        .and_then(|n| n.checked_add(4096))
+        .ok_or("WAV 字节数溢出")?;
+    ensure(
+        bytes <= u64::from(u32::MAX),
+        "单个 WAV 将超出 RIFF 容量（含尾音，预留 4 KiB 文件头），请分段导出或降低采样率",
+    )?;
+    Ok(bytes.checked_mul(files).ok_or("分轨总字节数溢出")?)
+}
+
+#[cfg(windows)]
+fn free_bytes(parent: &Path) -> Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            path: *const u16,
+            free: *mut u64,
+            total: *mut u64,
+            disk: *mut u64,
+        ) -> i32;
+    }
+    let path = fs::canonicalize(parent)?
+        .join("")
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect::<Vec<_>>();
+    let mut free = 0;
+    if unsafe {
+        GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(free)
 }
 
 fn manifest_path(path: &Path, stems: bool) -> PathBuf {
@@ -417,6 +472,24 @@ impl ExportJob {
             }
         }
         ensure(!stems || files.len() > 1, "所选分轨类型没有可导出的轨道")?;
+        let timing = source.timing();
+        let start = timing.frame(options.start, spec.sample_rate);
+        let end = timing.frame(options.end, spec.sample_rate);
+        let check_size = |tail_ms| -> Result<()> {
+            let frames = export_frames(start, end, spec.sample_rate, tail_ms)?;
+            let bytes = wav_bytes(frames, spec.bits, files.len() as u64)?;
+            #[cfg(windows)]
+            ensure(bytes <= free_bytes(parent)?, &format!("输出目录剩余空间不足，WAV 共需约 {bytes} 字节"))?;
+            Ok(())
+        };
+        // 自动尾音上界超限时，先核对无尾音的下界，再在首个渲染块前核对实际值。
+        let resolve_size = format == AudioFormat::Wav && options.tail_ms == u32::MAX
+            && check_size(60000).is_err();
+        if resolve_size {
+            check_size(0)?;
+        } else if format == AudioFormat::Wav && options.tail_ms != u32::MAX {
+            check_size(options.tail_ms)?;
+        }
         let staged = tempfile::Builder::new()
             .prefix(".barstride-export-")
             .tempdir_in(parent)?;
@@ -434,6 +507,10 @@ impl ExportJob {
             &pending.staged.path().join(&files[0].file),
             &mut pending.options,
         )?;
+        if resolve_size && let Err(error) = check_size(pending.options.tail_ms) {
+            wb.engine.cancel_wav_export();
+            return Err(error);
+        }
         if matches!(spec.tail_ms, Tail::Automatic(_)) {
             warnings.push(format!(
                 "自动保留 {} 毫秒尾音，最长 60 秒。按插件报告估算，内置混响按 5 秒、延迟按反馈衰减至 -80 dB 计算。",
@@ -483,8 +560,7 @@ impl ExportJob {
         let timing = pending.source.timing();
         let start = timing.frame(pending.options.start, self.spec.sample_rate);
         let end = timing.frame(pending.options.end, self.spec.sample_rate);
-        let expected = end - start
-            + (u64::from(pending.options.tail_ms) * u64::from(self.spec.sample_rate) + 500) / 1000;
+        let expected = export_frames(start, end, self.spec.sample_rate, pending.options.tail_ms)?;
         ensure(
             self.files.iter().all(|file| {
                 file.frames == self.files[0].frames && file.frames.abs_diff(expected) <= 1
@@ -581,4 +657,22 @@ impl StudioSession {
             job.abort(&self.workbench.engine, "已取消导出".into());
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn bs_13_riff_boundaries() -> Result<()> {
+    for bits in [16, 24, 32] {
+        let limit = (u64::from(u32::MAX) - 4096) / (bits / 4) as u64;
+        assert!(wav_bytes(limit - 1, bits, 1).is_ok());
+        assert_eq!(wav_bytes(limit, bits, 3)?, 3 * wav_bytes(limit, bits, 1)?);
+        assert!(wav_bytes(limit + 1, bits, 1).is_err());
+        assert!(wav_bytes(export_frames(0, limit, 48000, 1)?, bits, 1).is_err());
+    }
+    assert!(wav_bytes(192000 * 3000, 32, 1).is_err());
+    assert!(wav_bytes(u64::MAX, 32, 1).is_err());
+    assert!(wav_bytes(1, 16, u64::MAX).is_err());
+    assert!(export_frames(0, u64::MAX, 48000, 1).is_err());
+    assert_eq!(export_frames(1, 4, 44100, 5)?, 224);
+    Ok(())
 }

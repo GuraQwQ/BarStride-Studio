@@ -469,6 +469,10 @@ impl Sandbox {
         workbench.group_limits.check(&self.groups,1,input)?;
         let reads: Vec<super::resource::EvidenceRef> = args.as_object_mut().and_then(|obj| obj.remove("read_set"))
             .map(serde_json::from_value).transpose()?.unwrap_or_default();
+        let tone = if matches!(name, "propose_track_instrument" | "propose_plugin_parameter") && !args["tone_evidence"].is_null() {
+            let token = args["tone_evidence"].as_str().ok_or("请原样传入 tone_evidence")?;
+            Some(super::tone::Evidence::parse(workbench, &args, token)?)
+        } else { None };
         ensure(reads.len()<=32, "读取引用最多 32 个")?;
         for reference in &reads {reference.check(&workbench.project)?;}
         let scope = self.write_scope.clone();
@@ -486,6 +490,7 @@ impl Sandbox {
             super::tool_contract::budget("batch_groups",0,added.len(),workbench.group_limits.batch)?;
             for (i,group) in added.iter_mut().enumerate() {
                 bind(group)?;
+                if tone.is_some() { group.tone = tone.clone(); }
                 group.charge(if i==0 {input} else {[0,0]});
             }
             workbench.group_limits.check(&self.groups,0,[0,0])?;
@@ -569,7 +574,7 @@ impl Sandbox {
                         ..pad.settings
                     };
                     ensure(settings!=pad.settings,"采样参数没有变化")?;
-                    let (_,frames)=workbench.engine.read_wav(&workbench.path.with_extension("barstride-audio").join(&pad.file))?;
+                    let (_,frames)=workbench.sample_info(pad)?;
                     return self.note_group("编辑采样参数",input.rationale,vec![Change::ConfigureSample{track:input.track,key:edit.key,settings,frames}],input.depends_on);
                 }
                 let builtin = key.starts_with("builtin:") || key.starts_with("surge:");
@@ -1840,6 +1845,7 @@ struct SampleEdit {
 }
 #[derive(Deserialize, schemars::JsonSchema)]
 struct InstrumentChoice {
+    #[serde(rename = "tone_evidence")] _tone_evidence: Option<String>,
     sample:Option<SampleEdit>,
     track: u32,
     instrument: String,
@@ -2067,6 +2073,7 @@ impl PluginQuery {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct PluginChange {
+    #[serde(rename = "tone_evidence")] _tone_evidence: Option<String>,
     #[serde(flatten)]
     slot: PluginSlot,
     parameter: Option<u32>,

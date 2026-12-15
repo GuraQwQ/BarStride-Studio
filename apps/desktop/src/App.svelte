@@ -54,30 +54,37 @@
   let projectSettings = $state<ProjectSettings>();
   let appMenuOpen = $state(false);
   let recordMenuOpen = $state(false);
-  let bpmDrag = $state<{ startY: number; startTenths: number; currentTenths: number; moved: boolean } | null>(null);
+  let bpmDrag = $state<{ tick: number; startY: number; startTenths: number; currentTenths: number; moved: boolean } | null>(null);
 
   function clampBpmTenths(tenths: number) {
     return Math.max(200, Math.min(3000, Math.round(tenths)));
   }
 
-  function applyBpmTenths(tenths: number) {
+  function applyBpmTenths(tick: number, tenths: number) {
     if (!snapshot || busy || recording) return;
     const next = clampBpmTenths(tenths);
-    if (next === snapshot.project.bpmTenths) return;
-    void act({ kind: 'set_timing', bpmTenths: next, timeSigNum: snapshot.project.timeSigNum, timeSigDen: snapshot.project.timeSigDen });
+    const { bpmTenths, timeSigNum, timeSigDen, timingPoints } = snapshot.project;
+    if (!tick) {
+      if (next !== bpmTenths) void act({ kind: 'set_timing', bpmTenths: next, timeSigNum, timeSigDen });
+      return;
+    }
+    if (!timingPoints.some(point => point.tick === tick && point.bpmTenths !== next)) return;
+    const points = timingPoints.map(({ startBar, milliseconds, ...point }) =>
+      point.tick === tick ? { ...point, bpmTenths: next, microsPerQuarter: undefined } : point);
+    void act({ kind: 'set_timing_points', points });
   }
 
   function onBpmWheel(event: WheelEvent) {
     if (!activeTiming || !snapshot || busy || recording) return;
     event.preventDefault();
     const step = event.shiftKey ? 1 : 10;
-    applyBpmTenths(snapshot.project.bpmTenths + (event.deltaY < 0 ? step : -step));
+    applyBpmTenths(activeTimingTick, activeTiming.bpmTenths + (event.deltaY < 0 ? step : -step));
   }
 
   function onBpmPointerDown(event: PointerEvent) {
     if (!snapshot || busy || recording || event.button !== 0) return;
     (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
-    bpmDrag = { startY: event.clientY, startTenths: snapshot.project.bpmTenths, currentTenths: snapshot.project.bpmTenths, moved: false };
+    bpmDrag = { tick: activeTimingTick, startY: event.clientY, startTenths: activeTiming.bpmTenths, currentTenths: activeTiming.bpmTenths, moved: false };
   }
 
   function onBpmPointerMove(event: PointerEvent) {
@@ -93,7 +100,7 @@
     if (!bpmDrag) return;
     const drag = bpmDrag;
     bpmDrag = null;
-    if (drag.moved) applyBpmTenths(drag.currentTenths);
+    if (drag.moved) applyBpmTenths(drag.tick, drag.currentTenths);
     else projectSettings?.show();
   }
   let selection = $state<Selection>({ track: null, clip: null, notes: [] });
@@ -195,17 +202,18 @@
     && Math.round(fadeInMs * 1e6) + Math.round(fadeOutMs * 1e6) > Math.round(fadeClip.limit * 1e6));
   const crossfadeOptions = $derived.by(() => {
     if (!snapshot || !activeTrack || !activeClip?.audio) return [];
-    const ticksPerSecond = snapshot.project.bpmTenths * TICKS_PER_BEAT / 600;
-    const start = activeClip.start + activeClip.audio.startShiftTicks;
-    const end = start + activeClip.audio.frames / activeClip.audio.sampleRate * ticksPerSecond;
+    // 交叉相乘保留采样时钟精度，和后端一样要求至少重叠 1 纳秒。
+    const { clockStart, clockEnd, clockHz } = activeClip.audio;
+    const hz = BigInt(clockHz);
     return activeTrack.clips.flatMap(other => {
       if (!other.audio || other.id === activeClip.id) return [];
-      const otherStart = other.start + other.audio.startShiftTicks;
-      const otherEnd = otherStart + other.audio.frames / other.audio.sampleRate * ticksPerSecond;
-      const epsilon = 1e-9;
-      if (start + epsilon < otherStart && otherStart + epsilon < end && end + epsilon < otherEnd)
+      const otherHz = BigInt(other.audio.clockHz);
+      const start = BigInt(clockStart) * otherHz, end = BigInt(clockEnd) * otherHz;
+      const otherStart = BigInt(other.audio.clockStart) * hz, otherEnd = BigInt(other.audio.clockEnd) * hz;
+      const overlaps = (delta: bigint) => delta * BigInt(1e9) >= hz * otherHz;
+      if (start < otherStart && end < otherEnd && overlaps(end - otherStart))
         return [{ other, left: activeClip.id, right: other.id }];
-      if (otherStart + epsilon < start && start + epsilon < otherEnd && otherEnd + epsilon < end)
+      if (otherStart < start && otherEnd < end && overlaps(otherEnd - start))
         return [{ other, left: other.id, right: activeClip.id }];
       return [];
     });
@@ -251,6 +259,7 @@
   const timeline = $derived(snapshot?.project ?? defaultTimeline);
   const readoutTick = $derived(Math.max(0, transport.tick + 1e-7));
   const activeTiming = $derived(timingAt(readoutTick, timeline));
+  const activeTimingTick = $derived('tick' in activeTiming ? activeTiming.tick : 0);
   const displayedPosition = $derived.by(() => {
     const { start, beat } = meterAt(readoutTick, timeline);
     const sixteenth = Math.floor((readoutTick - start) % beat / (TICKS_PER_BEAT / 4)) + 1;
@@ -434,7 +443,8 @@
       }
       if (action?.kind === 'insert_note') selection.notes = [created];
     }
-    const track = tracks.find((item) => item.id === selection.track) ?? tracks[0];
+    const track = tracks.find(item => item.clips.some(clip => clip.id === selection.clip))
+      ?? tracks.find(item => item.id === selection.track) ?? tracks[0];
     const clip = track?.clips.find((item) => item.id === selection.clip) ?? track?.clips[0];
     select(track?.id ?? null, clip?.id ?? null);
     if (selection.notes.length) {
@@ -1121,7 +1131,7 @@
           <span class="lcd-div" aria-hidden="true"></span>
           <button type="button" class="lcd-cell timing-btn" class:dragging={bpmDrag?.moved} disabled={!projectSettings || busy || recording}
             aria-label={`速度 ${shownBpmTenths / 10} BPM，拍号 ${activeTiming.timeSigNum}/${activeTiming.timeSigDen}`}
-            use:hint={{ title: '速度与拍号', detail: '滚轮或上下拖拽直接调速（Shift 精调 0.1 BPM），单击打开工程设置' }}
+            use:hint={{ title: '速度与拍号', detail: '滚轮或上下拖拽调整光标处生效的速度（Shift 精调 0.1 BPM），单击打开工程设置' }}
             onwheel={onBpmWheel}
             onpointerdown={onBpmPointerDown}
             onpointermove={onBpmPointerMove}

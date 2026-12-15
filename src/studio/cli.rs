@@ -84,7 +84,7 @@ barstride --project <工程.bar> --candidate-only 仅开放查询、无路径测
 设备：dispatch audio_devices（可选 probe）列出设备及实际延迟，configure_audio（config）应用通道、采样率和缓冲。
 恢复：dispatch retry_projection、cancel_recording、cancel_humming、cancel_stretch、cancel_export。
 导出：export_wav、export_flac、start_export、start_stems 可带 spec（format 为 wav/flac，FLAC 支持 16/24 位，sample_rate、bits、dither、start_tick、end_tick、
-      tail_ms、include_master、stems），从 exportJob 读取进度、错误与 manifest。
+      tail_ms、include_master、stems），从 exportJob 读取进度、错误与 manifest。时间轴最长 48 小时。WAV 按双声道、含尾音、每文件预留 4 KiB 校验 RIFF 上限。
 查询：snapshot、transport、history、inspect_song（page 可含 track、section、offset、limit、clip_offset、clip_limit）
       inspect_clip（clip、start、end，可选 offset、limit，最多 128 音符/页）
       inspect_plugin_parameters（track、instrument，可选 effect_id、parameter_id、name、offset、limit，最多 32 项/页）
@@ -103,14 +103,14 @@ barstride --project <工程.bar> --candidate-only 仅开放查询、无路径测
       render_source（clip、path、可选 start_s/end_s 和 role，最多 30 秒，原音和分离试听均保留声道数。boost_weak 自动补偿或 gain_db 指定增益）
       propose_batch 支持 propose_audio_transcription，按声部指定 role、expected_source 和 corrections，默认复音。按 voice_id 暂存时传同窗 expected_source。新轨可选已安装的内置 instrument，旋律与伴奏默认试奏原声钢琴。已有 track 保留音源。
       compare_transcription（clip 原音频、first_bar、last_bar、可选 track/source/measure_tracks/expected_candidate。逐段比较任意 MIDI，默认优先重扒疑点小节，recheck=false 可关闭。看 bars[].accent_gaps、impact_gaps 与 voices[].octave_layers，按 local_recheck 修订后传 retest 复测）
-      match_timbre（clip、start_s/end_s、可选 stem、family、profiles、surge_search、optimize。family=piano 只试原声钢琴，或选 list_instruments 的 category。family 与 profiles/surge_search 互斥。核对 coverage，省略 clip 标定音色。实际 MIDI 试奏用 track、first_bar、last_bar 和 family、profiles 或 sample_key 替代秒数。optimize 支持内置宏、采样包络和 Surge XT，optimization.groups 为待暂存建议，可选 source、expected_candidate。片段最长 12 秒）
+      match_timbre（clip、start_s/end_s、可选 stem、family、profiles、surge_search、optimize。family=piano 只试原声钢琴，或选 list_instruments 的 category。family 与 profiles/surge_search 互斥。核对 coverage，省略 clip 标定音色。实际 MIDI 试奏用 track、first_bar、last_bar 和 family、profiles 或 sample_key 替代秒数。optimize 支持内置宏、采样包络和 Surge XT，optimization.groups 需完整暂存并原样传入每组 tone_evidence，可选 source、expected_candidate。实际乐句有效交集 0.4–12 秒）
       扒谱先独听原音，先写旋律走向、节奏、乐器假设，再按起音、泛音、左右声道和重复句核验。默认 dsp 无需模型。先用单音色重放实际乐句，检查 voices[].unison_layers 后再叠层。
       render_source、analyze_transcription 和 propose_audio_transcription 可选 stem=drums/bass/other/vocals/guitar/piano（需 HTDemucs 6s）。
       后两项另可选 backend=basic_pitch（需 Basic Pitch，鼓组用默认 dsp）。乐器标签仅为假设。核对声部、音头、延音和逐轨响度后再扩展整曲。
       verify_transcription（group、可选 expected_candidate、reference_clip。无 MIDI 参考时仅计检测一致性）
       analyze_mix（first_bar、last_bar，可选 track、source、path、expected_projection、expected_candidate）
       浮点测量，写 path 时 output 可选 audition（默认 PCM16）或 measurement（Float32）。
-      inspect_candidate（组摘要最多列 16 个编辑。传 group、offset、limit 1–256 分页读取 edit_page.edits）
+      inspect_candidate（组摘要最多列 16 个编辑。tone_evidence 为原试奏依据，需同时核对 enabled、fresh 和 projectable。传 group、offset、limit 1–256 分页读取 edit_page.edits）
 渲染：render_excerpt（clip、first_bar、last_bar、path、source 可选 original 或 candidate）
       preview_instrument（path；profile_id 或 vst3_path 二选一，独立渲染试奏 WAV）
 导出：export_midi（path 为绝对 .mid 或 .midi 路径；标准 MIDI Format 1，可选 overwrite）

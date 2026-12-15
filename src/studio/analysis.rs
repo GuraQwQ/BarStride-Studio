@@ -1026,6 +1026,27 @@ mod audio_analysis_tests {
     use super::*;
     use std::fs;
 
+    #[test]
+    fn bs_15_loudness_requires_a_complete_block() -> Result<()> {
+        let window = Excerpt {
+            clip: 0, revision: 0, source: Default::default(), start: 0, end: 960,
+            audio_start: 0, timing: Default::default(),
+        };
+        for (frames, gain, audible, measurable) in [
+            (19199, 0.25, true, false), (19200, 0.25, true, true), (19201, 0.25, true, true),
+            (19200, 0., false, false), (19200, 0.00001, true, false),
+        ] {
+            let data: Vec<_> = (0..frames).flat_map(|i| {
+                let x = gain * (i as f32 * std::f32::consts::TAU * 440. / 48000.).sin();
+                [x, x].into_iter().flat_map(f32::to_le_bytes)
+            }).collect();
+            let levels = measure_pcm(&data, "test", &window)?;
+            assert_eq!(levels.true_peak_dbtp.is_some(), audible);
+            assert_eq!(levels.integrated_lufs.is_some(), measurable);
+        }
+        Ok(())
+    }
+
     fn write_wav(path: &Path, rate: u32, channels: u16, frames: u32, pulsed: bool) -> Result<()> {
         let size = frames * u32::from(channels) * 2;
         let mut wav = b"RIFF".to_vec();

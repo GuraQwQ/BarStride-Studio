@@ -48,7 +48,7 @@ pub(super) fn inspect(workbench: &Workbench) -> Result<(ReviewTarget, Value)> {
             "issue":status.err(), "depends_on":group.depends_on, "clip":group.clip, "track":group.track,
             "start_tick":span.start, "end_tick":span.end, "clip_start_tick":group.clip_start,
             "locked":group.clip != 0 && project.clip_agent_locked(group.clip), "section":section,
-            "transcription":super::transcription::summary(group),
+            "transcription":super::transcription::summary(group), "tone_evidence":group.tone,
             "note_counts": {"insertions":insertions, "deletions":deletions, "edits":edits},
             "edits":group.edits.iter().take(16).collect::<Vec<_>>(),
             "edits_truncated":group.edits.len() > 16,

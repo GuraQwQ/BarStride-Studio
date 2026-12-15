@@ -412,6 +412,7 @@ impl Workbench {
                 )?;
                 for group in candidate.groups.iter().filter(|g|g.enabled) {
                     super::transcription::check_source(self, group)?;
+                    if let Some(tone) = &group.tone { tone.check_preset(self)?; }
                 }
                 let pending = self.candidate_preview(candidate)?;
                 self.commit(
@@ -1718,6 +1719,16 @@ impl Workbench {
         Ok(())
     }
 
+    pub(super) fn sample_info(&self, pad: &super::drum_pads::DrumPad) -> Result<(u32, u64)> {
+        let asset = self.project.assets.iter().find(|a| a.is_pad(&pad.file)).ok_or("鼓垫素材未登记")?;
+        let path = self.path.with_extension("barstride-audio").join(&pad.file);
+        ensure(path.is_file(), "鼓垫 WAV 素材缺失，请重新载入")?;
+        let (rate, frames) = asset.pad_info(&self.engine, &path)?;
+        ensure(frames >= 2, "采样至少需要两帧")?;
+        ensure(pad.frames == 0 || frames == pad.frames, "采样长度变化，请重新载入")?;
+        Ok((rate, frames))
+    }
+
     pub(super) fn slice_sample(&mut self, track: u32, key: u8, count: u8, transient: bool) -> Result<()> {
         use super::drum_pads::PAD_KEYS;
         ensure(PAD_KEYS.contains(&key) && count >= 2 && count <= 52 - key, "从当前鼓垫起需有 2–16 个连续位置")?;
@@ -1725,10 +1736,10 @@ impl Workbench {
         let target = pending.tracks.iter_mut().find(|t| t.id == track).ok_or("未找到轨道")?;
         ensure(target.kind == TrackKind::Midi && target.builtin_instrument == super::song::BuiltinInstrument::CustomDrums
             && target.instrument.is_none() && target.user_sfz.is_none() && target.frozen.is_none(), "请选择未冻结的自定义鼓垫轨")?;
-        let pad = target.drum_pads.get(&key).ok_or("请先载入采样")?.clone();
+        let mut pad = target.drum_pads.get(&key).ok_or("请先载入采样")?.clone();
         let path = self.path.with_extension("barstride-audio").join(&pad.file);
-        let (rate, frames) = self.engine.read_wav(&path)?;
-        ensure(frames == pad.frames && frames <= 10 * u64::from(rate), "采样长度变化，请重新载入")?;
+        let (rate, frames) = self.sample_info(&pad)?;
+        pad.frames = frames;
         let cuts = super::drum_pads::cuts(&path, rate, &pad, count, transient)?;
         for (i, range) in cuts.windows(2).enumerate() {
             let note = key + i as u8;
@@ -1747,7 +1758,7 @@ impl Workbench {
         let mut pending = self.project.clone();
         let target = pending.track_mut(track)?;
         let pad = target.drum_pads.get(&key).ok_or("请先载入 WAV 采样")?;
-        let (_, frames) = self.engine.read_wav(&self.path.with_extension("barstride-audio").join(&pad.file))?;
+        let (_, frames) = self.sample_info(pad)?;
         pending.apply(Change::ConfigureSample{track,key,settings,frames})?;
         if self.project==pending{return Ok(());}
         self.commit(pending, History::New("编辑采样参数".into()), true)

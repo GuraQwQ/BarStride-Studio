@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Edit tempo at the playhead, calculate crossfades across tempo changes, and keep selected MIDI notes with their clip when moving between tracks.
+- Export exact loop ranges and partial final bars. Check RIFF capacity and available disk space before rendering WAV files.
+- Verify legacy drum samples and the effective loudness window. Recheck phrase-based tone suggestions against the reference audio and the enabled edits.
+
 - Protect unsaved edits and recorded takes on close. Reject stale review actions, preserve the original editing scope and check send automation before removing a send.
 - Stop exports when required plugins or project assets are unavailable. Retain frozen stem tails. Run the [core regression suite](docs/building.md#verification) with generated inputs.
 - Search project audio by estimated pitch and duration. Stage slicing, arrangement, pitch, length, gain and fade edits together through the Agent, Music Script or the [restricted CLI and Python client](docs/cli.md).

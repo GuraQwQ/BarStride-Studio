@@ -88,6 +88,12 @@ If manual edits are unsaved, plain `quit` leaves the session open. Use `{"op":"q
 
 Offline exports check the actual plugin instances and the content of referenced assets. Restore missing inputs and retry. A frozen pre- or post-fader stem retains effect tails within the requested render window.
 
+Use a half-open tick range `[start_tick, end_tick)`. Each stereo WAV must fit the 32-bit RIFF limit, including the resolved tail and a 4 KiB header allowance. Shorten the range or lower the sample rate if it exceeds that limit. FLAC accepts 16- or 24-bit integer PCM only.
+
+## Audition a MIDI phrase
+
+For `match_timbre` with a MIDI track, the reference and bar range must overlap for 0.4–12 seconds. `phrase.frames` excludes pre-roll at 48 kHz. Submit all `optimization.groups` in order through `propose_batch`, preserving each `args.tone_evidence` string. In `inspect_candidate`, check the enabled groups for freshness and the full candidate for `projectable`. Repeat the trial if the source, performance or selected settings have changed. An independent instrument change can omit the evidence.
+
 ## Restore a staged change
 
 After reopening, compact snapshots may contain `recoverable_candidate` with no active `candidate_version`. Check the saved version before proceeding.

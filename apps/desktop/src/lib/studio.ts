@@ -25,7 +25,7 @@ export interface Clip {
   midiControls?: MidiControlEvent[];
   sharedPattern: boolean;
   agentLocked: boolean;
-  audio?: { file: string; sampleRate: number; offset: number; frames: number; startShiftTicks: number; fadeInMs: number; fadeOutMs: number; gainDb: number; loopEnd: number | null; loopTicks: number; stretchBeats?: number | null; semitones?: number; sourceBpm?: number | null };
+  audio?: { file: string; sampleRate: number; offset: number; frames: number; startShiftTicks: number; clockStart: string; clockEnd: string; clockHz: string; fadeInMs: number; fadeOutMs: number; gainDb: number; loopEnd: number | null; loopTicks: number; stretchBeats?: number | null; semitones?: number; sourceBpm?: number | null };
 }
 
 export interface AudioWaveform {

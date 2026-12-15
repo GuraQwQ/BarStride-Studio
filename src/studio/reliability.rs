@@ -509,3 +509,130 @@ fn bs_04_missing_target_never_widens_scope() -> Result<()> {
     assert!(target.resolve(&song, None, None).is_err());
     Ok(())
 }
+
+fn measured_phrase(wb: &mut Workbench, drum: bool) -> Result<(u32, u32, u32)> {
+    use crate::studio::song::BuiltinInstrument;
+    let source = wb.path.with_file_name("试奏.wav");
+    let samples = (0..48000).flat_map(|i| {
+        let t = i as f64 / 48000.;
+        let x = 0.4
+            * (t * std::f64::consts::TAU * 330.).sin()
+            * if drum { (-t / 0.06).exp() } else { 1. };
+        [x, x]
+    });
+    fs::write(&source, analysis::wave(samples, 48000, None))?;
+    let reference = wb.import_audio(None, 0, &source)?;
+    let track = wb.project.add_track(if drum {
+        BuiltinInstrument::CustomDrums
+    } else {
+        BuiltinInstrument::Synth
+    })?;
+    let clip = wb.project.add_midi_take(
+        track,
+        0,
+        BAR,
+        vec![Note {
+            id: 0,
+            start: 0,
+            length: if drum { 960 } else { BAR },
+            pitch: if drum { 36 } else { 64 },
+            velocity: 98,
+        }],
+        vec![],
+    )?;
+    Ok((reference, track, clip))
+}
+
+fn stage_tone(wb: &mut Workbench, request: serde_json::Value) -> Result<()> {
+    use crate::studio::{session::BatchRequest, tone};
+    let before = wb.project.clone();
+    let result = tone::run(wb, serde_json::from_value(request)?, None)?;
+    assert!(wb.project == before);
+    let groups = &result["optimization"]["groups"];
+    assert!(groups[0]["args"]["tone_evidence"].is_string());
+    let batch: BatchRequest = serde_json::from_value(serde_json::json!({
+        "expected_revision":before.revision,"expected_candidate":null,"groups":groups
+    }))?;
+    batch.stage(wb)?;
+    assert!(wb.project == before);
+    Ok(())
+}
+
+#[test]
+#[ignore = "需要同版本引擎"]
+fn bs_14_legacy_drum_pad_uses_verified_frames() -> Result<()> {
+    let (_dir, mut wb) = project()?;
+    let (reference, track, _) = measured_phrase(&mut wb, true)?;
+    let samples = (0..24000).flat_map(|i| {
+        let x = 0.4 * (i as f64 * std::f64::consts::TAU * 330. / 48000.).sin();
+        [x, x]
+    });
+    let wav = analysis::wave(samples, 24000, None);
+    for key in [36, 37] {
+        wb.set_drum_pad(track, key, Some(("鼓.wav", &wav)))?;
+    }
+    let mut pad = wb.project.tracks[1].drum_pads[&36].clone();
+    pad.frames = 23;
+    assert!(wb.sample_info(&pad).is_err());
+    wb.project.tracks[1].drum_pads.get_mut(&36).unwrap().frames = 0;
+    let other = wb.project.tracks[1].drum_pads[&37].clone();
+    stage_tone(
+        &mut wb,
+        serde_json::json!({"clip":reference,"track":track,"first_bar":1,
+        "last_bar":1,"sample_key":36,"optimize":true}),
+    )?;
+    wb.accept()?;
+    assert_eq!(wb.project.tracks[1].drum_pads[&36].frames, 24000);
+    assert_eq!(wb.project.tracks[1].drum_pads[&37], other);
+    wb.dispatch(Command::Undo)?;
+    assert_eq!(wb.project.tracks[1].drum_pads[&36].frames, 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "需要同版本引擎"]
+fn bs_16_trial_rechecks_final_projection() -> Result<()> {
+    use crate::studio::song::MidiControlPoint;
+    let (_dir, mut wb) = project()?;
+    let (reference, track, clip) = measured_phrase(&mut wb, false)?;
+    stage_tone(
+        &mut wb,
+        serde_json::json!({"clip":reference,"track":track,"first_bar":1,
+        "last_bar":1,"profiles":["builtin:synth/bright_lead"],"optimize":true}),
+    )?;
+    let measured = wb.candidate.clone().unwrap();
+    let other = wb.dispatch(Command::Edit(Change::AddTrack))?.unwrap();
+    proposal(
+        &mut wb,
+        Change::Mix {
+            track: other,
+            mix: Mix {
+                db: -17,
+                ..Default::default()
+            },
+        },
+    )?;
+    let independent = wb.candidate.clone().unwrap();
+    wb.install_variants(
+        vec![("试奏".into(), measured), ("独立".into(), independent)],
+        true,
+    )?;
+    wb.dispatch(Command::Edit(Change::SetMidiControls {
+        clip,
+        controller: MidiController::Cc11,
+        points: vec![MidiControlPoint {
+            tick: 24,
+            value: 45,
+        }],
+    }))?;
+    assert!(wb.accept().is_err());
+    wb.select_variant(1)?;
+    wb.candidate_preview(wb.candidate.as_ref().unwrap())?;
+    wb.select_variant(0)?;
+    assert!(wb.accept().is_err());
+    wb.dispatch(Command::Undo)?;
+    wb.project.track_mut(other)?.name = "伴奏".into();
+    wb.accept()?;
+    assert_eq!(wb.project.track_mut(other)?.name, "伴奏");
+    Ok(())
+}

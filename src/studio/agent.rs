@@ -1555,6 +1555,7 @@ impl Conversation {
         }
         for group in candidate.groups.iter().filter(|g| g.enabled) {
             super::transcription::check_source(wb, group)?;
+            if let Some(tone) = &group.tone { tone.check_preset(wb)?; }
         }
         // 允许不相干的手动修改。重新投影时逐组检查引用、授权、锁与时间范围。
         wb.stage_batch(candidate.clone())?;

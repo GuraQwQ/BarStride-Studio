@@ -251,7 +251,7 @@ fn contract(name: &str, access: &str) -> Value {
         "list_surge_patches" => vec!["total","patches","next_offset"],
         "inspect_assets" => vec!["assets", "total", "next_offset", "context_id"],
         "inspect_clip" => vec!["clip", "start", "end", "context_id"],
-        "inspect_candidate" => vec!["target", "variant", "projectable", "context_id"],
+        "inspect_candidate" => vec!["target", "variant", "projectable", "groups", "context_id"],
         "dispatch.separate_audio" | "dispatch.cancel_separation" => vec!["separation","revision"],
         "search_audio" => vec!["matches","cuts","cache_hits","total","next_offset","algorithm","context_id"],
         "match_timbre" => vec!["phrase","coverage","matches","personal","optimization","cache_hits","skipped","context_id"],

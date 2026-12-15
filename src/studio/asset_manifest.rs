@@ -104,6 +104,17 @@ impl AssetRef {
             .then_some(self.sha256.as_deref()).flatten()
     }
 
+    pub(crate) fn pad_info(&self, engine: &Engine, path: &Path) -> Result<(u32, u64)> {
+        ensure(self.kind == Kind::DrumPad && self.ready(), "鼓垫素材离线或已变化，请重新载入")?;
+        let mut verified = self.clone();
+        verified.observe(engine, path)?;
+        verified.sample_rate.zip(verified.source_frames).ok_or_else(|| "鼓垫 WAV 信息不完整".into())
+    }
+
+    pub(crate) fn is_pad(&self, file: &str) -> bool {
+        self.kind == Kind::DrumPad && self.path == file
+    }
+
     fn observe(&mut self, engine: &Engine, path: &Path) -> Result<()> {
         let (digest, bytes, audio) = if let Some(entry) = &self.entry {
             ensure(path.join(entry).is_file(), "找不到 SFZ 入口")?;

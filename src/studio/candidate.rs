@@ -106,6 +106,8 @@ pub struct CandidateGroup {
     staged_notes: Vec<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) read_evidence: Vec<ReadEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) tone: Option<Box<super::tone::Evidence>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -299,7 +301,7 @@ impl CandidateGroup {
             scope: 0..length, before: Vec::new(), clip_start: start, clip_length: length,
             timing: (song.time_sig_num, song.time_sig_den), timing_points: song.timing_points.clone(), changes: Vec::new(),
             humming: Some(HummingTarget { track: target, audio_source: None, transcription: None }), dependency: None, section: None, section_pedal: None, arrangement_progression: None,
-            transition_target: None, variation: None, staged_section_target: false, staged_notes: Vec::new(), read_evidence: Vec::new(),
+            transition_target: None, variation: None, staged_section_target: false, staged_notes: Vec::new(), read_evidence: Vec::new(), tone: None,
         }
     }
 
@@ -342,7 +344,7 @@ impl CandidateGroup {
             variation: None,
             staged_section_target: false,
             staged_notes: Vec::new(),
-            read_evidence: Vec::new(),
+            read_evidence: Vec::new(), tone: None,
         }
     }
 
@@ -773,7 +775,7 @@ impl ClipContext {
             variation: None,
             staged_section_target: false,
             staged_notes: Vec::new(),
-            read_evidence: Vec::new(),
+            read_evidence: Vec::new(), tone: None,
         }
     }
 
@@ -931,7 +933,7 @@ impl Workbench {
                 variation: None,
                 staged_section_target: false,
                 staged_notes: Vec::new(),
-                read_evidence: Vec::new(),
+                read_evidence: Vec::new(), tone: None,
             }
         };
         group.id = id;
@@ -1018,7 +1020,7 @@ impl Workbench {
         let mut song = self.project.clone();
         let mut available = Vec::new();
         let mut audio_hashes = BTreeMap::new();
-        let statuses: Vec<GroupProjection> = candidate
+        let mut statuses: Vec<GroupProjection> = candidate
             .groups
             .iter()
             .map(|group| {
@@ -1056,6 +1058,16 @@ impl Workbench {
                 Ok(created.or_else(|| (group.staged_section_target && group.clip != 0).then_some((group.track, group.clip))))
             })
             .collect();
+        // 整组试调对应最终投影，部分启用、追加编辑和切换方案都需重新核对。
+        let mut last_trial = None;
+        for (group, status) in candidate.groups.iter().zip(&mut statuses) {
+            if group.enabled && status.is_ok() && let Some(e) = &group.tone {
+                if !matches!(&last_trial, Some((previous, _)) if *previous == e) {
+                    last_trial = Some((e, e.check(self, &song).map_err(|err| err.to_string())));
+                }
+                if let Some((_, Err(error))) = &last_trial { *status = Err(error.clone()); }
+            }
+        }
         let error = candidate
             .groups
             .iter()
@@ -1071,7 +1083,7 @@ impl Workbench {
     }
 
     fn group_matches(&self, song: &Song, group: &CandidateGroup) -> bool {
-        if song.timing_points != group.timing_points {
+        if group.tone.is_none() && song.timing_points != group.timing_points {
             return false;
         }
         if let Some(humming) = &group.humming {

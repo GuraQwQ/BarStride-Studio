@@ -191,6 +191,188 @@ struct Calibration {
     suggested_track_db: Option<i32>,
 }
 
+const TONE_ALGORITHM: &str = "phrase-spectrum-v1";
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Evidence {
+    algorithm: String,
+    clip: u32,
+    track: u32,
+    start: u32,
+    end: u32,
+    audio_start: u32,
+    source: ExcerptSource,
+    candidate_version: Option<String>,
+    stem: Option<String>,
+    profile: String,
+    preset: String,
+    reference: String,
+    projection: String,
+    before: f64,
+    distance: f64,
+}
+
+fn preset_version(wb: &Workbench, id: &str) -> Result<String> {
+    let engine = file_digest(&std::env::current_exe()?.with_file_name("music_agent_engine.dll"))?.0;
+    let bank = if let Some(sfz) = instrument::PROFILES
+        .iter()
+        .find(|p| p.id == id)
+        .and_then(|p| p.sfz)
+    {
+        let path = instrument::factory_path(&wb.engine.factory_folder, sfz);
+        bundle_digest(path.parent().ok_or("音色缺少采样目录")?)?.0
+    } else if id.starts_with("surge:") {
+        let plugin = wb.engine.discover_managed().ok_or("未安装 Surge XT")?;
+        let path = Path::new(&plugin.path);
+        if path.is_dir() {
+            bundle_digest(path)?.0
+        } else {
+            file_digest(path)?.0
+        }
+    } else {
+        String::new()
+    };
+    Ok(analysis::content_id(
+        "preset",
+        format!("{engine}/{id}/{bank}").as_bytes(),
+    ))
+}
+
+// 只绑定进入干声试奏的事件和音源，不绑定轨名、颜色、工程修订和无关混音。
+fn projection(song: &Song, track: u32, audio_start: u32, end: u32) -> Result<String> {
+    let t = song
+        .tracks
+        .iter()
+        .find(|t| t.id == track && t.kind == TrackKind::Midi)
+        .ok_or("试奏轨已移除")?;
+    let mut notes = Vec::new();
+    let mut controls = Vec::new();
+    for c in &t.clips {
+        let pattern = song.pattern(c);
+        for n in &pattern.notes {
+            let at = c.start + n.start;
+            if at < end && at + n.length > audio_start {
+                notes.push((at, n.length, n.pitch, n.velocity));
+            }
+        }
+        for cc in &pattern.midi_controls {
+            let at = c.start + cc.tick;
+            if at < end && c.start + pattern.length > audio_start {
+                controls.push((at, cc.controller, cc.value));
+            }
+        }
+    }
+    let timing = song.timing();
+    let points = &timing.points[..timing.points.partition_point(|p| p.tick < end)];
+    let pads = (t.builtin_instrument == BuiltinInstrument::CustomDrums).then_some(&t.drum_pads);
+    let params: Vec<_> = t
+        .plugin_parameters
+        .iter()
+        .filter(|p| p.instrument)
+        .collect();
+    let source = (
+        &t.builtin_instrument,
+        &t.builtin_preset,
+        &t.instrument_macros,
+        &t.instrument_uid,
+        &t.instrument_state,
+        &t.user_sfz,
+        pads,
+        params,
+    );
+    let bytes = serde_json::to_vec(&(
+        track,
+        audio_start,
+        end,
+        timing.micros_per_quarter,
+        timing.numerator,
+        timing.denominator,
+        points,
+        notes,
+        controls,
+        source,
+    ))?;
+    Ok(analysis::content_id("phrase", &bytes))
+}
+
+impl Evidence {
+    pub(super) fn parse(wb: &Workbench, args: &Value, token: &str) -> Result<Box<Self>> {
+        ensure(token.len() <= 8192, "试奏依据过长")?;
+        let e: Self = serde_json::from_str(token)?;
+        ensure(
+            args["track"] == e.track
+                && (args["instrument"] == e.profile || args["instrument"] == true)
+                && e.before > e.distance
+                && e.distance >= 0.
+                && e.audio_start <= e.start
+                && e.start < e.end,
+            "试奏依据与建议不符，请重新试奏",
+        )?;
+        e.check_preset(wb)?;
+        Ok(Box::new(e))
+    }
+
+    pub(super) fn check_preset(&self, wb: &Workbench) -> Result<()> {
+        ensure(
+            self.algorithm == TONE_ALGORITHM && self.preset == preset_version(wb, &self.profile)?,
+            "试奏算法或音源版本已变化，请重新试奏",
+        )
+    }
+
+    pub(super) fn check(&self, wb: &Workbench, song: &Song) -> Result<()> {
+        let (_, clip) = song.audio_clip(self.clip).ok_or("试奏参考已移除")?;
+        ensure(
+            wb.project
+                .audio_clip(self.clip)
+                .is_some_and(|(_, c)| c == clip)
+                && self.projection == projection(song, self.track, self.audio_start, self.end)?,
+            "试奏乐句、时间图或音色已变化，请完整启用调音建议或重新试奏",
+        )?;
+        let timing = song.timing();
+        let window = Excerpt {
+            clip: 0,
+            source: self.source,
+            start: self.start,
+            end: self.end,
+            audio_start: self.audio_start,
+            timing,
+            revision: song.revision,
+        };
+        let start = compare::clip_time(&window, clip, self.start);
+        let end = compare::clip_time(&window, clip, self.end);
+        ensure(
+            self.reference
+                == super::transcription::tone_source(
+                    wb,
+                    self.clip,
+                    start,
+                    end,
+                    self.stem.is_some(),
+                )?,
+            "试奏参考窗口或素材已变化，请重新试奏",
+        )?;
+        if self.profile == "builtin:drums/custom" {
+            let t = song
+                .tracks
+                .iter()
+                .find(|t| t.id == self.track)
+                .ok_or("试奏轨已移除")?;
+            for pad in t.drum_pads.values() {
+                wb.sample_info(pad)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn summary(&self) -> String {
+        format!(
+            "试奏轨 #{} · 参考 #{} · tick [{}, {}) · 谱形距离 {:.4} → {:.4}",
+            self.track, self.clip, self.start, self.end, self.before, self.distance
+        )
+    }
+}
+
 struct Trial {
     sample_key: Option<u8>,
     song: Song,
@@ -256,7 +438,8 @@ fn trial(wb: &Workbench, q: &mut Query, draft: Option<&Song>) -> Result<Option<T
                 && t.user_sfz.is_none(),
             "请选择当前自定义采样轨",
         )?;
-        ensure(t.drum_pads.contains_key(&key), "请指定已装样的采样键")?;
+        let pad = t.drum_pads.get_mut(&key).ok_or("请指定已装样的采样键")?;
+        pad.frames = wb.sample_info(pad)?.1;
     }
 
     let mut pitches = vec![];
@@ -280,7 +463,9 @@ fn trial(wb: &Workbench, q: &mut Query, draft: Option<&Song>) -> Result<Option<T
     }
     ensure(!pitches.is_empty(), "所选 MIDI 轨在该窗口没有音符")?;
     ensure(triggered, "所选采样在该窗口没有对应的键位和力度")?;
-    let detail = json!({"track":track,"source":window.source,"staged":draft.is_some() && window.source==ExcerptSource::Candidate,
+    let frames = window.timing.frame(window.end, 48000) - window.timing.frame(window.start, 48000);
+    ensure(frames >= 19200, &format!("试奏有效窗口仅 {frames} 帧（48 kHz，不含预卷），综合响度至少需要 19200 帧（400 毫秒），请扩大参考交集"))?;
+    let detail = json!({"frames":frames,"sample_rate":48000,"track":track,"source":window.source,"staged":draft.is_some() && window.source==ExcerptSource::Candidate,
         "candidate_version":version,"revision":window.revision,"start":window.start,"end":window.end,"start_s":q.start_s,"end_s":q.end_s,"notes":pitches.len()});
     pitches.sort_unstable();
     pitches.dedup();
@@ -383,16 +568,13 @@ fn render(
     };
     let x = trial.map_or(&probe, |t| &t.window);
     let pcm = wb.render_measurement(x, song)?;
-    let levels = analysis::measure(&pcm, x)?;
-    let lufs = levels.integrated_lufs.ok_or("试奏低于响度门限")?;
-    let true_peak_dbtp = levels.true_peak_dbtp.ok_or("试奏静音")?;
     let offset =
         |tick| (x.timing.frame(tick, 48000) - x.timing.frame(x.audio_start, 48000)) as usize * 8;
-    let frames: Vec<_> = pcm
-        .pcm()
-        .get(offset(x.start)..offset(x.end))
-        .ok_or("试奏渲染不完整")?
-        .chunks_exact(8)
+    let data = pcm.pcm().get(offset(x.start)..offset(x.end)).ok_or("试奏渲染不完整")?;
+    let levels = analysis::measure(&pcm, x)?;
+    let true_peak_dbtp = levels.true_peak_dbtp.ok_or("试奏有效窗口静音")?;
+    let lufs = levels.integrated_lufs.ok_or("试奏低于综合响度门限")?;
+    let frames: Vec<_> = data.chunks_exact(8)
         .map(|x| {
             [
                 f32::from_le_bytes(x[..4].try_into().unwrap()),
@@ -605,7 +787,7 @@ fn design(
     }
     Ok(
         json!({"profile_id":id,"before":before,"distance":best,"trials":trials,"repeat_error":repeat_error,
-        "parameters":parameters,"sample":args["sample"],"groups":groups,"preview_only":true}),
+        "projection":performance.map(|t| projection(&song,track,t.window.audio_start,t.window.end)).transpose()?,"parameters":parameters,"sample":args["sample"],"groups":groups,"preview_only":true}),
     )
 }
 
@@ -693,7 +875,7 @@ fn optimize(
     };
     Ok(
         json!({"profile_id":id,"before":before,"distance":best,"trials":trials,
-        "macros":song.tracks[0].instrument_macros,"suggested_track_db":db,"groups":groups,"preview_only":true}),
+        "projection":performance.map(|t| projection(&song,track,t.window.audio_start,t.window.end)).transpose()?,"macros":song.tracks[0].instrument_macros,"suggested_track_db":db,"groups":groups,"preview_only":true}),
     )
 }
 
@@ -798,6 +980,9 @@ pub(super) fn run(wb: &Workbench, mut q: Query, draft: Option<&Song>) -> Result<
         trial.is_none() || ids.len() <= 12,
         "实际乐句最多试奏 12 个音色，请缩小 profiles 或 family",
     )?;
+    let reference_id = if q.optimize && trial.is_some() {
+        Some(super::transcription::tone_source(wb, q.clip.unwrap(), q.start_s.unwrap(), q.end_s.unwrap(), q.stem.is_some())?)
+    } else { None };
     let target = q.clip.map(|id| reference(wb, &q, id)).transpose()?;
     let index = if trial.is_none() {
         let exe = std::env::current_exe()?;
@@ -838,7 +1023,7 @@ pub(super) fn run(wb: &Workbench, mut q: Query, draft: Option<&Song>) -> Result<
         }
     }
     if ranked.is_empty() {
-        return Err(format!("没有可标定的音色：{skipped:?}").into());
+        return Err(format!("试奏未得到可测量结果：{skipped:?}").into());
     }
     ranked.sort_by(|a, b| a.0.unwrap_or_default().total_cmp(&b.0.unwrap_or_default()));
     let has_piano = ranked.iter().any(|(_, id, _)| acoustic_piano(id));
@@ -863,7 +1048,25 @@ pub(super) fn run(wb: &Workbench, mut q: Query, draft: Option<&Song>) -> Result<
         if id.starts_with("personal:"){caveats.push("请先暂存个人音色，再在候选上试调。");} else if *id == "builtin:drums/custom" && q.sample_key.is_none() {
             caveats.push("已比较整套采样映射。指定 sample_key 后可逐键优化包络。");
         } else {
-            tuning = Some(optimize(wb, target, id, base, trial.as_ref())?);
+            let mut result = optimize(wb, target, id, base, trial.as_ref())?;
+            if let (Some(t), Some(reference)) = (&trial, reference_id)
+                && result["groups"][0].is_object()
+            {
+                let e = Evidence {
+                    algorithm: TONE_ALGORITHM.into(), clip: q.clip.unwrap(), track: t.song.tracks[0].id,
+                    start: t.window.start, end: t.window.end, audio_start: t.window.audio_start,
+                    source: t.window.source, candidate_version: serde_json::from_value(t.detail["candidate_version"].clone())?,
+                    stem: q.stem.clone(), profile: id.to_string(), preset: preset_version(wb, id)?,
+                    reference, projection: serde_json::from_value(result["projection"].clone())?,
+                    before: serde_json::from_value(result["before"].clone())?,
+                    distance: serde_json::from_value(result["distance"].clone())?,
+                };
+                let token = serde_json::to_string(&e)?;
+                for group in result["groups"].as_array_mut().unwrap() {
+                    group["args"]["tone_evidence"] = json!(token);
+                }
+            }
+            tuning = Some(result);
         }
     }
     let matches: Vec<_> = ranked

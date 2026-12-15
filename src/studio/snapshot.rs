@@ -181,6 +181,12 @@ impl StudioSession {
                         "title": group.title, "impact":group.impact(song, created), "rationale": group.rationale, "clip": clip, "track": track, "clipStart": group.clip_start,
                         "start": range.start, "end": range.end, "edits": group.edits, "details": group.details() });
                     if group.humming.is_some() { entry["transcription"] = json!(true); entry["transcriptionEvidence"]=super::transcription::summary(group); }
+                    if let Some(tone) = &group.tone {
+                        entry["toneEvidence"] = json!(tone);
+                        if group.enabled && status.is_ok() && preview.is_ok() {
+                            entry["rationale"] = json!(format!("{} {}", tone.summary(), group.rationale).trim());
+                        }
+                    }
                     if let Err(issue) = status { entry["issue"] = json!(issue); }
                     if group.is_memory_suggestion() { entry["memorySuggestion"] = json!(true); }
                     if group.arrangement_target().is_some() { entry["canRedoArrangement"] = json!(true); }
@@ -259,6 +265,7 @@ impl StudioSession {
 
 fn track_views(song: &Song, peaks: &[TrackPeak]) -> Vec<Value> {
     let routing = song.routing();
+    let timing = song.timing();
     let mut references = std::collections::HashMap::new();
     for clip in song.tracks.iter().flat_map(|track| &track.clips) {
         *references.entry(clip.pattern).or_insert(0) += 1;
@@ -270,14 +277,16 @@ fn track_views(song: &Song, peaks: &[TrackPeak]) -> Vec<Value> {
                 "sharedPattern": references[&clip.pattern] > 1, "agentLocked": song.clip_agent_locked(clip.id) })
         }).collect();
         clips.extend(track.audio_clips.iter().map(|clip| json!({
-            "id": clip.id, "start": clip.start, "length": clip.length(&song.timing()), "notes": [], "midiControls": [],
+            "id": clip.id, "start": clip.start, "length": clip.length(&timing), "notes": [], "midiControls": [],
             "sharedPattern": false, "agentLocked": song.clip_agent_locked(clip.id),
             "audio": { "file": clip.file, "sampleRate": clip.sample_rate, "offset": if clip.stretch_ticks.is_some() || clip.semitones != 0 || clip.loop_ticks.is_some() { 0 } else { clip.offset },
-                "frames": clip.output_frames(&song.timing()), "stretchBeats": clip.stretch_ticks.map(|ticks| f64::from(ticks) / 960.0),
+                "frames": clip.output_frames(&timing), "stretchBeats": clip.stretch_ticks.map(|ticks| f64::from(ticks) / 960.0),
                 "semitones": clip.semitones, "sourceBpm": clip.source_bpm_milli.map(|bpm| f64::from(bpm) / 1000.0),
+                "clockStart": clip.clock_start(&timing).to_string(), "clockEnd": clip.clock_end(&timing).to_string(),
+                "clockHz": (timing.frame_units() * i128::from(clip.sample_rate)).to_string(),
                 "startShiftTicks": clip.start_tick() - f64::from(clip.start),
                 "gainDb": f64::from(clip.gain_centidb) / 100.0, "loopEnd": clip.loop_ticks.map(|length| clip.start + length),
-                "loopTicks": clip.cycle_length(&song.timing()),
+                "loopTicks": clip.cycle_length(&timing),
                 "fadeInMs": clip.fade_in_ms, "fadeOutMs": clip.fade_out_ms },
         })));
         let effects: Vec<_> = track.effects.iter().map(|effect| {

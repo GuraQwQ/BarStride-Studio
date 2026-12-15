@@ -46,8 +46,13 @@
   const exportingMidi = $derived(format === 'midi');
   const exportingStems = $derived(format === 'stems');
   const path = $derived(exportingMidi ? midiPath : exportingStems ? stemsDirectory : exportPath);
-  const startTick = $derived(barStart(Math.max(1, Math.round(firstBar || 1)), timeline));
-  const endTick = $derived(barStart(Math.max(Math.round(firstBar || 1) + 1, Math.round(lastBar || 1) + 1), timeline));
+  let exactLoop = $state<{ start: number; end: number } | null>(null);
+  const finalBar = $derived(barNumber(Math.max(0, projectEnd - 1), timeline));
+  const startTick = $derived(exactLoop?.start ?? barStart(firstBar, timeline));
+  const endTick = $derived(exactLoop?.end ?? Math.min(projectEnd, barStart(lastBar + 1, timeline)));
+  const invalidRange = $derived(selection && !exportingMidi && !(
+    Number.isInteger(firstBar) && Number.isInteger(lastBar) && firstBar >= 1 && lastBar >= firstBar &&
+    lastBar <= finalBar && startTick >= 0 && startTick < endTick && endTick <= projectEnd));
 
   function displayPath(raw: string) {
     if (raw.startsWith('\\\\?\\UNC\\')) return `\\\\${raw.slice(8)}`;
@@ -63,17 +68,18 @@
     midiPath = exportPath.replace(/(?:\.[^\\/.]+)?$/, '.mid');
     midiExported = pickerError = '';
     if (loopRange && loopRange.end > loopRange.start) {
-      firstBar = barNumber(loopRange.start, timeline);
-      lastBar = Math.max(firstBar, barNumber(loopRange.end - 1, timeline));
+      applyLoopRange();
     } else {
       firstBar = 1;
-      lastBar = Math.max(1, barNumber(Math.max(0, projectEnd - 1), timeline));
+      lastBar = finalBar;
+      exactLoop = null;
     }
     dialog.showModal();
   }
 
   function applyLoopRange() {
     if (!loopRange || loopRange.end <= loopRange.start) return;
+    exactLoop = { ...loopRange };
     firstBar = barNumber(loopRange.start, timeline);
     lastBar = Math.max(firstBar, barNumber(loopRange.end - 1, timeline));
   }
@@ -97,7 +103,7 @@
 
   async function start() {
     const target = path.trim().replace(/^"(.*)"$/, '$1');
-    if (!target) return;
+    if (!target || invalidRange) return;
     if (format === 'midi') {
       midiExported = '';
       if (await onAct({ kind: 'export_midi', path: target, overwrite })) midiExported = target;
@@ -190,12 +196,12 @@
         </div>
         {#if selection}
           <div class="range-row">
-            <label>起始小节 <input type="number" min="1" step="1" bind:value={firstBar} required /></label>
-            <label>结束小节 <input type="number" min={Math.max(1, firstBar || 1)} step="1" bind:value={lastBar} required /></label>
+            <label>起始小节 <input type="number" min="1" max={finalBar} step="1" oninput={() => exactLoop = null} bind:value={firstBar} required /></label>
+            <label>结束小节 <input type="number" min={Math.max(1, firstBar || 1)} max={finalBar} step="1" oninput={() => exactLoop = null} bind:value={lastBar} required /></label>
             {#if loopRange && loopRange.end > loopRange.start}
               <button type="button" onclick={applyLoopRange}>填入循环区间</button>
             {/if}
-            <small class="range-hint mono">第 {Math.max(1, Math.round(firstBar || 1))}–{Math.max(Math.round(firstBar || 1), Math.round(lastBar || 1))} 小节</small>
+            <small class="range-hint mono">{#if invalidRange}范围无效{:else}{exactLoop ? '精确循环' : '小节范围'} · tick [{startTick}, {endTick}){/if}</small>
           </div>
         {/if}
         <div>
@@ -230,7 +236,7 @@
         {#if exportJob.manifest}<p>清单 {exportJob.manifest}</p>{/if}
         {#each exportJob.warnings ?? [] as warning}<p>{warning}</p>{/each}
       {/if}
-      <button class="primary" type="submit" disabled={busy || choosing || !(exportingMidi ? canExportMidi : canExport) || !path.trim() || (exportingStems && !taps.length)}>开始导出</button>
+      <button class="primary" type="submit" disabled={busy || choosing || !(exportingMidi ? canExportMidi : canExport) || invalidRange || !path.trim() || (exportingStems && !taps.length)}>开始导出</button>
     {/if}
   </form>
 </dialog>

@@ -113,6 +113,11 @@ struct Input<'a> {
     id: String,
 }
 const ALGORITHM: &str = "polyphonic-v7";
+pub(crate) fn tone_source(wb: &Workbench, clip: u32, start: f64, end: f64, stem: bool) -> Result<String> {
+    let input = Window { clip, start_s: Some(start), end_s: Some(end) }.load(wb, &wb.project, stem)?;
+    Ok(crate::studio::analysis::content_id("reference", &serde_json::to_vec(&(input.clip, input.id))?))
+}
+
 pub(crate) fn stem_audio(
     wb: &Workbench,
     clip: u32,
