@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Share unchanged MIDI patterns across edit history and desktop updates. Reduce repeated encoding during autosave and keep unrelated MIDI events out of track-level proposal drafts.
 - Edit tempo at the playhead, calculate crossfades across tempo changes, and keep selected MIDI notes with their clip when moving between tracks.
 - Export exact loop ranges and partial final bars. Check RIFF capacity and available disk space before rendering WAV files.
 - Verify legacy drum samples and the effective loudness window. Recheck phrase-based tone suggestions against the reference audio and the enabled edits.

@@ -446,15 +446,20 @@
     if (active?.capture.hasPointerCapture(active.pointer)) active.capture.releasePointerCapture(active.pointer);
   }
 
-  function noteRange(clip: Clip) {
-    if (!clip.notes.length) return { low: 48, span: 12 };
+  const thumbnails = new WeakMap<Clip['notes'], string>();
+  function notePath(notes: Clip['notes']) {
+    const saved = thumbnails.get(notes);
+    if (saved !== undefined) return saved;
     let low = 127;
     let high = 0;
-    for (const note of clip.notes) {
+    for (const note of notes) {
       low = Math.min(low, note.pitch);
       high = Math.max(high, note.pitch);
     }
-    return { low, span: Math.max(12, high - low) };
+    const span = Math.max(12, high - low);
+    const path = notes.map(n => `M${n.start} ${17 - Math.round((n.pitch - low) * 16 / span)}h${n.length}`).join('');
+    thumbnails.set(notes, path);
+    return path;
   }
 
   function overlaps(track: Track, clip: Clip, start: number, length: number) {
@@ -879,12 +884,9 @@
                     <i class="fade-range fade-out" aria-hidden="true" style:left={fades.out + '%'} style:width={fades.end - fades.out + '%'}></i>
                   {/if}
                 {:else}
-                  {@const range = noteRange(clip)}
-                  {#each clip.notes as note (note.id)}
-                    <i class="mini-note" style:left={note.start / length * 100 + '%'}
-                      style:width={note.length / length * 100 + '%'}
-                      style:bottom={4 + (note.pitch - range.low) / range.span * 16 + 'px'}></i>
-                  {/each}
+                  <svg class="mini-notes" aria-hidden="true" viewBox={`0 0 ${length} 18`} preserveAspectRatio="none">
+                    <path d={notePath(clip.notes)} vector-effect="non-scaling-stroke" />
+                  </svg>
                 {/if}
               </button>
               {#if clip.id === clipId && clip.audio && fades && (!moving || moving.fade)}
@@ -1097,7 +1099,8 @@
   .fade-handle:is(:hover, :focus-visible)::after { background: var(--focus); }
   .fade-handle:focus-visible { outline: 2px solid var(--focus); outline-offset: -1px; }
   .fade-handle[aria-disabled="true"] { opacity: .6; cursor: default; }
-  .mini-note { position: absolute; pointer-events: none; height: 2px; min-width: 1px; border-radius: 1px; background: var(--accent); }
+  .mini-notes { position: absolute; pointer-events: none; left: 0; bottom: 4px; width: 100%; height: 18px;
+    stroke: var(--accent); fill: none; stroke-width: 2; stroke-linecap: round; }
   .playhead { position: absolute; z-index: 2; inset-block: 0; width: 1.5px; background: var(--focus); pointer-events: none; }
   .arrangement-menu { position: fixed; z-index: 31; display: grid; width: 172px; padding: 4px; background: var(--glass); backdrop-filter: blur(14px); border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--shadow-popover); animation: studio-pop-down 120ms var(--ease-out) both; transform-origin: top left; }
   .arrangement-menu button { display: flex; justify-content: space-between; gap: 6px; text-align: left; border-color: transparent; background: transparent; }

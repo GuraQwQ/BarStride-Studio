@@ -18,6 +18,7 @@ export type MidiControlPoint = { tick: number; value: number };
 export type MidiControlEvent = MidiControlPoint & { controller: MidiController };
 
 export interface Clip {
+  patternKey?: string;
   id: number;
   start: number;
   length: number;
@@ -298,7 +299,9 @@ export type RenderSpec = {
   stems?: ('dry' | 'isolated' | 'pre_fader' | 'post_fader' | 'bus')[];
 };
 
+type PatternData = Pick<Clip, 'notes' | 'midiControls'>;
 export interface Snapshot {
+  patternTable?: { token: number; base: number; items: Record<string, PatternData | null> };
   recoverableCandidate?: {version: string; revision: number; groups: number; variants: number} | null;
   groupLimits: { batch: number; candidate: number };
   assets: AssetRef[];
@@ -526,12 +529,45 @@ export interface AppInfo {
   dataDirectory: string;
 }
 
+// 使用发出请求时的快照还原本次结果。丢失基准只重读工程，绝不重放编辑命令。
+function hydrate(view: Snapshot, previous?: Snapshot | null): Snapshot {
+  const table = view.patternTable;
+  if (!table) return view;
+  const prior = previous?.patternTable;
+  if (table.base && table.base !== prior?.token) throw new Error('乐句基准已变化');
+  for (const [key, data] of Object.entries(table.items)) {
+    if (data) continue;
+    const cached = table.base && prior?.items[key];
+    if (!cached) throw new Error('乐句缓存已失效');
+    table.items[key] = cached;
+  }
+  for (const track of [...view.project.tracks, ...(view.candidate?.previewTracks ?? [])]) {
+    for (const clip of track.clips) {
+      if (clip.audio) continue;
+      const data = clip.patternKey && table.items[clip.patternKey];
+      if (!data) throw new Error('乐句数据缺失');
+      clip.notes = data.notes;
+      clip.midiControls = data.midiControls;
+    }
+  }
+  return view;
+}
+
+async function resolveSnapshot(view: Snapshot, previous?: Snapshot | null): Promise<Snapshot> {
+  try { return hydrate(view, previous); }
+  catch (cause) {
+    if (!previous?.patternTable) throw cause;
+    return hydrate(await invoke<Snapshot>('studio_snapshot', { patternBase: 0 }));
+  }
+}
+
 export const studio = {
   appInfo: () => invoke<AppInfo>('studio_app_info'),
   openDataDirectory: () => invoke<string>('studio_open_data_directory'),
   presets: <T>(op: string, input: object) => invoke<T>('studio_presets', { op, input }),
   presetAudio: (id: string) => invoke<ArrayBuffer>('studio_preset_audio', { id }),
-  snapshot: () => invoke<Snapshot>('studio_snapshot'),
+  snapshot: async (previous?: Snapshot | null) => resolveSnapshot(
+    await invoke<Snapshot>('studio_snapshot', { patternBase: previous?.patternTable?.token ?? 0 }), previous),
   listRecentProjects: () => invoke<string[]>('studio_list_recent_projects'),
   chooseProject: (create: boolean) => invoke<string | null>('studio_choose_project', { create }),
   switchProject: (path: string, create: boolean, saveChanges?: boolean) =>
@@ -539,7 +575,12 @@ export const studio = {
   audioWaveform: (clip: number) => invoke<AudioWaveform | null>('studio_audio_waveform', { clip }),
   analyzeSectionHarmony: (section: number) => invoke<SectionHarmony>('studio_analyze_section_harmony', { section }),
   transport: () => invoke<Transport>('studio_transport'),
-  dispatch: (action: StudioAction, reviewId?: string | null) => invoke<{ snapshot: Snapshot; created: number | null }>('studio_dispatch', { action, reviewId: reviewId ?? null }),
+  dispatch: async (action: StudioAction, reviewId?: string | null, previous?: Snapshot | null) => {
+    const reply = await invoke<{ snapshot: Snapshot; created: number | null }>('studio_dispatch', {
+      action, reviewId: reviewId ?? null, patternBase: previous?.patternTable?.token ?? 0,
+    });
+    return { ...reply, snapshot: await resolveSnapshot(reply.snapshot, previous) };
+  },
   previewNote: (track: number, pitch: number, velocity: number) => invoke<void>('studio_preview_note', { track, pitch, velocity }),
   computerMidiNote: (track: number, pitch: number, velocity: number) => invoke<void>('studio_computer_midi_note', { track, pitch, velocity }),
   chooseVst3: () => invoke<string | null>('studio_choose_vst3'),

@@ -1510,13 +1510,14 @@ impl Conversation {
     // 仅保留本会话最后一次待审状态，Goal 继续使用独立里程碑。
     fn capture_draft(&mut self, wb: &Workbench) -> Result<()> {
         let candidate = wb.candidate.as_ref().ok_or("没有待审候选")?;
-        let mut variants = wb.variants.clone();
-        let single = variants.is_empty();
-        if single {
-            variants.push((String::new(), candidate.clone()));
+        let single = wb.variants.is_empty();
+        let variants = if single {
+            vec![(String::new(), candidate.clone())]
         } else {
-            variants[wb.variant].1 = candidate.clone();
-        }
+            wb.variants.iter().enumerate().map(|(i, (name, saved))| {
+                (name.clone(), if i == wb.variant { candidate } else { saved }.clone())
+            }).collect()
+        };
         self.transcript.draft = Some(ReviewDraft {
             revision: wb.project.revision,
             version: wb.candidate_version_id()?.ok_or("缺少候选版本")?,

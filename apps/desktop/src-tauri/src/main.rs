@@ -170,10 +170,10 @@ fn studio_preset_audio(id:String)->Result<tauri::ipc::Response,String>{
 }
 
 #[tauri::command]
-fn studio_snapshot() -> Result<Value, String> {
+fn studio_snapshot(pattern_base: Option<u64>) -> Result<Value, String> {
     with_session(|session| {
         session.refresh_instruments();
-        Ok(session.snapshot())
+        Ok(session.desktop_snapshot(pattern_base))
     })
 }
 
@@ -204,12 +204,14 @@ fn studio_audio_waveform(clip: u32) -> Result<Value, String> {
 }
 
 #[tauri::command]
-fn studio_dispatch(action: Action, review_id: Option<String>) -> Result<Value, String> {
+fn studio_dispatch(action: Action, review_id: Option<String>, pattern_base: Option<u64>) -> Result<Value, String> {
     with_session(|session| {
         let created = session
             .checked_dispatch(action, review_id.as_deref())
             .map_err(|error| error.to_string())?;
-        Ok(json!({ "snapshot": session.snapshot(), "created": created }))
+        let mut reply = json!({ "created": created });
+        reply["snapshot"] = session.desktop_snapshot(pattern_base);
+        Ok(reply)
     })
 }
 

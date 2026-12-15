@@ -1,7 +1,45 @@
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::{engine::Transport, session::StudioSession, song::Song};
+use std::{collections::HashMap, rc::Rc, sync::atomic::{AtomicU64, Ordering}};
+use super::{engine::Transport, session::StudioSession, song::{Pattern, Song}};
+
+// 只保留本会话上一份视图。桌面丢失回执或切换工程时，基准不匹配就重发完整乐句表。
+#[derive(Default)]
+pub(super) struct DesktopPatterns {
+    token: u64,
+    items: HashMap<String, Rc<Pattern>>,
+}
+
+impl DesktopPatterns {
+    fn register(&mut self, pattern: &Rc<Pattern>) -> String {
+        let mut key = pattern.id.to_string();
+        if self.items.get(&key).is_some_and(|base| base != pattern) {
+            key.insert(0, 'c');
+        }
+        self.items.entry(key.clone()).or_insert_with(|| pattern.clone());
+        key
+    }
+
+    fn publish(&mut self, items: Self, base: u64) -> Value {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let reuse = base != 0 && base == self.token;
+        let mut payload = serde_json::Map::new();
+        for (id, pattern) in &items.items {
+            let value = if reuse && self.items.get(id) == Some(pattern) {
+                Value::Null
+            } else {
+                json!({"notes":pattern.notes,"midiControls":pattern.midi_controls})
+            };
+            payload.insert(id.clone(), value);
+        }
+        self.items = items.items;
+        self.token = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut table = json!({"token": self.token, "base": if reuse {base} else {0}});
+        table["items"] = Value::Object(payload);
+        table
+    }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -142,6 +180,18 @@ impl StudioSession {
     }
 
     pub fn snapshot(&mut self) -> Value {
+        self.snapshot_view(None)
+    }
+
+    pub fn desktop_snapshot(&mut self, base: Option<u64>) -> Value {
+        let Some(base) = base else { return self.snapshot(); };
+        let mut patterns = DesktopPatterns::default();
+        let mut view = self.snapshot_view(Some(&mut patterns));
+        view["patternTable"] = self.desktop_patterns.publish(patterns, base);
+        view
+    }
+
+    fn snapshot_view(&mut self, mut patterns: Option<&mut DesktopPatterns>) -> Value {
         self.poll();
         let transport = self.transport();
         let workbench = &self.workbench;
@@ -163,7 +213,7 @@ impl StudioSession {
                 plugin_info.push(info);
             }
         }
-        let mut tracks = track_views(song, &transport.track_peaks);
+        let mut tracks = track_views(song, &transport.track_peaks, patterns.as_deref_mut());
         for (track, view) in song.tracks.iter().zip(&mut tracks) {
             if workbench.audition.as_ref().is_none_or(|item| !item.candidate) {
                 view["instrumentFallback"] = json!(workbench.engine.instrument_fallback(track.id));
@@ -197,15 +247,19 @@ impl StudioSession {
                     if let Some((before, after)) = group.mixes() { entry["mixBefore"] = json!(before); entry["mixAfter"] = json!(after); }
                     entry
                 }).collect();
-                json!({
+                let mut view = json!({
                     "reviewId":workbench.review_id().ok().flatten(),
                     "fresh": preview.is_ok(), "threadId": workbench.candidate_thread,
                     "humming": candidate.groups.iter().any(|group| group.humming.is_some()),
-                    "start": range.start, "end": range.end, "groups": groups,
+                    "start": range.start, "end": range.end, "groups": null,
                     "variant": workbench.variant, "variants": workbench.variants.iter().enumerate().map(|(id, (title, _))| json!({"id": id, "title": title})).collect::<Vec<_>>(),
                     "previewRouting": preview.as_ref().ok().map(|song| song.routing_view()),
-                    "previewTracks": preview.map(|song| track_views(&song, &transport.track_peaks)).unwrap_or_default(),
-                })
+                    "previewTracks": null,
+                });
+                view["groups"] = Value::Array(groups);
+                view["previewTracks"] = Value::Array(preview.map(|song|
+                    track_views(&song, &transport.track_peaks, patterns.as_deref_mut())).unwrap_or_default());
+                view
             });
         let audition = workbench.audition.as_ref().map(|audition| json!({
             "difference": audition.difference, "differenceMode":workbench.difference.status()["mode"], "reference": audition.reference,
@@ -224,12 +278,12 @@ impl StudioSession {
                 "script_limits": {"edits": super::agent_tools::script::EDITS, "batch": workbench.group_limits.batch, "revision":song.revision},
             }).as_object().expect("会话快照是对象").clone()
         );
-        json!({
+        let mut snapshot = json!({
             "recoverableCandidate": thread.draft_view(workbench),
             "project": {
                 "routing": song.routing_view(),
                 "name": workbench.path.file_stem().unwrap_or_default().to_string_lossy(),
-                "path": workbench.path.to_string_lossy(), "revision": song.revision, "tracks": tracks, "end": song.end(),
+                "path": workbench.path.to_string_lossy(), "revision": song.revision, "tracks": null, "end": song.end(),
                 "timelineEnd": song.timing().end_tick(),
                 "bpmTenths": song.bpm_tenths, "timeSigNum": song.time_sig_num, "timeSigDen": song.time_sig_den,
                 "barTicks": song.bar_ticks(), "timingPoints": song.timing_points_view(), "microsPerQuarter": song.timing().micros_per_quarter, "autosave": workbench.autosave, "keySignature": song.key_signature.as_deref().unwrap_or_default(),
@@ -254,16 +308,20 @@ impl StudioSession {
             "recordingPending": workbench.recording_pending(),
             "metronome": {"enabled": workbench.metronome, "countIn": workbench.count_in},
             "midiInputs": workbench.engine.midi_inputs().unwrap_or_default(),
-            "canUndo": workbench.can_undo(), "canRedo": workbench.can_redo(), "candidate": candidate, "audition": audition,
+            "canUndo": workbench.can_undo(), "canRedo": workbench.can_redo(), "candidate": null, "audition": audition,
             "auditionConfig": workbench.audition_range().map(|range| json!({"start":range.start,"end":range.end,"solo":workbench.audition_solo})),
             "undoLabel": workbench.undo_label(), "redoLabel": workbench.redo_label(), "history": workbench.history(),
             "conversation": conversation, "conversations": self.conversations.view(workbench),
             "instrumentProfiles": super::instrument::installed_profiles(&workbench.engine),
-        })
+        });
+        snapshot["project"]["tracks"] = Value::Array(tracks);
+        snapshot["candidate"] = candidate.unwrap_or(Value::Null);
+        snapshot
     }
 }
 
-fn track_views(song: &Song, peaks: &[TrackPeak]) -> Vec<Value> {
+fn track_views(song: &Song, peaks: &[TrackPeak], mut table: Option<&mut DesktopPatterns>) -> Vec<Value> {
+    let patterns: HashMap<_, _> = song.patterns.iter().map(|p| (p.id, p)).collect();
     let routing = song.routing();
     let timing = song.timing();
     let mut references = std::collections::HashMap::new();
@@ -272,9 +330,16 @@ fn track_views(song: &Song, peaks: &[TrackPeak]) -> Vec<Value> {
     }
     song.tracks.iter().map(|track| {
         let mut clips: Vec<_> = track.clips.iter().map(|clip| {
-            let pattern = song.pattern(clip);
-            json!({ "id": clip.id, "start": clip.start, "length": pattern.length, "notes": pattern.notes, "midiControls": pattern.midi_controls,
-                "sharedPattern": references[&clip.pattern] > 1, "agentLocked": song.clip_agent_locked(clip.id) })
+            let pattern = patterns[&clip.pattern];
+            let mut item = json!({ "id": clip.id, "start": clip.start, "length": pattern.length,
+                "sharedPattern": references[&clip.pattern] > 1, "agentLocked": song.clip_agent_locked(clip.id) });
+            if let Some(table) = &mut table {
+                item["patternKey"] = Value::String(table.register(pattern));
+            } else {
+                item["notes"] = json!(pattern.notes);
+                item["midiControls"] = json!(pattern.midi_controls);
+            }
+            item
         }).collect();
         clips.extend(track.audio_clips.iter().map(|clip| json!({
             "id": clip.id, "start": clip.start, "length": clip.length(&timing), "notes": [], "midiControls": [],
@@ -296,12 +361,46 @@ fn track_views(song: &Song, peaks: &[TrackPeak]) -> Vec<Value> {
             view
         }).collect();
         let first = effects.first();
-        json!({ "id": track.id, "name": track.name, "color": track.color, "role": track.role,
+        let mut view = json!({ "id": track.id, "name": track.name, "color": track.color, "role": track.role,
             "routed": routing.outputs.contains(&track.id) || track.sends.iter().any(|s| routing.sends.contains(&(track.id,s.bus))),
             "kind": track.kind, "outputBus": track.output_bus, "sends": track.sends, "frozen": track.frozen.is_some(),
             "mix": track.mix, "builtinInstrument": track.builtin_instrument, "builtinPreset": track.builtin_preset,
-            "userSfz": track.user_sfz.as_ref().map(|source| &source.entry), "drumPads": track.drum_pads, "resourcePack": super::instrument::resource_pack(track), "instrumentProfile": super::instrument::track_profile(track), "instrumentMacros": super::instrument::macro_values(track), "instrument": track.instrument, "instrumentUid": track.instrument_uid, "effects": effects, "effect": first.and_then(|effect| effect.get("path")), "builtinEffect": first.and_then(|effect| effect.get("effect")), "clips": clips,
+            "userSfz": track.user_sfz.as_ref().map(|source| &source.entry), "drumPads": track.drum_pads, "resourcePack": super::instrument::resource_pack(track), "instrumentProfile": super::instrument::track_profile(track), "instrumentMacros": super::instrument::macro_values(track), "instrument": track.instrument, "instrumentUid": track.instrument_uid, "effects": effects, "effect": first.and_then(|effect| effect.get("path")), "builtinEffect": first.and_then(|effect| effect.get("effect")), "clips": null,
             "detachedAutomation": track.detached_automation,
-            "automation": track.automation, "mixAutomation": track.mix_automation, "peak": peaks.iter().find(|peak| peak.id == track.id).map_or(0.0, |peak| peak.peak) })
+            "automation": track.automation, "mixAutomation": track.mix_automation, "peak": peaks.iter().find(|peak| peak.id == track.id).map_or(0.0, |peak| peak.peak) });
+        view["clips"] = Value::Array(clips);
+        view
     }).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn bs_19_patterns_resync_on_missed_reply_and_project_switch() {
+    let original = Rc::new(Pattern {
+        id: 3, length: 960, notes: vec![], midi_controls: vec![],
+    });
+    let mut edited = original.clone();
+    Rc::make_mut(&mut edited).notes.push(super::song::Note {
+        id: 4, pitch: 60, start: 0, length: 480, velocity: 80,
+    });
+    let table = || {
+        let mut next = DesktopPatterns::default();
+        assert_eq!(next.register(&original), "3");
+        assert_eq!(next.register(&original), "3");
+        assert_eq!(next.register(&edited), "c3");
+        assert_eq!(next.items.len(), 2);
+        next
+    };
+    let mut cache = DesktopPatterns::default();
+    let first = cache.publish(table(), 0);
+    let token = first["token"].as_u64().unwrap();
+    assert_eq!(first["items"]["c3"]["notes"][0]["pitch"], 60);
+    assert_eq!(first["items"]["3"]["notes"], json!([]));
+    let missed = cache.publish(table(), token);
+    assert_eq!(missed["items"], json!({"3":null,"c3":null}));
+    let retry = cache.publish(table(), token);
+    assert_eq!(retry["base"], 0);
+    assert_eq!(retry["items"], first["items"]);
+    let other = DesktopPatterns::default().publish(table(), cache.token);
+    assert_eq!(other["items"], first["items"]);
 }

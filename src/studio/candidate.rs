@@ -161,7 +161,7 @@ enum GroupDependency {
         before: Mix,
         measured: Option<Arc<Song>>,
     },
-    Project(Song),
+    Project(Arc<Song>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -804,6 +804,33 @@ impl ClipContext {
     }
 }
 
+// 轨道、路由和自动化只读取轨道状态及乐句边界。保留片段引用、时间图、锁和路由，
+// 让影响范围与重基检查继续使用同一份依据。其他命令默认保留完整内容。
+fn project_base(song: &Song, changes: &[Change]) -> Arc<Song> {
+    use Change::*;
+    fn track_only(change: &Change) -> bool {
+        match change {
+            Batch { changes } => changes.iter().all(track_only),
+            Mix { .. } | SetTrack { .. } | SetTrackInstrument { .. } | LoadPads { .. }
+            | ConfigureSample { .. } | SetInstrumentMacro { .. } | SetBuiltinEffect { .. }
+            | AddEffect { .. } | MoveEffect { .. } | RemoveEffect { .. } | Plugin { .. }
+            | PluginState { .. } | PluginParameter { .. } | SetTrackOutput { .. }
+            | SetTrackSend { .. } | SetSidechain { .. } | SetMaster { .. }
+            | SetAutomation { .. } | SetMixAutomation { .. } => true,
+            _ => false,
+        }
+    }
+    let mut base = song.clone();
+    if changes.iter().all(track_only) {
+        for pattern in &mut base.patterns {
+            *pattern = std::rc::Rc::new(super::song::Pattern {
+                id: pattern.id, length: pattern.length, notes: Vec::new(), midi_controls: Vec::new(),
+            });
+        }
+    }
+    Arc::new(base)
+}
+
 impl Workbench {
     pub fn build_group(song: &Song, plan: PlannedGroup, id: u32) -> Result<CandidateGroup> {
         ensure(
@@ -900,7 +927,7 @@ impl Workbench {
                     measured: None,
                 }
             } else {
-                GroupDependency::Project(song.clone())
+                GroupDependency::Project(project_base(song, &plan.changes))
             };
             let mut pending = song.clone();
             for (index, change) in plan.changes.iter().enumerate() {
@@ -1625,4 +1652,28 @@ pub(super) fn notes_in(notes: &[Note], scope: &Range<u32>) -> Vec<Note> {
         .collect();
     scoped.sort_unstable_by_key(|n| n.id);
     scoped
+}
+
+#[cfg(test)]
+#[test]
+fn bs_18_track_dependencies_keep_boundaries_and_clip_edits_keep_notes() -> Result<()> {
+    let mut song = Song::empty();
+    let track = song.add_track(BuiltinInstrument::Synth)?;
+    let clip = song.add_midi_take(track, 0, 3840,
+        vec![Note { id: 0, pitch: 60, velocity: 87, start: 0, length: 120 }], vec![])?;
+    let mix = Change::SetInstrumentMacro {
+        track, r#macro: super::instrument::InstrumentMacro::Brightness, value: 65,
+    };
+    let base = project_base(&song, std::slice::from_ref(&mix));
+    assert!(base.patterns[0].notes.is_empty());
+    assert_eq!(base.patterns[0].length, 3840);
+    assert!(project_dependency(&base, &song, &mix));
+    let resize = Change::ResizeClip { clip, length: 1920 };
+    let original = project_base(&song, std::slice::from_ref(&resize));
+    song.apply(Change::InsertNote { clip, note: Note { id: 0, pitch: 67, velocity: 90, start: 300, length: 120 } })?;
+    assert!(!project_dependency(&original, &song, &resize));
+    assert!(project_dependency(&base, &song, &mix));
+    song.apply(mix.clone())?;
+    assert!(!project_dependency(&base, &song, &mix));
+    Ok(())
 }

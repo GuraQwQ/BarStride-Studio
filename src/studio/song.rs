@@ -6,6 +6,7 @@ use std::{
     fs,
     io::ErrorKind,
     path::Path,
+    rc::Rc,
 };
 
 use crate::project::{Project as LegacyProject, Result, TICKS_PER_BEAT, ensure, write_file};
@@ -769,7 +770,8 @@ pub struct Song {
     pub(super) automation_clips: Vec<super::mix_recipe::AutomationClip>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     agent_locked_clips: BTreeSet<u32>,
-    pub(super) patterns: Vec<Pattern>,
+    // 历史、候选和桌面读视图共享不可变乐句，写入统一经 editable_pattern 分离。
+    pub(super) patterns: Vec<Rc<Pattern>>,
 }
 
 #[derive(Default)]
@@ -782,21 +784,33 @@ pub(super) struct ProjectHistory {
 impl ProjectHistory {
     const REFERENCE_BYTES: usize = 512 * 1024 * 1024;
 
+    // 缓存只沿同一栈、同位置的连续相等对象传递。每次引用仍扣除完整字节数。
+    fn reference_len<T: Serialize>(item: &T, size: &mut Option<usize>) -> Result<usize> {
+        if let Some(n) = *size { return Ok(n); }
+        let n = serde_json::to_vec(item)?.len();
+        *size = Some(n);
+        Ok(n)
+    }
+
     pub(super) fn encode(undo: Vec<(&Song, &str)>, redo: Vec<(&Song, &str)>) -> Result<serde_json::Value> {
         use serde_json::{Value, json, to_value};
-        fn items<T: Eq + Serialize>(now: &[T], prev: &[T], id: impl Fn(&T) -> u32, remaining: &mut usize) -> Result<Value> {
+        fn items<T: Eq + Serialize>(now: &[T], prev: &[T], id: impl Fn(&T) -> u32, remaining: &mut usize, sizes: &mut Vec<Option<usize>>) -> Result<Value> {
+            sizes.resize(now.len(), None);
             let mut values = Vec::with_capacity(now.len());
             for (i, item) in now.iter().enumerate() {
-                if prev.get(i) == Some(item) && let Some(left) = remaining.checked_sub(serde_json::to_vec(item)?.len()) {
+                if prev.get(i) == Some(item) && *remaining > 0
+                    && let Some(left) = remaining.checked_sub(ProjectHistory::reference_len(item, &mut sizes[i])?) {
                     *remaining = left;
                     values.push(id(item).into());
                 } else {
+                    sizes[i] = None;
                     values.push(to_value(item)?);
                 }
             }
             Ok(Value::Array(values))
         }
         fn stack(entries: Vec<(&Song, &str)>, remaining: &mut usize) -> Result<Value> {
+            let (mut tracks, mut patterns) = (Vec::new(), Vec::new());
             let mut prior: Option<&Song> = None;
             let mut out = Vec::with_capacity(entries.len());
             for (song, label) in entries {
@@ -804,8 +818,8 @@ impl ProjectHistory {
                 head.tracks.clear();
                 head.patterns.clear();
                 let mut row = to_value(head)?;
-                row["tracks"] = items(&song.tracks, prior.map_or(&[][..], |s| &s.tracks), |t| t.id, remaining)?;
-                row["patterns"] = items(&song.patterns, prior.map_or(&[][..], |s| &s.patterns), |p| p.id, remaining)?;
+                row["tracks"] = items(&song.tracks, prior.map_or(&[][..], |s| &s.tracks), |t| t.id, remaining, &mut tracks)?;
+                row["patterns"] = items(&song.patterns, prior.map_or(&[][..], |s| &s.patterns), |p| p.id, remaining, &mut patterns)?;
                 out.push(Value::Array(vec![row, label.into()]));
                 prior = Some(song);
             }
@@ -826,30 +840,33 @@ impl ProjectHistory {
             redo: Vec<(Value, String)>,
         }
         fn items<T: Clone + Serialize + serde::de::DeserializeOwned>(
-            field: &mut Value, prev: &[T], id: impl Fn(&T) -> u32, remaining: &mut usize,
+            field: &mut Value, prev: &[T], id: impl Fn(&T) -> u32, remaining: &mut usize, sizes: &mut Vec<Option<usize>>,
         ) -> Result<Vec<T>> {
             let rows = std::mem::replace(field, Value::Array(vec![]));
             let Value::Array(rows) = rows else { return Err("历史对象需要数组".into()) };
+            sizes.resize(rows.len(), None);
             let mut values = Vec::with_capacity(rows.len());
             for (i, row) in rows.into_iter().enumerate() {
                 if let Some(key) = row.as_u64() {
                     let old = prev.get(i).filter(|v| u64::from(id(v)) == key).ok_or("工程历史引用无效")?;
-                    *remaining = remaining.checked_sub(serde_json::to_vec(old)?.len()).ok_or("工程历史展开过大")?;
+                    *remaining = remaining.checked_sub(ProjectHistory::reference_len(old, &mut sizes[i])?).ok_or("工程历史展开过大")?;
                     values.push(old.clone());
                 } else {
+                    sizes[i] = None;
                     values.push(from_value(row)?);
                 }
             }
             Ok(values)
         }
         fn stack(entries: Vec<(Value, String)>, remaining: &mut usize) -> Result<Vec<(Song, String)>> {
+            let (mut track_sizes, mut pattern_sizes) = (Vec::new(), Vec::new());
             let mut result: Vec<(Song, String)> = Vec::with_capacity(entries.len());
             for (mut row, label) in entries {
                 ensure(row.is_object(), "无效的工程历史")?;
                 migrate_song(&mut row)?;
                 let prior = result.last().map(|(song, _)| song);
-                let tracks = items(&mut row["tracks"], prior.map_or(&[][..], |s| &s.tracks), |t| t.id, remaining)?;
-                let patterns = items(&mut row["patterns"], prior.map_or(&[][..], |s| &s.patterns), |p| p.id, remaining)?;
+                let tracks = items(&mut row["tracks"], prior.map_or(&[][..], |s| &s.tracks), |t| t.id, remaining, &mut track_sizes)?;
+                let patterns = items(&mut row["patterns"], prior.map_or(&[][..], |s| &s.patterns), |p| p.id, remaining, &mut pattern_sizes)?;
                 let mut song: Song = from_value(row)?;
                 song.tracks = tracks;
                 song.patterns = patterns;
@@ -879,6 +896,13 @@ fn history_reuses_only_unchanged_items_in_each_stack() -> Result<()> {
     let history = ProjectHistory::decode(data.clone())?;
     assert_eq!(history.undo, history.redo);
     assert_eq!(history.undo[1].0, b);
+    assert!(Rc::ptr_eq(&history.undo[0].0.patterns[0], &history.undo[1].0.patterns[0]));
+    let clip = b.tracks[0].clips[0].id;
+    b.apply(Change::InsertNote { clip, note: Note { id: 0, pitch: 64, start: 0, length: 240, velocity: 90 } })?;
+    assert!(a.patterns[0].notes.is_empty());
+    let changed = ProjectHistory::encode(vec![(&a, "甲"), (&a, "乙"), (&b, "丙"), (&b, "丁")], vec![])?;
+    assert!(changed["undo"][2][0]["patterns"][0].is_object());
+    assert_eq!(ProjectHistory::decode(changed)?.undo[3].0, b);
     data["redo"][0][0]["tracks"][0] = id.into();
     assert!(ProjectHistory::decode(data).is_err());
     Ok(())
@@ -1243,7 +1267,7 @@ impl Song {
                     start: 0,
                     length: 2 * BAR,
                 })?;
-                song.patterns[0].notes = flat
+                Rc::make_mut(&mut song.patterns[0]).notes = flat
                     .notes
                     .into_iter()
                     .map(|n| Note {
@@ -1483,9 +1507,9 @@ impl Song {
         let shared = self.shared_pattern(c);
         if shared {
             let id = self.allocate()?;
-            let mut copy = self.patterns[index].clone();
+            let mut copy = (*self.patterns[index]).clone();
             copy.id = id;
-            self.patterns.push(copy);
+            self.patterns.push(Rc::new(copy));
             for c in self
                 .tracks
                 .iter_mut()
@@ -1494,9 +1518,9 @@ impl Song {
             {
                 c.pattern = id;
             }
-            return Ok(self.patterns.last_mut().expect("乐句已分离"));
+            return Ok(Rc::make_mut(self.patterns.last_mut().expect("乐句已分离")));
         }
-        Ok(&mut self.patterns[index])
+        Ok(Rc::make_mut(&mut self.patterns[index]))
     }
 
     pub(super) fn set_audio_stretch(&mut self, id: u32, beats: Option<f64>, semitones: i32) -> Result<()> {
@@ -1529,7 +1553,7 @@ impl Song {
                 for note in &mut pattern.notes { note.id = self.allocate()?; }
                 let copy = pattern.id;
                 patterns.insert(clip.pattern, copy);
-                self.patterns.push(pattern);
+                self.patterns.push(Rc::new(pattern));
                 copy
             };
             clip.pattern = pattern_id;
@@ -1597,7 +1621,7 @@ impl Song {
             note.id = self.allocate()?;
         }
         let controls: std::collections::BTreeMap<_, _> = controls.into_iter().map(|event| (event.key(), event)).collect();
-        self.patterns.push(Pattern { id: pattern, length, notes, midi_controls: controls.into_values().collect() });
+        self.patterns.push(Rc::new(Pattern { id: pattern, length, notes, midi_controls: controls.into_values().collect() }));
         self.track_mut(track)?.clips.push(Clip { id: clip, start, pattern });
         Ok(clip)
     }
@@ -1907,12 +1931,12 @@ impl Song {
                 self.track_mut(track)?
                     .clips
                     .push(Clip { id, start, pattern });
-                self.patterns.push(Pattern {
+                self.patterns.push(Rc::new(Pattern {
                     id: pattern,
                     length,
                     notes: Vec::new(),
                     midi_controls: Vec::new(),
-                });
+                }));
                 Ok(Some(id))
             }
             Change::MoveClip { clip, start } => {
@@ -1984,17 +2008,15 @@ impl Song {
                     start.checked_add(pattern.length).is_some_and(|end| end <= self.timing().end_tick()),
                     "复制片段超出工程范围",
                 )?;
-                let mut pattern = pattern.clone();
+                let mut pattern_id = pattern.id;
+                let copy = (!shared_pattern).then(|| pattern.clone());
                 let id = self.allocate()?;
-                if !shared_pattern {
-                    pattern.id = self.allocate()?;
-                    self.patterns.push(pattern.clone());
+                if let Some(mut copy) = copy {
+                    pattern_id = self.allocate()?;
+                    copy.id = pattern_id;
+                    self.patterns.push(Rc::new(copy));
                 }
-                self.track_mut(track)?.clips.push(Clip {
-                    id,
-                    start,
-                    pattern: pattern.id,
-                });
+                self.track_mut(track)?.clips.push(Clip { id, start, pattern: pattern_id });
                 Ok(Some(id))
             }
             Change::MoveClipToTrack { clip, track, start } => {

@@ -471,7 +471,7 @@
     readingSnapshot = true;
     const stamp = mutation;
     try {
-      const next = await studio.snapshot();
+      const next = await studio.snapshot(snapshot);
       if (stamp === mutation && !busy) {
         if (!recording) error = '';
         showSnapshot(next);
@@ -651,7 +651,7 @@
       const midi = action.kind === 'import_midi' ? await studio.importMidi(action.path, action.start) : null;
       const next = midi ? { snapshot: await studio.snapshot(), created: midi.first_clip }
         : action.kind === 'drop_drum_pad' ? { snapshot: await studio.dropDrumPad(action.track, action.key, action.file), created: null }
-        : await studio.dispatch(action, reviewId);
+        : await studio.dispatch(action, reviewId, snapshot);
       const hadCandidate = !!snapshot?.candidate;
       showSnapshot(next.snapshot, action, next.created);
       if (action.kind === 'save') status = `已保存 ${next.snapshot.project.name}`;

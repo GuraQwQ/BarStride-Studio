@@ -530,6 +530,7 @@ pub struct StudioSession {
     pub collection:Option<Value>,
     pub(super) blind_review: Option<super::candidate_review::BlindReview>,
     pub(crate) workbench: Workbench,
+    pub(super) desktop_patterns: super::snapshot::DesktopPatterns,
     pub(super) conversations: Conversations,
     pub(crate) export_job: Option<ExportJob>,
     pub(crate) separation: super::transcription::stems::Separation,
@@ -627,6 +628,7 @@ impl StudioSession {
         conversations.reconcile_goals(&workbench);
         Ok(Self {
             workbench,
+            desktop_patterns: Default::default(),
             script:None,
             collection:None,
             blind_review: None,

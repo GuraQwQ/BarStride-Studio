@@ -254,13 +254,6 @@ impl Workbench {
 
     fn write_project(&self, path: &Path, song: &Song, edit: Option<&History>) -> Result<()> {
         type Entry<'a> = (&'a Song, &'a str);
-        #[derive(Serialize)]
-        struct ProjectFile<'a> {
-            #[serde(flatten)]
-            song: &'a Song,
-            history: serde_json::Value,
-        }
-
         let mut undo: Vec<Entry<'_>> = self.undo.iter().map(|(s, l)| (s, l.as_str())).collect();
         let mut redo: Vec<Entry<'_>> = self.redo.iter().map(|(s, l)| (s, l.as_str())).collect();
         match edit {
@@ -279,10 +272,8 @@ impl Workbench {
         write_file(path, |file| {
             use std::io::{BufWriter, Write};
             let mut out = BufWriter::with_capacity(64 * 1024, file);
-            let mut doc = serde_json::to_value(ProjectFile {
-                song,
-                history: super::song::ProjectHistory::encode(undo, redo)?,
-            })?;
+            let mut doc = serde_json::to_value(song)?;
+            doc["history"] = super::song::ProjectHistory::encode(undo, redo)?;
             super::plugin_states::pack(&mut doc)?;
             serde_json::to_writer(&mut out, &doc)?;
             out.flush()?;
