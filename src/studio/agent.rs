@@ -549,6 +549,7 @@ impl Conversation {
         focus: Option<&str>,
         model: ModelSelection,
         listen: bool,
+        level_mode: super::analysis::ReviewLevel,
     ) -> Result<()> {
         ensure(!self.goal_running(), "请先暂停当前 Goal")?;
         let (target, report) = candidate_review::inspect(workbench)?;
@@ -562,7 +563,8 @@ impl Conversation {
                 .filter(|entry| entry.role == Role::User)
                 .map_or(Value::Null, |entry| json!({"prompt":entry.text,"selection":entry.target}))
         };
-        let review_windows = if report["projectable"] == true { candidate_review::windows(workbench, listen) } else { vec![] };
+        let mut review_windows = if report["projectable"] == true { candidate_review::windows(workbench, listen) } else { vec![] };
+        for window in &mut review_windows { window.level_mode = level_mode; }
         let (prompt,ids,total) = candidate_review::prompt(focus, intent, report)?;
         self.start_inner(
             Some(&workbench.project),

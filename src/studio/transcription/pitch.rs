@@ -617,6 +617,9 @@ pub(super) fn analyze(samples: &[f32], side: &[f32], rate: u32) -> Vec<DetectedN
                 && !roles[start][p].is_empty()
                 && !roles[i][p].is_empty()
                 && frames[i][p].level > 0.
+                // 平滑会把同一上升沿向前扩展几帧，短片段没有独立的前音就不拆成重击。
+                && (i - start > 8 || frames[start..i - 2].iter()
+                    .any(|f| f[p].amplitude >= frames[i - 2][p].amplitude.max(frames[i + 1][p].amplitude * 0.12)))
                 && frames[i + 1][p].amplitude > frames[i - 2][p].amplitude * 1.8
                 && frames[i + 1][p].amplitude > frames[i - 4][p].amplitude * 0.75
                 && (frames[i + 1][p].overtones > frames[i - 2][p].overtones * 1.35
@@ -1221,6 +1224,19 @@ mod tests {
                 .iter()
                 .any(|n| n.pitch == 72 && (n.start_s - 0.3).abs() <= 0.05)
         );
+    }
+
+    #[test]
+    fn bs_24_single_attack_after_silence() {
+        let mut samples = chord_audio(&[(70, 0.14), (82, 0.06)]);
+        samples[..1200].fill(0.);
+        for (i, x) in samples[1200..].iter_mut().enumerate() {
+            *x *= (i as f32 / 60.).min(1.) * (-3.6 * i as f32 / 12000.).exp();
+        }
+        let notes = analyze(&samples, &[], 12000);
+        let hits: Vec<_> = notes.iter().filter(|n| n.pitch == 70).collect();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!((hits[0].start_s - 0.1).abs() <= 0.05);
     }
 
     #[test]

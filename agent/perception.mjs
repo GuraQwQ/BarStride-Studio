@@ -140,6 +140,7 @@ export function perception(binding, request, isolated, report) {
       return ["analyze_transcription",{clip:clip.id, start_s:0, end_s:Math.min(clip.duration_s,16), focus,
         limit:effective()==="enhanced"?32:12, ...(["notes","full"].includes(focus) && { role })}];
     },
+    protocol,
     get heardPair() { return [...audioByCall.keys()].some(id => delivered.has(id)); },
     guidance() {
       const instruction = available
@@ -161,7 +162,7 @@ export function perception(binding, request, isolated, report) {
       if (!audioByCall.size) return [];
       if (review) {
         const [id, parts] = audioByCall.entries().next().value;
-        if (parts && attachBlind(payload, protocol, parts, binding.audioTransport)) return [id];
+        if (parts?.length === 2 && attachBlind(payload, protocol, parts, binding.audioTransport)) return [id];
         disable("unsupported");
         return [];
       }

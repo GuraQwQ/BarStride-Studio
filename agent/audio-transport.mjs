@@ -39,3 +39,21 @@ export function audioPart(data, encoding = "wav") {
   if (encoding === "typed-wav") part.format = { type: "audio/wav" };
   return part;
 }
+
+// 只接受答卷自身的结构化结论。传输成功和听感是否正确分别记录。
+export function reviewJudgment(text, encoding) {
+  const uncertain = { status: "insufficient_evidence" };
+  if (typeof text !== "string") return uncertain;
+  if (/^(未收到|没有收到|no audio|not received)[。.!]?$/i.test(text.trim())) return { status: "not_received" };
+  let answer;
+  try { answer = JSON.parse(text); } catch { return uncertain; }
+  if (answer?.status === "not_received") return { status: "not_received" };
+  if (!["indistinguishable", "distinguishable"].includes(answer?.status)) return uncertain;
+  const { status, judgment, at_s } = answer;
+  if (typeof judgment !== "string" || !judgment.trim() || judgment.length > 4000
+      || (at_s != null && (!Number.isFinite(at_s) || at_s < 0))) return uncertain;
+  if (/(未收到|没有收到|附件缺失|未提供音频|无法播放|证据不足|no (audio|attachment)|cannot hear|could not access|n['’]ai pas reçu)/i.test(judgment)) return uncertain;
+  if (status === "distinguishable" && /无法区分|听不出|indistinguishable|no difference/i.test(judgment)) return uncertain;
+  if (encoding === "pcm16" && /声像|左[右侧声]|右[侧声]|立体声|\b(left|right|pan|stereo)\b/i.test(judgment)) return uncertain;
+  return { status, judgment: judgment.trim(), at_s };
+}

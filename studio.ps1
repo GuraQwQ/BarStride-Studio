@@ -113,7 +113,7 @@ try {
             $env:BARSTRIDE_AUDIO_CONFIG = $priorAudio
             $env:BARSTRIDE_PRESET_DIR = $priorPresets
         }
-        foreach ($id in '01','02','03','04','05','06','07','08','14','16','25') {
+        foreach ($id in '01','02','03','04','05','06','07','08','14','16','23','25') {
             if (!($report -match "reliability::bs_${id}_.* \.\.\. ok$")) { throw "未执行 BS-$id" }
         }
         return

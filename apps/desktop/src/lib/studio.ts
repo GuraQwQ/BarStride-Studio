@@ -136,7 +136,10 @@ type ReviewEvidence = {
   windows?: ReviewEvidence[];
   detailed_groups?: number[]; enabled_groups?: number;
   window?: { first_bar: number; last_bar: number } | null;
-  measurements?: { difference?: {status: string; reason?: string; rms_dbfs?: number; peak_dbfs?: number; audition_gain_db?: number}; original: ReviewMeter; candidate: ReviewMeter } | null;
+  judgment_status?: 'not_received' | 'insufficient_evidence' | 'indistinguishable' | 'distinguishable' | null;
+  event?: { at_s: number; project_tick: number } | null;
+  measurements?: { level_mode?: 'raw' | 'loudness_matched'; playback?: { evaluation_start_s: number; evaluation_end_s: number };
+    loudness_match?: { status: string; target_lufs?: number; delta_lu?: number }; difference?: {status: string; reason?: string; rms_dbfs?: number; peak_dbfs?: number; audition_gain_db?: number}; original: ReviewMeter; candidate: ReviewMeter } | null;
   audio_delivered: boolean;
   listening_status?: 'judged' | 'unconfirmed' | 'local_only';
   mapping?: { A: 'original' | 'candidate' } | null;
@@ -514,7 +517,7 @@ export type StudioAction =
   | { kind: 'propose_sections_arrangement'; sections: [number, number]; parts?: AccompanimentPart[]; replace?: boolean }
   | { kind: 'propose_drum_fill' | 'propose_bass_transition' | 'propose_voice_leading'; sections: [number, number]; replace?: boolean }
   | { kind: 'agent_control'; operation: AgentControl }
-  | { kind: 'review_candidate'; listen?: boolean; focus?: string; connection?: string; model?: string; thinking?: string }
+  | { kind: 'review_candidate'; listen?: boolean; level_mode?: 'raw' | 'loudness_matched'; focus?: string; connection?: string; model?: string; thinking?: string }
   | { kind: 'send'; clip?: number; section?: number; prompt: string; replace: boolean; firstBar?: number; lastBar?: number; noteIds?: number[];
       mode?: AgentMode; connection?: string; model?: string; thinking?: string; toolCatalog?: 'fixed' | 'on_demand'; musicSkills?: boolean; asyncQuestions?: boolean; predictInput?: boolean; language?: 'zh-CN' | 'en' };
 

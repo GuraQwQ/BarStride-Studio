@@ -595,6 +595,16 @@ fn bs_16_trial_rechecks_final_projection() -> Result<()> {
     use crate::studio::song::MidiControlPoint;
     let (_dir, mut wb) = project()?;
     let (reference, track, clip) = measured_phrase(&mut wb, false)?;
+    let limited = crate::studio::tone::run(
+        &wb,
+        serde_json::from_value(serde_json::json!({"clip":reference,"track":track,
+            "first_bar":1,"last_bar":1,"profiles":["builtin:synth/bright_lead"],
+            "optimize":true,"render_budget":1}))?,
+        None,
+    )?;
+    assert_eq!(limited["render_budget"]["used"], 1);
+    assert_eq!(limited["optimization"]["status"], "budget_exhausted");
+    assert!(wb.render_ceiling.get().is_none() && wb.candidate.is_none());
     stage_tone(
         &mut wb,
         serde_json::json!({"clip":reference,"track":track,"first_bar":1,
@@ -634,5 +644,31 @@ fn bs_16_trial_rechecks_final_projection() -> Result<()> {
     wb.project.track_mut(other)?.name = "伴奏".into();
     wb.accept()?;
     assert_eq!(wb.project.track_mut(other)?.name, "伴奏");
+    Ok(())
+}
+
+#[test]
+#[ignore = "需要同版本引擎"]
+fn bs_23_matched_review_preserves_project() -> Result<()> {
+    let (_dir, mut wb) = project()?;
+    let track = signal(&mut wb, 2, 24000)?;
+    let mut mix = wb.project.track_mut(track)?.mix;
+    mix.db += 6;
+    proposal(&mut wb, Change::Mix { track, mix })?;
+    let original = wb.project.clone();
+    let candidate = wb.candidate_preview(wb.candidate.as_ref().unwrap())?;
+    let request = serde_json::from_str(r#"{"first_bar":1,"last_bar":1}"#)?;
+    let (report, _, _) = analysis::review_pair(
+        &wb,
+        &original,
+        &candidate,
+        request,
+        "bench",
+        false,
+        analysis::ReviewLevel::LoudnessMatched,
+    )?;
+    assert_eq!(report["level_mode"], "loudness_matched");
+    assert!(report["loudness_match"]["delta_lu"].as_f64().unwrap().abs() <= 0.1);
+    assert!(original == wb.project);
     Ok(())
 }

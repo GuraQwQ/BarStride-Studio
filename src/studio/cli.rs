@@ -69,8 +69,8 @@ barstride --project <工程.bar> --candidate-only 仅开放查询、无路径测
       可用 dispatch.cancel_script_replay(change_set_id) 取消，或 dispatch.stage_script_replay(preview_id) 重新暂存。
       dispatch.set_group_limits 的 limits.batch 可选 12/16/20/24，limits.candidate 可选 64/76/88/100，默认 12/64。
       propose_batch.read_set 随候选复核。错误含 error_info.code 和 recovery。每行最多 4 MiB。
-      inspect_candidate.review_windows 最多三窗，prepare_blind_review(audio_listening:true,window_index:0) 仅导出本地匿名 A/B；submit_blind_review(review_id,judgment)
-      提交答卷后揭晓，cancel_blind_review 取消，15 分钟后过期。不会自动上传或采纳。
+      inspect_candidate.review_windows 最多三窗，prepare_blind_review(audio_listening:true,window_index:0,level_mode:raw|loudness_matched) 仅导出本地匿名 A/B。playback 标记有效起止帧和文件相对秒数。submit_blind_review(review_id,judgment,status?)
+      status 选 not_received、insufficient_evidence、indistinguishable 或 distinguishable，后两种才揭晓。自由文本未指定状态时按证据不足处理。cancel_blind_review 取消，15 分钟后过期。不会自动上传或采纳。
       插件 profile 提供类、版本、单位、枚举与映射。物理值或 choice 需 expected_profile 与 parameter_id。
       {"op":"dispatch","action":{"kind":"agent_control","operation":{"op":"set_perception_assist","thread_id":"t1","value":"auto"}}}
       value 可取 auto、light、standard、enhanced，下次任务生效，直接听音仍需启用 audioListening。
@@ -103,7 +103,7 @@ barstride --project <工程.bar> --candidate-only 仅开放查询、无路径测
       render_source（clip、path、可选 start_s/end_s 和 role，最多 30 秒，原音和分离试听均保留声道数。boost_weak 自动补偿或 gain_db 指定增益）
       propose_batch 支持 propose_audio_transcription，按声部指定 role、expected_source 和 corrections，默认复音。按 voice_id 暂存时传同窗 expected_source。新轨可选已安装的内置 instrument，旋律与伴奏默认试奏原声钢琴。已有 track 保留音源。
       compare_transcription（clip 原音频、first_bar、last_bar、可选 track/source/measure_tracks/expected_candidate。逐段比较任意 MIDI，默认优先重扒疑点小节，recheck=false 可关闭。看 bars[].accent_gaps、impact_gaps 与 voices[].octave_layers，按 local_recheck 修订后传 retest 复测）
-      match_timbre（clip、start_s/end_s、可选 stem、family、profiles、surge_search、optimize。family=piano 只试原声钢琴，或选 list_instruments 的 category。family 与 profiles/surge_search 互斥。核对 coverage，省略 clip 标定音色。实际 MIDI 试奏用 track、first_bar、last_bar 和 family、profiles 或 sample_key 替代秒数。optimize 支持内置宏、采样包络和 Surge XT，optimization.groups 需完整暂存并原样传入每组 tone_evidence，可选 source、expected_candidate。实际乐句有效交集 0.4–12 秒）
+      match_timbre（clip、start_s/end_s、可选 stem、family、profiles、surge_search、optimize。family=piano 只试原声钢琴，或选 list_instruments 的 category。family 与 profiles/surge_search 互斥。核对 coverage，省略 clip 标定音色。实际 MIDI 试奏用 track、first_bar、last_bar 和 family、profiles 或 sample_key 替代秒数。optimize 支持内置宏、采样包络和 Surge XT，optimization.groups 需完整暂存并原样传入每组 tone_evidence，可选 source、expected_candidate。实际乐句有效交集 0.4–12 秒。render_budget 为 1–54，coverage.comparison 与 near_tie 提示对照不足及近似并列）
       扒谱先独听原音，先写旋律走向、节奏、乐器假设，再按起音、泛音、左右声道和重复句核验。默认 dsp 无需模型。先用单音色重放实际乐句，检查 voices[].unison_layers 后再叠层。
       render_source、analyze_transcription 和 propose_audio_transcription 可选 stem=drums/bass/other/vocals/guitar/piano（需 HTDemucs 6s）。
       后两项另可选 backend=basic_pitch（需 Basic Pitch，鼓组用默认 dsp）。乐器标签仅为假设。核对声部、音头、延音和逐轨响度后再扩展整曲。
@@ -187,7 +187,7 @@ barstride --project <工程.bar> --candidate-only 仅开放查询、无路径测
   send 可选 asyncQuestions、predictInput（默认均关闭）、language（zh-CN 或 en）。
   conversation.question 存在时用 agent_control 的 answer 传 id 和 answer。异步时可继续独立读取。
   conversation.prediction 仅是临时输入建议，须用户编辑或确认发送。
-  review_candidate（独立模型复核，可选 focus、connection、model、thinking、listen，已授权时默认盲听 A/B）
+  review_candidate（独立模型复核，可选 focus、connection、model、thinking、listen、level_mode，默认 raw，音色可选 loudness_matched，已授权时默认盲听 A/B）
   agent_control（operation.op：set_perception_assist、compact、answer、plan_revise、plan_approve、plan_execute、
     goal_start、goal_pause、goal_resume、goal_redo_part、goal_steer、goal_review、goal_cancel、connection、auth_open、auth_reply、connection_cancel）
     goal_start 和 goal_resume 可传累计 render_budget；goal_steer 可传 guidance 或 protect_clip。
@@ -265,8 +265,8 @@ enum Request {
     CancelMusicScript { token:String },
     ProposeMusicScript { token:String, preview_id:String },
     MusicScriptHistory,
-    PrepareBlindReview { audio_listening: bool, #[serde(default)] window_index: usize },
-    SubmitBlindReview { review_id:String, judgment:String },
+    PrepareBlindReview { audio_listening: bool, #[serde(default)] window_index: usize, #[serde(default)] level_mode: barstride_studio::studio::analysis::ReviewLevel },
+    SubmitBlindReview { review_id:String, judgment:String, status:Option<barstride_studio::studio::JudgmentStatus> },
     CancelBlindReview,
     ProposeStudioPass { context_id:String, pass:barstride_studio::studio::production::Pass },
     InspectArrangement { query: barstride_studio::studio::arrangement_review::Query },
@@ -451,8 +451,8 @@ fn execute(session: &mut StudioSession, request: Request, compact: bool, target:
         Request::CancelMusicScript{token}=>session.cancel_music_script(&token),
         Request::ProposeMusicScript{token,preview_id}=>session.propose_music_script(&token,&preview_id),
         Request::MusicScriptHistory=>Ok(session.music_script_history()),
-        Request::PrepareBlindReview{audio_listening,window_index} => session.prepare_blind_review(audio_listening,window_index),
-        Request::SubmitBlindReview{review_id,judgment} => session.submit_blind_review(&review_id,&judgment),
+        Request::PrepareBlindReview{audio_listening,window_index,level_mode} => session.prepare_blind_review(audio_listening,window_index,level_mode),
+        Request::SubmitBlindReview{review_id,judgment,status} => session.submit_blind_review(&review_id,&judgment,status),
         Request::CancelBlindReview => { session.cancel_blind_review(); Ok(Value::Null) },
         Request::ProposeStudioPass {context_id,pass} => session.propose_studio_pass(&context_id, pass),
         Request::InspectArrangement { query } => session.inspect_arrangement(query),

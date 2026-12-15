@@ -94,6 +94,14 @@ Use a half-open tick range `[start_tick, end_tick)`. Each stereo WAV must fit th
 
 For `match_timbre` with a MIDI track, the reference and bar range must overlap for 0.4–12 seconds. `phrase.frames` excludes pre-roll at 48 kHz. Submit all `optimization.groups` in order through `propose_batch`, preserving each `args.tone_evidence` string. In `inspect_candidate`, check the enabled groups for freshness and the full candidate for `projectable`. Repeat the trial if the source, performance or selected settings have changed. An independent instrument change can omit the evidence.
 
+Fixed probes provide a shortlist. Phrase trials also balance the contribution of loud attacks across the window. Check `coverage.comparison`, `near_tie`, `skipped` and `baseline_distance` before interpreting a rank. A close match does not establish instrument identity. Set `render_budget` from 1 to 54 (default 54). The remaining Goal budget can lower this limit. Inspect `render_budget.used` and `optimization.status` before staging.
+
+## Compare two anonymous takes
+
+Choose a zero-based window from `inspect_candidate.review_windows` (up to three). For local review, call `prepare_blind_review` with `audio_listening: true` and `window_index`. Both this command and `dispatch.review_candidate` accept `level_mode`. The default `raw` preserves level differences. Use `loudness_matched` for timbre. Check the returned mode and `match_status` for fallback to raw if loudness is unavailable or the rendered files miss the 0.1 LU tolerance. File time starts at zero including pre-roll. Evaluate only the interval from `playback.evaluation_start_s` up to, but excluding, `evaluation_end_s`.
+
+Listen to both local files. Send the returned `review_id`, a short `judgment` and a `status` to `submit_blind_review`. Only `distinguishable` and `indistinguishable` reveal the mapping. Use `not_received` for missing audio or `insufficient_evidence` for uncertainty. Free text alone may withhold the mapping. The token expires after 15 minutes. Use `cancel_blind_review` to release the files early.
+
 ## Restore a staged change
 
 After reopening, compact snapshots may contain `recoverable_candidate` with no active `candidate_version`. Check the saved version before proceeding.

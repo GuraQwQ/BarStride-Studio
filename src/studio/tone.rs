@@ -33,6 +33,7 @@ pub struct Query {
     pub limit: Option<usize>,
     #[serde(default)]
     pub optimize: bool,
+    pub render_budget: Option<u64>,
 }
 
 const BANDS: [f64; 9] = [65., 125., 250., 500., 1000., 2000., 4000., 8000., 12000.];
@@ -43,6 +44,8 @@ const PROBE_LUFS: f64 = -36.;
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Shape {
     bands: [f64; 10],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    balanced_bands: Option<[f64; 10]>,
     centroid_hz: f64,
     crest_db: f64,
     side_fraction: f64,
@@ -61,9 +64,11 @@ impl Shape {
             .map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / n as f32).cos())
             .collect();
         let mut bands = [0.; 10];
+        let mut balanced = [0.; 10];
         let mut centroid = 0.;
         // 左右独立取功率，避免反相声像被当成静音。
         for block in frames.windows(n).step_by(n / 2) {
+            let mut local = [0.; 10];
             for channel in 0..2 {
                 for i in 0..n {
                     buf[i] = Complex::new(block[i][channel] * window[i], 0.);
@@ -72,11 +77,18 @@ impl Shape {
                 for (i, x) in buf[1..=n / 2].iter().enumerate() {
                     let hz = (i + 1) as f64 * rate as f64 / n as f64;
                     let power = f64::from(x.norm_sqr());
-                    bands[BANDS.partition_point(|&edge| edge <= hz)] += power;
+                    local[BANDS.partition_point(|&edge| edge <= hz)] += power;
                     centroid += hz * power;
                 }
             }
+            // 逐窗按幅度而非功率加权，降低孤立强起音对整段匹配的影响。
+            let norm = local.iter().sum::<f64>().sqrt().max(1e-10);
+            for (i, energy) in local.into_iter().enumerate() {
+                bands[i] += energy;
+                balanced[i] += energy / norm;
+            }
         }
+        let balanced_total = balanced.iter().sum::<f64>();
         let total = bands.iter().sum::<f64>();
         ensure(total.is_finite() && total > 1e-10, "该窗口无有效声音")?;
         for x in &mut bands {
@@ -115,11 +127,25 @@ impl Shape {
         Ok(Self {
             contour: contour.map(|v| v / sum),
             bands,
+            balanced_bands: Some(balanced.map(|v| v / balanced_total)),
             centroid_hz: centroid / total,
             crest_db: 10. * (peak * peak * 2. * frames.len() as f64 / energy).log10(),
             side_fraction: side / energy,
             attack_ms: 5. * attack as f64,
         })
+    }
+
+    fn score(&self, other: &Self, phrase: bool) -> f64 {
+        let baseline = self.distance(other);
+        if phrase && let (Some(a), Some(b)) = (self.balanced_bands, other.balanced_bands) {
+            let spectral = a
+                .iter()
+                .zip(b)
+                .map(|(x, y)| (x.sqrt() - y.sqrt()).powi(2))
+                .sum::<f64>();
+            return 0.35 * baseline + 0.65 * (0.5 * spectral).sqrt();
+        }
+        baseline
     }
 
     pub(super) fn distance(&self, other: &Self) -> f64 {
@@ -191,7 +217,7 @@ struct Calibration {
     suggested_track_db: Option<i32>,
 }
 
-const TONE_ALGORITHM: &str = "phrase-spectrum-v1";
+const TONE_ALGORITHM: &str = "phrase-balanced-v2";
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -657,7 +683,7 @@ fn design(
     use super::song::PluginParameterValue;
     let (mut song, pitches) = phrase(wb, id, performance)?;
     let track = song.tracks[0].id;
-    let before = base.shape.distance(target);
+    let before = base.shape.score(target, performance.is_some());
     let mut best = before;
     let mut trials = Vec::new();
     let mut groups = Vec::new();
@@ -699,7 +725,7 @@ fn design(
         let mut params = instrument::parameters(wb, &song, track)?;
         let profile = super::plugin_profile::describe(&song, track, 0, &mut params)?;
         let control = render(wb, &song, &pitches, performance)?;
-        repeat_error = (control.shape.distance(target) - before).abs();
+        repeat_error = (control.shape.score(target, performance.is_some()) - before).abs();
         let brighter = target.centroid_hz > base.shape.centroid_hz;
         let longer = target.crest_db < base.shape.crest_db;
         for (name, up) in [
@@ -733,6 +759,19 @@ fn design(
         }
     }
     for (mut change, mut report) in options {
+        if spent(wb) || best <= 0.001 {
+            break;
+        }
+        // 随机预设预留末次复测，未经确认的改善不生成提案。
+        if !custom
+            && wb
+                .render_ceiling
+                .get()
+                .is_some_and(|limit| wb.excerpt_render_stats().0 + 1 >= limit)
+        {
+            trials.push(json!({"skipped":"confirmation_budget"}));
+            break;
+        }
         let mut alt = song.clone();
         if let Change::ConfigureSample { key, settings, .. } = &mut change {
             let pad = &alt.tracks[0].drum_pads[key];
@@ -747,8 +786,17 @@ fn design(
             report["release_ms"] = json!(settings.release_ms);
         }
         alt.apply(change)?;
-        let result = render(wb, &alt, &pitches, performance)?;
-        let distance = result.shape.distance(target);
+        let result = match render(wb, &alt, &pitches, performance) {
+            Ok(data) => data,
+            Err(error) => {
+                report["error"] = json!(error.to_string());
+                trials.push(report);
+                continue;
+            }
+        };
+        report["lufs"] = json!(result.lufs);
+        report["true_peak_dbtp"] = json!(result.true_peak_dbtp);
+        let distance = result.shape.score(target, performance.is_some());
         let improved = distance + 0.001 + repeat_error < best;
         report["distance"] = json!(distance);
         report["improved"] = json!(improved);
@@ -763,9 +811,13 @@ fn design(
     }
     if best < before && !custom {
         // 合成器可含自由振荡和随机调制，要求独立复测也优于基准。
-        let confirmed = render(wb, &song, &pitches, performance)?
-            .shape
-            .distance(target);
+        let confirmed = match render(wb, &song, &pitches, performance) {
+            Ok(data) => data.shape.score(target, performance.is_some()),
+            Err(error) => {
+                trials.push(json!({"confirmation_error":error.to_string()}));
+                before
+            }
+        };
         best = best.max(confirmed);
         if best + repeat_error + 0.001 >= before {
             best = before;
@@ -803,12 +855,12 @@ fn optimize(
     }
     let (mut song, pitches) = phrase(wb, id, performance)?;
     let track = song.tracks[0].id;
-    let before = base.shape.distance(target);
+    let before = base.shape.score(target, performance.is_some());
     let mut best = before;
     let mut trials = Vec::new();
     let mut db = base.suggested_track_db;
     use InstrumentMacro::*;
-    for (control, value) in [
+    let mut probes = vec![
         (
             Brightness,
             if target.centroid_hz > base.shape.centroid_hz {
@@ -843,21 +895,58 @@ fn optimize(
         ),
         (Dynamics, 35),
         (Space, 20),
-    ] {
-        if !instrument::supported_macro(&song.tracks[0], control) {
-            continue;
+    ]
+    .into_iter()
+    .map(|setting| vec![setting])
+    .collect::<Vec<_>>();
+    if performance.is_some() {
+        // 两个音色宏可能相互抵消。先试单参数，再结对探测同向变化。
+        probes.splice(
+            2..2,
+            [25, 75, 10, 90].map(|v| vec![(Brightness, v), (Body, v)]),
+        );
+    }
+    let mut tried = Vec::new();
+    for settings in probes {
+        if best <= 0.001 || spent(wb) {
+            break;
         }
         let mut alt = song.clone();
-        alt.apply(Change::SetInstrumentMacro {
-            track,
-            r#macro: control,
-            value,
-        })?;
-        let trial = render(wb, &alt, &pitches, performance)?;
-        let distance = trial.shape.distance(target);
+        if settings
+            .iter()
+            .any(|(key, _)| !instrument::supported_macro(&alt.tracks[0], *key))
+        {
+            continue;
+        }
+        for &(control, value) in &settings {
+            alt.apply(Change::SetInstrumentMacro {
+                track,
+                r#macro: control,
+                value,
+            })?;
+        }
+        let values = &alt.tracks[0].instrument_macros;
+        if values == &song.tracks[0].instrument_macros || tried.contains(values) {
+            continue;
+        }
+        tried.push(values.clone());
+        let trial = match render(wb, &alt, &pitches, performance) {
+            Ok(data) => data,
+            Err(error) => {
+                trials.push(json!({"settings":settings,"error":error.to_string()}));
+                continue;
+            }
+        };
+        let distance = trial.shape.score(target, performance.is_some());
         // 阻止数值舍入或极微弱的波形波动触发调参。
         let improved = distance + 0.001 < best;
-        trials.push(json!({"macro":control,"value":value,"distance":distance,"improved":improved}));
+        let mut entry = json!({"settings":settings,"distance":distance,"improved":improved,
+            "lufs":trial.lufs,"true_peak_dbtp":trial.true_peak_dbtp});
+        if let [(key, value)] = settings.as_slice() {
+            entry["macro"] = json!(key);
+            entry["value"] = json!(value);
+        }
+        trials.push(entry);
         if improved {
             best = distance;
             db = trial.suggested_track_db;
@@ -890,7 +979,29 @@ fn in_family(profile: &instrument::InstrumentProfile, family: &str) -> bool {
     }
 }
 
-pub(super) fn run(wb: &Workbench, mut q: Query, draft: Option<&Song>) -> Result<Value> {
+fn spent(wb: &Workbench) -> bool {
+    wb.render_ceiling
+        .get()
+        .is_some_and(|n| wb.excerpt_render_stats().0 >= n)
+}
+
+pub(super) fn run(wb: &Workbench, q: Query, draft: Option<&Song>) -> Result<Value> {
+    let before = wb.excerpt_render_stats().0;
+    let cap = q.render_budget.unwrap_or(54);
+    ensure((1..=54).contains(&cap), "试奏渲染预算为 1–54 次")?;
+    let previous = wb.render_ceiling.get();
+    let ceiling = previous.unwrap_or(u64::MAX).min(before.saturating_add(cap));
+    wb.render_ceiling.set(Some(ceiling));
+    let result = search(wb, q, draft);
+    wb.render_ceiling.set(previous);
+    let mut report = result?;
+    let used = wb.excerpt_render_stats().0 - before;
+    report["render_budget"] = json!({"limit":ceiling.saturating_sub(before),"used":used,
+        "exhausted":before+used>=ceiling});
+    Ok(report)
+}
+
+fn search(wb: &Workbench, mut q: Query, draft: Option<&Song>) -> Result<Value> {
     if let Some(key) = q.sample_key {
         ensure(
             (36..=51).contains(&key)
@@ -1013,10 +1124,16 @@ pub(super) fn run(wb: &Workbench, mut q: Query, draft: Option<&Song>) -> Result<
     let mut hits = 0;
     let mut seen = std::collections::HashSet::new();
     for id in ids.iter().filter(|id| seen.insert(*id)) {
+        if spent(wb) && trial.is_some() {
+            skipped.push(json!({"profile_id":id,"reason":"render_budget_exhausted"}));
+            continue;
+        }
         match measure(id) {
             Ok((data, hit)) => {
                 hits += usize::from(hit);
-                let distance = target.as_ref().map(|shape| shape.distance(&data.shape));
+                let distance = target
+                    .as_ref()
+                    .map(|shape| shape.score(&data.shape, trial.is_some()));
                 ranked.push((distance, id, data));
             }
             Err(e) => skipped.push(json!({"profile_id":id,"reason":e.to_string()})),
@@ -1040,15 +1157,60 @@ pub(super) fn run(wb: &Workbench, mut q: Query, draft: Option<&Song>) -> Result<
     {
         caveats.push("本次没有原声钢琴对照。若听到琴键或击弦音头，用 family=piano 单独试奏，勿仅凭排名改写原声乐器。");
     }
+    let nearest = ranked.first().and_then(|r| r.0);
+    let gap = nearest
+        .zip(ranked.get(1).and_then(|r| r.0))
+        .map(|(a, b)| b - a);
+    let sufficient =
+        trial.is_some() && nearest.is_some_and(|v| v <= 0.05) && gap.is_some_and(|v| v >= 0.01);
+    if target.is_some() && !sufficient {
+        caveats.push("无充分对照。请补充音源或对齐 MIDI 复听，不能由排名推断乐器身份。");
+    }
     let mut tuning = None;
     if q.optimize
         && let Some(target) = &target
         && let Some((_, id, base)) = ranked.first()
     {
-        if id.starts_with("personal:"){caveats.push("请先暂存个人音色，再在候选上试调。");} else if *id == "builtin:drums/custom" && q.sample_key.is_none() {
+        if id.starts_with("personal:") {
+            caveats.push("请先暂存个人音色，再在候选上试调。");
+            tuning = Some(
+                json!({"profile_id":id,"status":"requires_staging","groups":[],"preview_only":true}),
+            );
+        } else if *id == "builtin:drums/custom" && q.sample_key.is_none() {
+            tuning = Some(
+                json!({"profile_id":id,"status":"requires_sample_key","groups":[],"preview_only":true}),
+            );
             caveats.push("已比较整套采样映射。指定 sample_key 后可逐键优化包络。");
         } else {
-            let mut result = optimize(wb, target, id, base, trial.as_ref())?;
+            let mut result = if spent(wb) {
+                json!({"profile_id":id,"trials":[],"groups":[],"preview_only":true})
+            } else {
+                optimize(wb, target, id, base, trial.as_ref())?
+            };
+            let trials = result["trials"].as_array().unwrap();
+            let status = if result["groups"][0].is_object() {
+                "improved"
+            } else if trials
+                .iter()
+                .any(|row| row["error"].is_string() || row["confirmation_error"].is_string())
+            {
+                "render_failed"
+            } else if result["before"].as_f64().is_some_and(|v| v <= 0.001) {
+                "already_close"
+            } else if spent(wb)
+                || trials
+                    .iter()
+                    .any(|row| row["skipped"] == "confirmation_budget")
+            {
+                "budget_exhausted"
+            } else if trials.is_empty() {
+                "no_writable_parameters"
+            } else if trial.is_none() && result["distance"].as_f64() < result["before"].as_f64() {
+                "probe_only"
+            } else {
+                "no_improvement"
+            };
+            result["status"] = json!(status);
             if let (Some(t), Some(reference)) = (&trial, reference_id)
                 && result["groups"][0].is_object()
             {
@@ -1074,12 +1236,14 @@ pub(super) fn run(wb: &Workbench, mut q: Query, draft: Option<&Song>) -> Result<
         .take(limit)
         .map(|(distance, id, data)| {
             json!({
-                "profile_id":id,"category":instrument::PROFILES.iter().find(|p|p.id==id.as_str()).map(|p|p.category), "distance":distance,"calibration":data
+                "profile_id":id,"category":instrument::PROFILES.iter().find(|p|p.id==id.as_str()).map(|p|p.category), "distance":distance,"baseline_distance":target.as_ref().map(|t| t.distance(&data.shape)),"calibration":data
             })
         })
         .collect();
     Ok(
-        json!({"personal":super::personal::suggestions(target.as_ref())?,"reference":target,"stem":q.stem,"family":q.family,"coverage":{"restricted":restricted,"piano_tested":has_piano,"piano_controls":piano_controls,"caveats":caveats},"matches":matches,"count":ranked.len(),"cache_hits":hits,"skipped":skipped,
+        json!({"personal":super::personal::suggestions(target.as_ref())?,"reference":target,"stem":q.stem,"family":q.family,"coverage":{"algorithm":if trial.is_some(){TONE_ALGORITHM}else{"fixed-spectrum-v1"},
+            "comparison":if target.is_none(){"calibration"}else if sufficient{"close_match"}else{"insufficient"},
+            "runner_up_gap":gap,"near_tie":gap.is_some_and(|d|d<0.01),"tested":ranked.len(),"restricted":restricted,"piano_tested":has_piano,"piano_controls":piano_controls,"caveats":caveats},"matches":matches,"count":ranked.len(),"cache_hits":hits,"skipped":skipped,
         "optimization":tuning,"band_edges_hz":BANDS,"phrase":trial.as_ref().map(|t|&t.detail),"velocities":trial.is_none().then_some(VELOCITIES),"probe_db":-14,"probe_target_lufs":trial.is_none().then_some(PROBE_LUFS),
         "notes":if trial.is_some() {"同一乐句保留音符与 MIDI 控制，居中干声和统一推子。换琴从默认宏起步，自定义采样保留整套映射。距离只表示谱形接近，混音中的其他声部会干扰，须复听音头和尾音。"} else {"距离越小谱形越接近，非乐器识别概率。优先选独奏片段，混合音会干扰排序。固定乐句按 probe_target_lufs 和 −3 dBTP 余量估算推子，须按实际 MIDI 复测。"}}),
     )
@@ -1102,7 +1266,11 @@ fn matching_is_gain_independent_and_preserves_side_energy() {
     };
     let a = wave(220., 1.);
     assert!(a.side_fraction > 0.99 && a.distance(&wave(220., 0.125)) < 0.001);
-    assert!(a.distance(&wave(880., 1.)) > 0.5);
+    let other = wave(880., 1.);
+    assert!(a.distance(&other) > 0.5);
+    assert_eq!(a.score(&other, false), a.distance(&other));
+    assert!(a.score(&wave(220., 0.125), true) < 0.001);
+    assert!(a.score(&other, true) > 0.5);
     assert!(Shape::measure(&[[0.; 2]; 4800], 48000).is_err());
     let mut strikes = vec![[0.; 2]; 48000];
     strikes[..2400].fill([0.4; 2]);

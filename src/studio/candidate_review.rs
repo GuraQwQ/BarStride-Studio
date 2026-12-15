@@ -125,11 +125,27 @@ pub(super) fn prompt(
     ))
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize, schemars::JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum JudgmentStatus {
+    NotReceived,
+    Indistinguishable,
+    Distinguishable,
+    InsufficientEvidence,
+}
+
+impl JudgmentStatus {
+    fn answered(self) -> bool {
+        matches!(self, Self::Indistinguishable | Self::Distinguishable)
+    }
+}
+
 #[derive(Clone, Copy, Serialize)]
 pub(super) struct ReviewWindow {
     first_bar: u32,
     last_bar: u32,
     listen: bool,
+    pub(super) level_mode: super::analysis::ReviewLevel,
 }
 
 /// 供能在本机直接听 WAV 的独立审查者使用。令牌只在当前工作台和当前候选有效。
@@ -170,7 +186,12 @@ impl BlindReview {
 }
 
 impl super::session::StudioSession {
-    pub fn prepare_blind_review(&mut self, audio_listening: bool, index: usize) -> Result<Value> {
+    pub fn prepare_blind_review(
+        &mut self,
+        audio_listening: bool,
+        index: usize,
+        level_mode: super::analysis::ReviewLevel,
+    ) -> Result<Value> {
         use std::hash::{BuildHasher, RandomState};
         ensure(audio_listening, "请显式授权本次本地盲听导出")?;
         ensure(
@@ -184,10 +205,11 @@ impl super::session::StudioSession {
             "请先切换到候选所属会话",
         )?;
         let target = ReviewTarget::current(wb)?;
-        let scope = windows(wb, true)
+        let mut scope = windows(wb, true)
             .get(index)
             .copied()
             .ok_or("请选择 inspect_candidate.review_windows 中的窗口，从 0 起算")?;
+        scope.level_mode = level_mode;
         let mut evidence = ReviewEvidence::default();
         let mut receipt = evidence.prepare(wb, &target, scope, true, false)?;
         let token = format!(
@@ -209,7 +231,12 @@ impl super::session::StudioSession {
         Ok(receipt)
     }
 
-    pub fn submit_blind_review(&mut self, review_id: &str, judgment: &str) -> Result<Value> {
+    pub fn submit_blind_review(
+        &mut self,
+        review_id: &str,
+        judgment: &str,
+        status: Option<JudgmentStatus>,
+    ) -> Result<Value> {
         let text = judgment.trim();
         ensure(
             !text.is_empty() && text.chars().count() <= 4000,
@@ -230,7 +257,16 @@ impl super::session::StudioSession {
             BlindReview::hashes(&review.evidence)? == review.hashes,
             "盲听音频已变化，请重新准备",
         )?;
-        review.evidence.judgment = Some(text.into());
+        let status = match text {
+            "未收到" => JudgmentStatus::NotReceived,
+            "证据不足" => JudgmentStatus::InsufficientEvidence,
+            "无法区分" | "听不出区别" => {
+                status.unwrap_or(JudgmentStatus::Indistinguishable)
+            }
+            _ => status.unwrap_or(JudgmentStatus::InsufficientEvidence),
+        };
+        review.evidence.status = Some(status);
+        review.evidence.judgment = status.answered().then(|| text.into());
         let mut evidence = review.evidence.view(Some(review.window));
         evidence["source"] = json!("external_local");
         let report = ModelReview {
@@ -315,6 +351,7 @@ pub(super) fn windows(wb: &Workbench, listen: bool) -> Vec<ReviewWindow> {
                 first_bar: a,
                 last_bar: b,
                 listen,
+                level_mode: Default::default(),
             });
             next = b + 1;
         }
@@ -332,6 +369,9 @@ pub(super) struct ReviewEvidence {
     delivered: bool,
     revealed: bool,
     judgment: Option<String>,
+    status: Option<JudgmentStatus>,
+    transport: Value,
+    event: Value,
     issue: Option<String>,
     scratch: Option<tempfile::TempDir>,
 }
@@ -364,7 +404,8 @@ impl ReviewEvidence {
             "local_only"
         };
         json!({"window":window, "measurements":self.measurements, "audio_delivered":self.delivered,
-            "listening_status":listening_status,
+            "listening_status":listening_status,"judgment_status":self.status,
+            "transport":self.transport,"event":self.event,
             "detailed_groups":self.detailed,"enabled_groups":self.total,
             "judgment":self.judgment, "mapping":mapping, "issue":self.issue})
     }
@@ -413,25 +454,59 @@ impl ReviewEvidence {
                 if let Err(error) = &result {
                     self.issue = Some(error.to_string());
                 }
-                result
+                let mut receipt = result?;
+                if self.scratch.is_some() {
+                    let hashes = BlindReview::hashes(self)?;
+                    receipt["sha256"] = json!(hashes.map(|h| super::project_assets::hex(&h)));
+                }
+                Ok(receipt)
             }
             "review_reveal" => {
                 ensure(
                     self.call.is_some() && !self.revealed,
                     "当前没有待揭晓的复核",
                 )?;
-                if self.delivered && args["missing"] == true {
-                    self.issue = Some("模型未确认收到音频，仅依据本地证据复核".into());
-                } else if !self.delivered {
-                    self.issue =
-                        Some("连接未送达音频，仅使用测量证据。可用 CLI 本地匿名盲听复核。".into());
-                } else if self.delivered {
-                    let text = args["judgment"].as_str().unwrap_or("").trim();
+                let mut status: JudgmentStatus = serde_json::from_value(args["status"].clone())?;
+                let text = args["judgment"].as_str().unwrap_or("").trim();
+                if !self.delivered {
+                    status = JudgmentStatus::NotReceived;
+                    self.issue = Some("连接未送达音频，仅使用测量证据".into());
+                } else if !authorized || !scope.listen || self.scratch.is_none() {
+                    status = JudgmentStatus::InsufficientEvidence;
+                    self.issue = Some("听音授权或附件已失效，未采信判断".into());
+                }
+                if status.answered() {
                     ensure(
                         !text.is_empty() && text.chars().count() <= 4000,
-                        "请先提交盲听判断",
+                        "盲听答卷无效",
                     )?;
+                    if let Some(seconds) = args["at_s"].as_f64() {
+                        let window = &self.measurements["playback"];
+                        let start = window["play_start_frame"].as_u64().ok_or("试听时间缺失")?;
+                        let frame = start.saturating_add((seconds * 48000.).round() as u64);
+                        if seconds < 0.
+                            || frame < window["evaluation_start_frame"].as_u64().unwrap_or(0)
+                            || frame >= window["end_frame_exclusive"].as_u64().unwrap_or(0)
+                        {
+                            status = JudgmentStatus::InsufficientEvidence;
+                            self.issue = Some("答卷时间在有效评价窗口之外".into());
+                        } else {
+                            self.event = json!({"at_s":seconds,"project_frame":frame,
+                                "project_tick":workbench.project.timing().tick_at_seconds(frame as f64/48000.)});
+                        }
+                    }
+                }
+                self.status = Some(status);
+                if status.answered() {
                     self.judgment = Some(text.to_owned());
+                } else if self.issue.is_none() {
+                    self.issue = Some("模型未确认收到音频或证据不足，仅依据本地证据复核".into());
+                }
+                self.transport = json!({});
+                for field in ["provider", "model", "protocol", "request_id", "encoding"] {
+                    if let Some(value) = args[field].as_str().filter(|s| s.len() <= 160) {
+                        self.transport[field] = json!(value);
+                    }
                 }
                 self.revealed = true;
                 self.scratch.take();
@@ -466,6 +541,7 @@ impl ReviewEvidence {
             request,
             &target.candidate_version,
             difference,
+            scope.level_mode,
         )?;
         self.measurements = report;
         if !listen {
@@ -485,6 +561,9 @@ impl ReviewEvidence {
         std::fs::write(&paths[0], a)?;
         std::fs::write(&paths[1], b)?;
         self.scratch = Some(dir);
-        Ok(json!({"paths":paths,"window":scope}))
+        Ok(
+            json!({"paths":paths,"window":scope,"playback":self.measurements["playback"],
+            "level_mode":self.measurements["level_mode"],"match_status":self.measurements["loudness_match"]["status"]}),
+        )
     }
 }

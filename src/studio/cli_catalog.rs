@@ -254,10 +254,10 @@ fn contract(name: &str, access: &str) -> Value {
         "inspect_candidate" => vec!["target", "variant", "projectable", "groups", "context_id"],
         "dispatch.separate_audio" | "dispatch.cancel_separation" => vec!["separation","revision"],
         "search_audio" => vec!["matches","cuts","cache_hits","total","next_offset","algorithm","context_id"],
-        "match_timbre" => vec!["phrase","coverage","matches","personal","optimization","cache_hits","skipped","context_id"],
+        "match_timbre" => vec!["phrase","render_budget","coverage","matches","personal","optimization","cache_hits","skipped","context_id"],
         "compare_transcription" => vec!["summary","voices","bars","repair_windows","local_recheck","retest","context_id"],
         "analyze_transcription" => vec!["source","algorithm","models","assist","task","context_id"],
-        "submit_blind_review" => vec!["judgment", "mapping", "source"],
+        "submit_blind_review" => vec!["judgment", "judgment_status", "mapping", "source"],
         "propose_studio_pass" => vec!["variants","before","candidate_version","renders","preview_only"],
         "inspect_arrangement" => vec!["source","revision","findings","segments","scores","context_id"],
         "inspect_music_blocks" => vec!["revision","blocks","read_set","context_id"],
@@ -269,7 +269,7 @@ fn contract(name: &str, access: &str) -> Value {
             "profile",
             "context_id",
         ],
-        "prepare_blind_review" => vec!["review_id", "paths", "window"],
+        "prepare_blind_review" => vec!["review_id", "paths", "window", "playback", "level_mode", "match_status"],
         "compare_render" => vec![
             "revision",
             "candidate_version",
@@ -386,7 +386,7 @@ pub fn describe(mut state: Value, command: Option<&str>) -> Result<Value> {
             }
             "prepare_blind_review" => json!({"op":name,"audio_listening":true}),
             "submit_blind_review" => {
-                json!({"op":name,"review_id":"填写当前令牌","judgment":"填写独立听辨结论"})
+                json!({"op":name,"review_id":"填写当前令牌","status":"indistinguishable","judgment":"无法区分"})
             }
             "capabilities" => json!({"op":name,"command":"dispatch.add_clip"}),
             "agent_control.set_perception_assist" => {

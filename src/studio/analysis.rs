@@ -14,7 +14,7 @@ use super::{
 mod comparison;
 pub use comparison::DifferenceMode;
 pub(super) use comparison::{review_pair, subtract, verified_pcm};
-pub use comparison::{CompareRequest, compare_render};
+pub use comparison::{CompareRequest, ReviewLevel, compare_render};
 #[path = "measurement.rs"]
 mod measurement;
 pub(super) use measurement::{Measurement, wave, wave_header};
@@ -93,14 +93,18 @@ pub struct MixEvidence {
 impl MixAnalysis {
     fn audition(&mut self, pcm: &Measurement, gain: f64) -> Vec<u8> {
         let wav = pcm.audition(gain);
-        self.evidence.audition_pcm_id = Some(measurement::audition_id(&wav));
+        self.record_audition(&wav, gain);
+        wav
+    }
+
+    fn record_audition(&mut self, wav: &[u8], gain: f64) {
+        self.evidence.audition_pcm_id = Some(measurement::audition_id(wav));
         self.evidence.audition_gain_db = dbfs(gain);
         self.evidence.audition_spec = Some(super::render::RenderSpec::audition(
             self.audio_start,
             self.end,
         ));
         self.evidence.output = Some(MixOutput::Audition);
-        wav
     }
 }
 

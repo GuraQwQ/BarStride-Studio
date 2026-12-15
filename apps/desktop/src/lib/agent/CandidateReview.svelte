@@ -32,6 +32,8 @@
   } = $props();
 
   let listen = $state(true);
+  let levelMode = $state<'raw' | 'loudness_matched'>('raw');
+  const verdicts = { not_received: '未收到完整音频', insufficient_evidence: '听辨证据不足', indistinguishable: '未听出差异', distinguishable: '报告了差异' };
   const connection = $derived(agentConnections.connections.find(c => c.id === (agentSelection.connection || agentConnections.defaultConnection)));
   const model = $derived(connectionModels(connection).find(m => m.id === (agentSelection.model || connection?.model)));
   const input = $derived(model?.input ?? connection?.input);
@@ -185,19 +187,38 @@
     {:else}
       <small>{model?.name} · {canListen && listen ? (input ? '盲听与本地证据' : '发送前确认听音能力') : '仅使用本地分析证据'}</small>
       {#if canListen}
+        <label>试听电平
+          <select bind:value={levelMode} disabled={busy || agentRunning || !listen}>
+            <option value="raw">保留原始电平差</option>
+            <option value="loudness_matched">匹配响度后比较音色</option>
+          </select>
+        </label>
         <label><input type="checkbox" bind:checked={listen} disabled={busy || agentRunning} /> 盲听 A/B（最多 3 个窗口）</label>
       {:else}
         <button type="button" class="plain" onclick={onSettings}>{connection?.audioListening ? '模型不支持音频输入' : '直接听音未开启'}</button>
       {/if}
       <button type="button" disabled={busy || agentRunning || !enabled.length || !candidate.fresh}
-        onclick={() => onAct({ kind: 'review_candidate', listen: canListen && listen, connection: connection?.id, model: model?.id, thinking: agentSelection.thinking || undefined })}>运行模型复核</button>
+        onclick={() => onAct({ kind: 'review_candidate', listen: canListen && listen, level_mode: canListen && listen ? levelMode : 'raw', connection: connection?.id, model: model?.id, thinking: agentSelection.thinking || undefined })}>运行模型复核</button>
     {/if}
     {#if modelReview}
       {@const evidence = modelReview.evidence}
       <details open={modelReview.fresh}>
         <summary>{modelReview.fresh ? '模型复核结果' : '早期候选复核'} · 修订 {modelReview.target.revision}</summary>
         {#if evidence}
-          <p>{evidence.listening_status === 'judged' ? '已返回盲听判断' : evidence.audio_delivered ? '音频已发送，未确认听到' : '仅依据本地证据'}{#if evidence.window}{' · '}第 {evidence.window.first_bar}{#if evidence.window.first_bar !== evidence.window.last_bar}–{evidence.window.last_bar}{/if} 小节{/if}</p>
+          <p>{evidence.judgment_status ? verdicts[evidence.judgment_status] : evidence.listening_status === 'judged' ? '已返回盲听判断' : evidence.audio_delivered ? '音频已发送，未确认听到' : '仅依据本地证据'}{#if evidence.window}{' · '}第 {evidence.window.first_bar}{#if evidence.window.first_bar !== evidence.window.last_bar}–{evidence.window.last_bar}{/if} 小节{/if}</p>
+          {#if evidence.windows?.length}<small>复核仅覆盖所列窗口</small>{/if}
+          {#each evidence.windows ?? [evidence] as item}
+            {@const measurement = item.measurements}
+            {#if measurement?.playback}
+              <p>{#if item.window && (evidence.windows?.length ?? 0) > 1}第 {item.window.first_bar}–{item.window.last_bar} 小节 · {/if}
+                {measurement.level_mode === 'loudness_matched' ? '已匹配响度' : '保留原始电平差'}
+                {#if measurement.loudness_match?.status === 'available'} · Δ {meter(measurement.loudness_match.delta_lu ?? null)} LU{/if}
+                {#if measurement.loudness_match?.status === 'unavailable'} · 响度不可匹配{/if}
+                · {measurement.playback.evaluation_start_s.toFixed(3)}–{measurement.playback.evaluation_end_s.toFixed(3)} s
+                {#if item.event} · tick {item.event.project_tick}{/if}
+              </p>
+            {/if}
+          {/each}
           {#if evidence.enabled_groups && evidence.enabled_groups > 16}
             <p>已提供 {evidence.detailed_groups?.length ?? 0} / {evidence.enabled_groups} 组详情，其余仅提供概要</p>
           {/if}
@@ -206,7 +227,7 @@
           {#if evidence.judgment}<p>{evidence.judgment}</p>{/if}
           {#each evidence.windows?.slice(1) ?? [] as extra}
             {#if extra.window}
-              <p>第 {extra.window.first_bar}–{extra.window.last_bar} 小节 · {extra.judgment ?? extra.issue ?? '仅本地测量'}
+              <p>第 {extra.window.first_bar}–{extra.window.last_bar} 小节 · {#if extra.judgment_status}{verdicts[extra.judgment_status]} · {/if}{extra.judgment ?? extra.issue ?? '仅本地测量'}
                 {#if extra.mapping}（{extra.mapping.A === 'original' ? 'A 原版 / B 候选' : 'A 候选 / B 原版'}）{/if}
                 {#if extra.measurements?.candidate} · 候选 {meter(extra.measurements.candidate.audio.integrated_lufs)} LUFS{/if}
               </p>

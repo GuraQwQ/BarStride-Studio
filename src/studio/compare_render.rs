@@ -210,6 +210,89 @@ pub(in crate::studio) fn verified_pcm(
     Ok((a.pcm().to_vec(), [first_pass, elapsed - first_pass].map(|d| d.as_micros() as u64)))
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewLevel {
+    #[default]
+    Raw,
+    LoudnessMatched,
+}
+
+fn playback_window(m: &Levels) -> Value {
+    let start = m.render_start_frame + m.start_frame as u64;
+    json!({"sample_rate":m.sample_rate,"origin":"file_start","play_start_frame":m.render_start_frame,
+        "evaluation_start_frame":start,"end_frame_exclusive":start+m.frames as u64,
+        "evaluation_start_s":m.start_frame as f64 / f64::from(m.sample_rate),
+        "evaluation_end_s":(m.start_frame+m.frames) as f64 / f64::from(m.sample_rate)})
+}
+
+struct Matched {
+    gains: [f64; 2],
+    waves: [Vec<u8>; 2],
+    report: Value,
+}
+
+// 在同一浮点渲染上调增益，用最终 PCM16 的有效窗口复测，预卷只参与防削波。
+fn matched_pair(
+    song: &Song,
+    a: &MixAnalysis,
+    b: &MixAnalysis,
+    left: &Measurement,
+    right: &Measurement,
+) -> Result<Option<Matched>> {
+    let (Some(x), Some(y)) = (a.audio.integrated_lufs, b.audio.integrated_lufs) else {
+        return Ok(None);
+    };
+    let ceiling = |m: &Levels, pcm: &Measurement| {
+        m.true_peak_dbtp
+            .unwrap_or(-120.)
+            .max(dbfs(pcm.peak).unwrap_or(-120.))
+    };
+    let target = x
+        .min(y)
+        .min(x - ceiling(&a.audio, left) - 1.)
+        .min(y - ceiling(&b.audio, right) - 1.);
+    let gains = [x, y].map(|lufs| 10_f64.powf((target - lufs) / 20.));
+    let waves = [left.audition(gains[0]), right.audition(gains[1])];
+    let excerpt = super::Excerpt {
+        clip: 0,
+        revision: song.revision,
+        source: ExcerptSource::Original,
+        start: a.start,
+        end: a.end,
+        audio_start: a.audio_start,
+        timing: song.timing(),
+    };
+    let measure = |wav: &[u8]| {
+        let data: Vec<u8> = wav[44..]
+            .chunks_exact(2)
+            .flat_map(|v| (f32::from(i16::from_le_bytes([v[0], v[1]])) / 32768.).to_le_bytes())
+            .collect();
+        super::measure_pcm(&data, "audition", &excerpt)
+    };
+    let first = measure(&waves[0])?;
+    let second = measure(&waves[1])?;
+    let delta = first
+        .integrated_lufs
+        .zip(second.integrated_lufs)
+        .map(|(l, r)| r - l);
+    let ok = delta.is_some_and(|d| d.abs() <= 0.1)
+        && [first.integrated_lufs, second.integrated_lufs]
+            .into_iter()
+            .all(|l| l.is_some_and(|l| (l - target).abs() <= 0.1));
+    let report = json!({"status":if ok {"available"} else {"unavailable"},
+        "reason":(!ok).then_some("post_quantization_mismatch"),"target_lufs":target,"tolerance_lu":0.1,
+        "original_pcm_id":audition_id(&waves[0]), "candidate_pcm_id":audition_id(&waves[1]),
+        "original_gain_db":target-x,"candidate_gain_db":target-y,
+        "original_lufs":first.integrated_lufs,"candidate_lufs":second.integrated_lufs,"delta_lu":delta,
+        "original_headroom_db":first.true_peak_dbtp.map(|v| -v),"candidate_headroom_db":second.true_peak_dbtp.map(|v| -v)});
+    Ok(Some(Matched {
+        gains,
+        waves,
+        report,
+    }))
+}
+
 pub(in crate::studio) fn review_pair(
     wb: &Workbench,
     original: &Song,
@@ -217,6 +300,7 @@ pub(in crate::studio) fn review_pair(
     request: MixAnalysisRequest,
     candidate_version: &str,
     verify_difference: bool,
+    level_mode: ReviewLevel,
 ) -> Result<(Value, Vec<u8>, Vec<u8>)> {
     let stats = wb.excerpt_render_stats();
     let Pair {
@@ -244,11 +328,31 @@ pub(in crate::studio) fn review_pair(
         }
     };
     let (renders, elapsed) = wb.excerpt_render_stats();
-    let first = a.audition(&left, gain);
-    let second = b.audition(&right, gain);
+    let mut matched = json!({"status":"not_requested"});
+    let mut prepared = None;
+    if level_mode == ReviewLevel::LoudnessMatched {
+        if let Some(pair) = matched_pair(original, &a, &b, &left, &right)? {
+            matched = pair.report;
+            if matched["status"] == "available" {
+                a.record_audition(&pair.waves[0], pair.gains[0]);
+                b.record_audition(&pair.waves[1], pair.gains[1]);
+                prepared = Some(pair.waves);
+            }
+        } else {
+            matched = json!({"status":"unavailable","reason":"unmeasurable_loudness"});
+        }
+    }
+    let applied = if prepared.is_some() {
+        ReviewLevel::LoudnessMatched
+    } else {
+        ReviewLevel::Raw
+    };
+    let [first, second] =
+        prepared.unwrap_or_else(|| [a.audition(&left, gain), b.audition(&right, gain)]);
     let report = json!({"original":a,"candidate":b,"aligned":true,"candidate_version":candidate_version,
+        "level_mode":applied,"requested_level_mode":level_mode,"loudness_match":matched,"playback":playback_window(&a.audio),
         "renders":renders.saturating_sub(stats.0), "difference":difference,
-        "audition_gain_db":dbfs(gain), "render_ms":elapsed.saturating_sub(stats.1).as_millis()});
+        "audition_gain_db":(applied==ReviewLevel::Raw).then(||dbfs(gain)), "render_ms":elapsed.saturating_sub(stats.1).as_millis()});
     Ok((report, first, second))
 }
 
@@ -379,16 +483,12 @@ fn compare(wb: &Workbench, request: CompareRequest) -> Result<Value> {
         json!({"status":"not_requested"})
     } else if !comparable {
         json!({"status":"unavailable","reason":"window_mismatch"})
-    } else if let (Some(x), Some(y)) = (a.audio.integrated_lufs, b.audio.integrated_lufs) {
-        // 在浮点原始采样上匹配响度及共同峰值余量，最终只量化一次。
-        let target = x.min(y) + dbfs(gain).unwrap().min(0.0);
-        let first = left.audition(10_f64.powf((target - x) / 20.0));
-        let second = right.audition(10_f64.powf((target - y) / 20.0));
-        save("matched_original", &first)?;
-        save("matched_candidate", &second)?;
-        json!({"status":"available","target_lufs":target,
-            "original_pcm_id":audition_id(&first),"candidate_pcm_id":audition_id(&second),
-            "original_gain_db":target-x,"candidate_gain_db":target-y})
+    } else if let Some(pair) = matched_pair(original, &a, &b, &left, &right)? {
+        if pair.report["status"] == "available" {
+            save("matched_original", &pair.waves[0])?;
+            save("matched_candidate", &pair.waves[1])?;
+        }
+        pair.report
     } else {
         json!({"status":"unavailable","reason":"unmeasurable_loudness"})
     };
@@ -403,6 +503,7 @@ fn compare(wb: &Workbench, request: CompareRequest) -> Result<Value> {
         "audition_gain_db":dbfs(gain),
         "renders":count-stats.0, "render_ms":(elapsed-stats.1).as_millis(),
         "original":a, "candidate":b, "difference":difference, "loudness_match":loudness_match,
+        "playback":playback_window(&a.audio),
         "candidate_minus_original":comparable.then(|| json!({
             "rms_db":delta(a.audio.rms_dbfs, b.audio.rms_dbfs),
             "integrated_lu":delta(a.audio.integrated_lufs, b.audio.integrated_lufs),

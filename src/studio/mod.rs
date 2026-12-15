@@ -13,6 +13,7 @@ mod dynamics;
 mod candidate;
 mod candidate_lint;
 mod candidate_review;
+pub use candidate_review::JudgmentStatus;
 mod instrument;
 pub mod tone;
 pub mod personal;

@@ -513,6 +513,8 @@ pub enum Action {
     },
     AgentControl { operation: AgentControl },
     ReviewCandidate {
+        #[serde(default)]
+        level_mode: super::analysis::ReviewLevel,
         listen: Option<bool>,
         focus: Option<String>,
         #[serde(flatten)]
@@ -1941,9 +1943,9 @@ impl StudioSession {
                 )
             }
             Action::AgentControl { operation } => self.conversations.control(workbench, operation),
-            Action::ReviewCandidate { focus, model, listen } => {
+            Action::ReviewCandidate { focus, model, listen, level_mode } => {
                 ensure(!self.conversations.busy(), "请等待当前制作任务结束")?;
-                self.conversations.candidate_owner_mut(workbench).review_candidate(workbench, focus.as_deref(), model, listen.unwrap_or(true))
+                self.conversations.candidate_owner_mut(workbench).review_candidate(workbench, focus.as_deref(), model, listen.unwrap_or(true), level_mode)
             }
             Action::CancelAgent => {
                 self.conversations.active_mut().cancel();

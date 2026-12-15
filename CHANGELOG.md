@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Compare candidate takes at original relative levels or matched loudness. See which part of each file to judge and whether the listener returned a usable answer.
+- Limit timbre trial renders, inspect close rankings and try paired brightness and body changes on a MIDI phrase. Rerun older staged tone trials to refresh their evidence.
+- Reduce duplicate note detections near the start of a sustained sound in local transcription.
+
 - Share unchanged MIDI patterns across edit history and desktop updates. Reduce repeated encoding during autosave and keep unrelated MIDI events out of track-level proposal drafts.
 - Edit tempo at the playhead, calculate crossfades across tempo changes, and keep selected MIDI notes with their clip when moving between tracks.
 - Export exact loop ranges and partial final bars. Check RIFF capacity and available disk space before rendering WAV files.
