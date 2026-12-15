@@ -448,6 +448,12 @@ impl CandidateGroup {
             .iter()
             .filter_map(|change| match change {
                 Change::AddTrack => Some("新增 MIDI 轨道".into()),
+                Change::AddAudioTrack => Some("新增音频轨道".into()),
+                Change::AddAudioClip {track,clip} => Some(format!("源 #{} · 帧 {}–{} → 轨道 #{} · {} tick · {:+} 半音 · {:+.2} dB",clip.id,clip.offset,clip.offset+clip.frames,track,clip.start,clip.semitones,clip.gain_centidb as f64/100.)),
+                Change::SplitAudioClip {clip,at} => Some(format!("音频 #{clip} · 在 {at} tick 拆分")),
+                Change::SetAudioClipGain {clip,gain_centidb} => Some(format!("音频 #{clip} · 增益 {:+.2} dB",*gain_centidb as f64/100.)),
+                Change::SetAudioClipFades {clip,fade_in_ms,fade_out_ms} => Some(format!("音频 #{clip} · 淡入 {:.2} ms · 淡出 {:.2} ms", f64::from(*fade_in_ms),f64::from(*fade_out_ms))),
+                Change::CrossfadeAudioClips {left,right} => Some(format!("音频 #{left} 和 #{right} 交叉淡化")),
                 Change::AddBus => Some("新增 Bus".into()),
                 Change::AddEffect { track, source } => Some(match source {
                     super::song::EffectSource::Builtin { effect } => format!("轨道 #{track} 添加 {}", effect.label()),
@@ -494,6 +500,8 @@ impl CandidateGroup {
                     value.parameter,
                     f64::from(value.value) / f64::from(super::song::PARAMETER_SCALE)
                 )),
+                Change::LoadPads {pads,..} => Some(format!("个人音色 · 替换 {} 个采样键区",pads.len())),
+                Change::ConfigureSample {key,settings,..} => Some(format!("采样键 {key} · 起音 {} ms · 衰减 {} ms · 保持 {}% · 释放 {} ms · {} 音分",settings.attack_ms,settings.decay_ms,settings.sustain,settings.release_ms,settings.tune_cents)),
                 Change::SetTrackInstrument { builtin, preset, .. } => Some(format!("音色 → {}", super::instrument::name(*builtin, *preset))),
                 Change::Plugin { patch: Some((name,_)), .. } => Some(format!("音色 → {name}")),
                 Change::Plugin { instrument: true, path: Some(path), .. } => Some(format!("音色 → {}", std::path::Path::new(path).file_stem().unwrap_or_default().to_string_lossy())),
@@ -532,6 +540,18 @@ impl CandidateGroup {
         self.check_scope(song)?;
         let mut pending = song.clone();
         let created = self.apply(&mut pending)?;
+        // 同组移动再拉伸时，须检查最终位置和最终音长组成的完整区间。
+        if let Some(window)=self.write_scope.as_ref().and_then(|s|s.range.as_ref()) {
+            for change in &self.changes {
+                for id in audio_sources(change).into_iter().flatten() {
+                    if matches!(change, Change::AddAudioClip{..}) { continue; }
+                    if let Some((_,c))=pending.audio_clip(id)
+                        && (c.start<window.start || u64::from(c.start)+c.length(&pending.timing())>u64::from(window.end)) {
+                        return Err(super::tool_contract::fault("OUT_OF_SCOPE","request_scope","音频编辑结果超出授权时间范围"));
+                    }
+                }
+            }
+        }
         song.check_candidate_protection(&pending)?;
         Ok((pending, created))
     }
@@ -539,8 +559,11 @@ impl CandidateGroup {
     fn apply(&self, song: &mut Song) -> Result<Option<(u32, u32)>> {
         if let Some(humming) = &self.humming {
             let track = if let Some(id) = humming.track { id } else {
-                let (instrument, role) = humming.transcription.as_ref().map_or((BuiltinInstrument::Synth,TrackRole::Lead), |e| e.instrument());
+                let (instrument, preset, role) = humming.transcription.as_ref().map_or((BuiltinInstrument::Synth,None,TrackRole::Lead), |e| e.instrument());
                 let id = song.add_track(instrument)?;
+                if preset.is_some() {
+                    song.apply(Change::SetTrackInstrument { track: id, builtin: instrument, preset })?;
+                }
                 song.apply(Change::SetTrack { track: id, name: self.title.clone(), color: 0, role: Some(role) })?;
                 id
             };
@@ -624,7 +647,7 @@ impl CandidateGroup {
 
 pub(super) fn needs_plugin_check(change: &Change) -> bool {
     match change {
-        Change::Plugin { path: Some(_), .. } | Change::AddEffect { .. } | Change::SetTrackInstrument { .. } => true,
+        Change::Plugin { path: Some(_), .. } | Change::AddEffect { .. } | Change::LoadPads { .. } | Change::ConfigureSample { .. } | Change::SetTrackInstrument { .. } => true,
         Change::Batch { changes } => changes.iter().any(needs_plugin_check),
         _ => false,
     }
@@ -850,7 +873,7 @@ impl Workbench {
                     (track, clip, clip_start, clip_length) = (target.track, *id, target.start, target.length);
                     scope = Some(range.clone());
                 }
-                Some(Change::SetTrackInstrument { track: id, .. } | Change::Plugin { track: id, instrument: true, .. }
+                Some(Change::SetTrackInstrument { track: id, .. } | Change::LoadPads {track:id,..} | Change::ConfigureSample {track:id,..} | Change::Plugin { track: id, instrument: true, .. }
                 | Change::SetTrackOutput { track: id, .. } | Change::SetTrackSend { track: id, .. }
                 | Change::SetSidechain { track: id, .. }
                 | Change::AddEffect { track: id, .. } | Change::MoveEffect { track: id, .. } | Change::RemoveEffect { track: id, .. }) => {
@@ -907,6 +930,10 @@ impl Workbench {
             }
         };
         group.id = id;
+        if group.changes.iter().any(|c| matches!(c,Change::AddAudioClip{..}) || audio_sources(c).into_iter().flatten().any(|id|song.audio_clip(id).is_some()))
+            && let Some(range)=group.audio_range(song) {
+            group.scope=range;
+        }
         group.title = plan.title;
         group.rationale = plan.rationale;
         group.depends_on = plan.depends_on;
@@ -985,6 +1012,7 @@ impl Workbench {
     ) -> (Vec<GroupProjection>, Result<Song>) {
         let mut song = self.project.clone();
         let mut available = Vec::new();
+        let mut audio_hashes = BTreeMap::new();
         let statuses: Vec<GroupProjection> = candidate
             .groups
             .iter()
@@ -1001,6 +1029,21 @@ impl Workbench {
                 }
                 if !group.enabled {
                     return Ok(None);
+                }
+                if let Some(GroupDependency::Project(before)) = &group.dependency {
+                    for change in &group.changes {
+                        for id in audio_sources(change).into_iter().flatten() {
+                            let Some((_, clip))=before.audio_clip(id) else {continue};
+                            let expected=super::audio_plan::hash(before,&clip.file).map_err(|e|e.to_string())?;
+                            let actual=audio_hashes.entry(clip.file.clone()).or_insert_with(||
+                                super::project_assets::file_digest(&self.path.with_extension("barstride-audio").join(&clip.file))
+                                    .map(|p|p.0).map_err(|e|e.to_string())
+                            );
+                            if actual.as_deref()!=Ok(expected) {
+                                return Err(format!("音频片段 #{id} 的源素材缺失或哈希已变化"));
+                            }
+                        }
+                    }
                 }
                 let (pending, created) = group.project(&song).map_err(|error| error.to_string())?;
                 available.push(group.id);
@@ -1388,7 +1431,23 @@ fn mix_source_matches(before: &Song, current: &Song) -> bool {
             })
 }
 
+fn audio_sources(change:&Change)->[Option<u32>;2] {
+    match change {
+        Change::AddAudioClip{clip,..} => [Some(clip.id),None],
+        Change::MoveClip{clip,..} | Change::MoveClipToTrack{clip,..} |
+        Change::SplitAudioClip{clip,..} | Change::SetAudioClipGain{clip,..} |
+        Change::SetAudioClipFades{clip,..} | Change::SetAudioStretch{clip,..} => [Some(*clip),None],
+        Change::CrossfadeAudioClips{left,right}=>[Some(*left),Some(*right)],
+        _=>[None,None],
+    }
+}
+
 fn project_dependency(before: &Song, current: &Song, change: &Change) -> bool {
+    let audio = |id| before.audio_clip(id).is_some_and(|(t,c)| {
+        current.audio_clip(id).is_some_and(|(now,clip)| now.id==t.id && now.frozen.is_none() && clip==c)
+            && !current.clip_agent_locked(id) && before.timing()==current.timing()
+            && super::audio_plan::hash(before,&c.file).is_ok_and(|s|super::audio_plan::hash(current,&c.file).ok()==Some(s))
+    });
     let track = |id| {
         before.tracks.iter().find(|t| t.id == id) == current.tracks.iter().find(|t| t.id == id)
     };
@@ -1406,7 +1465,7 @@ fn project_dependency(before: &Song, current: &Song, change: &Change) -> bool {
                 let (a, b) = (&before.tracks[a], &current.tracks[b]);
                 a.kind == b.kind && a.instrument == b.instrument && a.instrument_uid == b.instrument_uid && a.instrument_state == b.instrument_state && a.user_sfz == b.user_sfz
                     && a.builtin_instrument == b.builtin_instrument && a.builtin_preset == b.builtin_preset
-                    && a.instrument_macros == b.instrument_macros
+                    && a.instrument_macros == b.instrument_macros && a.drum_pads == b.drum_pads
                     && a.mix_automation.iter().filter(|lane| matches!(lane.target, super::song::ParamTarget::Macro { .. }))
                         .eq(b.mix_automation.iter().filter(|lane| matches!(lane.target, super::song::ParamTarget::Macro { .. })))
                     && a.automation.iter().filter(|param| param.instrument).eq(b.automation.iter().filter(|param| param.instrument))
@@ -1416,7 +1475,7 @@ fn project_dependency(before: &Song, current: &Song, change: &Change) -> bool {
         }
     };
     match change {
-        Change::SetTrackInstrument { track, .. } | Change::SetInstrumentMacro { track, .. }
+        Change::LoadPads {track,..} | Change::ConfigureSample {track,..} | Change::SetTrackInstrument { track, .. } | Change::SetInstrumentMacro { track, .. }
         | Change::Plugin { track, instrument: true, .. } => same_instrument(*track),
         Change::ReplaceMidiControlRange { clip, controller, range, .. } => {
             match (before.clip(*clip), current.clip(*clip)) {
@@ -1436,14 +1495,17 @@ fn project_dependency(before: &Song, current: &Song, change: &Change) -> bool {
         Change::AddTrack | Change::AddBus | Change::AddAudioTrack => {
             before.next_id == current.next_id
         }
-        Change::SetAudioStretch { clip, .. } => before.audio_clip(*clip).map(|(track, clip)| (track.id, clip)) == current.audio_clip(*clip).map(|(track, clip)| (track.id, clip)),
-        Change::AddAudioClip { .. }
-        | Change::TrimAudioClip { .. }
-        | Change::SplitAudioClip { .. }
-        | Change::SetAudioClipGain { .. }
-        | Change::SetAudioClipLoop { .. }
-        | Change::SetAudioClipFades { .. }
-        | Change::CrossfadeAudioClips { .. } => false,
+        Change::AddAudioClip { track:id, clip:c } => before.next_id==current.next_id && audio(c.id)
+            && before.audio_clip(c.id).is_some_and(|(_,s)|s.file==c.file && c.offset>=s.offset && c.offset.checked_add(c.frames).is_some_and(|end|end<=s.offset+s.frames))
+            && current.tracks.iter().find(|t| t.id==*id).is_none_or(|t|t.kind==super::song::TrackKind::Audio && t.frozen.is_none()),
+        Change::SplitAudioClip {clip,..} => before.next_id==current.next_id && audio(*clip),
+        Change::SetAudioStretch {clip,..} | Change::SetAudioClipGain {clip,..} |
+        Change::SetAudioClipFades {clip,..} => audio(*clip),
+        Change::CrossfadeAudioClips {left,right}=>audio(*left) && audio(*right),
+        Change::MoveClip{clip,..} if before.audio_clip(*clip).is_some()=>audio(*clip),
+        Change::MoveClipToTrack{clip,track,..} if before.audio_clip(*clip).is_some()=>
+            audio(*clip) && current.tracks.iter().find(|t|t.id==*track).is_none_or(|t|t.frozen.is_none()),
+        Change::TrimAudioClip { .. } | Change::SetAudioClipLoop { .. } => false,
         Change::SetTrackOutput { track: id, bus } => {
             let routing = |song: &Song, id| {
                 song.tracks

@@ -149,6 +149,27 @@ fn studio_switch_project(path: PathBuf, create: bool, save_changes: Option<bool>
 
 // 同步命令在桌面主线程执行，Tracktion 的 Edit 和设备由同一线程管理。
 #[tauri::command]
+fn studio_presets(op: String, input: Value) -> Result<Value, String> {
+    with_session(|s| {
+        let result = match op.as_str() {
+            "list" => s.list_personal_presets(serde_json::from_value(input).map_err(|e| e.to_string())?),
+            "propose" => s.propose_personal_preset(serde_json::from_value(input).map_err(|e| e.to_string())?),
+            "review" => s.review_personal_preset(input["preset_id"].as_str().ok_or("缺少音色")?, input["approve"].as_bool().ok_or("缺少确认")?),
+            _ => return Err("未知个人音色操作".into()),
+        };
+        result.map_err(|e| e.to_string())
+    })
+}
+
+#[tauri::command]
+fn studio_preset_audio(id:String)->Result<tauri::ipc::Response,String>{
+    with_session(|s|{
+        let path=s.preview_personal_preset(&id).map_err(|e|e.to_string())?;
+        std::fs::read(path).map(tauri::ipc::Response::new).map_err(|e|e.to_string())
+    })
+}
+
+#[tauri::command]
 fn studio_snapshot() -> Result<Value, String> {
     with_session(|session| {
         session.refresh_instruments();
@@ -345,6 +366,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             resources::studio_cancel_download,
             studio_open_data_directory,
             studio_snapshot,
+            studio_presets,
+            studio_preset_audio,
             studio_list_recent_projects,
             studio_choose_project,
             studio_switch_project,

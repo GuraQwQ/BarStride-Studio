@@ -36,6 +36,8 @@ pub enum Action {
     AddAudioTrack,
     ImportMidi { path: PathBuf, start: u32 },
     ImportAudio { track: Option<u32>, path: PathBuf, start: u32 },
+    SeparateAudio { clip: u32 },
+    CancelSeparation,
     SetDrumPad { track: u32, key: u8, path: Option<PathBuf> },
     SliceSample { track: u32, key: u8, count: u8, #[serde(default)] transient: bool },
     ConfigureSample { track: u32, key: u8, settings: super::drum_pads::SampleSettings },
@@ -529,6 +531,7 @@ pub struct StudioSession {
     pub(crate) workbench: Workbench,
     pub(super) conversations: Conversations,
     pub(crate) export_job: Option<ExportJob>,
+    pub(crate) separation: super::transcription::stems::Separation,
     pub(crate) plugins: Vec<super::engine::Vst3Plugin>,
     pub(crate) plugin_parameters: Option<Value>,
     plugin_windows: Vec<(u32, u32)>,
@@ -628,6 +631,7 @@ impl StudioSession {
             blind_review: None,
             conversations,
             export_job: None,
+            separation: Default::default(),
             plugins: super::surge::managed().into_iter().collect(),
             plugin_parameters: None,
             plugin_windows: Vec::new(),
@@ -751,6 +755,8 @@ impl StudioSession {
         if let Err(error) = self.workbench.poll_stretch() {
             self.workbench.stretch_error = Some(error.to_string());
         }
+        self.separation.poll(&mut self.workbench, self.conversations.busy() || self.conversations.goal_busy()
+            || self.export_job.as_ref().is_some_and(|job|job.running));
         self.conversations.poll(&mut self.workbench);
         if self
             .workbench
@@ -871,7 +877,7 @@ impl StudioSession {
         self.poll();
         ensure(!self.conversations.busy() && !self.conversations.goal_busy(), "请先结束正在运行的制作任务")?;
         ensure(self.workbench.recording.is_none() && !self.workbench.recording_pending(), "请先结束并保存录音")?;
-        ensure(!self.workbench.humming_processing() && !self.workbench.stretch_processing(), "请等待当前音频处理完成")?;
+        ensure(!self.separation.running() && !self.workbench.humming_processing() && !self.workbench.stretch_processing(), "请等待当前音频处理完成")?;
         ensure(!self.export_job.as_ref().is_some_and(|job| job.running), "请等待导出完成或取消导出")?;
         ensure(self.plugin_windows.is_empty(), "请先关闭插件窗口以保存设置")?;
         ensure(self.workbench.candidate.is_none(), "请先处理当前待审候选")?;
@@ -892,6 +898,7 @@ impl StudioSession {
     }
 
     pub fn close(&mut self) {
+        self.separation.cancel();
         self.workbench.difference.cancel();
         self.cancel_render();
         self.conversations.cancel_goals();
@@ -996,6 +1003,7 @@ impl StudioSession {
     pub fn dispatch(&mut self, action: Action) -> Result<Option<u32>> {
         match &action {
             Action::CancelRecording => return self.workbench.cancel_recording().map(|()| None),
+            Action::CancelSeparation => { self.separation.cancel(); return Ok(None); }
             Action::CancelStretch => { self.workbench.cancel_stretch(); return Ok(None); }
             Action::CancelHumming => { self.workbench.cancel_humming(); return Ok(None); }
             Action::CancelExport => { self.cancel_render(); return Ok(None); }
@@ -1068,6 +1076,12 @@ impl StudioSession {
             Action::AddBus => Command::Edit(Change::AddBus),
             Action::AddAudioTrack => Command::Edit(Change::AddAudioTrack),
             Action::ImportMidi { .. } | Action::SetParamAutomation { .. } => unreachable!(),
+            Action::SeparateAudio { clip } => {
+                ensure(!self.conversations.busy() && !self.conversations.goal_busy() && workbench.candidate.is_none()
+                    && !workbench.recording_pending() && !workbench.humming_processing()
+                    && !self.export_job.as_ref().is_some_and(|job| job.running), "请先结束制作、录音、导出和候选审查")?;
+                return self.separation.start(workbench,clip).map(|()|None);
+            }
             Action::ImportAudio { track, start, path } => return workbench.import_audio(track, start, &path).map(Some),
             Action::SliceSample { track, key, count, transient } => return workbench.slice_sample(track, key, count, transient).map(|()| None),
             Action::ConfigureSample { track, key, settings } => return workbench.configure_sample(track, key, settings).map(|()| None),
@@ -1124,6 +1138,7 @@ impl StudioSession {
             Action::AuditionHumming => return workbench.audition_humming().map(|()| None),
             Action::ImportUserSfz { track, path } => return workbench.import_user_sfz(track, &path).map(|()| Some(track)),
             Action::CleanProjectAssets | Action::CollectProject { .. } => {
+                ensure(!self.separation.running(), "请先完成或取消音源分离")?;
                 ensure(!self.export_job.as_ref().is_some_and(|job| job.running) && !workbench.recording_pending()
                     && !workbench.humming_processing() && !self.conversations.busy(), "请先结束录音、导出或制作任务")?;
                 return match action {

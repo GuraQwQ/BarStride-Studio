@@ -8,6 +8,7 @@ import { pipeline } from 'node:stream/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
+import { models } from './models.mjs';
 const [task, directory, ids, speed = '0'] = process.argv.slice(2);
 const root = resolve(directory);
 const limit = speed === '--desktop' ? 0 : Number(speed);
@@ -15,6 +16,7 @@ let nextChunk = 0;
 let index = 0, count = 1;
 const report = (fraction, label) => send({ progress: (index + fraction) / count, label });
 const source = resolve(import.meta.dirname, '../assets/instruments');
+const modelDir = join(root, 'models');
 const instruments = join(root, 'instruments');
 const send = data => process.stdout.write(JSON.stringify(data) + '\n');
 const json = async name => JSON.parse(await readFile(join(source, name), 'utf8'));
@@ -116,8 +118,14 @@ async function samples(pack, missing) {
   const jobs = Array.from({ length: 4 }, async () => {
     while (queue.length) {
       const file = queue.shift();
-      await get(file, file.dest);
-      report(++done / (missing.length + 1), pack.name + ' · 采样 ' + done + '/' + missing.length);
+      await get(file, file.dest, pack.model && file.bytes > 1024*1024 ? bytes => {
+        const percent = Math.floor(100*bytes/file.bytes);
+        if (percent > (file.percent ?? -1)) {
+          file.percent = percent;
+          report((done+percent/100)/(missing.length+1), pack.name + ' · ' + basename(file.path) + ' ' + percent + '%');
+        }
+      } : undefined);
+      report(++done / (missing.length + 1), pack.name + (pack.model ? ' · ' : ' · 采样 ') + done + '/' + missing.length);
     }
   });
   // 等待所有文件写入结束后释放目录锁。
@@ -173,14 +181,16 @@ async function installSurge(pack, missing) {
 let preserved = 0;
 const sum = files => files.reduce((n, f) => n + f.bytes, 0);
 async function catalog() {
-  const packs = await json('packs.json');
+  const packs = [...await json('packs.json'), ...models];
   const files = await json('expansion.json');
   for (const f of (await json('sources.json')).violin) files.push({ ...f, path: 'violin/' + f.path });
   const maps = [...(await readFile(join(source, 'factory_sfz.inc'), 'utf8')).matchAll(/BARSTRIDE_SFZ\((\w+), \w+, "([^"]+)"/g)];
   for (const p of packs) {
     p.receipt = join(root, '.resource-' + p.id + '.json');
     const synth = p.id === 'surge';
-    if (synth) {
+    if (p.model) {
+      p.bytes = sum(p.files);
+    } else if (synth) {
       p.files = (await json('surge-files.json')).map(([path, bytes, sha256]) => ({ path, bytes, sha256 }));
       if (join(p.files[0].path) !== binary) throw Error('缺少 Surge XT 插件');
       p.files.push(p.files.shift());
@@ -198,7 +208,7 @@ async function catalog() {
       if (!Number.isSafeInteger(f.bytes) || f.bytes < 1 || !/^[a-f0-9]{64}$/.test(f.sha256)
           || f.path.split('/').some(k => !k || k === '.' || k === '..' || /[:\\]/.test(k))
           || (synth && !/^(SurgeXTData|Surge XT\.vst3)\//.test(f.path))) throw Error('资源清单异常');
-      f.dest = join(synth ? surge : instruments, f.path);
+      f.dest = join(p.model ? modelDir : synth ? surge : instruments, f.path);
       f.shared = f.path.startsWith('licenses/');
       signature.update(f.path + '\0' + f.sha256);
     }
@@ -220,7 +230,11 @@ async function scan(p, verify) {
   for (const [i, f] of p.files.entries()) {
     signal.throwIfAborted();
     const info = inspect(f.dest, cache);
-    if (info?.isFile() && !f.shared) { owned++; used += info.size; }
+    if (info?.isFile() && !f.shared) {
+      if (!f.runtime) owned++;
+      // 两个模型共用推理库，空间只归入已安装的第一项。
+      if (!f.runtime || p === models.find(m => inspect(m.receipt))) used += info.size;
+    }
     if (!info?.isFile() || info.size !== f.bytes || (verify && !await checked(f.dest, f.sha256))) missing.push(f);
     if (verify && i % 100 === 0) report(0, '核对 ' + p.name + ' · ' + i + '/' + p.files.length);
   }
@@ -245,12 +259,13 @@ async function scan(p, verify) {
 async function remove(pack) {
   // 只处理随包发布且内容未变的文件，不递归删除安装目录。
   const dirs = new Set();
+  const keepRuntime = pack.model && models.some(p => p.id !== pack.id && inspect(p.receipt));
   for (const [i, f] of [...pack.files].reverse().entries()) {
     signal.throwIfAborted();
-    if (f.shared || !inspect(f.dest)) continue;
+    if ((keepRuntime && f.runtime) || f.shared || !inspect(f.dest)) continue;
     if (!await checked(f.dest, f.sha256)) { preserved++; continue; }
     await unlink(f.dest);
-    for (let d = dirname(f.dest); d !== instruments && d !== surge; d = dirname(d)) dirs.add(d);
+    for (let d = dirname(f.dest); d !== instruments && d !== surge && d !== modelDir && d !== root; d = dirname(d)) dirs.add(d);
     if (i % 50 === 0) report(i / pack.files.length, '卸载 ' + pack.name);
   }
   for (const d of [...dirs].sort((a, b) => b.length - a.length)) {
@@ -267,13 +282,16 @@ async function freeSpace() {
 
 async function change(packs) {
   const plans = [];
+  const requested = new Set();
   let required = 0;
   for (const p of packs) {
     const { missing, item } = await scan(p, task === 'install');
     if (item.newer) throw Error(p.name + ' 已由新版管理，请升级应用');
     if (task === 'remove') return remove(p);
-    plans.push({ p, missing });
-    required += item.reserve;
+    const unique = missing.filter(f => !f.runtime || !requested.has(f.dest));
+    for (const f of unique) requested.add(f.dest);
+    plans.push({ p, missing:unique });
+    required += item.reserve - sum(missing.filter(f => !unique.includes(f)));
   }
   if (required > await freeSpace()) throw Error('磁盘空间不足，预计至少需要 ' + Math.ceil(required / 1048576) + ' MiB');
   for (const { p, missing } of plans) {

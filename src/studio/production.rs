@@ -37,10 +37,14 @@ pub struct Pass {
     pub polish: bool,
     pub target_lufs: Option<f64>,
     pub energy: Option<Vec<u8>>,
+    pub rounds: Option<usize>,
+    pub render_budget: Option<usize>,
+    pub target_peak_dbtp: Option<f64>,
 }
 
 fn meter(r: &MixAnalysis) -> Value {
-    json!({"lufs":r.audio.integrated_lufs,"rms_dbfs":r.audio.rms_dbfs,"true_peak_dbtp":r.audio.true_peak_dbtp,"clipped":r.audio.clipped_samples})
+    json!({"lufs":r.audio.integrated_lufs,"rms_dbfs":r.audio.rms_dbfs,"true_peak_dbtp":r.audio.true_peak_dbtp,"clipped":r.audio.clipped_samples,"band_rms_dbfs":r.audio.band_rms_dbfs,
+        "crest_db":r.audio.true_peak_dbtp.zip(r.audio.rms_dbfs).map(|(peak,rms)|peak-rms)})
 }
 
 fn expression(
@@ -309,6 +313,22 @@ impl Pass {
             (-30.0..=-10.0).contains(&target),
             "响度参考须为 −30 至 −10 LUFS",
         )?;
+        ensure(
+            mixing
+                || self.rounds.is_none()
+                    && self.render_budget.is_none()
+                    && self.target_peak_dbtp.is_none(),
+            "轮次、真峰值上限与渲染预算仅用于混音",
+        )?;
+        let rounds = self.rounds.unwrap_or(1);
+        let peak_limit = self.target_peak_dbtp.unwrap_or(-0.5);
+        let budget = self.render_budget.unwrap_or(13);
+        ensure(
+            (1..=4).contains(&rounds)
+                && (-12.0..=-0.5).contains(&peak_limit)
+                && (!mixing || (self.tracks.len() + 2..=13).contains(&budget)),
+            "混音支持 1–4 轮、−12 至 −0.5 dBTP，渲染预算至少为轨数加二、最多 13",
+        )?;
         let mut tracks = vec![];
         for (i, id) in self.tracks.iter().enumerate() {
             ensure(!self.tracks[..i].contains(id), "轨道重复")?;
@@ -416,7 +436,36 @@ impl Pass {
         let mut rejected = vec![];
         let mut renders = windows.len() + probes.len();
         let reference = ReadEvidence::Resource(ReadScope::Mix.capture(song)?);
-        for index in 0..if self.take_b.is_empty() { 2 } else { 3 } {
+        let count = if self.take_b.is_empty() { 2 } else { 3 };
+        let mut history = vec![];
+        let mut stop = "round_limit";
+        let mut best: Option<(usize, usize, f64, f64)> = None;
+        let mut correction = 0.;
+        // 首轮同窗比较，随后仅从原工程重建最佳方案，防止重复串入压缩器。
+        for trial in 0..count + rounds - 1 {
+            let round = 1 + trial.saturating_sub(count - 1);
+            if mixing && renders >= budget {
+                stop = "render_budget";
+                break;
+            }
+            let index = if round == 1 {
+                trial
+            } else {
+                let Some((_, choice, error, step)) = best else {
+                    stop = "no_safe_trial";
+                    break;
+                };
+                if error <= 0.5 {
+                    stop = "target";
+                    break;
+                }
+                if step.abs() < 0.5 {
+                    stop = "headroom";
+                    break;
+                }
+                correction += step;
+                choice
+            };
             let mut groups = vec![];
             let mut staged = song.clone();
             let title = match (mixing, index) {
@@ -438,7 +487,7 @@ impl Pass {
                         t,
                         &probes[i],
                         before,
-                        trims[usize::from(b)],
+                        trims[usize::from(b)] + correction,
                         b,
                         self.polish,
                         &mut next,
@@ -465,7 +514,11 @@ impl Pass {
                 }
             }
             if groups.is_empty() {
-                rejected.push(json!({"title":title,"reason":"unchanged"}));
+                rejected.push(json!({"title":title,"round":round,"reason":"unchanged"}));
+                if round > 1 {
+                    stop = "unchanged";
+                    break;
+                }
                 continue;
             }
             wb.group_limits.check(&groups, 0, [0, 0])?;
@@ -474,10 +527,15 @@ impl Pass {
             let measured = measure(&preview, ExcerptSource::Candidate)?;
             renders += measured.len();
             let after = &measured[0];
+            let delta = after.audio.integrated_lufs.map(|l| target - l);
+            if mixing {
+                history.push(json!({"round":round,"title":title,"correction_db":correction,"meter":meter(after),"target_error_lu":delta.map(|v|-v)}));
+            }
             if let Some(bad) = measured
                 .iter()
                 .find(|m| {
-                    m.audio.clipped_samples > 0 || m.audio.true_peak_dbtp.is_some_and(|p| p > -0.5)
+                    m.audio.clipped_samples > 0
+                        || m.audio.true_peak_dbtp.is_some_and(|p| p > peak_limit)
                 })
                 .or_else(|| {
                     measured
@@ -486,23 +544,79 @@ impl Pass {
                         .then_some(after)
                 })
             {
-                rejected.push(json!({"title":title,"reason":"headroom","meter":meter(bad)}));
+                rejected.push(
+                    json!({"title":title,"round":round,"reason":"headroom","meter":meter(bad)}),
+                );
+                if round > 1 {
+                    stop = "headroom";
+                    break;
+                }
                 continue;
             }
+            let mut slot = variants.len();
+            if let Some(diff) = delta.filter(|_| mixing) {
+                let room = peak_limit - after.audio.true_peak_dbtp.unwrap_or(peak_limit);
+                let step = diff.clamp(-3., 3.).min(room);
+                if let Some((previous, _, error, _)) = best
+                    && round > 1
+                {
+                    if diff.abs() >= error - 0.05 {
+                        stop = "no_improvement";
+                        rejected.push(
+                            json!({"title":title,"round":round,"reason":stop,"meter":meter(after)}),
+                        );
+                        break;
+                    }
+                    slot = previous;
+                }
+                if best.is_none_or(|(_, _, error, _)| diff.abs() < error) {
+                    best = Some((slot, index, diff.abs(), step));
+                }
+            } else if round > 1 {
+                stop = "unmeasurable";
+                break;
+            }
             let check = arrangement_review::inspect(&preview, query)?;
-            reports.push(json!({"variant":variants.len(),"title":title,"meter":meter(after),"windows":measured.iter().map(meter).collect::<Vec<_>>(),"scores":check["scores"],"groups":candidate.groups.len(),
+            let report = json!({"variant":slot,"round":round,"title":title,"meter":meter(after),"windows":measured.iter().map(meter).collect::<Vec<_>>(),"scores":check["scores"],"groups":candidate.groups.len(),
      "target_error_lu": if mixing {after.audio.integrated_lufs.map(|x|x-target)} else {None},
-     "take_b":if index==2{&self.take_b[..]}else if index==1{&self.tracks[..]}else{&[][..]}}));
-            variants.push((title.to_string(), candidate));
+     "take_b":if index==2{&self.take_b[..]}else if index==1{&self.tracks[..]}else{&[][..]}});
+            if slot == variants.len() {
+                reports.push(report);
+                variants.push((title.to_string(), candidate));
+            } else {
+                reports[slot] = report;
+                variants[slot] = (title.to_string(), candidate);
+            }
         }
         ensure(
             !variants.is_empty(),
             "没有可安全试听的方案，请检查选区与电平余量",
         )?;
+        let mut recommendation = None;
+        if let Some((slot, _, error, _)) = best {
+            let baseline = before.audio.clipped_samples == 0
+                && before.audio.true_peak_dbtp.is_some_and(|p| p <= peak_limit)
+                && before
+                    .audio
+                    .integrated_lufs
+                    .is_some_and(|v| (v - target).abs() <= error);
+            recommendation = Some(if baseline { "original" } else { "candidate" });
+            if rounds > 1 {
+                variants.swap(0, slot);
+                reports.swap(0, slot);
+                reports[0]["variant"] = json!(0);
+                reports[slot]["variant"] = json!(slot);
+            }
+            if error <= 0.5 && stop == "round_limit" {
+                stop = "target";
+            }
+        }
         Ok((
             variants,
             json!({"preview_only":true,"before":meter(before),"before_windows":originals.iter().map(meter).collect::<Vec<_>>(),"contour":contour.as_ref().map(|c|c.report()),"scores_before":original["scores"],"variants":reports,
     "track_meters":probes.iter().map(|r|json!({"track":r.track,"level":meter(r)})).collect::<Vec<_>>(),
+    "optimization":mixing.then(||json!({"history":history,"target_lufs":target,"target_peak_dbtp":peak_limit,"render_budget":budget,
+        "stop":stop,"best_variant":best.map(|b|if rounds>1{0}else{b.0}),"recommendation":recommendation})),
     "rejected":rejected,"renders":renders,"whole_track":mixing || dynamic,"first_bar":self.first_bar,"last_bar":self.last_bar}),
         ))
     }

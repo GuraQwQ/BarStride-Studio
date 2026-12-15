@@ -46,7 +46,7 @@ impl Measurement {
         })
     }
 
-    pub(super) fn pcm(&self) -> &[u8] {
+    pub(crate) fn pcm(&self) -> &[u8] {
         &self.wav[self.data.clone()]
     }
 
@@ -75,21 +75,28 @@ pub(super) fn audition(samples: impl Iterator<Item = f64>, frames: usize, gain: 
     wave(samples,frames,Some(gain))
 }
 
-pub(super) fn wave(samples: impl Iterator<Item=f64>,frames:usize,gain:Option<f64>)->Vec<u8> {
-    let bytes=if gain.is_some(){4u16}else{8};
+pub(crate) fn wave_header(frames:usize,rate:u32,channels:u16,pcm16:bool)->Vec<u8>{
+    let bytes=channels * if pcm16 {2}else{4};
     let size = frames as u32 * u32::from(bytes);
-    let mut wav = Vec::with_capacity(size as usize + 44);
+    let mut wav = Vec::with_capacity(44);
     wav.extend(b"RIFF");
     wav.extend((size + 36).to_le_bytes());
     wav.extend(b"WAVEfmt \x10\0\0\0");
-    wav.extend(if gain.is_some(){1u16}else{3}.to_le_bytes());
-    wav.extend(2u16.to_le_bytes());
-    wav.extend(48000_u32.to_le_bytes());
-    wav.extend((48000_u32*u32::from(bytes)).to_le_bytes());
+    wav.extend(if pcm16{1u16}else{3}.to_le_bytes());
+    wav.extend(channels.to_le_bytes());
+    wav.extend(rate.to_le_bytes());
+    wav.extend((rate*u32::from(bytes)).to_le_bytes());
     wav.extend(bytes.to_le_bytes());
-    wav.extend((bytes*4).to_le_bytes());
+    wav.extend((bytes*8/channels).to_le_bytes());
     wav.extend(b"data");
     wav.extend(size.to_le_bytes());
+    wav
+}
+
+pub(in crate::studio) fn wave(samples: impl Iterator<Item=f64>,frames:usize,gain:Option<f64>)->Vec<u8> {
+    let mut wav=wave_header(frames,48000,2,gain.is_some());
+    let size=frames*if gain.is_some(){4}else{8};
+    wav.reserve(size);
     for value in samples {
         if let Some(gain)=gain {
             wav.extend(((value * gain * 32768.0).round() as i16).to_le_bytes());

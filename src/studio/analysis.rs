@@ -17,7 +17,7 @@ pub(super) use comparison::{review_pair, subtract, verified_pcm};
 pub use comparison::{CompareRequest, compare_render};
 #[path = "measurement.rs"]
 mod measurement;
-pub(super) use measurement::Measurement;
+pub(super) use measurement::{Measurement, wave, wave_header};
 
 #[derive(Clone, Copy, Deserialize, Serialize, Default, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -1051,6 +1051,58 @@ mod audio_analysis_tests {
             }
         }
         fs::write(path, wav)?;
+        Ok(())
+    }
+
+    #[test]
+    fn stereo_reference_survives_listening_and_pitch_review() -> Result<()> {
+        use super::super::{tone, transcription, workbench::HOSTED_ENGINE_TEST};
+        use serde_json::{from_value, json};
+
+        let _engine = HOSTED_ENGINE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source.wav");
+        write_wav(&source, 48_000, 2, 96_000, false)?;
+        let mut wb = Workbench::open(dir.path().join("stereo.bar"), true)?;
+        let clip = wb.import_audio(None, 0, &source)?;
+        let path = dir.path().join("review.wav");
+        let listen: transcription::Listen = from_value(json!({"clip":clip}))?;
+        assert_eq!(listen.render(&wb, &path)?["channels"], 2);
+        assert_eq!(fs::read(&path)?, fs::read(&source)?);
+        let check: transcription::Check = from_value(json!({
+            "clip":clip,"claims":[{"at_s":0.4,"pitch":69,"confidence":0.9,"octave_base":57},
+                {"at_s":1.4,"pitch":69,"confidence":0.9,"octave_base":57,"repeat_of":0}]
+        }))?;
+        let result = check.analyze(&wb, &wb.project, "auto")?;
+        assert_eq!(result["checks"][0]["strongest_pitch"], 69);
+        assert!(result["checks"][0]["upper_minus_lower_db"].as_f64().unwrap() > 20.);
+        assert_eq!(result["checks"][1]["repeat_peak_flip"], false);
+        let query: transcription::Query = from_value(json!({"clip":clip,"focus":"notes"}))?;
+        let found=query.analyze(&wb,&wb.project,"enhanced",false)?;
+        let voice=&found["notes"][0]["voice_id"];
+        assert!(voice.is_u64());
+        let proposal: transcription::Proposal = from_value(json!({"clip":clip,"voice_id":voice,
+            "expected_source":found["source"]["source_id"]}))?;
+        let group = proposal.build(&wb, &wb.project)?;
+        let bytes=serde_json::to_vec(&group)?;
+        let reopened:super::super::candidate::CandidateGroup=serde_json::from_slice(&bytes)?;
+        assert_eq!(serde_json::to_vec(&reopened)?,bytes);
+        let summary = transcription::summary(&group);
+        assert!(matches!(summary["instrument"].as_str(),
+            Some("builtin:piano/upright_kw" | "builtin:keyboard/grand")));
+        let mut draft = wb.project.clone();
+        Workbench::append_built_group(&mut draft, &mut vec![], group)?;
+        let track = draft.tracks.last().unwrap().id;
+        let query = json!({"clip":clip,"track":track,"first_bar":1,"last_bar":1,
+            "source":"candidate","profiles":["builtin:synth/bright_lead"]});
+        assert!(tone::run(&wb, from_value(query.clone())?, None).is_err());
+        let result = tone::run(&wb, from_value(query)?, Some(&draft))?;
+        assert_eq!(result["phrase"]["staged"], true);
+        assert_eq!(result["cache_hits"], 0);
+        assert_eq!(result["matches"][0]["calibration"]["pitches"], json!([69]));
+        assert_eq!(super::super::instrument::track_profile(draft.tracks.last().unwrap()).unwrap().id,
+            summary["instrument"]);
+        assert!(wb.candidate.is_none());
         Ok(())
     }
 

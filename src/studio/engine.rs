@@ -789,6 +789,23 @@ impl Engine {
     fn stretch_plan(&self, clip: &AudioClip, timing: &super::song::TimeMap) -> Result<Option<StretchPlan>> {
         use std::hash::{Hash, Hasher};
         if clip.stretch_ticks.is_none() && clip.semitones == 0 && clip.loop_ticks.is_none() { return Ok(None); }
+        let (frames,cycle,points)=Self::stretch_map(clip,timing)?;
+        let source_path = self.asset_folder.join(&clip.file);
+        let source_metadata = std::fs::metadata(&source_path)?;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        ("signalsmith-1.4.0-v2", &clip.file, source_metadata.len(), source_metadata.modified()?, clip.offset,
+            frames, cycle, clip.loop_phase_frames, clip.semitones, &points).hash(&mut hasher);
+        let cache = self.scratch.clone().unwrap_or_else(||self.asset_folder.with_extension("barstride-stretch-cache"));
+        let path = cache.join(format!("{:016x}.wav", hasher.finish()));
+        Ok(Some(StretchPlan { path, source: source_path, offset: clip.offset,
+            frames, semitones: clip.semitones, cycle, phase: clip.loop_phase_frames, points }))
+    }
+
+    pub(super) fn validate_stretch(clip:&AudioClip,timing:&super::song::TimeMap)->Result<()> {
+        Self::stretch_map(clip,timing).map(|_|())
+    }
+
+    fn stretch_map(clip:&AudioClip,timing:&super::song::TimeMap)->Result<(u64,u64,Vec<StretchPoint>)> {
         let mut points = Vec::new();
         let output_frames = clip.output_frames(timing);
         let cycle = clip.loop_ticks.map_or(0, |_| clip.frames);
@@ -819,15 +836,7 @@ impl Engine {
                 "音频拉伸每段支持 0.25–4 倍，请调整原始拍数或工程速度")?;
             (input, output) = (point.source_end, point.output_end);
         }
-        let source_path = self.asset_folder.join(&clip.file);
-        let source_metadata = std::fs::metadata(&source_path)?;
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        ("signalsmith-1.4.0-v2", &clip.file, source_metadata.len(), source_metadata.modified()?, clip.offset,
-            frames, cycle, clip.loop_phase_frames, clip.semitones, &points).hash(&mut hasher);
-        let cache = self.scratch.clone().unwrap_or_else(||self.asset_folder.with_extension("barstride-stretch-cache"));
-        let path = cache.join(format!("{:016x}.wav", hasher.finish()));
-        Ok(Some(StretchPlan { path, source: source_path, offset: clip.offset,
-            frames, semitones: clip.semitones, cycle, phase: clip.loop_phase_frames, points }))
+        Ok((frames,cycle,points))
     }
 
     fn stretched_audio(&self, clip: &AudioClip, timing: &super::song::TimeMap) -> Result<Option<(AudioClip, PathBuf)>> {

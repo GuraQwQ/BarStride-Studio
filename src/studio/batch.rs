@@ -17,6 +17,7 @@ macro_rules! batch_tools {
 }
 
 batch_tools! {
+    "propose_audio_plan" => AudioPlan,
     "propose_audio_transcription" => AudioProposal,
     "propose_note_batch" => NoteBatch,
     "propose_midi_cc" => MidiCc,
@@ -85,13 +86,14 @@ impl BatchScope {
             _ => return Err("请指定有效的全曲首尾小节".into()),
         };
         let track = if let Some(id) = self.clip {
-            let (track, clip) = song.clip(id).ok_or("请指定当前工程的 MIDI 片段")?;
-            ensure(
-                self.note_ids
-                    .iter()
-                    .all(|id| song.pattern(clip).notes.iter().any(|n| n.id == *id)),
-                "音符选区已变化",
-            )?;
+            let track = if let Some((track, clip)) = song.clip(id) {
+                ensure(self.note_ids.iter().all(|id| song.pattern(clip).notes.iter().any(|n| n.id == *id)),
+                    "音符选区已变化")?;
+                track
+            } else {
+                ensure(self.note_ids.is_empty(), "音频片段没有 MIDI 音符")?;
+                song.audio_clip(id).ok_or("请指定当前工程的片段")?.0
+            };
             ensure(
                 self.track.is_none_or(|id| track.id == id),
                 "选区轨道与片段不匹配",
@@ -219,6 +221,7 @@ impl BatchRequest {
         }
         let mut replies = Vec::new();
         for (i, group) in self.groups.into_iter().enumerate() {
+            let first = sandbox.groups.len();
             let reply = sandbox
                 .batch_group(
                     workbench,
@@ -240,18 +243,12 @@ impl BatchRequest {
                         reason: cause.to_string(),
                     }
                 })?;
+            budget("batch_groups",0,sandbox.groups.len()-prior_count,workbench.group_limits.batch)?;
+            sandbox.groups[first].charge(costs[i]);
+            for staged in &mut sandbox.groups[first..] {
+                staged.read_evidence.extend(self.read_set.iter().cloned().map(super::ReadEvidence::Resource));
+            }
             replies.push(reply);
-        }
-
-        // 先生成版本，再通过统一审查路径重新投影整份候选。发布后只剩构造回执。
-        for (group, cost) in sandbox.groups[prior_count..].iter_mut().zip(costs) {
-            group.charge(cost);
-            group.read_evidence.extend(
-                self.read_set
-                    .iter()
-                    .cloned()
-                    .map(super::ReadEvidence::Resource),
-            );
         }
         let candidate = Candidate {
             groups: sandbox.groups,
@@ -330,16 +327,26 @@ impl Sandbox {
         let previous = self.groups.len();
         let mut reply = self.execute(workbench, tool, args)?;
         ensure(
-            self.groups.len() == previous + 1,
-            "提案工具未产生单个候选组",
+            self.groups.len() == previous + 1 || tool == "propose_audio_plan" && self.groups.len() > previous,
+            "提案工具产生的候选组数无效",
         )?;
         let group = &mut self.groups[previous];
         group.depends_on = dependencies;
+        group.batch_cost = None;
         reply["depends_on"] = json!(group.depends_on);
         reply["range"] = json!(group.range());
         reply["tool"] = json!(tool);
         if reply.get("created_ids").is_none() {
             reply["created_ids"] = json!((next..self.song.next_id).collect::<Vec<_>>());
+        }
+        if tool == "propose_audio_plan" {
+            reply["track"] = reply["tracks"][0].clone();
+            reply["clip"] = reply["clips"][0].clone();
+            for (row, group) in reply["review_groups"].as_array_mut().unwrap().iter_mut().zip(&self.groups[previous..]) {
+                row["impact"]=group.impact(&self.song,None);
+                row["depends_on"]=json!(group.depends_on);
+            }
+            return Ok(reply);
         }
         let mut track = group.track;
         let mut clip = group.clip;

@@ -7,6 +7,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::project::{Result, ensure};
+use super::audio_plan::AudioPlan;
 
 use super::{
     agent_evidence::{ClipRead, ReadEvidence},
@@ -86,7 +87,9 @@ fn overview_track(
         .clone()
         .skip(offset.saturating_sub(midi_total))
         .take(limit - clips.len())
-        .map(|(clip, length)| json!({"id":clip.id, "start":clip.start, "length":length, "duration_s":clip.frames as f64/clip.sample_rate as f64, "raw":clip.stretch_ticks.is_none() && clip.semitones==0 && clip.loop_ticks.is_none()}))
+        .map(|(clip, length)| json!({"id":clip.id, "start":clip.start, "length":length, "duration_s":clip.frames as f64/clip.sample_rate as f64, "raw":clip.stretch_ticks.is_none() && clip.semitones==0 && clip.loop_ticks.is_none(),
+            "source_start_frame":clip.offset,"source_end_frame":clip.offset+clip.frames,"sample_rate":clip.sample_rate,
+            "agent_locked":song.clip_agent_locked(clip.id),"semitones":clip.semitones,"gain_db":clip.gain_centidb as f64/100.}))
         .collect::<Vec<_>>();
     let mut result = json!({"id": track.id, "name": track.name, "role":track.role, "kind": track.kind,
         "output_bus": track.output_bus, "sends":track.sends, "mix": track.mix,
@@ -117,6 +120,7 @@ fn overview_track(
 
 pub(super) fn overview(song: &Song) -> Value {
     let mut result = overview_header(song);
+    if let Ok(items)=super::personal::suggestions(None){result["personal_presets"]=items;}
     result["tracks"] = json!(
         song.tracks
             .iter()
@@ -423,6 +427,7 @@ impl Sandbox {
                         | "propose_mix_automation"
                         | "propose_plugin_parameter"
                         | "propose_project_memory"
+                        | "propose_personal_preset"
                 )
                 || name == "generate_accompaniment")
         {
@@ -452,6 +457,11 @@ impl Sandbox {
         if name == "inspect_resources" {
             return super::resource::capture(workbench, serde_json::from_value(args["scopes"].clone())?);
         }
+        if name=="list_personal_presets" {return super::personal::search(workbench,read(args)?);}
+        if name=="propose_personal_preset" {
+            ensure(workbench.project.revision==self.base.revision,"工程已变化，请重新读取")?;
+            return super::personal::propose(workbench,&self.song,read(args)?);
+        }
         if !(name.starts_with("propose_") || matches!(name, "generate_accompaniment" | "refine_mix_gain")) {
             return self.execute_inner(workbench, name, args);
         }
@@ -469,7 +479,7 @@ impl Sandbox {
         let bind = |group: &mut CandidateGroup| -> Result<()> {
             if let Some(scope)=&scope {group.write_scope = Some(scope.clone());}
             group.read_evidence.extend(reads.iter().cloned().map(ReadEvidence::Resource));
-            group.check_scope(&prior)
+            group.check_initial_scope(&prior)
         };
         let result = self.execute_inner(workbench, name, args).and_then(|reply| {
             let added=&mut self.groups[count..];
@@ -542,6 +552,26 @@ impl Sandbox {
                 let mut unique = std::collections::BTreeSet::new();
                 ensure(input.macros.iter().all(|value| unique.insert(value.id)), "同一个宏只能设置一次")?;
                 let key = input.instrument.trim();
+                if key.starts_with("personal:"){
+                    ensure(track.frozen.is_none() && input.sample.is_none() && input.macros.is_empty(),"请在未冻结轨单独载入个人音色，再调整参数")?;
+                    let (name,changes)=super::personal::load(workbench,input.track,key)?;
+                    return self.note_group(&format!("载入个人音色 · {name}"),input.rationale,changes,input.depends_on);
+                }
+                if let Some(edit)=input.sample {
+                    ensure(key=="builtin:drums/custom" && input.macros.is_empty(),"采样编辑仅用于已有自定义采样轨，不与宏混用")?;
+                    let pad=track.drum_pads.get(&edit.key).ok_or("请先载入 WAV 采样")?;
+                    let settings=super::drum_pads::SampleSettings{
+                        attack_ms:edit.attack_ms.unwrap_or(pad.settings.attack_ms),
+                        decay_ms:edit.decay_ms.unwrap_or(pad.settings.decay_ms),
+                        sustain:edit.sustain.unwrap_or(pad.settings.sustain),
+                        release_ms:edit.release_ms.unwrap_or(pad.settings.release_ms),
+                        tune_cents:edit.tune_cents.unwrap_or(pad.settings.tune_cents),
+                        ..pad.settings
+                    };
+                    ensure(settings!=pad.settings,"采样参数没有变化")?;
+                    let (_,frames)=workbench.engine.read_wav(&workbench.path.with_extension("barstride-audio").join(&pad.file))?;
+                    return self.note_group("编辑采样参数",input.rationale,vec![Change::ConfigureSample{track:input.track,key:edit.key,settings,frames}],input.depends_on);
+                }
                 let builtin = key.starts_with("builtin:") || key.starts_with("surge:");
                 let selection = instrument::selection(&workbench.engine, input.track, builtin.then_some(key), (!builtin).then_some(key))?;
                 let mut changes = vec![selection];
@@ -648,6 +678,10 @@ impl Sandbox {
                     };
                 Ok(serde_json::to_value(report)?)
             }
+            "search_audio" => {
+                self.refresh_read_view(workbench);
+                read::<super::audio_index::Query>(args)?.search(workbench,&self.song,false)
+            }
             "analyze_audio_clip" => {
                 #[derive(Deserialize)]
                 struct Query { clip: u32 }
@@ -667,6 +701,22 @@ impl Sandbox {
                     &projection
                 };
                 Ok(serde_json::to_value(analysis::compare_reference(workbench, song, args.clip, args.request)?)?)
+            }
+            "propose_audio_plan" => {
+                ensure(self.alternatives.is_empty() && self.section.is_none(),"请先完成多方案或段落审查")?;
+                let plan:AudioPlan = read(args)?;
+                let first=self.song.next_id;
+                let mut parts=Vec::new();
+                for mut group in plan.compile(&self.song,workbench.group_limits.batch)? {
+                    let start=self.song.next_id;
+                    if !parts.is_empty(){ group.depends_on.push(self.groups.len() as u32); }
+                    let n=group.changes.len();
+                    Workbench::append_group(&mut self.song,&mut self.groups,group)?;
+                    parts.push(json!({"group":self.groups.len(),"commands":n,"created_ids":(start..self.song.next_id).collect::<Vec<_>>()}));
+                }
+                let tracks:Vec<_>=self.song.tracks.iter().filter(|t|t.id>=first).map(|t|t.id).collect();
+                let clips:Vec<_>=self.song.tracks.iter().flat_map(|t|t.audio_clips.iter()).filter(|c|c.id>=first).map(|c|c.id).collect();
+                Ok(json!({"preview_only":true,"group":self.groups.len(),"review_groups":parts,"tracks":tracks,"clips":clips}))
             }
             "propose_audio_stretch" => {
                 #[derive(Deserialize)]
@@ -697,6 +747,19 @@ impl Sandbox {
                 let query:super::transcription::Query=read(args)?;
                 query.analyze(workbench,&self.song, self.assist, self.auto_assist)
             }
+            "match_timbre" => {
+                ensure(workbench.project.revision==self.base.revision,"工程已修改，请重新选取参考")?;
+                super::tone::run(workbench,read(args)?,self.staged_song())
+            }
+            "compare_transcription" => {
+                ensure(workbench.project.revision==self.base.revision,"工程已修改，请重新核对")?;
+                let q:super::transcription::Compare=read(args)?;
+                if let Some(song)=self.staged_song(){
+                    super::transcription::compare_staged(workbench,q,song)
+                }else{
+                    super::transcription::compare_project(workbench,q)
+                }
+            }
             "verify_transcription" => {
                 let request:super::transcription::Verify=read(args)?;
                 request.compare(workbench,&Candidate{groups:self.groups.clone()})
@@ -712,6 +775,7 @@ impl Sandbox {
                 if let Some((track,clip))=self.song.tracks.iter().find_map(|track| track.clips.iter().find(|c|c.id>=start_id).map(|c|(track.id,c.id))) {
                     report["clip"]=json!(clip);
                     report["track"]=json!(track);
+                    report["instrument"]=json!(self.song.tracks.iter().find(|t|t.id==track).and_then(super::instrument::track_profile).map(|p|p.id));
                 }
                 report["group"]=json!(self.groups.len());
                 report["preview_only"]=json!(true);
@@ -1766,7 +1830,17 @@ struct Analyze {
 #[derive(Deserialize, schemars::JsonSchema)]
 struct MacroValue { id: InstrumentMacro, value: u8 }
 #[derive(Deserialize, schemars::JsonSchema)]
+struct SampleEdit {
+    key:u8,
+    attack_ms:Option<u32>,
+    decay_ms:Option<u32>,
+    sustain:Option<u8>,
+    release_ms:Option<u32>,
+    tune_cents:Option<i32>,
+}
+#[derive(Deserialize, schemars::JsonSchema)]
 struct InstrumentChoice {
+    sample:Option<SampleEdit>,
     track: u32,
     instrument: String,
     #[serde(default)] macros: Vec<MacroValue>,

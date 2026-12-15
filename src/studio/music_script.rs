@@ -47,6 +47,7 @@ pub enum Scope {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Access {
+    Audio,
     Read,
     Transform,
     Delete,
@@ -77,6 +78,8 @@ pub struct Program {
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Step {
+    AudioSelect { query: crate::studio::audio_index::Query },
+    AudioPlan { plan: super::AudioPlan },
     Select {
         source: Selection,
     },
@@ -210,6 +213,19 @@ struct Policy {
 impl Policy {
     fn check(&self, step: &Step, song: &Song, mode: Mode) -> Result<()> {
         let (access, clip, track) = match step {
+            Step::AudioSelect { query } => {
+                let ids=query.clips.as_ref().ok_or("音频检索需指定 clips")?;
+                for id in ids {
+                    let (owner,c)=song.audio_clip(*id).ok_or("找不到音频片段")?;
+                    if let Some(scope)=&self.scope {
+                        allowed(scope.track.is_none_or(|t|t==owner.id) && scope.clip.is_none_or(|x|x==*id)
+                            && scope.notes.is_empty() && scope.range.as_ref().is_none_or(|r|
+                            c.start>=r.start && c.start+c.length(&song.timing()) as u32<=r.end))?;
+                    }
+                }
+                (Access::Read,None,None)
+            }
+            Step::AudioPlan { .. } => (Access::Audio,None,None),
             Step::Asset { id } => {
                 allowed(self.assets.contains(id))?;
                 (Access::Asset, None, None)
@@ -402,6 +418,7 @@ fn phrase_cycle(
 }
 
 struct Plan {
+    titles: std::collections::BTreeMap<usize,String>,
     commands: Vec<(usize, Vec<Change>)>,
     reads: Vec<EvidenceRef>,
     rows: Vec<Value>,
@@ -446,13 +463,33 @@ impl Plan {
     fn compile(
         &mut self,
         song: &Song,
-        base: &Song,
+        wb: &Workbench,
         scope: Option<&WriteScope>,
         step: &Step,
         index: usize,
     ) -> Result<()> {
+        let base=&wb.project;
         let mut changes = Vec::new();
         match step {
+            Step::AudioSelect { query } => {
+                // 脚本只能读预先建立的索引，不能启动分析或渲染。
+                let result=query.search(wb,song,true)?;
+                let n=result["total"].as_u64().unwrap_or_default() as usize;
+                budget("script_objects",self.seen,n,OBJECTS)?;
+                self.seen+=n;
+                self.rows.push(json!({"step":index,"audio":result}));
+                self.read(base,ReadScope::Assets)?;
+            }
+            Step::AudioPlan { plan } => {
+                ensure(self.commands.is_empty(),"每份脚本请将音频编排合为一个计划，放在其他写操作之前")?;
+                for part in plan.compile(song,tool_contract::MAX_BATCH)? {
+                    self.charge(part.changes.len())?;
+                    self.titles.insert(self.commands.len(),part.title);
+                    self.commands.push((index,part.changes));
+                }
+                self.read(base,ReadScope::Assets)?;
+                return Ok(());
+            }
             Step::Select { source } | Step::Transform { source, .. } | Step::Delete { source } => {
                 let clip = source.clip;
                 let (_, c) = song.clip(clip).ok_or("找不到 MIDI 片段")?;
@@ -922,6 +959,7 @@ impl Job {
             wb.candidate_preview(&candidate)?
         };
         let mut plan = Plan {
+            titles: Default::default(),
             random: program.seed,
             commands: vec![],
             reads: vec![],
@@ -934,7 +972,7 @@ impl Job {
         let mut controls = Vec::new();
         for (i, step) in program.steps.iter().enumerate() {
             let offset = plan.commands.len();
-            plan.compile(&staged, &wb.project, policy.scope.as_ref(), step, i + 1)
+            plan.compile(&staged, wb, policy.scope.as_ref(), step, i + 1)
                 .map_err(|e| tool_contract::at_step(i + 1, e))?;
             if let Step::Cc {
                 clip,
@@ -1018,6 +1056,7 @@ impl Job {
             measured_size(&(&plan.commands, &plan.rows))?,
             OUTPUT,
         )?;
+        budget("script_projection_bytes",0,size.saturating_mul(3+wide+plan.titles.len()),32*1024*1024)?;
         Ok(Self {
             program,
             mode,
@@ -1054,7 +1093,7 @@ impl Job {
             let mut group = Workbench::build_group(
                 &self.staged,
                 super::PlannedGroup {
-                    title: format!("音乐脚本 · 步骤 {} · 第 {} 组", step, i + 1),
+                    title: self.plan.titles.get(&i).cloned().unwrap_or_else(|| format!("音乐脚本 · 步骤 {} · 第 {} 组", step, i + 1)),
                     rationale: String::new(),
                     changes: changes.clone(),
                     depends_on,
@@ -1204,7 +1243,7 @@ impl StudioSession {
             return Err(stale());
         }
         ensure(
-            !actions.is_empty() && actions.len() <= 8 && assets.len() <= 32,
+            !actions.is_empty() && actions.len() <= 9 && assets.len() <= 32,
             "脚本授权列表无效",
         )?;
         let wb = &self.workbench;
@@ -1441,6 +1480,7 @@ impl StudioSession {
         let policy = Policy {
             scope: serde_json::from_value(record["write_scope"].clone())?,
             allow: vec![
+                Access::Audio,
                 Access::Read,
                 Access::Transform,
                 Access::Delete,
@@ -1582,6 +1622,7 @@ impl Sandbox {
         let mut allow = vec![Access::Read];
         if editable {
             allow.extend([
+                Access::Audio,
                 Access::Generate,
                 Access::Cc,
                 Access::Delete,

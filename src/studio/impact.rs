@@ -216,6 +216,8 @@ impl Impact {
             | SetTrack { track, .. }
             | Mix { track, .. }
             | Plugin { track, .. }
+            | LoadPads {track,..}
+            | ConfigureSample {track,..}
             | SetInstrumentMacro { track, .. }
             | SetTrackInstrument { track, .. }
             | SetBuiltinEffect { track, .. }
@@ -288,6 +290,18 @@ impl CandidateGroup {
             }
         }
         impact
+    }
+
+    pub(super) fn audio_range(&self, song:&Song)->Option<std::ops::Range<u32>> {
+        self.affected(song).range
+    }
+
+    pub(in crate::studio) fn check_initial_scope(&self, song:&Song)->Result<()> {
+        // 后续组可能引用本批新建的片段。实际投影仍按当前工程逐组复查。
+        self.check_scope(match &self.dependency {
+            Some(GroupDependency::Project(base)) => base,
+            _=>song,
+        })
     }
 
     pub(in crate::studio) fn check_scope(&self, song: &Song) -> Result<()> {

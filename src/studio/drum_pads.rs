@@ -15,8 +15,8 @@ use super::analysis::content_id;
 pub(super) const MAX_WAV_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const PAD_KEYS: std::ops::RangeInclusive<u8> = 36..=51;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct DrumPad {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct DrumPad {
     pub file: String,
     pub name: String,
     #[serde(default)]

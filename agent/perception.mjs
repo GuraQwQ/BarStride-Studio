@@ -54,7 +54,7 @@ export function perception(binding, request, isolated, report) {
       const kind = point.issue_kind;
       if (point.action === "retain" || point.decision === "retain" || point.status === "consistent") continue;
       const role = { voice: "accompaniment", pitch: "lead", inversion: "bass", harmony: "accompaniment" }[kind];
-      const focus = role ? "notes" : kind === "octave" ? "spectrum" : kind === "timing" ? "rhythm" : null;
+      const focus = role ? "notes" : kind === "octave" || kind === "instrument" ? "spectrum" : kind === "timing" ? "rhythm" : null;
       if (!focus) continue;
       const [a, b] = point.review_s ?? [point.start_s, point.end_s];
       const start_s = origin + a;
@@ -63,7 +63,7 @@ export function perception(binding, request, isolated, report) {
       // 整段频谱是时间平均，不能代替争议点的局部频谱。
       if (analyzed.some(q => q.clip === clip && q[focus] && (!role || !q.role || q.role === role)
         && (focus === "spectrum" ? q.start_s === start_s && q.end_s === end_s : q.start_s <= start_s && q.end_s >= end_s))) continue;
-      const query = { clip, start_s, end_s, focus, ...(role && { role, limit: 12 }) };
+      const query = { clip, start_s, end_s, focus, ...(value.stem && {stem:value.stem}), ...(role && { role, limit: 12 }) };
       record("verify", "enhanced", query, kind);
       publish();
       const result = await call(query).catch(error => ({ issue: error.message }));
@@ -83,7 +83,7 @@ export function perception(binding, request, isolated, report) {
         listen_excerpt: ["listening", args.role ? "enhanced" : "light"],
         analyze_transcription: [args.focus ?? "transcription", args.focus === "full" || precision.minimum === "enhanced" ? "enhanced" : "standard"],
         analyze_mix: ["measurement","standard"], analyze_rendered_audio: ["measurement","standard"],
-        check_audio_hypotheses: [args.claims ? "check" : "harmony","light"], verify_transcription: ["verify","enhanced"],
+        check_audio_hypotheses: [args.claims ? "check" : "harmony","light"], verify_transcription: ["verify","enhanced"], compare_transcription: ["compare","enhanced"], match_timbre: ["timbre","standard"],
         read_clip_notes: ["notes","standard"], analyze_harmony_and_scale: ["harmony","standard"],
       }[name];
       if (!route) return call();
@@ -107,11 +107,11 @@ export function perception(binding, request, isolated, report) {
           analyzed.push({ clip: args.clip, role: args.role, start_s: from, end_s: from + value.source.duration_s,
             rhythm: !!value.rhythm, spectrum: !!value.peaks,
             notes: !!value.notes && !args.offset && args.below_confidence == null && args.follow_at_s == null && !value.next_offset });
-          const relevant = { voice: lead, inversion: precision.chords || precision.bass, harmony: precision.chords };
+          const relevant = { instrument: precision.kind === "transcription", voice: lead, inversion: precision.chords || precision.bass, harmony: precision.chords };
           points = (value.windows ?? []).filter(w => relevant[w.issue_kind]);
           if (points.length || (precision.rhythm && value.rhythm?.confidence < 0.6)) uncertain = true;
         }
-        if (!manual && points?.length) await recheck(args.clip, from, value, points, call);
+        if (!manual && !args.offset && !args.stem && points?.length) await recheck(args.clip, from, value, points, call);
         return value;
       } finally {
         current = undefined;
@@ -147,7 +147,7 @@ export function perception(binding, request, isolated, report) {
         : "当前仅有本地证据。涉及听感时说明依据和待试听项。";
       const direct = available && effective() === "light" ? "听辨录音或判断音色、风格和编曲听感时先听原音短段。" : "";
       const task = precision.kind === "transcription" || precision.kind === "harmony"
-        ? "按任务区分主奏身份、音高、起音和和弦。主副声部交叉时比较前后多拍音色、声像与备选，保留原候选。和弦根音和实测低音分列，核对转位。暂存转录后用 verify_transcription 复核，检测一致性不代表准确率。"
+        ? "按任务区分主奏身份、音高、起音和和弦。主副声部交叉时按同窗 voice_id 复听前后多拍，比较音色、声像与备选。和弦根音和实测低音分列，核对转位。稀疏段和密集段分别复查。可听音时先听原混音，先写主线走向、停顿和音色假设，再用默认 DSP、左右声道、重复乐句核对。无听音权限注明仅有测量。声部冲突且已安装模型时再选 stem；分离与神经转录可选。持续音不要按谱峰重弹。主奏角色不决定乐器。保留用户指定音源，疑似击弦先用原声钢琴。已有 MIDI 时用 match_timbre 的 track、first_bar、last_bar 配合 family=piano 或 profiles 同乐句试奏，检查 coverage。用 optimize 试内置宏、sample_key 包络或 Surge 可写参数，复听后再暂存。先单音色重放，再检查 unison_layers 和 octave_layers。单凭泛音勿复制一整条旋律。过渡处检查 accent_gaps，逐拍核对鼓、低音与高频起音。任意暂存 MIDI 都用 compare_transcription 检查，并按 repair_windows 定位修订后复测。verify_transcription 的检测一致性不代表准确率。"
         : precision.kind === "rhythm" ? "核对拍点与半倍速候选，工程 BPM 不代表原始音频。" : "";
       const meter = precision.measure ? "使用 analyze_mix 或 analyze_rendered_audio 实测请求的窗口，未测到的指标不能推断。" : "";
       const check = "从原录音听辨具体音名或和弦时，先保留初稿，再用 check_audio_hypotheses 分项核对。claims 核对逐点音高和起音，chords 单独核对和弦。只修正有证据的字段，核和弦时沿用原旋律。retain 或未标记的点有新增证据时才改。争议点按 issue_kind 和 action 查看已有 recheck，强峰可能是泛音或伴奏。"

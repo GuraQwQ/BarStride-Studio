@@ -714,9 +714,9 @@
       {/if}
     </div>
     {/if}
-    <button type="button" class="tool-icon-btn" disabled={busy || !selectedClip || !!selectedClip.audio}
+    <button type="button" class="tool-icon-btn" disabled={busy || !selectedClip}
       aria-label="锁定 Agent 编辑" aria-pressed={selectedClip?.agentLocked ?? false}
-      use:hint={{ title: selectedClip?.agentLocked ? '已锁定 Agent 编辑' : '锁定 Agent 编辑', detail: '保护选中片段的音符与位置不被 Agent 改动，手动编辑仍可照常进行' }}
+      use:hint={{ title: selectedClip?.agentLocked ? '已锁定 Agent 编辑' : '锁定 Agent 编辑', detail: '保护选中片段的内容与位置不被 Agent 改动，手动编辑仍可照常进行' }}
       onkeydown={event => { if (event.key === ' ') event.stopPropagation(); }}
       onclick={() => { if (selectedClip) onAct({ kind: 'set_clip_agent_lock', clip: selectedClip.id, locked: !selectedClip.agentLocked }); }}>
       <Icon name={selectedClip?.agentLocked ? 'lock' : 'unlock'} size={14} />

@@ -27,3 +27,11 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## 按需下载的本地音乐分析模型
+
+模型与推理库不随基础安装器分发。安装或修复时校验 [下载清单](agent/models.mjs) 中的版本与 SHA-256。资源目录 `models/` 保留各自的许可与声明。
+
+- [Basic Pitch ICASSP 2022](https://github.com/spotify/basic-pitch/tree/fa5997af0a8210982619003269994a1be25eddf3)，Spotify AB，Apache-2.0，随附 BasicPitch.txt。
+- [HTDemucs 6s ONNX](https://huggingface.co/smank/htdemucs-onnx/tree/fb1fd25aa6260c253d86bbb4aa26b73aebc79f10)，上游 [Meta Demucs](https://github.com/facebookresearch/demucs) 和 [Mixxx 的 ONNX 导出](https://github.com/mixxxdj/demucs)，模型发布者标注 MIT，随附 Demucs.txt。
+- [ONNX Runtime 1.22.0](https://github.com/microsoft/onnxruntime/tree/v1.22.0)，Microsoft，MIT，随附 MIT.txt 及 NOTICE.txt。两个可选模型共用 Windows x64 CPU 运行库。

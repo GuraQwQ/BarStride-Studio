@@ -6,7 +6,7 @@ description: 在候选中为单轨、主输出与新建 Bus 搭建内置效果�
 # 效果链与 Bus 空间混音
 
 1. 先用 `inspect_song_overview` 查看现有轨道、Bus 和效果器 ID，并结合 `analyze_mix` 明确要解决的音频问题（如低频混浊、动态起伏过大、缺乏空间融合或主输出削波）。在按需工具模式下，先调用 `discover_music_tools` 按需启用 `propose_effect_chain`、`propose_bus`、`inspect_plugin_parameters`、`propose_plugin_parameter`。
-   - 整工程无待审候选时可用 `propose_studio_pass`，先按最拥挤窗口选 1–6 轨，比较电平方案和空间方案。仅经整轨授权才用 mix。需要组合时用 `take_b` 指明取 B 的轨道。先核对主输出真峰值和削波，再试听同窗、过渡和稀疏段。不同窗口偏好冲突时交给用户选择，保留原版。
+   - 整工程无待审候选时可用 `propose_studio_pass`，先按最拥挤窗口选 1–6 轨，比较电平方案和空间方案。仅经整轨授权才用 mix。需要组合时用 `take_b` 指明取 B 的轨道。用户给出响度或真峰值目标时可用 `rounds`（1–4）、`target_lufs`、`target_peak_dbtp` 与 `render_budget`（含基线、独听和试探，最多 13 次）。查看 `optimization.history`、`stop` 和 `recommendation`。若原版更接近目标，明确提示用户保留原版。先核对主输出真峰值和削波，再试听同窗、过渡和稀疏段。不同窗口偏好冲突时交给用户选择，保留原版。
 2. 明确选区前置条件：
    - 调整单轨内置效果链可用 `propose_effect_chain`（支持 `add`/`remove`/`move`，可用内置效果为 `low_pass`、`high_pass`、`compressor`、`equaliser`、`reverb`、`delay`、`chorus`、`limiter`、`saturation`）。
    - 调整**主输出效果链**（`propose_effect_chain` 传 `track: 0`）、**新建 Bus 与路由**（`propose_bus`）以及修改轨道输出/发送（`propose_track_output`、`propose_track_send`）均要求在**整个工程选区**下操作；若当前锁定在局部片段/段落，先向用户说明需要切回全曲选区。

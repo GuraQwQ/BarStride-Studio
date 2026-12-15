@@ -1,0 +1,383 @@
+//! 音频编排只引用当前工程中的片段。先在副本展开，再走统一的候选投影。
+use super::{
+    song::{Change, FadeDuration, Song, TrackKind},
+    tool_contract::budget,
+    workbench::PlannedGroup,
+};
+use crate::project::{Result, ensure};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AudioPlan {
+    pub lanes: Vec<Lane>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Lane {
+    title: String,
+    track: Option<u32>,
+    new_track: Option<String>,
+    operations: Vec<Operation>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Operation {
+    Place {
+        clip: u32,
+        start: u32,
+        from_frame: Option<u64>,
+        to_frame: Option<u64>,
+        cuts: Option<Vec<u64>>,
+        slices: Option<u16>,
+        repeat: Option<u16>,
+        interval: Option<u32>,
+        length: Option<u32>,
+        semitones: Option<i32>,
+        gain_db: Option<f64>,
+        fade_in_ms: Option<FadeDuration>,
+        fade_out_ms: Option<FadeDuration>,
+        #[serde(default)]
+        crossfade_previous: bool,
+        sha256: Option<String>,
+    },
+    Split {
+        clip: u32,
+        at: Vec<u32>,
+    },
+    Edit {
+        clip: u32,
+        start: Option<u32>,
+        length: Option<u32>,
+        semitones: Option<i32>,
+        gain_db: Option<f64>,
+        fade_in_ms: Option<FadeDuration>,
+        fade_out_ms: Option<FadeDuration>,
+    },
+    Crossfade {
+        left: u32,
+        right: u32,
+    },
+}
+
+fn gain(db: f64) -> Result<i32> {
+    ensure(
+        (-100.0..=24.0).contains(&db),
+        "片段增益须在 -100 至 +24 dB 范围内",
+    )?;
+    Ok((db * 100.).round() as i32)
+}
+
+pub(super) fn hash<'a>(song: &'a Song, file: &str) -> Result<&'a str> {
+    song.assets
+        .iter()
+        .find_map(|a| a.audio_hash(file))
+        .ok_or_else(|| "音频素材缺失或已变化，请重新校验素材".into())
+}
+
+impl AudioPlan {
+    pub(super) fn compile(&self, song: &Song, max_groups: usize) -> Result<Vec<PlannedGroup>> {
+        ensure(!self.lanes.is_empty(), "请提供音频编排分组")?;
+        budget("batch_groups", 0, self.lanes.len(), max_groups)?;
+        let mut draft = song.clone();
+        let timing = song.timing();
+        let mut groups = Vec::new();
+        for lane in &self.lanes {
+            ensure(
+                !lane.operations.is_empty() && !(lane.track.is_some() && lane.new_track.is_some()),
+                "分组不能为空，已有轨道和新轨名称只能指定一个",
+            )?;
+            ensure(
+                lane.new_track.is_none()
+                    || lane
+                        .operations
+                        .iter()
+                        .any(|op| matches!(op, Operation::Place { .. } | Operation::Edit { .. })),
+                "新轨须有放置或移动操作",
+            )?;
+            let mut commands = Vec::new();
+            let mut fades = Vec::new();
+            let mut previous = None;
+            let mut push = |change: Change| -> Result<Option<u32>> {
+                budget(
+                    "audio_commands",
+                    commands.len(),
+                    1,
+                    128 * (max_groups - groups.len()),
+                )?;
+                let id = draft.apply(change.clone())?;
+                commands.push(change);
+                Ok(id)
+            };
+            let target = if let Some(name) = &lane.new_track {
+                ensure(!name.trim().is_empty(), "请填写新音频轨名称")?;
+                let track = push(Change::AddAudioTrack)?.ok_or("新建音频轨失败")?;
+                push(Change::SetTrack {
+                    track,
+                    name: name.clone(),
+                    color: 0,
+                    role: None,
+                })?;
+                Some(track)
+            } else {
+                if let Some(id) = lane.track {
+                    ensure(
+                        song.tracks.iter().any(|t| {
+                            t.id == id && t.kind == TrackKind::Audio && t.frozen.is_none()
+                        }),
+                        "目标须为未冻结的音频轨",
+                    )?;
+                }
+                lane.track
+            };
+            for op in &lane.operations {
+                let source = |id| -> Result<_> {
+                    let (owner, c) = song.audio_clip(id).ok_or("未找到源音频片段")?;
+                    ensure(
+                        !song.clip_agent_locked(id) && owner.frozen.is_none(),
+                        "音频片段已锁定或轨道已冻结",
+                    )?;
+                    hash(song, &c.file)?;
+                    Ok((owner.id, c))
+                };
+                match op {
+                    Operation::Place {
+                        clip,
+                        start,
+                        from_frame,
+                        to_frame,
+                        cuts,
+                        slices,
+                        repeat,
+                        interval,
+                        length,
+                        semitones,
+                        gain_db,
+                        fade_in_ms,
+                        fade_out_ms,
+                        crossfade_previous,
+                        sha256,
+                    } => {
+                        let (owner, src) = source(*clip)?;
+                        if let Some(expected) = sha256 {
+                            ensure(
+                                expected == hash(song, &src.file)?,
+                                "素材哈希已变化，请重新检索",
+                            )?;
+                        }
+                        let lo = from_frame.unwrap_or(src.offset);
+                        let hi = to_frame.unwrap_or(src.offset + src.frames);
+                        ensure(
+                            src.offset <= lo && lo < hi && hi <= src.offset + src.frames,
+                            "放置范围超出源片段",
+                        )?;
+                        ensure(
+                            cuts.is_none() || slices.is_none(),
+                            "等分和手工切点只能选择一个",
+                        )?;
+                        let n = usize::from(slices.unwrap_or(1));
+                        let times = usize::from(repeat.unwrap_or(1));
+                        let pieces = cuts.as_ref().map_or(n, |v| v.len() + 1);
+                        budget(
+                            "audio_placements",
+                            0,
+                            pieces.saturating_mul(times),
+                            max_groups * 128,
+                        )?;
+                        ensure(
+                            n > 0
+                                && times > 0
+                                && (pieces * times == 1 || interval.is_some_and(|t| t > 0)),
+                            "多次放置需提供正数 interval，切片数与重复次数须为正",
+                        )?;
+                        let mut edges = vec![lo];
+                        if let Some(points) = cuts {
+                            edges.extend(points);
+                        } else {
+                            for i in 1..n {
+                                edges.push(lo + ((hi - lo) as u128 * i as u128 / n as u128) as u64);
+                            }
+                        }
+                        edges.push(hi);
+                        ensure(
+                            edges.windows(2).all(|e| e[0] < e[1]),
+                            "切点须在区间内严格递增",
+                        )?;
+                        for (i, pair) in edges.windows(2).cycle().take(pieces * times).enumerate() {
+                            let mut c = src.clone();
+                            c.start = start
+                                .checked_add(
+                                    interval
+                                        .unwrap_or(0)
+                                        .checked_mul(i as u32)
+                                        .ok_or("放置位置溢出")?,
+                                )
+                                .ok_or("放置位置溢出")?;
+                            ensure(c.start < timing.end_tick(), "放置超出时间轴")?;
+                            c.start_remainder = 0;
+                            if pair != [src.offset, src.offset + src.frames] {
+                                c.offset = pair[0];
+                                c.frames = pair[1] - pair[0];
+                                c.stretch_ticks = None;
+                                c.loop_ticks = None;
+                                c.loop_phase_frames = 0;
+                                c.fade_in_ms = FadeDuration::default();
+                                c.fade_out_ms = FadeDuration::default();
+                            }
+                            if let Some(ticks) = length {
+                                ensure(
+                                    *ticks > 0
+                                        && *ticks <= timing.end_tick() - c.start
+                                        && c.loop_ticks.is_none(),
+                                    "目标音长越界或源片段已循环",
+                                )?;
+                                c.stretch_ticks = Some(*ticks);
+                            }
+                            if let Some(p) = semitones {
+                                c.semitones = *p;
+                            }
+                            if let Some(db) = gain_db {
+                                c.gain_centidb = gain(*db)?;
+                            }
+                            if let Some(v) = fade_in_ms {
+                                c.fade_in_ms = *v;
+                            }
+                            if let Some(v) = fade_out_ms {
+                                c.fade_out_ms = *v;
+                            }
+                            // 投影时 AddAudioClip 会分配新 ID。命令保留原 ID，供重基时复查来源。
+                            let right = push(Change::AddAudioClip {
+                                track: target.unwrap_or(owner),
+                                clip: c,
+                            })?
+                            .ok_or("片段放置失败")?;
+                            if *crossfade_previous && let Some(left) = previous {
+                                fades.push(Change::CrossfadeAudioClips { left, right });
+                            }
+                            previous = Some(right);
+                        }
+                    }
+                    Operation::Split { clip, at } => {
+                        let (track, _) = source(*clip)?;
+                        ensure(
+                            target.is_none_or(|t| t == track)
+                                && !at.is_empty()
+                                && at.windows(2).all(|w| w[0] < w[1]),
+                            "请提供同轨严格递增的拆分 tick",
+                        )?;
+                        // 从右往左拆，左段始终保留原 ID。
+                        for tick in at.iter().rev() {
+                            push(Change::SplitAudioClip {
+                                clip: *clip,
+                                at: *tick,
+                            })?;
+                        }
+                    }
+                    Operation::Edit {
+                        clip,
+                        start,
+                        length,
+                        semitones,
+                        gain_db,
+                        fade_in_ms,
+                        fade_out_ms,
+                    } => {
+                        let (owner, src) = source(*clip)?;
+                        let id = *clip;
+                        let to = target.unwrap_or(owner);
+                        ensure(
+                            start.is_some()
+                                || to != owner
+                                || length.is_some()
+                                || semitones.is_some()
+                                || gain_db.is_some()
+                                || fade_in_ms.is_some()
+                                || fade_out_ms.is_some(),
+                            "缺少音频编辑参数",
+                        )?;
+                        if start.is_some() || to != owner {
+                            let start = start.unwrap_or(src.start);
+                            ensure(start < timing.end_tick(), "移动超出时间轴")?;
+                            push(if to == owner {
+                                Change::MoveClip { clip: id, start }
+                            } else {
+                                Change::MoveClipToTrack {
+                                    clip: id,
+                                    track: to,
+                                    start,
+                                }
+                            })?;
+                        }
+                        if length.is_some() || semitones.is_some() {
+                            ensure(src.loop_ticks.is_none(), "请先解除音频循环")?;
+                            push(Change::SetAudioStretch {
+                                clip: id,
+                                ticks: length.unwrap_or(src.length(&timing) as u32),
+                                semitones: semitones.unwrap_or(src.semitones),
+                            })?;
+                        }
+                        if let Some(db) = gain_db {
+                            push(Change::SetAudioClipGain {
+                                clip: id,
+                                gain_centidb: gain(*db)?,
+                            })?;
+                        }
+                        if fade_in_ms.is_some() || fade_out_ms.is_some() {
+                            push(Change::SetAudioClipFades {
+                                clip: id,
+                                fade_in_ms: fade_in_ms.unwrap_or(src.fade_in_ms),
+                                fade_out_ms: fade_out_ms.unwrap_or(src.fade_out_ms),
+                            })?;
+                        }
+                    }
+                    Operation::Crossfade { left, right } => {
+                        source(*left)?;
+                        source(*right)?;
+                        budget("crossfades", fades.len(), 1, max_groups * 128)?;
+                        fades.push(Change::CrossfadeAudioClips {
+                            left: *left,
+                            right: *right,
+                        });
+                    }
+                }
+            }
+            ensure(
+                !commands.is_empty() || !fades.is_empty(),
+                "请提供有效音频改动",
+            )?;
+            budget(
+                "batch_groups",
+                groups.len(),
+                commands.len().div_ceil(128) + fades.len().div_ceil(128),
+                max_groups,
+            )?;
+            for change in &fades {
+                draft.apply(change.clone())?;
+            }
+            draft.validate()?;
+            for c in draft
+                .tracks
+                .iter()
+                .flat_map(|t| &t.audio_clips)
+                .filter(|c| c.stretch_ticks.is_some())
+            {
+                if song.audio_clip(c.id).is_none_or(|(_, src)| src != c) {
+                    super::engine::Engine::validate_stretch(c, &timing)?;
+                }
+            }
+            for changes in commands.chunks(128).chain(fades.chunks(128)) {
+                budget("batch_groups", groups.len(), 1, max_groups)?;
+                groups.push(PlannedGroup {
+                    title: lane.title.clone(),
+                    rationale: String::new(),
+                    depends_on: vec![],
+                    changes: changes.to_vec(),
+                });
+            }
+        }
+        Ok(groups)
+    }
+}

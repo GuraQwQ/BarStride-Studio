@@ -144,6 +144,7 @@ pub struct Workbench {
     pub saved_revision: u32,
     pub playback_anchor: f64,
     excerpt_renders: Cell<(u64, Duration)>,
+    pub(super) render_ceiling: Cell<Option<u64>>,
     discarded: Option<DiscardedCandidate>,
     undo: Vec<(Song, String)>,
     redo: Vec<(Song, String)>,
@@ -209,6 +210,7 @@ impl Workbench {
             saved_revision,
             playback_anchor: 0.0,
             excerpt_renders: Cell::default(),
+            render_ceiling: Cell::default(),
             discarded: None,
             undo: history.undo,
             redo: history.redo,
@@ -1674,14 +1676,10 @@ impl Workbench {
     pub(super) fn configure_sample(&mut self, track: u32, key: u8, settings: super::drum_pads::SampleSettings) -> Result<()> {
         let mut pending = self.project.clone();
         let target = pending.track_mut(track)?;
-        ensure(target.kind == TrackKind::Midi && target.builtin_instrument == super::song::BuiltinInstrument::CustomDrums
-            && target.instrument.is_none() && target.user_sfz.is_none() && target.frozen.is_none(), "请选择未冻结的自定义鼓垫轨")?;
-        let pad = target.drum_pads.get_mut(&key).ok_or("请先载入 WAV 采样")?;
+        let pad = target.drum_pads.get(&key).ok_or("请先载入 WAV 采样")?;
         let (_, frames) = self.engine.read_wav(&self.path.with_extension("barstride-audio").join(&pad.file))?;
-        settings.validate(frames)?;
-        if pad.settings == settings && pad.frames == frames { return Ok(()); }
-        pad.frames = frames;
-        pad.settings = settings;
+        pending.apply(Change::ConfigureSample{track,key,settings,frames})?;
+        if self.project==pending{return Ok(());}
         self.commit(pending, History::New("编辑采样参数".into()), true)
     }
 
@@ -2051,6 +2049,8 @@ impl Workbench {
             "渲染文件含预卷最多 30 秒，请缩短范围",
         )?;
         let started = Instant::now();
+        ensure(self.render_ceiling.get().is_none_or(|limit| self.excerpt_renders.get().0 < limit),
+            "已达到 Goal 渲染预算，请缩小请求或提高预算后继续")?;
         let result = self.engine.render_measurement(
             song,
             self.path.parent().ok_or("工程缺少目录")?,
@@ -2133,6 +2133,8 @@ fn change_label(change: &Change) -> &'static str {
         Change::SetTiming { .. } => "调整速度或拍号",
         Change::SetTimingChange(_) | Change::SetTimingPoints(_) => "调整速度或拍号变点",
         Change::SetTrackInstrument { .. } => "更换内置音色",
+        Change::LoadPads { .. } => "载入采样映射",
+        Change::ConfigureSample { .. } => "编辑采样参数",
         Change::SetInstrumentMacro { .. } => "调整乐器宏控制",
         Change::Plugin { .. } | Change::SetBuiltinEffect { .. } => "更换插件",
         Change::AddEffect { .. } => "添加效果器",

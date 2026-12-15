@@ -15,6 +15,10 @@ Check the displayed download estimate and temporary disk requirement first. A ra
 
 The project can identify missing managed packs with `resourcePack` on a track. Use **一键补齐** to restore them. Manually locate personal recordings and third-party plugins. Uninstallation preserves user presets, modified files and shared licenses.
 
+## Personal sounds
+
+Use the personal sound library to audition, search and favorite saved sounds. For a reusable sampler or Surge XT setup, review the proposed preset separately from the project edits. An external client can use `list_personal_presets`, `preview_personal_preset` and `propose_personal_preset`. The user decides whether to save it. A preset does not grant redistribution rights to its source samples.
+
 ## Try a sampled instrument
 
 On an unfrozen custom drum track, assign an original WAV of at most 10 seconds and 16 MiB to MIDI 36–51. Set its playback range in source frames, with the end excluded. Configure root, key and velocity ranges, envelope, choke or loop. Overlapping ranges can layer voices. Use `slice_sample` to map equal or transient-based slices onto consecutive empty pads. The source WAV stays intact.

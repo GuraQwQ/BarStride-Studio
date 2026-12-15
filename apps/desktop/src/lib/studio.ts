@@ -310,6 +310,10 @@ export interface Snapshot {
   recordingKind: 'audio' | 'midi' | 'humming' | null;
   hummingProcessing: boolean;
   stretchProcessing?: boolean;
+  stemSeparationAvailable?: boolean;
+  separation?: { state: 'running'; clip: number; frames: number; completed: number }
+    | { state: 'ready'; clip: number; revision: number; bus: number; tracks: {stem: string; track: number; clip: number}[] }
+    | { state: 'cancelled'; clip: number } | { state: 'failed'; clip: number; error: string } | null;
   collection: { complete: boolean; skipped: { path: string; status: 'missing' | 'mismatch' | 'unreadable' }[]; copied: number; session_included: boolean } | null;
   differenceJob: { mode: 'raw' | 'enhanced'; levels: { peak_dbfs: number; rms_dbfs: number; audition_gain_db: number } | null; running: boolean; autoplay: boolean; cached: boolean; renders: number; hits: number; error: string | null };
   stretchError?: string | null;
@@ -398,11 +402,14 @@ export type NoteOperation =
   | { kind: 'edit'; before: Note; after: Note };
 
 export type StudioAction =
+  | { kind: 'propose_batch'; expected_revision: number; expected_candidate: string | null; groups: { tool: 'propose_track_instrument'; args: { track: number; instrument: string } }[] }
   | { kind: 'add_bus' }
   | { kind: 'add_audio_track' | 'stop_recording' }
   | { kind: 'start_recording'; track: number; start: number; midiDevice?: string }
   | { kind: 'set_metronome'; enabled: boolean; countIn?: boolean }
   | { kind: 'import_midi'; path: string; start: number }
+  | { kind: 'separate_audio'; clip: number }
+  | { kind: 'cancel_separation' }
   | { kind: 'import_audio'; path: string; track?: number; start: number }
   | { kind: 'set_drum_pad'; track: number; key: number; path: string | null }
   | { kind: 'slice_sample'; track: number; key: number; count: number; transient: boolean }
@@ -521,6 +528,8 @@ export interface AppInfo {
 export const studio = {
   appInfo: () => invoke<AppInfo>('studio_app_info'),
   openDataDirectory: () => invoke<string>('studio_open_data_directory'),
+  presets: <T>(op: string, input: object) => invoke<T>('studio_presets', { op, input }),
+  presetAudio: (id: string) => invoke<ArrayBuffer>('studio_preset_audio', { id }),
   snapshot: () => invoke<Snapshot>('studio_snapshot'),
   listRecentProjects: () => invoke<string[]>('studio_list_recent_projects'),
   chooseProject: (create: boolean) => invoke<string | null>('studio_choose_project', { create }),

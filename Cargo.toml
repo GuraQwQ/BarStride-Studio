@@ -20,7 +20,8 @@ pitch-estimate = "0.1"
 symphonia = { version = "0.6", default-features = false, features = ["flac", "id3v2", "mp3", "ogg", "pcm", "vorbis", "wav"] }
 quick-xml = { version = "0.39", features = ["serialize"] }
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = "1"
+# 候选版本覆盖完整转录证据，重开时必须精确还原浮点数。
+serde_json = { version = "1", features = ["float_roundtrip"] }
 # 与 Tauri 复用同一套派生宏，CLI 按真实请求类型生成 JSON Schema。
 schemars = "0.8"
 sha2 = "0.11"

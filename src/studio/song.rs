@@ -1039,6 +1039,8 @@ pub enum Change {
         range: std::ops::Range<u32>,
         points: Vec<MidiControlPoint>,
     },
+    LoadPads { track:u32, pads:Vec<(u8,DrumPad)> },
+    ConfigureSample { track:u32, key:u8, frames:u64, settings:super::drum_pads::SampleSettings },
     SetInstrumentMacro { track: u32, r#macro: InstrumentMacro, value: u8 },
     SetTrackInstrument {
         track: u32,
@@ -1278,7 +1280,7 @@ impl Song {
     }
 
     pub(super) fn set_clip_agent_lock(&mut self, id: u32, locked: bool) -> Result<bool> {
-        ensure(self.clip(id).is_some(), "未找到目标片段")?;
+        ensure(self.clip(id).is_some() || self.audio_clip(id).is_some(), "未找到目标片段")?;
         Ok(if locked {
             self.agent_locked_clips.insert(id)
         } else {
@@ -1288,6 +1290,11 @@ impl Song {
 
     pub(super) fn check_candidate_protection(&self, draft: &Self) -> Result<()> {
         for id in &self.agent_locked_clips {
+            if let Some((track, original)) = self.audio_clip(*id) {
+                ensure(draft.audio_clip(*id).is_some_and(|(t, c)| t.id == track.id && c == original),
+                    &format!("音频片段 #{id} 已锁定 Agent 编辑"))?;
+                continue;
+            }
             let (track, original) = self.clip(*id).expect("工程保护引用已验证");
             let preserved = draft.clip(*id).is_some_and(|(target, edited)| {
                 target.id == track.id
@@ -1849,7 +1856,11 @@ impl Song {
                     .iter()
                     .position(|item| item.id == track)
                     .ok_or("未找到目标轨道")?;
-                for clip in self.tracks.remove(index).clips {
+                let removed = self.tracks.remove(index);
+                for clip in removed.audio_clips {
+                    self.agent_locked_clips.remove(&clip.id);
+                }
+                for clip in removed.clips {
                     self.agent_locked_clips.remove(&clip.id);
                 }
                 self.creative_rules.retain(|r| r.track != track);
@@ -1941,6 +1952,7 @@ impl Song {
             }
             Change::DeleteClip { clip } => {
                 if let Some(track) = self.audio_clip(clip).map(|(track, _)| track.id) {
+                    self.agent_locked_clips.remove(&clip);
                     self.track_mut(track)?
                         .audio_clips
                         .retain(|item| item.id != clip);
@@ -1986,6 +1998,14 @@ impl Song {
                 Ok(Some(id))
             }
             Change::MoveClipToTrack { clip, track, start } => {
+                if let Some((owner, audio)) = self.audio_clip(clip) {
+                    let from = owner.id;
+                    let moved = AudioClip { start, ..audio.clone() };
+                    ensure(self.track_mut(track)?.kind == TrackKind::Audio, "请选择音频轨")?;
+                    self.track_mut(from)?.audio_clips.retain(|c| c.id != clip);
+                    self.track_mut(track)?.audio_clips.push(moved);
+                    return Ok(Some(clip));
+                }
                 ensure(
                     self.track_mut(track)?.kind == TrackKind::Midi,
                     "请选择 MIDI 轨道",
@@ -2165,6 +2185,24 @@ impl Song {
                 if controls != pattern.midi_controls {
                     self.editable_pattern(clip)?.midi_controls = controls;
                 }
+                Ok(None)
+            }
+            Change::LoadPads { track, pads } => {
+                ensure(!pads.is_empty() && pads.windows(2).all(|pair|pair[0].0<pair[1].0) && pads.iter().all(|(k,p)|PAD_KEYS.contains(k) && p.is_valid()), "采样映射无效")?;
+                ensure(self.track_mut(track)?.frozen.is_none(),"请先解冻目标轨")?;
+                self.apply(Change::SetTrackInstrument { track, builtin:BuiltinInstrument::CustomDrums, preset:None })?;
+                self.track_mut(track)?.drum_pads=pads.into_iter().collect();
+                Ok(None)
+            }
+            Change::ConfigureSample {track,key,frames,settings} => {
+                let target=self.track_mut(track)?;
+                ensure(target.kind == TrackKind::Midi && target.builtin_instrument == BuiltinInstrument::CustomDrums
+                    && target.instrument.is_none() && target.user_sfz.is_none() && target.frozen.is_none(), "请选择未冻结的自定义采样轨")?;
+                let pad=target.drum_pads.get_mut(&key).ok_or("请先载入 WAV 采样")?;
+                ensure(pad.frames==0 || pad.frames==frames,"采样长度已变化，请重新载入")?;
+                settings.validate(frames)?;
+                pad.frames=frames;
+                pad.settings=settings;
                 Ok(None)
             }
             Change::SetInstrumentMacro { track, r#macro, value } => {
@@ -2545,7 +2583,7 @@ impl Song {
         ensure(
             self.agent_locked_clips
                 .iter()
-                .all(|id| self.clip(*id).is_some()),
+                .all(|id| self.clip(*id).is_some() || self.audio_clip(*id).is_some()),
             "Agent 保护引用了不存在的片段",
         )?;
         for section in &self.sections {

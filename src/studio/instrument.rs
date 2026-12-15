@@ -73,7 +73,7 @@ pub(super) struct InstrumentProfile {
     #[serde(rename = "builtinInstrument")]
     builtin: BuiltinInstrument,
     preset: Option<BuiltinPreset>,
-    category: &'static str,
+    pub(super) category: &'static str,
     source: &'static str,
     source_bank: &'static str,
     #[serde(skip)]
@@ -152,6 +152,7 @@ const fn sampled(
         sfz: factory_sfz(builtin), macros: &MIX_MACROS,
         supports_cc: match builtin {
             BuiltinInstrument::Piano => &[MidiController::Cc64, MidiController::Cc67, MidiController::Cc11, MidiController::PitchBend],
+            BuiltinInstrument::Grand => &[MidiController::Cc64, MidiController::Cc11, MidiController::PitchBend],
             BuiltinInstrument::SoloViolin => &[MidiController::Cc1, MidiController::Cc11, MidiController::PitchBend],
             _ => &[MidiController::Cc11, MidiController::PitchBend],
         },
@@ -492,7 +493,7 @@ pub(super) fn catalog(engine: &Engine) -> Result<serde_json::Value> {
     let surge = engine.discover_managed();
     let builtins = installed_profiles(engine);
     let vst3 = engine.vst3_catalog();
-    let mut catalog = serde_json::json!({"builtins": builtins, "vst3": vst3});
+    let mut catalog = serde_json::json!({"builtins": builtins, "vst3": vst3,"personal":super::personal::suggestions(None)?});
     if let Some(kit) = catalog["builtins"].as_array_mut().unwrap().iter_mut().find(|p|p["id"]=="builtin:drums/virtuosity") {
         kit["velocityLayers"] = serde_json::json!([[1,53],[38,96],[81,127]]);
         kit["velocityAdvice"] = serde_json::json!("采样层间已校准电平，力度 38–53 和 81–96 交叉淡化。渐强可连续跨层，重音请结合编曲试听。");

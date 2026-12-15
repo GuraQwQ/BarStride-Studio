@@ -3,17 +3,21 @@ use serde_json::json;
 
 const STEP_S: usize = 30;
 
-pub(super) fn analyze(samples: &[f32], rate: u32) -> Vec<DetectedNote> {
+pub(super) fn analyze(samples: &[f32], side: &[f32], rate: u32) -> Vec<DetectedNote> {
     let context = rate as usize;
     let step = STEP_S * context;
     if rate < 1000 || samples.len() <= step {
-        return pitch::analyze(samples, rate);
+        return pitch::analyze(samples, side, rate);
     }
     let mut notes = Vec::new();
     for start in (0..samples.len()).step_by(step) {
         let left = start.saturating_sub(context);
         let right = (start + step + context).min(samples.len());
-        let block = pitch::analyze(&samples[left..right], rate);
+        let block = pitch::analyze(
+            &samples[left..right],
+            side.get(left..right).unwrap_or_default(),
+            rate,
+        );
         stitch(
             &mut notes,
             block,
@@ -48,16 +52,19 @@ fn stitch(notes: &mut Vec<DetectedNote>, block: Vec<DetectedNote>, offset: f64, 
                 .enumerate()
                 .filter_map(|(slot, &i)| {
                     let prev = &notes[i];
-                    if prev.pitch != n.pitch || prev.role != n.role || prev.end_s <= n.start_s {
+                    if prev.pitch != n.pitch
+                        || (prev.role == "drums") != (n.role == "drums")
+                        || prev.end_s <= n.start_s
+                    {
                         return None;
                     }
                     // 长音在左上下文起点附近可能缺少半个频谱窗。
                     let diff = (prev.start_s.max(offset) - n.start_s).abs();
                     let limit = if prev.start_s < offset { 0.16 } else { 0.04 };
-                    (diff <= limit).then_some((slot, diff))
+                    (diff <= limit).then_some((slot, prev.role != n.role, diff))
                 })
-                .min_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((slot, _)) = best {
+                .min_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)));
+            if let Some((slot, _, _)) = best {
                 let prev = &mut notes[crossing.swap_remove(slot)];
                 let fraction = ((n.end_s - seam) / (n.end_s - prev.start_s)) as f32;
                 prev.confidence += (n.confidence - prev.confidence) * fraction;
@@ -153,6 +160,19 @@ mod tests {
         assert_eq!(notes[0].evidence["release_s"], 31.95);
         assert_eq!(notes[1].end_s, 30.25);
         assert_eq!(notes[2].start_s, 30.25);
+    }
+
+    #[test]
+    fn crossing_pitch_survives_a_role_change_but_not_a_drum_hit() {
+        let mut notes = vec![note(29.5, 31.)];
+        let mut held = note(0.5, 3.);
+        held.role = "accompaniment".into();
+        let mut drum = note(1., 1.08);
+        drum.role = "drums".into();
+        stitch(&mut notes, vec![held, drum], 29., 30.);
+        assert_eq!(notes.len(), 2);
+        assert_eq!((notes[0].start_s, notes[0].end_s), (29.5, 32.));
+        assert_eq!(notes[1].role, "drums");
     }
 
     #[test]

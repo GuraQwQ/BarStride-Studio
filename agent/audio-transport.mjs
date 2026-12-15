@@ -14,10 +14,23 @@ export function audioPart(data, encoding = "wav") {
     const sample_rate = wav.readUInt32LE(24);
     if (sample_rate < 8000 || sample_rate > 48000) throw new Error("试听采样率超出 PCM16 范围");
     const mono = Buffer.alloc((wav.length - 44) / channels);
+    let l2 = 0, r2 = 0, m2 = 0;
     for (let offset = 0; offset < mono.length; offset += 2) {
       const index = 44 + offset * channels;
       const left = wav.readInt16LE(index);
-      mono.writeInt16LE(channels === 1 ? left : Math.trunc((left + wav.readInt16LE(index + 2)) / 2), offset);
+      const right = channels === 1 ? left : wav.readInt16LE(index + 2);
+      const mid = (left + right) / 2;
+      l2 += left * left;
+      r2 += right * right;
+      m2 += mid * mid;
+      mono.writeInt16LE(Math.trunc(mid), offset);
+    }
+    // 仅限单声道传输。整段下混损失超过约 12 dB 时保留能量较大的原声道。
+    if (channels === 2 && m2 * 32 < l2 + r2) {
+      const channel = l2 >= r2 ? 0 : 2;
+      for (let i = 0; i < mono.length; i += 2) {
+        mono.writeInt16LE(wav.readInt16LE(44 + 2 * i + channel), i);
+      }
     }
     return { type: "input_audio", audio_url: "data:audio/pcm;base64," + mono.toString("base64"),
       format: { type: "audio/pcm", sample_rate } };

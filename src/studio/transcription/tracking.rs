@@ -62,6 +62,64 @@ fn profile(n: &DetectedNote, mid: &[f32], side: &[f32], rate: u32) -> Profile {
     }
 }
 
+// 分离的钢琴、吉他仍可同时弹奏和弦和旋律。按基频响度和音程回溯一条上声部，允许跳过弱起音。
+pub(super) fn upper_line(notes: &mut [DetectedNote], mid: &[f32], side: &[f32], rate: u32) {
+    let mut paths = Vec::<(f64, Option<usize>, Option<usize>)>::new();
+    let mut best = None::<usize>;
+    for (i, n) in notes.iter().enumerate() {
+        let f = profile(n, mid, side, rate);
+        let level = if f.amplitude > 0. {
+            20. * f.amplitude.log10()
+        } else {
+            f.level.max(-50.)
+        };
+        let weight = 2.2
+            + (n.pitch as f64 - 67.).clamp(-16., 14.) * 0.11
+            + ((level + 32.) * 0.16).clamp(-4., 2.)
+            + n.confidence as f64
+            - if n.evidence["carry_in"] == true {
+                4.
+            } else {
+                0.
+            };
+        let mut path = (0., None);
+        for j in (0..i).rev() {
+            let prev = &notes[j];
+            let dt = n.start_s - prev.start_s;
+            if dt > 0.55 {
+                if let Some(b) = paths[j].2
+                    && paths[b].0 - 3. > path.0
+                {
+                    path = (paths[b].0 - 3., Some(b));
+                }
+                break;
+            }
+            if dt < 0.055 {
+                continue;
+            }
+            let cost = 0.19 * n.pitch.abs_diff(prev.pitch) as f64
+                + (prev.end_s - n.start_s).clamp(0., 0.18) * 5.;
+            if paths[j].0 - cost > path.0 {
+                path = (paths[j].0 - cost, Some(j));
+            }
+        }
+        let score = weight + path.0;
+
+        if score > best.map_or(0., |b| paths[b].0) {
+            best = Some(i);
+        }
+        paths.push((score, path.1, best));
+    }
+    for n in notes.iter_mut() {
+        n.role = "accompaniment".into();
+    }
+    while let Some(i) = best {
+        notes[i].role = "lead".into();
+        notes[i].evidence["upper_line"] = json!(true);
+        best = paths[i].1;
+    }
+}
+
 fn median(mut data: Vec<f64>) -> f64 {
     data.sort_by(f64::total_cmp);
     (data[data.len() / 2] + data[(data.len() - 1) / 2]) * 0.5
@@ -119,6 +177,13 @@ pub(super) fn resolve(
             }
         })
         .collect();
+    if stereo {
+        for (n, f) in notes.iter_mut().zip(&features) {
+            if f.amplitude > 1e-5 {
+                n.evidence["fundamental_pan"] = json!((f.pan * 1000.).round() / 1000.);
+            }
+        }
+    }
     let center = median(reference.iter().map(|&i| features[i].pan).collect());
     // 单独稳定还不够，主奏和伴奏必须有足够的横向间距。共用声像时优先用音色参照。
     let separation: Vec<_> = notes
@@ -147,6 +212,9 @@ pub(super) fn resolve(
         .count()
         >= 3;
     if !stable && !coherent && at.is_none() {
+        if stereo {
+            pitch::connect_voices(notes);
+        }
         return Ok(());
     }
     let distance = |f: Profile| {
@@ -264,6 +332,23 @@ mod tests {
         assert_eq!(ns[3].role, "lead");
         assert_eq!(ns[4].role, "accompaniment");
         assert_eq!(ns[5].role, "lead");
+        let mut chord = vec![
+            note(0., 0.8, 60, "accompaniment", 0.2),
+            note(0., 0.35, 77, "accompaniment", 0.3),
+            note(0.16, 0.55, 79, "accompaniment", 0.3),
+            note(0.16, 0.24, 91, "accompaniment", 0.4),
+        ];
+        upper_line(&mut chord, &[], &[], 12000);
+        pitch::connect_voices(&mut chord);
+        assert_eq!(
+            chord
+                .iter()
+                .filter(|n| n.role == "lead")
+                .map(|n| n.pitch)
+                .collect::<Vec<_>>(),
+            [77, 79]
+        );
+        assert_eq!(chord[2].evidence["previous_index"], 1);
     }
 
     #[test]

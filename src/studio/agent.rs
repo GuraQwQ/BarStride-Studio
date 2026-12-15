@@ -1139,7 +1139,7 @@ impl Conversation {
                     let budget_exhausted = goal_run
                         && (matches!(
                             name.as_str(),
-                            "analyze_mix" | "analyze_rendered_audio" | "listen_excerpt"
+                            "analyze_mix" | "analyze_rendered_audio" | "listen_excerpt" | "match_timbre" | "compare_transcription" | "propose_studio_pass"
                         ) || name == "analyze_excerpt"
                             && args["measure_audio"].as_bool() == Some(true))
                         && self
@@ -1149,6 +1149,11 @@ impl Conversation {
                             .is_some_and(Goal::render_budget_reached);
                     let render_stats = workbench.excerpt_render_stats();
                     let failure_args = goal_run.then(|| args.clone());
+                    // 音色检索和逐轨复核会在同一工具内多次渲染，按每次实际渲染计费。
+                    if goal_run && matches!(name.as_str(),"compare_transcription"|"match_timbre"|"propose_studio_pass")
+                        && let Some(goal)=&self.transcript.goal {
+                        workbench.render_ceiling.set(goal.render_budget.map(|n|render_stats.0.saturating_add(n.saturating_sub(goal.renders_used))));
+                    }
                     let result = if let Some((_,result))=completed {
                         result
                     } else if let Some(target) = &run.options.review {
@@ -1198,6 +1203,7 @@ impl Conversation {
                             } else { value })
                     };
                     let elapsed_ms = milliseconds(started.elapsed());
+                    workbench.render_ceiling.set(None);
                     let (render_count, render_total) = workbench.excerpt_render_stats();
                     let renders = render_count.saturating_sub(render_stats.0);
                     let render_ms = milliseconds(render_total.saturating_sub(render_stats.1));
@@ -1601,6 +1607,8 @@ fn tool_label(name: &str) -> &'static str {
         "propose_track_send" => "暂存轨道发送",
         "inspect_routing" => "读取混音路由",
         "propose_sidechain" => "暂存侧链连接",
+        "list_personal_presets" => "查询个人音色库",
+        "propose_personal_preset" => "建议保存个人音色",
         "list_instruments" => "读取可用乐器与预设",
         "propose_track_instrument" => "暂存轨道音色",
         "propose_midi_cc" => "暂存 MIDI 控制点",
@@ -1614,11 +1622,15 @@ fn tool_label(name: &str) -> &'static str {
         "analyze_excerpt" | "analyze_rendered_audio" => "分析指定片段",
         "analyze_audio_clip" => "分析音频片段",
         "compare_reference" => "比较参考音频与混音",
+        "propose_audio_plan" => "暂存音频编排",
         "propose_audio_stretch" => "暂存音频跟速",
         "check_audio_hypotheses" => "核对局部听辨与音高冲突",
         "analyze_transcription" => "分析声部、音高与节奏",
+        "match_timbre" => "试奏乐句并与参考音色对照",
+        "compare_transcription" => "逐段核对参考与 MIDI",
         "verify_transcription" => "核对转录事件",
         "propose_audio_transcription" => "暂存音频转录",
+        "search_audio" => "检索音频素材",
         "analyze_mix" => "测量选区混音",
         "lint_candidate" => "检查已暂存的候选",
         "propose_effect_chain" => "暂存效果链改动",
@@ -1642,7 +1654,7 @@ fn tool_label(name: &str) -> &'static str {
 }
 
 fn read_only_tool(name: &str) -> bool {
-    if matches!(name,"inspect_resources"|"inspect_music_blocks"|"inspect_arrangement") { return true; }
+    if matches!(name,"list_instruments"|"list_surge_patches"|"list_personal_presets"|"inspect_resources"|"inspect_music_blocks"|"inspect_arrangement") { return true; }
     matches!(
         name,
         "time_map"
@@ -1656,9 +1668,12 @@ fn read_only_tool(name: &str) -> bool {
             | "analyze_excerpt"
             | "analyze_rendered_audio"
             | "analyze_mix"
+            | "search_audio"
             | "analyze_audio_clip"
             | "analyze_transcription"
             | "check_audio_hypotheses"
+            | "match_timbre"
+            | "compare_transcription"
             | "verify_transcription"
             | "compare_reference"
             | "listen_excerpt"

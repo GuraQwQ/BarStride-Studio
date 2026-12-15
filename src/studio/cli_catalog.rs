@@ -79,7 +79,8 @@ fn access(command: &str) -> &'static str {
         "authorize_music_script" | "run_music_script" | "cancel_music_script" => "workbench",
         "dispatch.replay_music_script" | "dispatch.cancel_script_replay" => "workbench",
         "propose_studio_pass" | "propose_music_script" | "dispatch.stage_script_replay" => "candidate",
-        "dispatch.accept" => "user_confirmation",
+        "review_personal_preset" | "dispatch.accept" => "user_confirmation",
+        "propose_personal_preset" => "candidate",
         "prepare_blind_review" => "output",
         "submit_blind_review" | "cancel_blind_review" => "workbench",
         "propose_batch"
@@ -118,6 +119,7 @@ fn access(command: &str) -> &'static str {
         | "dispatch.refresh_assets"
         | "dispatch.cancel_recording"
         | "dispatch.cancel_humming"
+        | "dispatch.cancel_separation"
         | "dispatch.cancel_stretch" => "workbench",
         "quit" => "close",
         "dispatch.play"
@@ -150,6 +152,8 @@ fn access(command: &str) -> &'static str {
 
 fn blocked(command: &str, state: &Value) -> Option<&'static str> {
     match command {
+        "dispatch.separate_audio" if state["processing"]==true=>Some("audio_processing"),
+        "dispatch.separate_audio" if !state["candidate_version"].is_null()=>Some("candidate_open"),
         "dispatch.discard" if state["recoverable_candidate"].is_object() => None,
         "dispatch.restore_candidate" if !state["candidate_version"].is_null() => Some("candidate_open"),
         "propose_batch" | "dispatch.propose_batch" if state["recoverable_candidate"].is_object() => Some("restore_or_discard_candidate"),
@@ -199,8 +203,11 @@ fn blocked(command: &str, state: &Value) -> Option<&'static str> {
 
 fn contract(name: &str, access: &str) -> Value {
     let (projection, renders, fallback) = match name {
+        "compare_transcription" => ("selected_source", 10, Some("analyze_transcription")),
+        "propose_personal_preset" => ("selected_source", 1, Some("list_personal_presets")),
+        "match_timbre" => ("selected_source", 54, Some("list_instruments")),
         "compare_render" | "dispatch.audition_difference" => ("pair", 4, Some("dispatch.audition")),
-        "propose_studio_pass" => ("pair", 10, Some("inspect_arrangement")),
+        "propose_studio_pass" => ("pair", 13, Some("inspect_arrangement")),
         "dispatch.review_candidate" => ("pair", 12, Some("inspect_candidate")),
         "prepare_blind_review" => {
             ("pair", 2, Some("inspect_candidate"))
@@ -233,10 +240,19 @@ fn contract(name: &str, access: &str) -> Value {
         "propose_music_script" => vec!["candidate_version","preview_only","change_set_id","groups"],
         "music_script_history" => vec!["scripts"],
         "cancel_music_script" => vec!["cancelled"],
+        "list_personal_presets" => vec!["total","presets","pending","next_offset","candidate_version"],
+        "propose_personal_preset" => vec!["pending","requires_user_confirmation","replaces"],
+        "preview_personal_preset" => vec!["path"],
+        "review_personal_preset" => vec!["preset_id","approved"],
         "list_surge_patches" => vec!["total","patches","next_offset"],
         "inspect_assets" => vec!["assets", "total", "next_offset", "context_id"],
         "inspect_clip" => vec!["clip", "start", "end", "context_id"],
         "inspect_candidate" => vec!["target", "variant", "projectable", "context_id"],
+        "dispatch.separate_audio" | "dispatch.cancel_separation" => vec!["separation","revision"],
+        "search_audio" => vec!["matches","cuts","cache_hits","total","next_offset","algorithm","context_id"],
+        "match_timbre" => vec!["phrase","coverage","matches","personal","optimization","cache_hits","skipped","context_id"],
+        "compare_transcription" => vec!["summary","voices","bars","repair_windows","local_recheck","retest","context_id"],
+        "analyze_transcription" => vec!["source","algorithm","models","assist","task","context_id"],
         "submit_blind_review" => vec!["judgment", "mapping", "source"],
         "propose_studio_pass" => vec!["variants","before","candidate_version","renders","preview_only"],
         "inspect_arrangement" => vec!["source","revision","findings","segments","scores","context_id"],
@@ -276,7 +292,7 @@ fn contract(name: &str, access: &str) -> Value {
         "dependencies":dependencies,"output_schema":output,
         "error_codes":["STALE_CONTEXT","MISSING_OBJECT","OUT_OF_SCOPE","LOCKED_OBJECT","UNSUPPORTED_CAPABILITY",
             "NEEDS_USER_INPUT","BUDGET_EXHAUSTED","ENGINE_FAILURE","IO_FAILURE","INVALID_ARGUMENT"],
-        "pagination":match name {"inspect_clip"|"inspect_plugin_parameters"|"inspect_song"|"inspect_assets"=>Some("next_offset"), _=>None},
+        "pagination":match name {"inspect_clip"|"inspect_plugin_parameters"|"inspect_song"|"inspect_assets"|"analyze_transcription"=>Some("next_offset"), _=>None},
         "comparison_render_budget":renders,"fallback":fallback,
         "writes_candidate":access=="candidate","requires_confirmation":access=="user_confirmation"})
 }
@@ -313,6 +329,7 @@ pub fn describe(mut state: Value, command: Option<&str>) -> Result<Value> {
     let limits: GroupLimits =
         serde_json::from_value(state["group_limits"].clone()).unwrap_or_default();
     state["limits"] = json!({"music_script":barstride_studio::studio::session::script::limits(),"audio_format":"wav", "seconds_including_preroll":30,
+        "transcription":{"seconds":180,"stem":"HTDemucs 6s","backend":["dsp","basic_pitch"],"models_query":"analyze_transcription","page_limit":256,"timbre_seconds":12,"verify_any_midi":"compare_transcription"},
         "audio_attachments_per_turn":2, "compare_render":{"ab":2,"with_repeats":4},
         "batch_groups":limits.batch, "candidate_groups":limits.candidate,"jsonl_bytes":MAX_LINE,"batch_bytes":MAX_BATCH_BYTES,"batch_items":MAX_BATCH_ITEMS,
         "inspect_assets":{"limit":128},"inspect_song":{"track_limit":16,"clip_limit_per_track":32},
@@ -381,11 +398,14 @@ pub fn describe(mut state: Value, command: Option<&str>) -> Result<Value> {
                 "expected_candidate":state["candidate_version"],"scope":{"basis":"project_bars","first_bar":1,"last_bar":1},
                 "loudness_match":true}),
             "check_audio_hypotheses" => {
-                json!({"op":name,"clip":2,"claims":[{"at_s":0.2,"pitch":69,"confidence":0.5}],"chords":[{"start_s":0.0,"end_s":2.0,"chord":"F/A"}]})
+                json!({"op":name,"clip":2,"claims":[{"at_s":0.2,"pitch":69,"confidence":0.5,"octave_base":57},{"at_s":1.2,"pitch":69,"confidence":0.6,"octave_base":57,"repeat_of":0}],"chords":[{"start_s":0.0,"end_s":2.0,"chord":"F/A"}]})
             }
             "analyze_transcription" => {
                 json!({"op":name,"clip":2,"start_s":0,"end_s":8,"prompt":"扒谱","role":"lead"})
             }
+            "search_audio" => json!({"op":name,"clips":[2],"target_pitch":64,"target_seconds":0.82}),
+            "match_timbre" => json!({"op":name,"clip":2,"track":3,"first_bar":2,"last_bar":5,"family":"piano","optimize":true}),
+            "compare_transcription" => json!({"op":name,"clip":2,"first_bar":1,"last_bar":4,"measure_tracks":true}),
             "verify_transcription" => {
                 json!({"op":name,"group":1,"expected_candidate":state["candidate_version"]})
             }
@@ -457,6 +477,10 @@ mod tests {
 
     #[test]
     fn catalog_covers_tagged_requests_and_resolves_examples() {
+        assert!(super::super::authorize(&json!({"op":"propose_batch"})).is_ok());
+        for rejected in [json!({"op":"dispatch","action":{"kind":"accept"}}),json!({"op":"review_personal_preset"}),json!({"op":"analyze_mix","path":"out.wav"})] {
+            assert!(super::super::authorize(&rejected).is_err());
+        }
         let state = json!({"thread_id":"t1","revision":2});
         let listing = describe(state.clone(), None).unwrap();
         let commands = listing["commands"].as_object().unwrap();
@@ -487,6 +511,8 @@ mod tests {
         }
         for name in [
             "compare_render",
+            "compare_transcription",
+            "match_timbre",
             "propose_batch",
             "dispatch.add_clip",
             "agent_control.set_perception_assist",

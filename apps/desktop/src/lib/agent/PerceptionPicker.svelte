@@ -38,6 +38,7 @@
     analyze_section_harmony: '段落和声', find_motif: '旋律动机', analyze_excerpt: '片段分析',
     analyze_rendered_audio: '渲染测量', analyze_mix: '混音测量', analyze_audio_clip: '音频分析',
     check_audio_hypotheses: '听辨核对', analyze_transcription: '音频转录分析', verify_transcription: '转录核对',
+    compare_transcription: '参考与 MIDI 复核', match_timbre: '音色匹配与标定',
     compare_reference: '参考曲对比', inspect_plugin_parameters: '插件参数',
   };
   const task = $derived(state.last_task ?? state);

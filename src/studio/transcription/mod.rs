@@ -1,5 +1,11 @@
 //! 以片段原始采样帧定位，候选和分析共用同一份带来源的检测结果。
+pub(super) mod compare;
+mod neural;
+pub(crate) use neural::available as model_availability;
 mod pitch;
+pub(crate) mod stems;
+pub use compare::Compare;
+pub(crate) use compare::{run as compare_project, staged as compare_staged};
 mod verify;
 pub use verify::Verify;
 mod feedback;
@@ -10,7 +16,7 @@ mod windows;
 use super::{
     reference_audio,
     session::StudioSession,
-    song::{AudioClip, BuiltinInstrument, Note, Song, TrackRole},
+    song::{AudioClip, BuiltinInstrument, BuiltinPreset, Change, Note, Song, TrackRole},
     workbench::{CandidateGroup, Workbench},
 };
 use crate::project::{Result, ensure, write_file};
@@ -40,6 +46,9 @@ pub enum Focus {
 }
 #[derive(Deserialize, JsonSchema)]
 pub struct Query {
+    pub voice_id: Option<u64>,
+    pub backend: Option<String>,
+    pub stem: Option<String>,
     pub follow_at_s: Option<f64>,
     #[serde(flatten)]
     pub window: Window,
@@ -53,10 +62,14 @@ pub struct Query {
 }
 #[derive(Deserialize, JsonSchema)]
 pub struct Proposal {
+    pub voice_id: Option<u64>,
+    pub backend: Option<String>,
+    pub stem: Option<String>,
     pub follow_at_s: Option<f64>,
     #[serde(flatten)]
     pub window: Window,
     pub track: Option<u32>,
+    pub instrument: Option<String>,
     pub role: Option<String>,
     pub rationale: Option<String>,
     pub min_confidence: Option<f32>,
@@ -68,6 +81,7 @@ pub struct Proposal {
 }
 #[derive(Deserialize, JsonSchema)]
 pub struct Listen {
+    pub stem: Option<String>,
     pub follow_at_s: Option<f64>,
     pub gain_db: Option<f32>,
     pub boost_weak: Option<bool>,
@@ -85,6 +99,10 @@ pub(crate) struct Evidence {
     pub sample_rate: u32,
     pub role: Option<String>,
     pub notes: Vec<DetectedNote>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_track_sound: Option<(BuiltinInstrument, Option<BuiltinPreset>)>,
 }
 struct Input<'a> {
     clip: &'a AudioClip,
@@ -94,7 +112,71 @@ struct Input<'a> {
     core: std::ops::Range<usize>,
     id: String,
 }
-const ALGORITHM: &str = "polyphonic-v3";
+const ALGORITHM: &str = "polyphonic-v7";
+pub(crate) fn stem_audio(
+    wb: &Workbench,
+    clip: u32,
+    start_s: f64,
+    end_s: f64,
+    stem: &str,
+) -> Result<(Vec<[f32; 2]>, u32)> {
+    let mut x = Window {
+        clip,
+        start_s: Some(start_s),
+        end_s: Some(end_s),
+    }
+    .load(wb, &wb.project, true)?;
+    neural::isolate(&mut x, stem)?;
+    ensure(x.clip_rms() > 0.00032, "分离轨接近静音，请换时段或声部")?;
+    Ok((x.frames().collect(), x.clip.sample_rate))
+}
+
+fn prepare(x: &mut Input, stem: Option<&str>, algorithm: &str) -> Result<()> {
+    if let Some(name) = stem {
+        neural::isolate(x, name)?;
+    }
+    x.id = neural::fingerprint(&x.id, algorithm);
+    Ok(())
+}
+fn detect(
+    x: &Input,
+    backend: Option<&str>,
+    stem: Option<&str>,
+    align: bool,
+    follow: Option<f64>,
+) -> Result<Vec<DetectedNote>> {
+    if stem.is_some() && x.clip_rms() < 0.00032 {
+        return Ok(vec![]);
+    }
+    let mut notes = if backend == Some("basic_pitch") {
+        ensure(follow.is_none(), "主线锚点仅适用于 DSP")?;
+        neural::notes(x, stem)?
+    } else {
+        x.notes(align, follow)?
+    };
+    if let Some(name) = stem {
+        notes.retain(|n| (name == "drums") == (n.role == "drums"));
+        if name == "drums" {
+            neural::drum_attacks(x, &mut notes);
+        }
+        for n in &mut notes {
+            n.evidence["stem"] = json!(name);
+            if name == "bass" || name == "vocals" {
+                n.role = if name == "bass" { "bass" } else { "lead" }.into();
+            }
+        }
+        if matches!(name, "piano" | "guitar") && follow.is_none() {
+            tracking::upper_line(
+                &mut notes,
+                x.clip_samples(),
+                x.side.get(x.core.clone()).unwrap_or_default(),
+                x.clip.sample_rate,
+            );
+        }
+        pitch::connect_voices(&mut notes);
+    }
+    Ok(notes)
+}
 fn check_role(role: Option<&str>) -> Result<()> {
     ensure(
         matches!(
@@ -179,12 +261,22 @@ impl Window {
     }
 }
 impl Input<'_> {
+    fn frames(&self) -> impl Iterator<Item = [f32; 2]> + '_ {
+        self.core.clone().map(|i| {
+            let m = self.samples[i];
+            let s = self.side.get(i).copied().unwrap_or_default();
+            [m - s, m + s]
+        })
+    }
+    fn clip_rms(&self) -> f64 {
+        feedback::stereo_rms(self.clip_samples(), self.side.get(self.core.clone()))
+    }
     fn clip_samples(&self) -> &[f32] {
         &self.samples[self.core.clone()]
     }
     fn notes(&self, align: bool, follow: Option<f64>) -> Result<Vec<DetectedNote>> {
         let rate = self.clip.sample_rate;
-        let mut notes = windows::analyze(&self.samples, rate);
+        let mut notes = windows::analyze(&self.samples, &self.side, rate);
         ensure(
             follow.is_none_or(|at| (0.0..self.duration()).contains(&at)),
             "主线参照须在窗口内",
@@ -268,13 +360,13 @@ impl Input<'_> {
           "next_start_s":(self.start+(self.core.len() as u64)<self.clip.frames).then(||(self.start+self.core.len() as u64) as f64/self.clip.sample_rate as f64)})
     }
 }
-fn spectrum(samples: &[f32], rate: u32) -> Value {
+fn spectrum(samples: &[f32], side: &[f32], rate: u32) -> Value {
     use rustfft::{FftPlanner, num_complex::Complex32};
     let len = (rate as usize / 6).next_power_of_two();
     let fft = FftPlanner::new().plan_fft_forward(len);
     let mut bins = vec![0_f32; len / 2];
     let mut buf = vec![Complex32::default(); len];
-    for part in samples.chunks(len) {
+    for part in samples.chunks(len).chain(side.chunks(len)) {
         buf.fill(Complex32::default());
         for (i, &x) in part.iter().enumerate() {
             buf[i].re = x
@@ -294,6 +386,19 @@ fn spectrum(samples: &[f32], rate: u32) -> Value {
     let max = peaks.first().map_or(1., |&i| bins[i]);
     json!(peaks.iter().take(16).map(|&i|json!({"hz":i as f64*rate as f64/len as f64,"relative_db":10.*(bins[i]/max).log10()})).collect::<Vec<_>>())
 }
+#[test]
+fn spectrum_keeps_out_of_phase_notes() {
+    let high: Vec<_> = (0..8192)
+        .map(|i| (std::f32::consts::TAU * 1000. * i as f32 / 32768.).sin())
+        .collect();
+    let silence = vec![0.; high.len()];
+    assert_eq!(spectrum(&silence, &high, 32768)[0]["hz"], 1000.);
+    assert_eq!(
+        spectrum(&high, &[], 32768),
+        spectrum(&silence, &high, 32768)
+    );
+    assert_eq!(spectrum(&silence, &[], 32768), json!([]));
+}
 impl Query {
     pub(crate) fn analyze(
         self,
@@ -302,7 +407,10 @@ impl Query {
         requested: &str,
         auto: bool,
     ) -> Result<Value> {
-        let x = self.window.load(wb, song, true)?;
+        let mut x = self.window.load(wb, song, true)?;
+        let stem = self.stem.as_deref();
+        let algorithm = neural::algorithm(self.backend.as_deref(), stem, self.follow_at_s)?;
+        prepare(&mut x, stem, &algorithm)?;
         let rate = x.clip.sample_rate;
         check_role(self.role.as_deref())?;
         let cutoff = self.below_confidence.unwrap_or(1.);
@@ -315,7 +423,17 @@ impl Query {
                 && (0.25..=8.).contains(&step),
             "置信度为 0–1，分页 1–256，和弦窗口 0.25–8 秒",
         )?;
-        let task = precision(self.prompt.as_deref().unwrap_or(""));
+        let task = precision(
+            self.prompt
+                .as_deref()
+                .filter(|p| !p.trim().is_empty())
+                .unwrap_or(match self.focus {
+                    Some(Focus::Rhythm) => "节奏",
+                    Some(Focus::Spectrum) => "频谱",
+                    Some(Focus::Summary) => "听感",
+                    _ => "逐音扒谱",
+                }),
+        );
         let minimum = task["minimum"].as_str().unwrap_or("standard");
         let level = if !auto {
             requested
@@ -334,8 +452,17 @@ impl Query {
             Some("harmony" | "transcription") if level != "enhanced" => Focus::Notes,
             _ => Focus::Full,
         });
-        let mut result =
-            json!({"source":x.info(),"algorithm":ALGORITHM,"task":task,"assist":level});
+        ensure(
+            self.voice_id
+                .is_none_or(|id| id > 0 && matches!(focus, Focus::Notes | Focus::Full)),
+            "voice_id 从 1 开始，请选择 notes 或 full",
+        )?;
+        let mut result = json!({"source":x.info(),"algorithm":algorithm,"stem":stem,"models":neural::available(),"task":task,"assist":level,
+               "guidance":"乐器名是待核对假设。先用 render_source 听原混音，分离可选。疑似钢琴用 match_timbre 的 family=piano，已有 MIDI 时指定 track 和工程小节同窗试奏。再用 compare_transcription 检查 unison_layers 和 repair_windows，核对鼓、泛音与八度。"});
+        if stem.is_some() {
+            result["stem_rms_dbfs"] = json!(20. * x.clip_rms().max(1e-10).log10());
+            result["weak_stem"] = json!(x.clip_rms() < 0.00032);
+        }
         if task["measure"] == true {
             result["measurement_tool"] = json!("analyze_mix");
         }
@@ -346,10 +473,26 @@ impl Query {
             result["rhythm"] = x.rhythm();
         }
         if matches!(focus, Focus::Spectrum | Focus::Full) {
-            result["peaks"] = spectrum(x.clip_samples(), rate);
+            let side = x.side.get(x.core.clone()).unwrap_or_default();
+            result["peaks"] = spectrum(x.clip_samples(), side, rate);
         }
         if matches!(focus, Focus::Notes | Focus::Full) {
-            let notes = x.notes(false, self.follow_at_s)?;
+            let notes = detect(&x, self.backend.as_deref(), stem, false, self.follow_at_s)?;
+            let mut risks = vec![[0u32; 3]; (x.duration() / step).ceil() as usize];
+            for n in &notes {
+                if n.role != "drums" {
+                    for item in risks
+                        .iter_mut()
+                        .take((n.end_s / step).ceil() as usize)
+                        .skip((n.start_s / step) as usize)
+                    {
+                        item[0] += 1;
+                        item[1] += u32::from(n.evidence["instrument_risk"].is_string());
+                        item[2] += u32::from(n.evidence["drum_overlap"] == true);
+                    }
+                }
+            }
+            result["instrument_windows"] = json!(risks);
             result["chords"] = pitch::chords(&notes, x.duration(), step);
             result["voice_checks"] = json!(notes.iter().filter(|n|n.role=="lead" && n.evidence["voice_review"].is_object())
                 .map(|n|json!({"start_s":n.start_s,"end_s":n.end_s,"pitch":n.pitch,"match":n.evidence["voice_review"]})).collect::<Vec<_>>());
@@ -358,17 +501,38 @@ impl Query {
                 *roles.entry(&n.role).or_insert(0usize) += 1;
             }
             result["roles"] = json!(roles);
+            let mut lines = BTreeMap::new();
+            for n in &notes {
+                if let Some(id) = n.evidence["voice"].as_u64() {
+                    let row = lines
+                        .entry(id)
+                        .or_insert((0usize, n.start_s, n.end_s, n.pitch, n.pitch, 0usize, 0usize));
+                    row.0 += 1;
+                    row.2 = row.2.max(n.end_s);
+                    row.3 = row.3.min(n.pitch);
+                    row.4 = row.4.max(n.pitch);
+                    row.5 += usize::from(n.role == "lead");
+                    row.6 += usize::from(n.evidence["alternative_voice"].is_number());
+                }
+            }
+            let mut lines: Vec<_> = lines.into_iter().collect();
+            lines.sort_by_key(|(id, row)| (self.voice_id != Some(*id), std::cmp::Reverse(row.0)));
+            result["voice_count"] = json!(lines.len());
+            result["voices"]=json!(lines.iter().take(16).map(|(id,v)|json!({"voice_id":id,"count":v.0,"start_s":v.1,"end_s":v.2,"pitch_range":[v.3,v.4],"lead_notes":v.5,"ambiguous":v.6})).collect::<Vec<_>>());
             let filtered: Vec<_> = notes
                 .iter()
                 .enumerate()
                 .filter(|(_, n)| {
-                    n.confidence <= cutoff && self.role.as_ref().is_none_or(|r| n.role == *r)
+                    n.confidence <= cutoff
+                        && self.role.as_ref().is_none_or(|r| n.role == *r)
+                        && self.voice_id.is_none_or(|id| n.evidence["voice"] == id)
                 })
                 .collect();
             result["total"] = json!(filtered.len());
             result["notes"]=json!(filtered.iter().skip(offset).take(limit).map(|(id,n)|{
                 let mut v=if level=="enhanced" || self.focus.is_some(){json!(n)}else{json!({"pitch":n.pitch,"role":n.role,"start_s":n.start_s,"end_s":n.end_s,"confidence":n.confidence})};
                 v["index"]=json!(id);
+                v["voice_id"]=n.evidence["voice"].clone();
                 let frame=|t:f64| x.clip.offset+x.start+(t*rate as f64).round() as u64;
                 v["source_frames"]=json!([frame(n.start_s),frame(n.end_s)]);
                 v
@@ -395,6 +559,9 @@ impl Query {
                     let harmonic = task["chords"] == true
                         || task["bass"] == true
                         || self.role.is_none() && task["melody"] != true;
+                    let risk=&result["instrument_windows"][(a/step).round() as usize];
+                    let suspect=risk[1].as_u64().unwrap_or(0);
+                    let uncertain=risk[2].as_u64().unwrap_or(0)>0 || (suspect>=3 && 5*suspect>=2*risk[0].as_u64().unwrap_or(0));
                     let issue = if voice {
                         "voice"
                     } else if harmonic
@@ -409,6 +576,8 @@ impl Query {
                             || c["confidence"].as_f64().unwrap_or_default() < 0.56)
                     {
                         "harmony"
+                    } else if uncertain {
+                        "instrument"
                     } else {
                         "none"
                     };
@@ -420,9 +589,10 @@ impl Query {
                     } else {
                         "standard"
                     };
-                    json!({"start_s":a,"end_s":b,"assist":level,"weak":weak,"issue_kind":issue})
+                    json!({"start_s":a,"end_s":b,"assist":level,"weak":weak,"issue_kind":issue,"check_instrument":uncertain,"uncertain_timbres":suspect,"drum_overlap":risk[2]})
                 })
                 .collect();
+            result.as_object_mut().unwrap().remove("instrument_windows");
             result["windows"] = json!(rows);
         }
         Ok(result)
@@ -529,17 +699,30 @@ impl Listen {
         Workbench::validate_wav_output(path)?;
         ensure(!path.exists(), "请选择新的试听文件路径")?;
         check_role(self.role.as_deref())?;
-        let x = self.window.load(wb, &wb.project, false)?;
+        let mut x = self.window.load(wb, &wb.project, self.stem.is_some())?;
+        ensure(x.duration() <= 30., "试听最长 30 秒")?;
         let rate = x.clip.sample_rate;
         let mut data = x.info();
         let span = x.span(&wb.project);
-        let original_rms = feedback::rms(&x.samples);
-        let samples = if let Some(role) = &self.role {
+        let original_rms = x.clip_rms();
+        if let Some(stem) = self.stem.as_deref() {
+            ensure(self.role.is_none(), "试听时 stem 与 role 请选择一项")?;
+            neural::split(&mut x, stem)?;
+            data["stem"] = json!(stem);
+        } else if let Some(role) = &self.role {
             let notes = x.notes(false, self.follow_at_s)?;
-            separate::isolate(&x.samples, rate, &notes, role)
+            x.samples = separate::isolate(&x.samples, rate, &notes, role);
+            if !x.side.is_empty() {
+                x.side = separate::isolate(&x.side, rate, &notes, role);
+            }
+        }
+        let channels = if x.side.is_empty() { 1u16 } else { 2 };
+        let samples: Vec<f32> = if channels == 1 {
+            x.clip_samples().to_vec()
         } else {
-            x.samples
+            x.frames().flatten().collect()
         };
+        data["channels"] = json!(channels);
         let gain = feedback::audition_gain(
             &samples,
             original_rms,
@@ -551,10 +734,12 @@ impl Listen {
         let mut wav = Vec::with_capacity(size as usize + 44);
         wav.extend(b"RIFF");
         wav.extend((size + 36).to_le_bytes());
-        wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        wav.extend(b"WAVEfmt \x10\0\0\0\x01\0");
+        wav.extend(channels.to_le_bytes());
         wav.extend(rate.to_le_bytes());
-        wav.extend((rate * 2).to_le_bytes());
-        wav.extend(b"\x02\0\x10\0data");
+        wav.extend((rate * 2 * u32::from(channels)).to_le_bytes());
+        wav.extend((channels * 2).to_le_bytes());
+        wav.extend(b"\x10\0data");
         wav.extend(size.to_le_bytes());
         for v in samples {
             wav.extend(((v * gain * 32768.).round() as i16).to_le_bytes());
@@ -581,6 +766,12 @@ impl StudioSession {
             requested == "auto",
         )
     }
+    pub fn compare_transcription(&self, q: Compare) -> Result<Value> {
+        compare::run(&self.workbench, q)
+    }
+    pub fn match_timbre(&self, q: super::tone::Query) -> Result<Value> {
+        super::tone::run(&self.workbench, q, None)
+    }
     pub fn render_source(&self, listen: Listen, path: &Path) -> Result<Value> {
         listen.render(&self.workbench, path)
     }
@@ -596,13 +787,16 @@ pub struct Correction {
     velocity: Option<u32>,
 }
 impl Evidence {
-    pub(crate) fn instrument(&self) -> (BuiltinInstrument, TrackRole) {
-        match self.role.as_deref() {
+    pub(crate) fn instrument(&self) -> (BuiltinInstrument, Option<BuiltinPreset>, TrackRole) {
+        // 已归档的候选没有显式音源时保留其原始试听结果。
+        let (builtin, role) = match self.role.as_deref() {
             Some("bass") => (BuiltinInstrument::ElectricBass, TrackRole::Bass),
             Some("drums") => (BuiltinInstrument::AcousticDrums, TrackRole::Drums),
             Some("lead") => (BuiltinInstrument::Synth, TrackRole::Lead),
             _ => (BuiltinInstrument::Piano, TrackRole::Chords),
-        }
+        };
+        let (builtin, preset) = self.new_track_sound.unwrap_or((builtin, None));
+        (builtin, preset, role)
     }
 }
 pub(crate) fn check_source(wb: &Workbench, group: &CandidateGroup) -> Result<()> {
@@ -617,7 +811,10 @@ pub(crate) fn check_source(wb: &Workbench, group: &CandidateGroup) -> Result<()>
             end_s: Some(seconds(e.end_frame)),
         };
         ensure(
-            window.load(wb, &wb.project, e.algorithm == ALGORITHM)?.id == e.source_id,
+            neural::fingerprint(
+                &window.load(wb, &wb.project, e.algorithm != "yin-v1")?.id,
+                &e.algorithm,
+            ) == e.source_id,
             "转录来源已变化，请重新分析该窗口",
         )?;
     }
@@ -631,8 +828,14 @@ pub(crate) fn summary(group: &CandidateGroup) -> Value {
     else {
         return Value::Null;
     };
-    json!({"source_id":e.source_id,"algorithm":e.algorithm,"start_frame":e.start_frame,"end_frame":e.end_frame,
-        "sample_rate":e.sample_rate,"role":e.role,"transcribed_notes":group.edits.len(),
+    let (builtin, preset, _) = e.instrument();
+    let profile = group
+        .humming
+        .as_ref()
+        .filter(|h| h.track.is_none())
+        .and_then(|_| super::instrument::profile(builtin, preset));
+    json!({"instrument":profile.map(|p|p.id),"source_id":e.source_id,"algorithm":e.algorithm,"start_frame":e.start_frame,"end_frame":e.end_frame,
+        "sample_rate":e.sample_rate,"role":e.role,"voice_id":e.voice_id,"transcribed_notes":group.edits.len(),
         "low_confidence":e.notes.iter().filter(|n|n.confidence<0.6).count()})
 }
 // 只有多数主奏起音与独立检测出的拍点相符，才校正慢起音造成的整体滞后。
@@ -682,10 +885,76 @@ fn align_lead(notes: &mut [DetectedNote], x: &Input) {
     }
 }
 impl Proposal {
-    pub(crate) fn build(self, wb: &Workbench, song: &Song) -> Result<CandidateGroup> {
+    pub(crate) fn build(mut self, wb: &Workbench, song: &Song) -> Result<CandidateGroup> {
+        if self.role.is_none() {
+            self.role = match self.stem.as_deref() {
+                Some("drums") => Some("drums".into()),
+                Some("bass") => Some("bass".into()),
+                Some("vocals") => Some("lead".into()),
+                _ => None,
+            };
+        }
         check_role(self.role.as_deref())?;
+        ensure(
+            self.track.is_none() || self.instrument.is_none(),
+            "写入已有轨道会保留音源，换音请单独用 propose_track_instrument",
+        )?;
+        let new_track_sound = if self.track.is_none() {
+            let role = self.role.as_deref();
+            let id = match self.instrument.as_deref() {
+                Some(id) => id,
+                None => match role {
+                    Some("drums") => "builtin:drums/virtuosity",
+                    Some("bass") => "builtin:bass/finger_yr",
+                    _ if super::instrument::installed_profiles(&wb.engine)
+                        .iter()
+                        .any(|p| p.id == "builtin:keyboard/grand") =>
+                    {
+                        "builtin:keyboard/grand"
+                    }
+                    _ => "builtin:piano/upright_kw",
+                },
+            };
+            ensure(
+                id.starts_with("builtin:") && id != "builtin:drums/custom",
+                "新轨请指定已安装的内置音色，其他音源请使用已有轨道",
+            )?;
+            let Change::SetTrackInstrument {
+                builtin, preset, ..
+            } = super::instrument::selection(&wb.engine, 0, Some(id), None)?
+            else {
+                return Err("请选择内置音色".into());
+            };
+            ensure(
+                builtin.is_drum_kit() == (role == Some("drums")),
+                "鼓组音色仅适用于 drums 声部",
+            )?;
+            Some((builtin, preset))
+        } else {
+            None
+        };
         let mode = self.mode.as_deref().unwrap_or("polyphonic");
-        let x = self.window.load(wb, song, mode == "polyphonic")?;
+        ensure(
+            self.voice_id.is_none_or(|id| {
+                id > 0
+                    && mode == "polyphonic"
+                    && self.expected_source.is_some()
+                    && self.align_to_beats != Some(true)
+            }),
+            "按声部转录需有效 voice_id 和 expected_source，使用检测原始时间",
+        )?;
+        let mut x = self.window.load(wb, song, mode == "polyphonic")?;
+        let stem = self.stem.as_deref();
+        let algorithm = if mode == "mono" {
+            ensure(
+                stem.is_none() && self.backend.is_none(),
+                "单音模式仅使用原始声音",
+            )?;
+            "yin-v1".to_string()
+        } else {
+            neural::algorithm(self.backend.as_deref(), stem, self.follow_at_s)?
+        };
+        prepare(&mut x, stem, &algorithm)?;
         ensure(
             x.clip.stretch_ticks.is_none() && x.clip.loop_ticks.is_none() && x.clip.semitones == 0,
             "转录落位需要未跟速、移调或循环的原始片段",
@@ -708,9 +977,13 @@ impl Proposal {
         let span = x.span(song);
         ensure(!span.is_empty(), "片段短于一个 tick")?;
         let found = match mode {
-            "polyphonic" => x.notes(
-                self.align_to_beats.unwrap_or(true)
-                    && matches!(self.role.as_deref(), None | Some("lead")),
+            "polyphonic" => detect(
+                &x,
+                self.backend.as_deref(),
+                stem,
+                self.align_to_beats.unwrap_or(
+                    self.voice_id.is_none() && !matches!(stem, Some("piano" | "guitar")),
+                ) && matches!(self.role.as_deref(), None | Some("lead")),
                 self.follow_at_s,
             )?,
             "mono" => {
@@ -746,6 +1019,7 @@ impl Proposal {
         )?;
         let selected = |n: &DetectedNote| {
             n.evidence["outside_window"] != true
+                && self.voice_id.is_none_or(|id| n.evidence["voice"] == id)
                 && self
                     .role
                     .as_ref()
@@ -754,7 +1028,11 @@ impl Proposal {
         let mut keep: BTreeMap<usize, DetectedNote> = found
             .iter()
             .enumerate()
-            .filter(|(_, n)| selected(n) && n.confidence >= threshold)
+            .filter(|(_, n)| {
+                selected(n)
+                    && n.confidence >= threshold
+                    && (self.min_confidence.is_some() || n.evidence["drum_overlap"] != true)
+            })
             .map(|(i, n)| (i, n.clone()))
             .collect();
         let mut seen = std::collections::HashSet::new();
@@ -836,12 +1114,14 @@ impl Proposal {
         h.transcription = Some(std::sync::Arc::new(Evidence {
             bpm_tenths: song.bpm_tenths,
             source_id: x.id,
-            algorithm: if mode == "mono" { "yin-v1" } else { ALGORITHM }.into(),
+            algorithm,
             start_frame: x.clip.offset + x.start,
             end_frame: x.clip.offset + x.start + x.core.len() as u64,
             sample_rate: rate,
             notes: found.into_iter().filter(selected).collect(),
             role: self.role,
+            voice_id: self.voice_id,
+            new_track_sound,
         }));
         Ok(g)
     }

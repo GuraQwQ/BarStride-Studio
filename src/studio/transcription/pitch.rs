@@ -20,6 +20,7 @@ const FIRST: usize = 28;
 
 #[derive(Default, Clone, Copy)]
 struct Tone {
+    amplitude: f32,
     hz: f32,
     level: f32,
     salience: f32,
@@ -38,9 +39,14 @@ fn frequency(pitch: usize) -> f32 {
     440. * 2f32.powf((pitch as f32 - 69.) / 12.)
 }
 
+// 将中、侧声道分别放进实部和虚部，合并对称频点的功率，避免反相信号在下混时消失。
+pub(super) fn stereo_power(bins: &[Complex32], i: usize) -> f32 {
+    (bins[i].norm_sqr() + bins[if i == 0 { 0 } else { bins.len() - i }].norm_sqr()) * 0.5
+}
+
 // 低频用长窗分开相邻音级，较高频用短窗保留起音。两倍补零后在峰顶插值。
 fn spectrum(
-    samples: &[f32],
+    samples: &[Complex32],
     rate: f32,
     planner: &mut FftPlanner<f32>,
     frames: &mut [Frame],
@@ -57,23 +63,33 @@ fn spectrum(
     let mut mag = vec![0f32; n / 2];
     let bin = rate / n as f32;
     let mut peaks = Vec::new();
+    let mut floor = Vec::new();
     for (idx, frame) in frames.iter_mut().enumerate() {
         let center = ((idx as f64 + 0.5) * PERIOD * rate as f64).round() as usize;
         buf.fill(Complex32::default());
         for (i, w) in window.iter().enumerate() {
             if let Some(x) = samples.get((center + i).wrapping_sub(len / 2)) {
-                buf[i].re = x * w;
+                buf[i] = x * w;
             }
         }
         fft.process_with_scratch(&mut buf, &mut scratch);
         let mut max = 0f32;
-        for (m, z) in mag.iter_mut().zip(&buf) {
-            *m = z.norm();
+        for (i, m) in mag.iter_mut().enumerate() {
+            *m = stereo_power(&buf, i).sqrt();
             max = max.max(*m);
         }
         if max < 1e-6 {
             continue;
         }
+        // 宽带鼓噪声会在短窗产生许多局部峰。基频需明显高于同音区的背景中位数。
+        let hz = if low { 30.0..350.0 } else { 280.0..2200.0 };
+        floor.clear();
+        floor.extend_from_slice(
+            &mag[(hz.start / bin) as usize..((hz.end / bin) as usize).min(mag.len())],
+        );
+        let mid = floor.len() / 2;
+        let threshold =
+            (max * 0.043).max(*floor.select_nth_unstable_by(mid, f32::total_cmp).1 * 3.8);
         peaks.clear();
         for (i, w) in mag.windows(3).enumerate() {
             let [a, b, c] = [w[0], w[1], w[2]];
@@ -87,6 +103,7 @@ fn spectrum(
                 continue;
             }
             let f = frequency(p);
+            tone.amplitude = mag.get((f / bin).round() as usize).copied().unwrap_or(0.);
             let mut h = [0.; 11];
             let mut series = 0;
             for (k, v) in h.iter_mut().enumerate() {
@@ -110,11 +127,12 @@ fn spectrum(
                         }
                     }
                 }
-                if k == 0 && *v < max * 0.043 {
+                if k == 0 && *v < threshold * 0.5 {
                     break;
                 }
             }
-            if h[0] < max * 0.043 {
+            // 密集和弦会抬高局部噪声底。仅在二、三次谐波同时支持时放宽基频门限。
+            if h[0] < threshold && (h[1] < threshold || h[2] < threshold) {
                 continue;
             }
             let power = h.map(|amp| ((amp / max * 100.).log10() * 0.5).max(0.));
@@ -161,6 +179,14 @@ fn suppress_harmonics(frame: &mut Frame) {
             }
             let parent = frame[p - offset];
             let t = &mut frame[p];
+            // 二次谐波有时比基频更响，需由低音的泛音列与实测频率共同支持。
+            if offset == 12
+                && parent.level > t.level * 0.55
+                && parent.partials >= 4
+                && (t.hz / (parent.hz * 2.) - 1.).abs() < 0.007
+            {
+                t.salience *= 0.28;
+            }
             if parent.level < t.level * 0.79 {
                 continue;
             }
@@ -202,6 +228,16 @@ fn smooth(frames: &[Frame], i: usize, p: usize, role: &str) -> f32 {
         / len
 }
 
+fn attack(frames: &[Frame], p: usize, start: usize, end: usize, previous_end: usize) -> usize {
+    // 起音附近基频幅值的上升沿可以校正平滑偏移。取门限前的幅值，避免把门限开关当成起音。
+    let rise = |i: usize| frames[i + 1][p].amplitude - frames[i - 1][p].amplitude;
+    let first = start.saturating_sub(2).max(previous_end).max(1);
+    (first..(start + 6).min(end - 3))
+        .max_by(|&a, &b| rise(a).total_cmp(&rise(b)))
+        .filter(|&i| rise(i) > frames[i + 1][p].amplitude * 0.4)
+        .unwrap_or(start)
+}
+
 fn emit(
     frames: &[Frame],
     p: usize,
@@ -221,7 +257,7 @@ fn emit(
         .max_by(|a, b| a.level.total_cmp(&b.level))
         .unwrap();
     let count = span.iter().filter(|f| f[p].level > 0.).count();
-    if count < 3 {
+    if count < 3 || (role == "accompaniment" && count < 5 && t.partials < 5) {
         return;
     }
     let upper = span.iter().map(|f| f[p].upper).sum::<f32>() / count as f32;
@@ -238,12 +274,54 @@ fn emit(
         .map(|f| f[p].level)
         .fold(0f32, f32::max);
     let decay_db = 20. * ((early + 1e-7) / (late + 1e-7)).log10();
-    let instrument = match role {
-        "bass" if t.partials >= 3 => "electric_bass",
-        "bass" => "bass",
-        "lead" if upper > 1.1 && decay_db < 12. => "bowed_strings",
-        _ if upper > 0.42 || decay_db > 6. => "piano",
-        _ => "pitched",
+    // 同音高证据和音源身份分别计分。混音中同一时刻的几个亮峰不足以确定是钢琴。
+    let stable = span.iter().filter(|f| f[p].level >= 0.35 * t.level).count();
+    let spread = span
+        .iter()
+        .filter(|f| f[p].level > 0.)
+        .map(|f| (1200. * (f[p].hz / t.hz).log2()).abs())
+        .fold(0f32, f32::max);
+    let sustained = count >= 10 && stable * 4 >= count * 3 && decay_db < 6.;
+    let harmonic = span.iter().filter(|f| f[p].series >= 3).count() * 2 >= count;
+    let (instrument, others, basis) = match role {
+        "bass" if sustained && t.brightness < 0.18 => (
+            "synth_bass",
+            ["bass", "electric_bass"],
+            "sustained_fundamental",
+        ),
+        "bass" if harmonic && decay_db > 4. => {
+            ("electric_bass", ["bass", "synth_bass"], "plucked_harmonics")
+        }
+        "bass" => ("bass", ["electric_bass", "synth_bass"], "register"),
+        _ if sustained && harmonic && t.partials >= 5 => (
+            "bowed_strings",
+            ["synth_pad", "electric_guitar"],
+            "sustained_harmonics",
+        ),
+        _ if sustained => ("synth_pad", ["bowed_strings", "pitched"], "sustained_tone"),
+        _ if harmonic && t.partials >= 6 && t.brightness > 0.45 => (
+            "electric_guitar",
+            ["synth_lead", "piano"],
+            "bright_harmonics",
+        ),
+        _ if decay_db > 6. && count >= 7 && early > t.level * 0.75 && t.partials >= 2 => {
+            ("piano", ["electric_piano", "plucked"], "early_peak_decay")
+        }
+        _ if role == "lead" && upper > 0.8 => {
+            ("synth_lead", ["electric_guitar", "pitched"], "bright_lead")
+        }
+        _ => ("pitched", ["keyboard", "synth"], "insufficient"),
+    };
+    let risk = if spread > 35. {
+        Some("pitch_drift")
+    } else if count < 7 {
+        Some("short_fragment")
+    } else if instrument == "pitched" || instrument == "bass" {
+        Some("unresolved_family")
+    } else if !harmonic && t.partials >= 3 {
+        Some("shared_partials")
+    } else {
+        None
     };
     let mut alternatives = Vec::new();
     for q in [p - 12, p + 12] {
@@ -268,141 +346,219 @@ fn emit(
     } else {
         None
     };
-    notes.push(DetectedNote{
-        start_s:start as f64*PERIOD,end_s:(end as f64*PERIOD).min(duration),
-        pitch:p as u32,velocity:(127.+30.*t.level.log10()).clamp(1.,127.) as u32,
-        confidence,role:role.into(),instrument:instrument.into(),alternatives,
-        evidence:json!({"release_s":release,"frequency_hz":t.hz,"peak_dbfs":20.*t.level.log10(),"partials":t.partials,"upper_salience":upper,"brightness":t.brightness,"frames":count,"decay_db":decay_db,"instrument_confidence":if instrument=="pitched"{0.}else{confidence*0.7}}),
+    notes.push(DetectedNote {
+        start_s: start as f64 * PERIOD,
+        end_s: (end as f64 * PERIOD).min(duration),
+        pitch: p as u32,
+        velocity: (127. + 30. * t.level.log10()).clamp(1., 127.) as u32,
+        confidence,
+        role: role.into(),
+        instrument: instrument.into(),
+        alternatives,
+        evidence: json!({"release_s":release,"frequency_hz":t.hz,"peak_dbfs":20.*t.level.log10(),
+            "partials":t.partials,"upper_salience":upper,"brightness":t.brightness,
+            "frames":count,"decay_db":decay_db,"harmonic_series":harmonic,"spread_cents":spread,
+            "instrument_alternatives":others,"instrument_basis":basis,"instrument_risk":risk,
+            "instrument_confidence":confidence*if risk.is_some(){0.3}else{0.65}}),
     });
 }
 
-// 取高频带中位数，避免把单根明亮的谐波当成宽带敲击。低频起伏和噪声尾部区分鼓件。
+// 20 ms Hann 窗每 10 ms 前进一步。低频包络独立触发，避免滚奏屏蔽同拍底鼓。
 fn percussion(
     samples: &[f32],
+    side: &[f32],
     rate: u32,
     planner: &mut FftPlanner<f32>,
     notes: &mut Vec<DetectedNote>,
 ) {
-    let len = (rate / 100) as usize;
-    if len < 80 {
+    if rate < 8000 {
         return;
     }
+    let len = (rate / 50) as usize;
     let fft = planner.plan_fft_forward(len);
     let mut scratch = vec![Complex32::default(); fft.get_inplace_scratch_len()];
     let mut buf = vec![Complex32::default(); len];
     let window: Vec<_> = (0..len)
         .map(|i| (1. - (i as f32 * std::f32::consts::TAU / len as f32).cos()) * 2. / len as f32)
         .collect();
-    let top = (len * 2 / 5).min(136);
-    let mut noise = vec![0f32; top / 4];
+    let top = (len / 2).min(240);
+    let mut noise = Vec::with_capacity(top);
     let mut bands = Vec::new();
-    for chunk in samples.chunks_exact(len) {
-        for ((z, x), w) in buf.iter_mut().zip(chunk).zip(&window) {
-            *z = Complex32::new(x * w, 0.);
+    let frames = samples.len() * 100 / rate as usize;
+    for i in 0..frames {
+        let center = ((2 * i + 1) * rate as usize / 200).max(len / 2);
+        for (k, (z, w)) in buf.iter_mut().zip(&window).enumerate() {
+            let j = (center + k).wrapping_sub(len / 2);
+            *z = Complex32::new(
+                samples.get(j).copied().unwrap_or_default(),
+                side.get(j).copied().unwrap_or_default(),
+            ) * w;
         }
         fft.process_with_scratch(&mut buf, &mut scratch);
-        for (y, z) in noise.iter_mut().zip(buf[..top].iter().rev()) {
-            *y = z.norm();
-        }
-        let mid = noise.len() / 2;
-        let high = *noise.select_nth_unstable_by(mid, f32::total_cmp).1;
-        bands.push((buf[0].norm().max(buf[1].norm()), high));
+        // 频带中位数避免单根明亮的谐波触发打击声。
+        let mut floor = |range: std::ops::Range<usize>| {
+            let index = range.len() / 2;
+            noise.clear();
+            noise.extend(range.map(|i| stereo_power(&buf, i)));
+            noise.select_nth_unstable_by(index, f32::total_cmp).1.sqrt()
+        };
+        let high = floor(top / 2..top);
+        let middle = floor(12..(top / 2).min(58));
+        let low = (stereo_power(&buf, 1) + stereo_power(&buf, 2)).sqrt();
+        bands.push([low, middle, high]);
     }
-    let mut next = 0;
     let first = notes.len();
-    for (i, &(low, high)) in bands.iter().enumerate() {
-        let before = &bands[i.saturating_sub(4)..i];
-        let after = &bands[i + 1..(i + 6).min(bands.len())];
-        if i < next || high < 1e-5 || after.len() < 2 {
+    let mut next = [0; 3];
+    let mut kicks = Vec::new();
+    for (i, &[low, middle, high]) in bands.iter().enumerate() {
+        let after = &bands[i + 1..(i + 9).min(frames)];
+        if after.len() < 2 {
+            break;
+        }
+        let baseline = |b: usize| {
+            // 滚奏之间有明显能量谷，高频只取近两帧基线。
+            let back = if b == 0 { 4 } else { 3 };
+            bands[i.saturating_sub(back)..i.saturating_sub(1)]
+                .iter()
+                .map(|x| x[b])
+                .fold(1e-6, f32::max)
+        };
+        let thump = after.iter().take(3).map(|b| b[0]).fold(low, f32::max);
+        let tail = after.iter().take(3).map(|b| b[2]).sum::<f32>() / after.len().min(3) as f32;
+        let ratio = tail / high.max(1e-6);
+        let mid_tail = after
+            .iter()
+            .skip(1)
+            .take(2)
+            .map(|b| b[1])
+            .fold(0f32, f32::max);
+        // 强低音背景下，是否有持续的宽带尾音比频带间的绝对电平更有用。
+        let broad = ratio >= 0.42 && high >= middle * 0.4 && low <= baseline(0) * 2.;
+        let min_noise = thump * if ratio < 0.1 { 0.0015 } else { 0.00065 };
+        for band in 0..3 {
+            let v = bands[i][band];
+            let floor = baseline(band);
+            let rising_hat = band == 2 && i > 0 && high > bands[i - 1][2] * 1.7;
+            if i < next[band]
+                || v < 1e-5
+                || v < floor * if rising_hat { 1.4 } else { 1.9 }
+                || (band != 0 && v < min_noise)
+                || v < after[0][band]
+                || (i > 0 && v <= bands[i - 1][band])
+                || (i < 2 && v < after[1][band] * 2.)
+            {
+                continue;
+            }
+            let (pitch, instrument, alternative, onset) = match band {
+                0 => {
+                    // 低频必须既有快速上升又有衰减。延长的低音乐器只有起音，不能据此补底鼓。
+                    let attack = bands[i.saturating_sub(3)..=i]
+                        .iter()
+                        .any(|x| x[2] > (low * 0.0007).max(1e-5));
+                    let release = if attack { 0.72 } else { 0.52 };
+                    if after.len() < 5
+                        || low < middle * 12.
+                        || low < high * 6.
+                        || after[3..].iter().all(|x| x[0] > low * release)
+                    {
+                        continue;
+                    }
+                    let at = if i > 0 && bands[i - 1][0] > low * 0.28 {
+                        i - 1
+                    } else {
+                        i
+                    };
+                    kicks.push(at as f64 / 100.);
+                    (36, "kick", 38, at)
+                }
+                // 低鼓敲击也会产生中频冲击。军鼓还需要独立的中频尾音。
+                1 if middle < high * 0.85
+                    || mid_tail < middle * 0.15
+                    || (!broad && (middle < high * 1.1 || low > middle * 22.)) =>
+                {
+                    continue;
+                }
+                1 => (38, "snare", 42, i),
+                2 if (middle > high * 2.2 && (high < floor * 4. || i < next[0]))
+                    || (middle > high * 1.6 && mid_tail < middle * 0.15) =>
+                {
+                    continue;
+                }
+                _ => (42, "hi_hat", 38, i),
+            };
+            let start_s = onset as f64 / 100.;
+            let confidence = (0.3 + (v / floor).log10() * 0.23).min(0.84);
+            notes.push(DetectedNote {
+                start_s,
+                end_s: (start_s + 0.08).min(samples.len() as f64 / rate as f64),
+                pitch,
+                velocity: (127. + 16. * v.log10()).clamp(1., 127.) as u32,
+                confidence,
+                role: "drums".into(),
+                instrument: instrument.into(),
+                alternatives: vec![alternative],
+                evidence: json!({"high_onset_db":20.*(high.max(1e-6)/baseline(2)).log10(),
+                    "high_tail_ratio":ratio,"low_peak":thump,"onset_db":20.*(v/floor).log10(),
+                    "instrument_basis":(["low_decay","broad_noise","high_noise"][band]),
+                    "instrument_confidence":confidence*0.8}),
+            });
+            next[band] = i + if band == 0 { 6 } else { 3 };
+        }
+    }
+    // 低鼓扫频附近，短暂且缺乏独立谐波列的低音不能当作可靠的键盘或贝斯。
+    let (tones, drums) = notes.split_at_mut(first);
+    for n in tones {
+        if n.end_s - n.start_s > 0.24 || n.evidence["harmonic_series"] == true {
             continue;
         }
-        let prior_high = before.iter().map(|b| b.1).fold(1e-6f32, f32::max);
-        let floor = if i >= 8 {
-            let mut recent = std::array::from_fn::<_, 8, _>(|k| bands[i - k - 1].1);
-            recent.sort_unstable_by(f32::total_cmp);
-            recent[4].max(1e-6)
-        } else {
-            prior_high
-        };
-        if (high < prior_high * 4. && (high < floor * 1.96 || high < prior_high * 1.25))
-            || high < after[0].1
-            || (i == 0 && high < after[1].1 * 2.)
-        {
-            continue;
-        }
-        let tail = after.iter().map(|b| b.1).sum::<f32>() / after.len() as f32;
-        let thump = after.iter().map(|b| b.0).fold(low, f32::max);
-        let prior = before.iter().map(|b| b.0).fold(0f32, f32::max);
-        let (pitch, instrument) = if thump > prior * 1.65 && thump > high * 5. {
-            (36, "kick")
-        } else if tail > high * 0.22 && thump > high * 2. {
-            (38, "snare")
-        } else {
-            (42, "hi_hat")
-        };
-        let start_s = (i * len) as f64 / rate as f64;
-        notes.push(DetectedNote{
-            start_s,
-            end_s:(start_s+0.08).min(samples.len() as f64/rate as f64),
-            pitch,
-            velocity:(127.+16.*high.log10()).clamp(1.,127.) as u32,
-            confidence:(0.3+(high/floor).log10()*0.23).min(0.84),
-            role:"drums".into(),
-            instrument:instrument.into(),
-            alternatives:vec![if pitch==42{38}else{42}],
-            evidence:json!({"high_onset_db":20.*(high/floor).log10(),"high_tail_ratio":tail/high,"low_peak":thump}),
-        });
-        next = i + 8;
-    }
-    // 以本段打击声的长短两簇估计尾音分界，持续低音不应把很短的高频击打都判成军鼓。
-    let tail = |n: &DetectedNote| n.evidence["high_tail_ratio"].as_f64().unwrap_or_default();
-    let mut tails: Vec<_> = notes[first..]
-        .iter()
-        .filter(|n| n.pitch != 36)
-        .map(tail)
-        .collect();
-    if tails.len() < 8 {
-        return;
-    }
-    tails.sort_by(f64::total_cmp);
-    let mut a = tails[tails.len() / 5];
-    let mut b = tails[tails.len() * 4 / 5];
-    for _ in 0..6 {
-        let cut = tails.partition_point(|v| *v < (a + b) / 2.);
-        if cut < 3 || tails.len() - cut < 3 {
-            return;
-        }
-        a = tails[..cut].iter().sum::<f64>() / cut as f64;
-        b = tails[cut..].iter().sum::<f64>() / (tails.len() - cut) as f64;
-    }
-    if b - a < 0.10 || b < a * 1.5 {
-        return;
-    }
-    for n in &mut notes[first..] {
-        if n.pitch == 38 && tail(n) < (a + b) / 2. {
-            n.instrument = "hi_hat".into();
-            n.pitch = 42;
-            n.alternatives = vec![38];
-            n.evidence["tail_threshold"] = json!((a + b) / 2.);
+        let k = kicks.partition_point(|&t| t < n.start_s - 0.12);
+        let low = n.pitch <= 55 && kicks.get(k).is_some_and(|&t| t < n.start_s + 0.07);
+        let j = drums.partition_point(|d| d.start_s < n.start_s - 0.1);
+        let noisy = n.evidence["spread_cents"].as_f64().unwrap_or_default() > 30.
+            && drums.get(j).is_some_and(|d| d.start_s <= n.start_s + 0.04);
+        if low || noisy {
+            n.evidence["drum_overlap"] = json!(true);
+            n.evidence["instrument_risk"] = json!("drum_overlap");
+            n.evidence["instrument_confidence"] = json!(0.1);
+            n.confidence *= 0.35;
         }
     }
 }
 
-pub(super) fn analyze(samples: &[f32], rate: u32) -> Vec<DetectedNote> {
+// 另一声部短暂盖住本音时，需要逐帧基频和电平都连续，不能跨过休止或重新起音。
+fn continued(frames: &[Frame], p: usize, stop: usize, start: usize) -> bool {
+    if stop < 2 || !(1..=25).contains(&start.saturating_sub(stop)) {
+        return false;
+    }
+    let seam = &frames[stop - 2..start + 2];
+    let peak = seam.iter().map(|f| f[p].level).fold(0f32, f32::max);
+    peak > 0.
+        && seam
+            .iter()
+            .all(|f| f[p].level >= peak * 0.55 && (f[p].hz / seam[0][p].hz - 1.).abs() < 0.014)
+}
+
+pub(super) fn analyze(samples: &[f32], side: &[f32], rate: u32) -> Vec<DetectedNote> {
     if samples.is_empty() || rate < 1000 {
         return Vec::new();
     }
     let duration = samples.len() as f64 / rate as f64;
     let stride = (rate / 12000).max(1) as usize;
-    let mono: Vec<_> = samples
+    let mut sides = side.chunks_exact(stride);
+    let stereo: Vec<_> = samples
         .chunks_exact(stride)
-        .map(|x| x.iter().sum::<f32>() / stride as f32)
+        .map(|x| {
+            Complex32::new(
+                x.iter().sum(),
+                sides.next().unwrap_or_default().iter().sum(),
+            ) / stride as f32
+        })
         .collect();
     let mut frames = vec![[Tone::default(); PITCHES]; (duration / PERIOD).ceil() as usize];
     let mut planner = FftPlanner::new();
     for low in [true, false] {
         spectrum(
-            &mono,
+            &stereo,
             rate as f32 / stride as f32,
             &mut planner,
             &mut frames,
@@ -414,7 +570,9 @@ pub(super) fn analyze(samples: &[f32], rate: u32) -> Vec<DetectedNote> {
     }
     let mut roles = vec![[""; PITCHES]; frames.len()];
     let mut previous = [0; 2];
-    for (i, selected) in roles.iter_mut().enumerate() {
+    for i in 0..roles.len() {
+        let (before, current) = roles.split_at_mut(i);
+        let selected = &mut current[0];
         for (j, role) in ["bass", "lead"].into_iter().enumerate() {
             let threshold = if j == 0 { 0.68 } else { 0.53 };
             let mut best = threshold;
@@ -435,36 +593,143 @@ pub(super) fn analyze(samples: &[f32], rate: u32) -> Vec<DetectedNote> {
             }
         }
         for (p, slot) in selected.iter_mut().enumerate().skip(FIRST) {
-            if slot.is_empty() && smooth(&frames, i, p, "accompaniment") > 0.73 {
+            let tone = frames[i][p];
+            // 已有音允许自然衰减。近似纯音没有多阶泛音给显著度加分。
+            let threshold = if i > 0 && !before[i - 1][p].is_empty() && tone.level > 0. {
+                0.62
+            } else if (1..=2).contains(&tone.partials) {
+                0.73
+            } else {
+                1.0
+            };
+            if slot.is_empty() && smooth(&frames, i, p, "accompaniment") > threshold {
                 *slot = "accompaniment";
             }
         }
     }
-    let mut notes = Vec::new();
+    let mut notes: Vec<DetectedNote> = Vec::new();
     for p in FIRST..PITCHES {
         let mut start = 0;
         for i in 1..=frames.len() {
-            let role = roles[start][p];
+            // 持续音内需见到新的幅值上升沿，且有泛音重新增强或明显的前置波谷。
             let repeat = i - start >= 5
-                && i + 2 < frames.len()
+                && i + 3 < frames.len()
+                && !roles[start][p].is_empty()
+                && !roles[i][p].is_empty()
                 && frames[i][p].level > 0.
-                && frames[i - 2][p].level < frames[i - 4][p].level * 0.47
-                && frames[i + 2][p].level > frames[i - 4][p].level * 0.8
-                && frames[i + 1][p].upper > frames[i - 2][p].upper * 1.24 - 0.02
-                && frames[i][p].level > frames[i - 1][p].level * 1.5
-                && frames[i + 2][p].level > frames[i - 2][p].level * 2.5;
-            if i == frames.len() || roles[i][p] != role || repeat {
-                if !role.is_empty() {
-                    emit(&frames, p, role, start, i, duration, &mut notes);
+                && frames[i + 1][p].amplitude > frames[i - 2][p].amplitude * 1.8
+                && frames[i + 1][p].amplitude > frames[i - 4][p].amplitude * 0.75
+                && (frames[i + 1][p].overtones > frames[i - 2][p].overtones * 1.35
+                    || frames[i - 2][p].amplitude < frames[i - 4][p].amplitude * 0.5);
+            if i == frames.len() || roles[i][p].is_empty() != roles[start][p].is_empty() || repeat {
+                if !roles[start][p].is_empty() && i - start >= 4 {
+                    // 同一基频可在持续中从主奏退到伴奏，按整音的多数帧定角色。
+                    let role = ["bass", "lead"]
+                        .into_iter()
+                        .find(|role| {
+                            roles[start..i].iter().filter(|r| r[p] == *role).count() * 2 > i - start
+                        })
+                        .unwrap_or("accompaniment");
+                    let last = notes.last().filter(|n| n.pitch == p as u32);
+                    let stop = last.map_or(0, |n| (n.end_s / PERIOD).round() as usize);
+                    let joined = continued(&frames, p, stop, start);
+                    let mut part = role;
+                    let onset = if joined {
+                        let last = notes.pop().unwrap();
+                        if last.role != role || roles[stop..start].iter().any(|r| r.contains(&role))
+                        {
+                            part = "accompaniment";
+                        }
+                        (last.start_s / PERIOD).round() as usize
+                    } else {
+                        attack(&frames, p, start, i, stop)
+                    };
+                    emit(&frames, p, part, onset, i, duration, &mut notes);
+                    if joined && let Some(n) = notes.last_mut() {
+                        n.evidence["instrument_risk"] = json!("role_transition");
+                        n.evidence["continuous_f0"] = json!(true);
+                    }
                 }
                 start = i;
             }
         }
     }
-    percussion(samples, rate, &mut planner, &mut notes);
+    percussion(samples, side, rate, &mut planner, &mut notes);
     notes.sort_by(|a, b| a.start_s.total_cmp(&b.start_s).then(a.pitch.cmp(&b.pitch)));
+    let mut last = [None::<usize>; 128];
+    for i in 0..notes.len() {
+        if notes[i].role != "drums" {
+            continue;
+        }
+        if let Some(k) = last[notes[i].pitch as usize].replace(i) {
+            let interval = notes[i].start_s - notes[k].start_s;
+            if interval < 0.08 {
+                notes[k].end_s = notes[i].start_s;
+                notes[i].evidence["rapid_ioi_ms"] = json!((interval * 1000.).round() as u32);
+            }
+        }
+    }
     connect_voices(&mut notes);
     notes
+}
+
+// 矩形匈牙利算法。每个起音可以接续一条旧声部，也可以支付固定代价另起声部。
+fn assign(costs: &[Vec<f64>]) -> Vec<Option<usize>> {
+    let n = costs.len();
+    let voices = costs[0].len();
+    let cols = voices + n;
+    let mut u = vec![0.; n + 1];
+    let mut v = vec![0.; cols + 1];
+    let mut matched = vec![0; cols + 1];
+    let mut prev = vec![0; cols + 1];
+    for row in 1..=n {
+        matched[0] = row;
+        let mut best = vec![f64::INFINITY; cols + 1];
+        let mut used = vec![false; cols + 1];
+        let mut j = 0;
+        loop {
+            used[j] = true;
+            let i = matched[j];
+            let mut next = 0;
+            for k in 1..=cols {
+                if used[k] {
+                    continue;
+                }
+                let c = costs[i - 1].get(k - 1).copied().unwrap_or(14.) - u[i] - v[k];
+                if c < best[k] {
+                    best[k] = c;
+                    prev[k] = j;
+                }
+                if best[k] < best[next] {
+                    next = k;
+                }
+            }
+            let shift = best[next];
+            for k in 0..=cols {
+                if used[k] {
+                    u[matched[k]] += shift;
+                    v[k] -= shift;
+                } else {
+                    best[k] -= shift;
+                }
+            }
+            j = next;
+            if matched[j] == 0 {
+                break;
+            }
+        }
+        while j != 0 {
+            matched[j] = matched[prev[j]];
+            j = prev[j];
+        }
+    }
+    let mut out = vec![None; n];
+    for j in 1..=voices {
+        if matched[j] != 0 {
+            out[matched[j] - 1] = Some(j - 1);
+        }
+    }
+    out
 }
 
 // 同时起音一起匹配。短时同音只记一次，分离后允许沿此前的走向跨过缺失音。
@@ -475,70 +740,111 @@ pub(super) fn connect_voices(notes: &mut [DetectedNote]) {
         brightness: f64,
     }
     let brightness = |n: &DetectedNote| n.evidence["brightness"].as_f64().unwrap_or_default();
+    let upper = |n: &DetectedNote| n.evidence["upper_salience"].as_f64().unwrap_or_default();
+    let duration = |n: &DetectedNote| (n.end_s - n.start_s).max(PERIOD);
     let mut voices: Vec<Voice> = Vec::new();
     let mut start = 0;
     while start < notes.len() {
         let end = start
             + notes[start..].partition_point(|n| n.start_s <= notes[start].start_s + 2. * PERIOD);
-        let mut paths = Vec::new();
-        for (i, n) in notes.iter().enumerate().take(end).skip(start) {
-            for (v, voice) in voices.iter().enumerate() {
+        let active: Vec<_> = voices
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| (notes[start].start_s - notes[v.last].end_s <= 1.5).then_some(i))
+            .collect();
+        let mut costs = vec![vec![f64::INFINITY; active.len()]; end - start];
+        for (row, n) in notes[start..end].iter().enumerate() {
+            for (col, &id) in active.iter().enumerate() {
+                let voice = &voices[id];
                 let old = &notes[voice.last];
                 let gap = n.start_s - old.end_s;
                 let step = n.pitch as f64 - old.pitch as f64;
+                let melodic = |role: &str| matches!(role, "lead" | "accompaniment");
+                if n.evidence["upper_line"] == true || old.evidence["upper_line"] == true {
+                    if n.evidence["upper_line"] == old.evidence["upper_line"] {
+                        costs[row][col] = step.abs().min(12.);
+                    }
+                    continue;
+                }
                 if !(-PERIOD - 1e-6..=1.5).contains(&gap)
-                    || old.role != n.role
-                    || (n.role == "drums" && step != 0.)
+                    || old.role != n.role && !(melodic(&old.role) && melodic(&n.role))
+                    || n.role == "drums" && step != 0.
                 {
                     continue;
                 }
-                let elapsed = (n.start_s - old.start_s) / (old.end_s - old.start_s).max(PERIOD);
-                let expected = voice.step * elapsed.clamp(1., 2.);
+                let elapsed = ((n.start_s - old.start_s) / duration(old)).clamp(1., 2.);
+                let pan = n.evidence["fundamental_pan"]
+                    .as_f64()
+                    .zip(old.evidence["fundamental_pan"].as_f64())
+                    .map_or(0., |(x, y)| (x - y).abs().min(1.) * 4.);
                 let timbre = (brightness(n) - voice.brightness).abs() * 5.;
-                let cost = (step - expected).abs() * 0.85
-                    + step.abs() * 0.15
-                    + gap.max(0.) * 2.
+                // 相邻音可能有力度变化，电平差单独不足以拆线。用实测亮度和高次泛音区分同音分叉。
+                let levels = n.evidence["peak_dbfs"]
+                    .as_f64()
+                    .zip(old.evidence["peak_dbfs"].as_f64());
+                let contrast = levels.map_or(0., |(a, b)| {
+                    let lengths = (duration(n) / duration(old)).log2().abs();
+                    (a - b).abs().min(9.)
+                        + (upper(n) - upper(old)).abs() * 4.
+                        + (brightness(n) - brightness(old)).abs() * 16.
+                        + (lengths - 1.).clamp(0., 1.) * 4.
+                });
+                let (leap, rest, change) = if levels.is_some() {
+                    (0.65, 7., 5.)
+                } else {
+                    (0.15, 2., 2.)
+                };
+                costs[row][col] = (step - voice.step * elapsed).abs() * 0.85
+                    + step.abs() * leap
+                    + gap.max(0.) * rest
                     + timbre
+                    + contrast
+                    + pan
                     + if n.instrument != old.instrument {
                         0.8
                     } else {
                         0.
-                    };
-                if cost <= 14. {
-                    paths.push((cost, i, v, step / elapsed.clamp(1., 2.)));
-                }
+                    }
+                    + if n.role != old.role { change } else { 0. };
             }
         }
-        paths.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut selected = vec![None; end - start];
-        for &(cost, i, v, step) in &paths {
-            if selected[i - start].is_some() || voices[v].last >= start {
-                continue;
-            }
-            let voice = &mut voices[v];
-            selected[i - start] = Some((cost, v, voice.last));
-            voice.step = if notes[voice.last].evidence.get("previous_index").is_some() {
-                0.6 * step.clamp(-5., 5.) + 0.4 * voice.step
-            } else {
-                step.clamp(-5., 5.)
-            };
-            voice.brightness = 0.5 * (voice.brightness + brightness(&notes[i]));
-            voice.last = i;
-        }
-        for (i, n) in notes.iter_mut().enumerate().take(end).skip(start) {
+        let selected = assign(&costs);
+        for (row, choice) in selected.into_iter().enumerate() {
+            let i = start + row;
+            let old = choice.map(|col| {
+                let id = active[col];
+                let v = &mut voices[id];
+                let prev = &notes[v.last];
+                let elapsed = ((notes[i].start_s - prev.start_s)
+                    / (prev.end_s - prev.start_s).max(PERIOD))
+                .clamp(1., 2.);
+                let step = ((notes[i].pitch as f64 - prev.pitch as f64) / elapsed).clamp(-5., 5.);
+                v.step = if prev.evidence.get("previous_index").is_some() {
+                    0.6 * step + 0.4 * v.step
+                } else {
+                    step
+                };
+                v.brightness = 0.5 * (v.brightness + brightness(&notes[i]));
+                let last = v.last;
+                v.last = i;
+                (col, id, last)
+            });
+            let n = &mut notes[i];
             if let Some(map) = n.evidence.as_object_mut() {
                 map.remove("previous_index");
                 map.remove("alternative_voice");
             }
-            let voice = if let Some((cost, v, last)) = selected[i - start] {
+            let voice = if let Some((col, id, last)) = old {
                 n.evidence["previous_index"] = json!(last);
-                if let Some(&(_, _, alt, _)) = paths
+                if let Some((other, _)) = costs[row]
                     .iter()
-                    .find(|&&(c, j, a, _)| j == i && a != v && c <= cost + 2.)
+                    .enumerate()
+                    .filter(|(k, c)| *k != col && **c <= costs[row][col] + 2. && **c < 14.)
+                    .min_by(|a, b| a.1.total_cmp(b.1))
                 {
-                    n.evidence["alternative_voice"] = json!(alt + 1);
+                    n.evidence["alternative_voice"] = json!(active[other] + 1);
                 }
-                v
+                id
             } else {
                 voices.push(Voice {
                     last: i,
@@ -656,7 +962,7 @@ mod tests {
             ([(36, 0.2), (60, 0.12), (64, 0.09), (67, 0.14)], "C"),
             ([(40, 0.2), (64, 0.12), (67, 0.09), (71, 0.14)], "Em"),
         ] {
-            let notes = analyze(&chord_audio(&pitches), 12000);
+            let notes = analyze(&chord_audio(&pitches), &[], 12000);
             for (pitch, _) in pitches {
                 assert!(
                     notes
@@ -720,11 +1026,11 @@ mod tests {
 
     #[test]
     fn rests_and_soft_rearticulation() {
-        assert!(analyze(&[0.; 6000], 12000).is_empty());
+        assert!(analyze(&[0.; 6000], &[], 12000).is_empty());
         assert_eq!(chords(&[], 1., 1.)[0]["chord"], "N");
         let mut samples = chord_audio(&[(69, 0.001)]);
         samples[4800..7200].fill(0.);
-        let notes = analyze(&samples, 12000);
+        let notes = analyze(&samples, &[], 12000);
         assert_eq!(
             notes.iter().filter(|n| n.pitch == 69).count(),
             2,
@@ -735,6 +1041,12 @@ mod tests {
 
     #[test]
     fn voices_resume_across_shared_pitch() {
+        // 贪心会抢走第二条线唯一可行的接续。
+        assert_eq!(
+            assign(&[vec![1., 2.], vec![1.5, f64::INFINITY]]),
+            vec![Some(1), Some(0)]
+        );
+        assert_eq!(assign(&[vec![20.], vec![3.]]), vec![None, Some(0)]);
         let mut notes = Vec::new();
         for (beat, pitches) in [[58, 70], [60, 68], [62, 66], [64, 64], [62, 66], [60, 68]]
             .iter()
@@ -779,7 +1091,7 @@ mod tests {
                     .sum()
             })
             .collect();
-        let notes = analyze(&samples, 12000);
+        let notes = analyze(&samples, &[], 12000);
         assert_eq!(notes.iter().map(|n| n.pitch).collect::<Vec<_>>(), [59]);
     }
 
@@ -790,12 +1102,155 @@ mod tests {
             // 短脉冲产生可重复的宽带底噪和两次较弱的敲击。
             frame[60] += if matches!(i, 20 | 65) { 0.009 } else { 0.003 };
         }
-        let notes = analyze(&samples, 12000);
+        let notes = analyze(&samples, &[], 12000);
         let hits: Vec<_> = notes
             .iter()
             .filter(|n| n.role == "drums")
             .map(|n| n.start_s)
             .collect();
         assert_eq!(hits, [0.2, 0.65]);
+    }
+
+    #[test]
+    fn syncopated_sub_kicks_and_concurrent_roll() {
+        let mut samples = vec![0f32; 12000];
+        for start in [1200, 4200, 6300, 10200] {
+            for (i, s) in samples[start..].iter_mut().take(1500).enumerate() {
+                let t = i as f32 / 12000.;
+                let phase = 53. * t + 1.6 * (1. - (-48. * t).exp());
+                *s += 0.6 * (-26. * t).exp() * (phase * std::f32::consts::TAU).sin();
+            }
+        }
+        // 切分低鼓没有高频点击，后两拍与高频滚奏部分重合。
+        let mut seed = 91u32;
+        for start in (6300..9900).step_by(540) {
+            let mut last = 0.;
+            for s in &mut samples[start..start + 96] {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let x = (seed as i32) as f32 / i32::MAX as f32;
+                *s += (x - last) * 0.055;
+                last = x;
+            }
+        }
+        let notes = analyze(&samples, &[], 12000);
+        let drum = |pitch| {
+            notes
+                .iter()
+                .filter(|n| n.role == "drums" && n.pitch == pitch)
+                .map(|n| n.start_s)
+                .collect::<Vec<_>>()
+        };
+        let kicks = drum(36);
+        assert_eq!(kicks.len(), 4, "{kicks:?}");
+        for (actual, expected) in kicks.iter().zip([0.1, 0.35, 0.525, 0.85]) {
+            assert!((*actual - expected).abs() < 0.035, "{kicks:?}");
+        }
+        let hats = drum(42);
+        assert_eq!(hats.len(), 7, "{hats:?}");
+        assert!(
+            notes
+                .iter()
+                .all(|n| n.role == "drums" || n.evidence["drum_overlap"] == true),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn side_only_melody_is_not_silence() {
+        let side = chord_audio(&[(83, 0.2)]);
+        let mid = vec![0.; side.len()];
+        let notes = analyze(&mid, &side, 12000);
+        assert!(notes.iter().any(|n| n.pitch == 83 && n.role != "drums"));
+        let bass = chord_audio(&[(45, 0.22)]);
+        let notes = analyze(&bass, &side, 12000);
+        for pitch in [45, 83] {
+            assert!(notes.iter().any(|n| n.pitch == pitch && n.role != "drums"));
+        }
+    }
+
+    #[test]
+    fn sustained_harmonic_stack_is_not_a_piano_attack() {
+        let mut samples = chord_audio(&[(60, 0.3), (72, 0.18), (79, 0.12), (84, 0.1), (88, 0.09)]);
+        for s in &mut samples[5900..6010] {
+            *s *= 0.6;
+        }
+        let notes = analyze(&samples, &[], 12000);
+        let sustained: Vec<_> = notes
+            .iter()
+            .filter(|n| n.pitch == 60 && n.role != "drums")
+            .collect();
+        assert_eq!(sustained.len(), 1, "{notes:?}");
+        let n = sustained[0];
+        assert_ne!(n.instrument, "piano");
+        assert!(n.evidence["instrument_alternatives"].is_array());
+        assert!(n.evidence["instrument_confidence"].as_f64().unwrap() < 0.7);
+    }
+
+    #[test]
+    fn velocity_alone_does_not_break_a_voice() {
+        let mut samples = chord_audio(&[(69, 0.18)]);
+        samples[4200..6600].fill(0.);
+        for s in &mut samples[6600..] {
+            *s *= 0.08;
+        }
+        let mut notes = analyze(&samples, &[], 12000);
+        notes.retain(|n| n.pitch == 69);
+        assert_eq!(notes.len(), 2);
+        connect_voices(&mut notes);
+        assert_eq!(notes[1].evidence["previous_index"], 0);
+        notes[1].evidence["brightness"] = json!(0.85);
+        connect_voices(&mut notes);
+        assert!(notes[1].evidence.get("previous_index").is_none());
+    }
+
+    #[test]
+    fn changing_role_does_not_retrigger_a_held_chord_tone() {
+        let mut samples = chord_audio(&[(64, 0.18), (68, 0.13)]);
+        let accent = chord_audio(&[(72, 0.28), (84, 0.09)]);
+        for i in 3600..7800 {
+            samples[i] += accent[i];
+        }
+        let notes = analyze(&samples, &[], 12000);
+        for pitch in [64, 68] {
+            let held: Vec<_> = notes.iter().filter(|n| n.pitch == pitch).collect();
+            assert_eq!(held.len(), 1, "{held:?}");
+            assert!(held[0].start_s < 0.05 && held[0].end_s > 0.95);
+        }
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.pitch == 72 && (n.start_s - 0.3).abs() <= 0.05)
+        );
+    }
+
+    #[test]
+    fn repeated_key_above_a_sustained_bass() {
+        let mut samples = chord_audio(&[(43, 0.16)]);
+        let upper = chord_audio(&[(67, 0.20), (79, 0.08)]);
+        for start in [1200, 6000] {
+            for i in start..start + 3000 {
+                samples[i] += upper[i];
+            }
+        }
+        let notes = analyze(&samples, &[], 12000);
+        let attacks: Vec<_> = notes.iter().filter(|n| n.pitch == 67).collect();
+        assert_eq!(attacks.len(), 2, "{attacks:?}");
+        assert!((attacks[0].start_s - 0.1).abs() <= 0.05);
+        assert!((attacks[1].start_s - 0.5).abs() <= 0.05);
+        assert!(attacks[0].end_s < attacks[1].start_s);
+    }
+
+    #[test]
+    fn steady_fundamental_survives_a_louder_crossing() {
+        let mut samples = chord_audio(&[(69, 0.1)]);
+        let crossing = chord_audio(&[(72, 0.45), (84, 0.135)]);
+        for i in 3000..7200 {
+            samples[i] += crossing[i];
+        }
+        let notes = analyze(&samples, &[], 12000);
+        let held: Vec<_> = notes.iter().filter(|n| n.pitch == 69).collect();
+        assert_eq!(held.len(), 1, "{notes:?}");
+        assert!(held[0].start_s < 0.1 && held[0].end_s > 0.9);
+        assert!(notes.iter().any(|n| n.pitch == 72 && n.role == "lead"));
     }
 }

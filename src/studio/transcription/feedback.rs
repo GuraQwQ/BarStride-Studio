@@ -8,6 +8,8 @@ pub struct Claim {
     pitch: Option<u32>,
     confidence: Option<f32>,
     onset_s: Option<f64>,
+    octave_base: Option<u32>,
+    repeat_of: Option<usize>,
 }
 #[derive(Deserialize, JsonSchema)]
 pub struct ChordClaim {
@@ -17,6 +19,7 @@ pub struct ChordClaim {
 }
 #[derive(Deserialize, JsonSchema)]
 pub struct Check {
+    pub stem: Option<String>,
     #[serde(flatten)]
     pub window: Window,
     #[serde(default)]
@@ -29,6 +32,10 @@ pub struct Check {
 pub(super) fn rms(samples: &[f32]) -> f64 {
     (samples.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / samples.len().max(1) as f64)
         .sqrt()
+}
+pub(super) fn stereo_rms(mid: &[f32], side: Option<&[f32]>) -> f64 {
+    let level = rms(mid);
+    side.map_or(level, |s| level.hypot(rms(s)))
 }
 fn db(value: f64) -> Option<f64> {
     (value > 0.).then(|| 20. * value.log10())
@@ -71,7 +78,9 @@ impl Check {
                 && self.chords.len() <= 64,
             "请提供音符或和弦假设，每项至多 64 个",
         )?;
-        let x = self.window.load(wb, song, false)?;
+        let mut x = self.window.load(wb, song, false)?;
+        let algorithm = neural::algorithm(None, self.stem.as_deref(), None)?;
+        prepare(&mut x, self.stem.as_deref(), &algorithm)?;
         for c in &self.chords {
             ensure(
                 c.start_s >= 0.
@@ -88,7 +97,10 @@ impl Check {
         let mut planner = FftPlanner::new();
         let mut buf = Vec::new();
         let audio = x.clip_samples();
-        let mut results = Vec::new();
+        let side = x.side.get(x.core.clone()).unwrap_or_default();
+        let level_at =
+            |range: std::ops::Range<usize>| stereo_rms(&audio[range.clone()], side.get(range));
+        let mut results: Vec<Value> = Vec::new();
         let mut replays = Vec::<[f64; 2]>::new();
         let mut voices = None;
         for c in self.claims {
@@ -100,27 +112,47 @@ impl Check {
                 "检查音高、置信度及窗口内秒数",
             )?;
             let center = (c.at_s * rate).round() as usize;
-            let half = (rate * 0.08).round() as usize;
-            let segment = &audio[center.saturating_sub(half)..(center + half).min(audio.len())];
+            ensure(
+                c.octave_base
+                    .is_none_or(|p| p <= 115 && (c.pitch == Some(p) || c.pitch == Some(p + 12))),
+                "octave_base 必须是当前音高或低八度音高",
+            )?;
+            if let Some(index) = c.repeat_of {
+                ensure(
+                    c.octave_base.is_some()
+                        && results.get(index).is_some_and(|r| {
+                            r["octave_base"] == c.octave_base.unwrap()
+                                && r["at_s"].as_f64().is_some_and(|t| t < c.at_s)
+                        }),
+                    "repeat_of 应引用本次较早的同一八度对，序号从 0 开始",
+                )?;
+            }
+            let span = if c.octave_base.is_some() {
+                c.onset_s.map_or(0.08, |s| (c.at_s - s).clamp(0.03, 0.08))
+            } else {
+                0.08
+            };
+            let half = (rate * span).round() as usize;
+            let range = center.saturating_sub(half)..(center + half).min(audio.len());
+            let segment = &audio[range.clone()];
             buf.resize(len, Complex32::default());
             buf.fill(Complex32::default());
             for (i, &v) in segment.iter().enumerate() {
-                buf[i].re = v
+                buf[i] = Complex32::new(v, side.get(range.start + i).copied().unwrap_or_default())
                     * (std::f32::consts::PI * (i as f32 + 0.5) / segment.len() as f32)
                         .sin()
                         .powi(2);
             }
             planner.plan_fft_forward(len).process(&mut buf);
-            let energy = |p: u32| {
-                let b = 440. * 2f64.powf((p as f64 - 69.) / 12.) * len as f64 / rate;
+            let partial = |p: u32, multiple: f64| {
+                let b = 440. * 2f64.powf((p as f64 - 69.) / 12.) * multiple * len as f64 / rate;
                 let w = (b * 0.026).max(0.5);
-                buf.iter()
-                    .take((b + w) as usize + 1)
-                    .take(len / 2)
-                    .skip((b - w).ceil() as usize)
-                    .map(|v| v.norm())
+                ((b - w).ceil() as usize..((b + w) as usize + 1).min(len / 2))
+                    .map(|i| pitch::stereo_power(&buf, i))
                     .fold(0., f32::max)
+                    .sqrt()
             };
+            let energy = |p| partial(p, 1.);
             let pitch = c.pitch.unwrap_or(60);
             let mut candidates: Vec<_> = (pitch.saturating_sub(5)..=(pitch + 5).min(127))
                 .chain(pitch.checked_sub(12))
@@ -131,7 +163,7 @@ impl Check {
             let (alt, peak) = candidates[0];
             let heard = energy(pitch);
             let margin = 20. * (peak.max(1e-10) / heard.max(1e-10)).log10();
-            let level = rms(segment);
+            let level = level_at(range);
             let weak = level < 1e-5
                 || segment.len() < (rate * 0.05) as usize
                 || peak < segment.len() as f32 * 1e-6;
@@ -142,7 +174,11 @@ impl Check {
                 let lo = ((t - 0.12).max(0.) * rate) as usize;
                 let hi = (((t + 0.12) * rate) as usize).min(audio.len());
                 let hop = (rate * 0.01).round() as usize;
-                let levels: Vec<_> = audio[lo..hi].chunks_exact(hop).map(rms).collect();
+                let levels: Vec<_> = (lo..hi)
+                    .step_by(hop)
+                    .take_while(|i| i + hop <= hi)
+                    .map(|i| level_at(i..i + hop))
+                    .collect();
                 if let Some((i, _)) = levels
                     .windows(2)
                     .enumerate()
@@ -183,11 +219,43 @@ impl Check {
               "rms_dbfs":db(level),"strongest_pitch":(!weak && c.pitch.is_some()).then_some(alt),
               "margin_db":(!weak && c.pitch.is_some()).then_some(margin),"octave_conflict":conflict && pitch.abs_diff(alt)==12,
               "onset_estimate_s":onset,"timing_conflict":timing,"review_s":review.then_some(range)});
+            // 奇数泛音支持低八度，但混音中也可能来自另一件乐器。
+            let mut changes_octave = false;
+            if let Some(p) = c.octave_base {
+                evidence["octave_base"] = json!(p);
+                let low = energy(p);
+                let upper = energy(p + 12);
+                let level = low.max(upper);
+                if !weak
+                    && level > peak * 0.03
+                    && 440. * 2f64.powf((p as f64 - 69.) / 12.) * 2. < rate / 2.
+                {
+                    let relative =
+                        |a: f32, b: f32| 20. * (a.max(level * 1e-5) / b.max(level * 1e-5)).log10();
+                    let balance = relative(upper, low);
+                    evidence["upper_minus_lower_db"] = json!(balance);
+                    if 440. * 2f64.powf((p as f64 - 69.) / 12.) * 3. < rate / 2. {
+                        evidence["third_partial_db"] = json!(relative(partial(p, 3.), level));
+                    }
+                    if let Some(k) = c.repeat_of {
+                        evidence["repeat_of"] = json!(k);
+                        if let Some(other) = results[k]["upper_minus_lower_db"].as_f64() {
+                            changes_octave =
+                                (other > 6. && balance < -6.) || (other < -6. && balance > 6.);
+                            evidence["repeat_peak_flip"] = json!(changes_octave);
+                        }
+                    }
+                }
+            }
             // 仅凭最强峰换音会把伴奏当主奏。轻度也对强冲突做一次局部谐波核对。
             if review && !weak && (conflict || assist != "light") {
                 let lo = (range[0] * rate) as usize;
                 let hi = ((range[1] * rate) as usize).min(audio.len());
-                let notes = pitch::analyze(&audio[lo..hi], x.clip.sample_rate);
+                let notes = pitch::analyze(
+                    &audio[lo..hi],
+                    side.get(lo..hi).unwrap_or_default(),
+                    x.clip.sample_rate,
+                );
                 let at = c.at_s - lo as f64 / rate;
                 if let Some(n) = notes
                     .iter()
@@ -214,6 +282,7 @@ impl Check {
                 }
             }
             let decision = match evidence["detector"]["pitch"].as_u64() {
+                _ if changes_octave => "disputed",
                 Some(p) if c.pitch == Some(p as u32) && !timing => "retain",
                 Some(p) if conflict && p != alt as u64 => "disputed",
                 _ if review => "relisten",
@@ -223,7 +292,7 @@ impl Check {
                 ("none", "retain")
             } else if weak {
                 ("weak", "boost_weak")
-            } else if conflict && pitch.abs_diff(alt) == 12 {
+            } else if changes_octave || conflict && pitch.abs_diff(alt) == 12 {
                 ("octave", "inspect_harmonics")
             } else if disputed {
                 ("voice", "compare_voice")
@@ -237,6 +306,13 @@ impl Check {
             evidence["issue_kind"] = json!(issue);
             evidence["action"] = json!(action);
             evidence["decision"] = json!(decision);
+            if changes_octave {
+                evidence["review_s"] = json!(range);
+                evidence["status"] = json!("conflict");
+                if requested == "auto" {
+                    evidence["assist"] = json!("enhanced");
+                }
+            }
             if decision != "retain" {
                 replays.push(range);
             }
@@ -284,7 +360,7 @@ impl Check {
             }
         }
         Ok(
-            json!({"source":x.info(),"checks":results,"chord_checks":chord_checks,"chords_checked":self.chords.len(),"chords_deferred":deferred,"review_windows":merged,"requested":requested}),
+            json!({"source":x.info(),"stem":self.stem,"checks":results,"chord_checks":chord_checks,"chords_checked":self.chords.len(),"chords_deferred":deferred,"review_windows":merged,"requested":requested}),
         )
     }
 }

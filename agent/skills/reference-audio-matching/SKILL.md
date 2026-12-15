@@ -1,14 +1,17 @@
 ---
 name: reference-audio-matching
-description: 分析工程内参考音频或录音片段的速度、起音与频段，进行混音对标、音频跟速移调及单声部音频转 MIDI。
+description: 分析工程内参考音频或录音片段的速度、起音与频段，进行混音对标、音频跟速移调、多声部扒谱、音色匹配和 MIDI 复核。
 ---
 
 # 参考音频分析与协同制作
 
-1. 先用 `inspect_song_overview` 找到目标音频轨及音频片段的稳定 ID，区分用户是要“拿参考曲对标混音”“让导入音频对齐工程速度/调性”还是“把哼唱或单声部录音转成可编辑 MIDI”。在按需工具模式下，先调用 `discover_music_tools` 按需启用 `analyze_audio_clip`、`compare_reference`、`propose_audio_stretch`、`propose_audio_transcription`。
+1. 先用 `inspect_song_overview` 找到目标音频轨及音频片段的稳定 ID，区分用户是要“拿参考曲对标混音”“让导入音频对齐工程速度/调性”还是“把哼唱或单声部录音转成可编辑 MIDI”。遇到采样、切片或批量移动时，先用 `search_audio` 查源帧、哈希和实测音高。单片段返回的 `cuts` 是起音候选，逐段核对后交给 `propose_audio_plan` 的 `place`，按用途分组。`start`、`length` 和 `interval` 用 tick，`from_frame` 和 `to_frame` 用绝对源帧。禁止把单音估计当成复音、歌词或音节真值。在按需工具模式下，先调用 `discover_music_tools` 按需启用 `analyze_audio_clip`、`compare_reference`、`propose_audio_stretch`、`propose_audio_transcription`。
 2. **解析音频素材事实**：调用 `analyze_audio_clip` 读取目标音频片段的裁剪范围、来源速度标签（ACID/元数据 BPM）、BPM 估算、分段能量、起音位置与三频段统计。对无来源标签或节拍模糊的素材，不要盲猜速度，先核对估算 BPM 与起音分布，拿不准时用 `ask_user` 向用户确认。
 3. **参考曲混音对标**：调用 `compare_reference`（传入参考片段 `clip` 及全曲对照小节 `first_bar`/`last_bar`，可选 `source`）比较参考音频与当前混音（自动排除参考轨）的 `integrated_lufs`、真峰值以及 `[250, 2500] Hz` 三频段差值。
    - 把频段差值翻译为可执行的混音步骤（电平平衡、声像、EQ/高低通或 Bus 空间感），并结合 `mix-balance-and-loudness` 与 `effect-chain-and-bus-mixing` 暂存候选。
    - 调整后再次调用 `compare_reference`（`source: "candidate"`）与 `lint_candidate`（`measure_audio: true`），向用户报告收敛结果与仍需人耳判定的音色差异。
 4. **音频跟速与移调**：确认音频原始四分音符拍数 `beats` 或来源速度 `source_bpm`（二者择一）后，调用 `propose_audio_stretch` 暂存跟速（可选 `semitones` `±24` 移调）。注意单段拉伸比例上限为 `0.25–4` 倍；幅度过大易产生人工伪影，优先核对是否出现倍速/半速误判。
-5. **单声部音频/哼唱转 MIDI**：仅对 30 秒以内的原始单声部音频片段调用 `propose_audio_transcription`（指定目标 MIDI 轨 `track`，省略则新建旋律轨）。生成 MIDI 候选后，结合 `harmony-and-voicing` 核查音高、量化节奏与音域，留给用户在候选对比视图中试听原录音与 MIDI 候选后再采纳。
+5. 哼唱用 `propose_audio_transcription(mode=mono)`，最长 30 秒。混合成品先挑稀疏、密集、过渡三段各 4–8 小节，按参考片段内秒数调用 `analyze_transcription`。按 `models` 选可用后端，允许按需启用音频时听原音和分离结果。不要自己安装或上传音频。
+6. 先保留自己的初听假设。区分键盘和弦、主线、装饰与低音，记下节奏空隙、音头、尾音及把握。无听音条件时只报告证据。默认不依赖下载包，原混音配合 DSP、局部峰值、重复乐句和低音核对。音高不确定时检查上下八度、同音重触发和立体声相消。听感与工具冲突时保留两种解释，单独试听。
+7. 可选 HTDemucs 的 `stem` 依次查 drums、bass、other、vocals、guitar、piano，静音与串音先排除。鼓用 dsp，核对滚奏、切分和低频重音。其他声部按需用 basic_pitch 与 DSP 交叉核对，音高、音色与角色分别判断。起音不清晰的持续音优先保留，分离标签和最强峰都可能有误。音高正确且音色相似才扩写。
+8. 按用户指定的乐器优先选音。转录新轨用 `instrument` 指定已安装音色。手写 MIDI 要显式选音。疑似击弦键盘以单层钢琴为起点，用 `match_timbre` 指定 `clip,track,first_bar,last_bar,family=piano` 在 12 秒内比较相同乐句，或用 `profiles` 比较不同音源。区分固定触键标定与 `phrase` 实奏。听清音头、延续、断奏及声像，排名接近时保留原声部、分别复听。参考 `coverage` 检查搜寻范围，只有合成器的列表不能判别真实乐器。检查 `voices[].unison_layers` 与 `octave_layers`，只有原音支持时才保留同音和八度叠层。过门和段落首尾检查 `bars[].accent_gaps` 与 `impact_gaps`。整拍响度接近时也要听前 40 毫秒、鼓身和低频延续。有 MIDI 起音时先分轨复听底鼓瞬态、低音延续和高频滚奏，再调力度、演奏法和电平。对 `check_notes` 逐个用 `check_audio_hypotheses` 核对局部音高与八度，避免整段重写。对重复动机用 `octave_base` 与 `repeat_of` 比较同一对音高的强弱和三次谐波，必要时听估计分轨，强峰不能独立证明高八度。短音核对触键和尾音，弦乐听弓段衔接，吹管听气息和滑入。仅在有依据时用力度、时值、CC11 和局部弯音调整。先按 voices 的起止和音域选线，按同窗 voice_id 与 expected_source 暂存。检查高音是否泛音，勿将 lead 当作确定主旋律。match_timbre 用同一乐句比较原声、整套采样和 Surge 预设。指定 sample_key 时只改目标键的包络，保留其他键。复听音头和持续段，再按顺序暂存 optimization.groups。转录提案沿用窗口、stem、backend 和来源。手工 MIDI 也用 `compare_transcription` 对照，关注单轨响度、模板化鼓点、声部缺失和过密短音。复听 repair_windows 对应的原音和候选，局部修改后复测，若无听音权限只陈述测量。无对齐 MIDI 真值时不报音符准确率。等待用户试听确认。

@@ -19,6 +19,45 @@ Use a real existing project path if you want to inspect it. A new path can creat
 
 Replies have `version`, echoed `id`, `ok` and `data` or `error`. Check `error_info` when present. Query `capabilities` with `command` set to an operation, `dispatch.<kind>`, `agent_control.<op>` or `propose_batch.<tool>`. Check `available_only`, current budgets and the saved revision. `if_context` protects the whole context. For specific dependencies use `inspect_resources` and its `read_set` with `if_reads`.
 
+## Sample search and batch editing
+
+The [Python client](../examples/cli/barstride.py) uses the standard library and starts the CLI with `--candidate-only`. Close the desktop project first. This mode requires an existing `.bar` file. It can inspect the project, measure a mix, restore a saved proposal and stage candidates. Keep approval, direct editing, script authorization and file output in the user-controlled workbench.
+
+Run this example from `examples/cli` after substituting your CLI path, project path and audio clip ID.
+
+~~~python
+from barstride import open_project
+
+with open_project("barstride.exe", "Session.bar") as studio:
+    state = studio.snapshot()
+    results = studio.search_audio(clips=[2], target_pitch=64, target_seconds=0.82)
+    for hit in results["matches"]:
+        print(hit["note"], hit["confidence"], hit["duration_s"], hit["from_frame"])
+~~~
+
+`search_audio` analyzes source audio on first use. It reuses the index by SHA-256, source frames, sample rate and algorithm version. Project asset cleanup removes these derived files. Supply up to 512 clips, 180 seconds and 17.28 million frames per query. For one clip, restrict the source window with `from_frame` and `to_frame`. Use `offset` and `limit` to page through matches. Filter with `voiced`, `feature` or `max_semitones`. Pitch is a single-tone estimate. With `nominal_pitch`, the reported `nominal_delta` measures the difference from that MIDI key in semitones. Audition uncertain notes, onsets and speech boundaries.
+
+To arrange audio, send one `propose_batch` group with `tool: "propose_audio_plan"` and `args.lanes`. The following call inside the same Python session makes 260 placements in three review groups. Choose a source long enough to divide and leave room on the timeline.
+
+~~~python
+    proposal = studio.propose_audio_plan(state, [{
+        "title": "Chops", "new_track": "Harmony",
+        "operations": [{"kind": "place", "clip": 2, "start": 0,
+                        "slices": 260, "interval": 240}]
+    }])
+    print(proposal["groups"][0]["review_groups"])
+~~~
+
+A lane can target an existing audio `track`. Reference clip IDs from the start of the plan. For a search match, pass its `clip`, `sha256`, `from_frame` and exclusive `to_frame` to `place`. For onset slices use the single-clip result's absolute `cuts` instead of `slices`. Use positive `interval` for multiple pieces or repetitions. Both `place` and `edit` support `start`, `length`, integer `semitones` (±24), `gain_db`, `fade_in_ms` and `fade_out_ms`. Positions and lengths use ticks. Stretch ratios must stay between 0.25 and 4. Use `split` with ascending ticks in `at`, or `crossfade` with overlapping `left` and `right` clip IDs. For repeated overlapping placements use `crossfade_previous`.
+
+In a regular CLI session, Music Script v1 accepts `{"op":"audio_select","query":{"clips":[2],"target_pitch":64}}` with read permission after indexing. Grant `audio` for the first writing step `audio_plan`, passing the same lanes in `plan`. Run a dry run and inspect its groups before staging.
+
+## Measured mixing
+
+With no pending proposal and permission to change entire tracks, call `propose_studio_pass` with the current `context_id` and a `pass` object. For `mode: "mix"`, specify `whole_track: true`, 1–6 track IDs, `first_bar` and `last_bar` spanning up to 8 bars and 24 seconds. Optional `polish` uses isolated levels to propose filtering and compression. Set `rounds` from 1 to 4, `target_lufs` from −30 to −10, `target_peak_dbtp` from −12 to −0.5 and `render_budget` from the track count plus two up to 13. The budget includes the baseline and isolated tracks.
+
+The first round compares balances. Subsequent rounds adjust gain on the best safe alternative. Check `optimization.history`, `best_variant`, `stop` and `recommendation` before listening to the same window and its transitions. The original may already be closer to the target. No variant is committed automatically.
+
 ## Questions and suggestions
 
 The optional fields on `send` are `language` (`zh-CN` or `en`), `asyncQuestions` and `predictInput`. Both switches default to false. When `conversation.question` is present, supply its current ID in the same thread. For example, replace the placeholder below with that ID.

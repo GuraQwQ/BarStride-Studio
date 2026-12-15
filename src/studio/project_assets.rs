@@ -6,7 +6,7 @@ use crate::project::{Result, ensure};
 
 #[path = "asset_manifest.rs"]
 mod manifest;
-pub(super) use manifest::{AssetRef, AssetScan, file_digest, bundle_digest};
+pub(super) use manifest::{AssetRef, AssetScan, file_digest, bundle_digest, hex};
 
 pub(super) fn gather_audio_files(value: &Value, files: &mut BTreeSet<String>) {
     match value {
@@ -43,6 +43,9 @@ pub(super) fn read_project_json(path: &Path) -> Result<Option<Value>> {
 
 pub(super) fn managed_audio_entry(name: &str) -> bool {
     let Some((base, ext)) = name.rsplit_once('.') else { return false; };
+    if let Some(hash) = base.strip_prefix("index-") {
+        return ext == "json" && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+    }
     if let Some(random) = base.strip_prefix("import-").or_else(|| base.strip_prefix("freeze-")).or_else(|| base.strip_prefix("pad-")) {
         return matches!(ext, "wav" | "part") && random.len() == 12 && random.bytes().all(|b| b.is_ascii_alphanumeric());
     }

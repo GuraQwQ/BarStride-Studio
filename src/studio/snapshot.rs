@@ -96,7 +96,8 @@ impl StudioSession {
             "stretch_processing":wb.stretch_processing(), "stretch_error":wb.stretch_error,
             "humming_processing":wb.humming_processing(), "humming_error":wb.humming_error,
             "difference_job":wb.difference.status(),
-            "processing":wb.stretch_processing() || wb.humming_processing(),
+            "separation":self.separation.status(),
+            "processing":wb.stretch_processing() || wb.humming_processing() || self.separation.running(),
             "export":self.export_job, "can_undo":wb.can_undo(), "can_redo":wb.can_redo()
         });
         if active == id {
@@ -233,7 +234,8 @@ impl StudioSession {
             "loop": workbench.loop_range.as_ref().map(|range| json!({ "enabled": true, "start": range.start, "end": range.end })),
             "pluginInfo": plugin_info, "scanFailures": workbench.engine.scan_failures(),
             "assets":song.assets, "audioDevices":workbench.engine.devices.status(),
-            "exportJob": self.export_job, "plugins": self.plugins, "pluginParameters": self.plugin_parameters,
+            "stemSeparationAvailable": super::transcription::model_availability()["demucs"],
+            "separation": self.separation.status(), "exportJob": self.export_job, "plugins": self.plugins, "pluginParameters": self.plugin_parameters,
             "recording": workbench.recording,
             "recordingKind": workbench.recording_kind, "hummingProcessing": workbench.humming_processing(), "hummingError": workbench.humming_error,
             "stretchProcessing": workbench.stretch_processing(), "stretchError": workbench.stretch_error,
@@ -264,7 +266,7 @@ fn track_views(song: &Song, peaks: &[TrackPeak]) -> Vec<Value> {
         }).collect();
         clips.extend(track.audio_clips.iter().map(|clip| json!({
             "id": clip.id, "start": clip.start, "length": clip.length(&song.timing()), "notes": [], "midiControls": [],
-            "sharedPattern": false, "agentLocked": false,
+            "sharedPattern": false, "agentLocked": song.clip_agent_locked(clip.id),
             "audio": { "file": clip.file, "sampleRate": clip.sample_rate, "offset": if clip.stretch_ticks.is_some() || clip.semitones != 0 || clip.loop_ticks.is_some() { 0 } else { clip.offset },
                 "frames": clip.output_frames(&song.timing()), "stretchBeats": clip.stretch_ticks.map(|ticks| f64::from(ticks) / 960.0),
                 "semitones": clip.semitones, "sourceBpm": clip.source_bpm_milli.map(|bpm| f64::from(bpm) / 1000.0),

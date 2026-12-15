@@ -8,6 +8,7 @@
   import { cubicOut } from 'svelte/easing';
   import { fade, fly, scale } from 'svelte/transition';
   import AudioDevices from './lib/AudioDevices.svelte';
+  import PersonalPresets from './lib/PersonalPresets.svelte';
   import AppSettings from './lib/AppSettings.svelte';
   import MemorySettings from './lib/MemorySettings.svelte';
   import type { SettingsTab } from './lib/AppSettings.svelte';
@@ -48,6 +49,7 @@
   let preferences = $state<AppPreferences>(initialPreferences);
   const keys = $derived(preferences.shortcuts);
   let mode = $state<{ view: View; editorPanel: EditorPanel }>({ view: initialPreferences.defaultView, editorPanel: 'inspector' });
+  let personalPresets = $state<PersonalPresets>();
   let appSettings = $state<AppSettings>();
   let projectSettings = $state<ProjectSettings>();
   let appMenuOpen = $state(false);
@@ -769,7 +771,7 @@
     const conversation = setInterval(() => {
       if (snapshot?.conversation.script_replay?.running || snapshot?.differenceJob.running || snapshot?.conversation.running || snapshot?.conversation.settings?.running || snapshot?.conversation.goal?.status === 'running'
         || snapshot?.conversations?.items.some(item => item.running)
-        || snapshot?.exportJob?.running || snapshot?.hummingProcessing || snapshot?.stretchProcessing || recording) void refresh();
+        || snapshot?.separation?.state === 'running' || snapshot?.exportJob?.running || snapshot?.hummingProcessing || snapshot?.stretchProcessing || recording) void refresh();
     }, 150);
     const idle = setInterval(() => { if (!transport.playing && !transport.countingIn && !transport.instrumentPreviewPlaying) void refreshTransport(); }, 600);
     window.addEventListener('keydown', computerKeyDown, true);
@@ -971,6 +973,7 @@
       { id: 'loop-toggle', group: '工作区与走带', label: activeLoop ? '关闭循环' : '开启循环', shortcut: keys.loop, keywords: 'loop 循环', disabled: busy || (!current.project.end && !candidate), run: () => { toggleLoop(); } },
       { id: 'save', group: '工作区与走带', label: '保存工程', shortcut: keys.save, keywords: 'save 保存', disabled: busy, run: () => { void act({ kind: 'save' }); } },
       { id: 'project-settings', group: '工作区与走带', label: '打开工程设置（速度 / 拍号 / 段落 / 素材）', keywords: 'project settings bpm tempo 速度 拍号 工程设置 历史 素材', run: () => { projectSettings?.show(); } },
+      { id: 'presets', group: '应用', label: '个人音色库', keywords: '音色 预设 收藏 presets', run: () => personalPresets?.show() },
       { id: 'resources', group: '应用', label: '资源下载', keywords: '音色库 扩展包 Surge XT 采样 下载 安装', run: () => openAppSettings('resources') },
       { id: 'app-settings', group: '应用', label: '打开应用设置', shortcut: keys.settings, keywords: 'settings preferences 通用 外观 关于 动效 密度 设置', run: () => openAppSettings() },
       { id: 'memory', group: '会话与模型', label: '管理工程记忆', slash: '/memory', description: '查看、编辑或遗忘当前工程的创作偏好', keywords: 'memory 记忆 偏好', run: () => openAppSettings('memory') },
@@ -1174,6 +1177,7 @@
         </button>
         {#if appMenuOpen}
           <div class="app-menu popover-down-right" role="menu" aria-label="应用菜单">
+            <button type="button" role="menuitem" disabled={!snapshot || projectSwitching} onclick={() => { appMenuOpen = false; personalPresets?.show(); }}>个人音色库</button>
             <button type="button" role="menuitem" onclick={() => openAppSettings('resources')}>
               <span>资源下载</span>{#if missingPacks}<small>缺少 {missingPacks} 个包</small>{/if}
             </button>
@@ -1189,6 +1193,7 @@
     </div>
   </header>
 
+  {#if snapshot}<PersonalPresets {snapshot} track={activeTrack?.id} {busy} {error} onAct={act} bind:this={personalPresets} />{/if}
   <AppSettings {snapshot} onModels={() => agentSettings?.show()} onInstalled={resourcesChanged} bind:this={appSettings} limits={snapshot?.groupLimits} onLimits={limits => act({ kind: 'set_group_limits', limits })} {busy} {preferences} onChange={updatePreferences} onOpenDataDir={openDataDirectory}>
     {#snippet memory()}
       {#if snapshot}
@@ -1207,7 +1212,7 @@
   {#if snapshot}
     <ProjectSettings bind:this={projectSettings} hideTrigger collection={snapshot.collection} assets={snapshot.assets} project={snapshot.project} history={snapshot.history} {busy}
       onMemory={() => openAppSettings('memory')}
-      cacheBusy={recording || snapshot.stretchProcessing || Boolean(snapshot.exportJob?.running)} onAct={act} {error} />
+      cacheBusy={recording || snapshot.separation?.state === 'running' || snapshot.stretchProcessing || Boolean(snapshot.exportJob?.running)} onAct={act} {error} />
     {#key snapshot.project.path}
     <AgentSettings bind:this={agentSettings} connections={agentConnections} status={snapshot.conversation.settings} {busy} error={error} onAct={act} />
     <AgentUsage bind:this={agentUsage} conversation={snapshot.conversation} revision={snapshot.project.revision} {busy} onAct={act} />
@@ -1267,6 +1272,27 @@
                 {#if recording && snapshot.recording === activeTrack.id}
                   <p>正在录音</p>
                 {:else if activeClip?.audio}
+                  {@const clipId = activeClip.id}
+                  {@const transformed = activeClip.audio.loopEnd != null || !!currentStretchBeats || !!currentStretchSemitones}
+                  <div class="stem-actions">
+                    {#if !snapshot.stemSeparationAvailable}
+                      <button onclick={() => openAppSettings('resources')}>下载音源分离模型</button>
+                      <small>HTDemucs 6s</small>
+                    {:else}
+                      <button disabled={busy || recording || transformed || !!candidate || snapshot.conversation.running || snapshot.hummingProcessing || snapshot.stretchProcessing || snapshot.exportJob?.running || snapshot.separation?.state === 'running'}
+                        onclick={() => void act({kind:'separate_audio',clip:clipId})}>分离音轨</button>
+                      {#if transformed}
+                        <small>请先关闭拉伸、移调和循环</small>
+                      {:else if snapshot.separation?.clip === clipId && snapshot.separation.state === 'ready' && snapshot.separation.revision === snapshot.project.revision}
+                        <small role="status">已生成六条分轨。试听前请静音原轨，再打开分离总线。</small>
+                      {:else if snapshot.separation?.clip === clipId && snapshot.separation.state === 'failed'}
+                        <small class="fade-error" role="alert">{snapshot.separation.error}</small>
+                      {:else}
+                        <small>本地生成六条分轨与重建差值，分离总线默认静音。</small>
+                        <small>≤ {Math.ceil(activeClip.audio.frames * 56 / 1048576)} MiB</small>
+                      {/if}
+                    {/if}
+                  </div>
                   <AudioEditor clip={activeClip} {timeline} tick={transport.tick} bind:fadeInMs bind:fadeOutMs busy={busy || recording || !!activeTrack.frozen} onAct={act} />
                   {#if fadeClip}
                     <form class="clip-fades" onsubmit={event => {
@@ -1469,6 +1495,10 @@
         <span class="status-message live-status">正在分析哼唱音高…</span>
         <button class="plain" disabled={busy} onclick={() => void act({kind: 'cancel_humming'})}>取消分析</button>
       {/if}
+      {#if snapshot.separation?.state === 'running'}
+        <span class="status-message live-status" role="status">正在分离音轨… {Math.floor(snapshot.separation.completed * 100 / snapshot.separation.frames)}%</span>
+        <button class="plain" disabled={busy} onclick={() => void act({kind:'cancel_separation'})}>取消分离</button>
+      {/if}
       {#if snapshot.stretchProcessing}
         <span class="status-message live-status">正在处理音频拉伸…</span>
         <button class="plain" disabled={busy} onclick={() => void act({kind: 'cancel_stretch'})}>取消拉伸</button>
@@ -1643,6 +1673,7 @@
   .record-btn.recording { color: var(--danger); border-color: currentColor; background: rgb(164 38 44 / 6%); padding-inline: 8px; }
   .counting-in { color: var(--brand-text); background: var(--selection); animation: studio-pulse 900ms ease-in-out infinite; }
   .audio-detail { padding: 12px 16px; overflow: auto; min-height: 0; flex: 1; }
+  .stem-actions { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin: 8px 0; color:var(--subtle); }
   .audio-detail p { margin-block: 8px 0; color: var(--subtle); }
   .clip-fades { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; margin-top: 12px; }
   .clip-fades label { display: grid; gap: 4px; }

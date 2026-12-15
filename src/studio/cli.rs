@@ -23,6 +23,11 @@ mod catalog;
 
 const VERSION: u32 = 2;
 const HELP: &str = r#"BarStride Studio CLI
+barstride --project <工程.bar> --candidate-only 仅开放查询、无路径测量、候选暂存与恢复。不给外部 Agent 完整命令权限。
+个人音色：list_personal_presets（search、instrument、style、pitch、favorite、clip 与 start_s/end_s、offset、limit）
+  propose_personal_preset（track、name、instrument、style、range、favorite、preset_id，取候选轨请传 expected_candidate）
+  preview_personal_preset（preset_id）返回受管试听路径。review_personal_preset（preset_id、approve）仅用户确认后写入个人库。
+  载入用 propose_batch 的 propose_track_instrument，instrument 填 personal: 开头的已确认 ID。
 
 用法：barstride --project <工程.bar>
 旧工程 .json 经校验后同目录改名为 .bar。capabilities 的 project_path 为实际工程路径。
@@ -32,7 +37,8 @@ const HELP: &str = r#"BarStride Studio CLI
       snapshot、dispatch、import_midi、propose_batch 可加顶层 "reply":"compact" 省略完整快照。
       capabilities 返回 registry_id、context_id，可按 access 和 available_only 过滤。
       顶层 if_context 严格校验，if_reads 仅检查 inspect_resources(scopes) 返回的 read_set。
-      propose_studio_pass(context_id,pass:{mode:"expression"|"mix"|"dynamics",energy?,tracks,first_bar,last_bar,take_b?,whole_track?,polish?,target_lufs?})
+      propose_studio_pass(context_id,pass:{mode:"expression"|"mix"|"dynamics",energy?,tracks,first_bar,last_bar,take_b?,whole_track?,polish?,target_lufs?,rounds?,target_peak_dbtp?,render_budget?})
+      mix 可迭代 1–4 轮，渲染预算为轨数加二到 13。optimization 记录每轮响度与真峰值、最佳版本、停止原因。
       dynamics 需 whole_track:true，支持 1–128 小节，可选逐小节 energy 数组（0–100）。低高能窗口测量不覆盖全曲。
       其他模式比较两版及可选组合。1–6 轨、1–8 小节且不超过 24 秒，take_b 为组合中选 B 的轨道，其余取 A。混音须 whole_track:true。
       inspect_arrangement(query:{source:"original"|"candidate",first_bar?,last_bar?}) 最多 128 小节。对照改动前后 findings 与 scores，听音和电平另测。
@@ -43,6 +49,13 @@ const HELP: &str = r#"BarStride Studio CLI
       dispatch.automation_clip(edit) 支持 save/place/update/unlink/remove。place 用 start、low、high、linked。
       set_plugin_parameter 的 value 默认 0..1。指定档案 unit 时使用对应物理值。
       goal_start / goal_resume 还可设累计 time_budget_ms、cost_budget_usd。未获费用时有费用上限的任务暂停。
+      search_audio(clips?,from_frame?,to_frame?,target_pitch?,target_seconds?,max_semitones?,nominal_pitch?,voiced?,feature?,offset?,limit?)
+      检索工程素材的起音区间。音高为 MIDI 值，帧区间仅限单片段，最多 180 秒，返回绝对源帧和 sha256。
+      propose_batch 的 propose_audio_plan 参数为 lanes，每组 title、可选 track 或 new_track 及 operations。
+      place 从 clip 按源帧 [from_frame,to_frame) 放到 start，可用 cuts 或 slices 切片，interval、length 单位 tick。
+      edit 编辑位置、时长、semitones、gain_db 与淡化，split 的 at 为递增 tick 数组，crossfade 用 left、right。
+      对已建索引的片段，用 read 权限执行 {"op":"audio_select","query":{"clips":[2],"target_pitch":64}}。
+      音乐脚本 audio 权限支持首个写步骤 {"op":"audio_plan","plan":{"lanes":[...]}}，同样先 dry_run。
       音乐脚本 v1：authorize_music_script(context_id,scope,actions) → run_music_script(token,mode,script)
       → poll_music_script(token) 至 running=false。mode 为 query、validate 或 dry_run。
       phrase 使用 generate 授权，events 每项 ticks 是格长，pitches 升序，[] 为休止。length 为发音时值。
@@ -81,10 +94,16 @@ const HELP: &str = r#"BarStride Studio CLI
       analyze_section_harmony（section；读取段落 MIDI，提供逐小节和弦建议）
       find_motif（clip、start、end、section；源片段内的半开 tick 范围，在指定段落查找动机）
       analyze_transcription（clip、可选 start_s/end_s、follow_at_s 指定主线锚点、prompt 自动按任务取证、focus 选 full/notes/spectrum/rhythm/summary、
-      role 选 lead/bass/accompaniment/drums、step_s、below_confidence、offset、limit，默认 30 秒，显式复音分析可到 180 秒）
-      check_audio_hypotheses（clip、可选 start_s/end_s、claims:[{at_s,pitch,confidence,onset_s?}] 或 chords:[{start_s,end_s,chord}]，可分项核对主线、和弦与转位）
-      render_source（clip、path、可选 start_s/end_s 和 role，最多 30 秒；boost_weak 自动补偿或 gain_db 指定增益）
-      propose_batch 支持 propose_audio_transcription，按声部指定 role、expected_source 和 corrections，默认复音。
+      role 选 lead/bass/accompaniment/drums、voice_id 选同一窗口内联合追踪的声部、step_s、below_confidence、offset、limit，默认 30 秒，显式复音分析可到 180 秒）
+      check_audio_hypotheses（clip、可选 stem、start_s/end_s、claims:[{at_s,pitch,confidence,onset_s?,octave_base?,repeat_of?}] 或 chords:[{start_s,end_s,chord}]，可分项核对主线、和弦与转位）
+      dispatch.separate_audio（clip）后台生成六条估计分轨、重建差值和静音总线。保持 CLI 运行，snapshot 的 separation.state 为 ready 后可切换，dispatch.cancel_separation 取消。
+      render_source（clip、path、可选 start_s/end_s 和 role，最多 30 秒，原音和分离试听均保留声道数。boost_weak 自动补偿或 gain_db 指定增益）
+      propose_batch 支持 propose_audio_transcription，按声部指定 role、expected_source 和 corrections，默认复音。按 voice_id 暂存时传同窗 expected_source。新轨可选已安装的内置 instrument，旋律与伴奏默认试奏原声钢琴。已有 track 保留音源。
+      compare_transcription（clip 原音频、first_bar、last_bar、可选 track/source/measure_tracks/expected_candidate。逐段比较任意 MIDI，默认优先重扒疑点小节，recheck=false 可关闭。看 bars[].accent_gaps、impact_gaps 与 voices[].octave_layers，按 local_recheck 修订后传 retest 复测）
+      match_timbre（clip、start_s/end_s、可选 stem、family、profiles、surge_search、optimize。family=piano 只试原声钢琴，或选 list_instruments 的 category。family 与 profiles/surge_search 互斥。核对 coverage，省略 clip 标定音色。实际 MIDI 试奏用 track、first_bar、last_bar 和 family、profiles 或 sample_key 替代秒数。optimize 支持内置宏、采样包络和 Surge XT，optimization.groups 为待暂存建议，可选 source、expected_candidate。片段最长 12 秒）
+      扒谱先独听原音，先写旋律走向、节奏、乐器假设，再按起音、泛音、左右声道和重复句核验。默认 dsp 无需模型。先用单音色重放实际乐句，检查 voices[].unison_layers 后再叠层。
+      render_source、analyze_transcription 和 propose_audio_transcription 可选 stem=drums/bass/other/vocals/guitar/piano（需 HTDemucs 6s）。
+      后两项另可选 backend=basic_pitch（需 Basic Pitch，鼓组用默认 dsp）。乐器标签仅为假设。核对声部、音头、延音和逐轨响度后再扩展整曲。
       verify_transcription（group、可选 expected_candidate、reference_clip。无 MIDI 参考时仅计检测一致性）
       analyze_mix（first_bar、last_bar，可选 track、source、path、expected_projection、expected_candidate）
       浮点测量，写 path 时 output 可选 audition（默认 PCM16）或 measurement（Float32）。
@@ -251,10 +270,17 @@ enum Request {
     InspectMusicBlocks { query: barstride_studio::studio::resource::MusicBlocks },
     InspectResources { scopes: Vec<barstride_studio::studio::resource::ReadScope> },
     CheckAudioHypotheses { #[serde(flatten)] query:Check },
+    CompareTranscription { #[serde(flatten)] query: barstride_studio::studio::transcription::Compare },
+    SearchAudio { #[serde(flatten)] query: barstride_studio::studio::audio_index::Query },
+    MatchTimbre { #[serde(flatten)] query: barstride_studio::studio::tone::Query },
     VerifyTranscription { #[serde(flatten)] query:Verify },
     AnalyzeTranscription { #[serde(flatten)] query:Query },
     RenderSource { #[serde(flatten)] listen:Listen, path:PathBuf },
     InspectAssets { offset: Option<usize>, limit: Option<usize> },
+    ListPersonalPresets {#[serde(flatten)] query:barstride_studio::studio::personal::Search},
+    ProposePersonalPreset {#[serde(flatten)] proposal:barstride_studio::studio::personal::Proposal},
+    ReviewPersonalPreset {preset_id:String,approve:bool},
+    PreviewPersonalPreset {preset_id:String},
     ListInstruments,
     ListSurgePatches { #[serde(default)] query: barstride_studio::studio::surge::Query },
     PreviewInstrument {
@@ -357,12 +383,13 @@ fn dispatch(session: &mut StudioSession, mut input: Value) -> Result<(Value, boo
     if input["op"]=="run_music_script" {
         barstride_studio::studio::tool_contract::budget("script_bytes",0,input["script"].to_string().len(),script::SOURCE)?;
     }
+    if let Some(obj)=input.as_object_mut(){obj.remove("id");obj.remove("reply");}
     let request: Request = serde_json::from_value(input)?;
     let quit = matches!(request, Request::Quit);
     let versioned = matches!(request, Request::InspectArrangement{..} | Request::InspectMusicBlocks{..} | Request::InspectResources{..} | Request::InspectPluginParameters{..}
         | Request::InspectClip{..} | Request::InspectSong{..} | Request::InspectCandidate{..} | Request::InspectRouting{..}
-        | Request::AnalyzeMix{..} | Request::ProposeBatch{..} | Request::InspectAssets{..}
-        | Request::AnalyzeTranscription{..} | Request::Dispatch { action: Action::ProposeBatch{..} });
+        | Request::AnalyzeMix{..} | Request::SearchAudio{..} | Request::ProposeBatch{..} | Request::InspectAssets{..}
+        | Request::AnalyzeTranscription{..} | Request::MatchTimbre{..} | Request::CompareTranscription{..} | Request::Dispatch { action: Action::ProposeBatch{..} });
     let mut data = execute(session, request, compact, target)?;
     if versioned && data.is_object() { data["context_id"] = json!(session.context_id()?); }
     Ok((data, quit))
@@ -376,6 +403,9 @@ fn execute(session: &mut StudioSession, request: Request, compact: bool, target:
             Ok(report)
         }
         Request::CheckAudioHypotheses{query}=>session.check_audio_hypotheses(query),
+        Request::CompareTranscription{query}=>session.compare_transcription(query),
+        Request::SearchAudio{query}=>session.search_audio(query),
+        Request::MatchTimbre{query}=>session.match_timbre(query),
         Request::VerifyTranscription{query}=>session.verify_transcription(query),
         Request::AnalyzeTranscription{query}=>session.analyze_transcription(query),
         Request::RenderSource{listen,path}=>session.render_source(listen,&path),
@@ -416,6 +446,10 @@ fn execute(session: &mut StudioSession, request: Request, compact: bool, target:
         Request::InspectResources { scopes } => session.inspect_resources(scopes),
         Request::InspectAssets { offset, limit } => Ok(session.inspect_assets(offset, limit)),
         Request::ListSurgePatches { query } => barstride_studio::studio::surge::list(query),
+        Request::ListPersonalPresets{query}=>session.list_personal_presets(query),
+        Request::ProposePersonalPreset{proposal}=>session.propose_personal_preset(proposal),
+        Request::ReviewPersonalPreset{preset_id,approve}=>session.review_personal_preset(&preset_id,approve),
+        Request::PreviewPersonalPreset{preset_id}=>Ok(json!({"path":session.preview_personal_preset(&preset_id)?})),
         Request::ListInstruments => session.list_instruments(),
         Request::PreviewInstrument {
             profile_id,
@@ -515,7 +549,21 @@ fn validate_preview_path(path: &Path) -> Result<()> {
     )
 }
 
-fn serve(mut session: StudioSession) -> Result<()> {
+// 受限管道只开放明确列出的查询和候选命令。新增命令默认不开放。
+fn permitted(name:&str)->bool {
+    matches!(name,"capabilities"|"snapshot"|"transport"|"history"|"inspect_song"|"inspect_clip"|"inspect_resources"|"inspect_music_blocks"|"inspect_plugin_parameters"|"inspect_routing"|"inspect_candidate"|"inspect_assets"|"inspect_arrangement"|"time_map"|"analyze_harmony"|"analyze_section_harmony"|"find_motif"|"list_instruments"|"list_surge_patches"|"list_personal_presets"|"preview_personal_preset"|"match_timbre"|"search_audio"|"analyze_transcription"|"check_audio_hypotheses"|"verify_transcription"|"compare_transcription"|"analyze_excerpt"|"analyze_mix"|"propose_batch"|"propose_studio_pass"|"propose_personal_preset"|"dispatch.propose_batch"|"dispatch.restore_candidate"|"quit")
+}
+fn authorize(input:&Value)->Result<()> {
+    let op=input["op"].as_str().unwrap_or_default();
+    let key=if op=="dispatch"{format!("dispatch.{}",input["action"]["kind"].as_str().unwrap_or_default())}else{op.to_owned()};
+    if !permitted(&key) || input.get("path").is_some_and(|p|!p.is_null()) ||
+        (op=="capabilities" && input["command"].as_str().is_some_and(|name|!permitted(name)&& !name.starts_with("propose_batch."))) {
+        return Err(barstride_studio::studio::tool_contract::fault("CANDIDATE_ONLY","capabilities","受限 CLI 仅允许查询和暂存，确认或直接编辑请由用户操作"));
+    }
+    Ok(())
+}
+
+fn serve(mut session: StudioSession,restricted:bool) -> Result<()> {
     let (tx, lines) = mpsc::sync_channel(8);
     std::thread::spawn(move || {
         use barstride_studio::studio::tool_contract::MAX_LINE;
@@ -563,7 +611,17 @@ fn serve(mut session: StudioSession) -> Result<()> {
             if let Some(request_id) = value.get_mut("id") {
                 id = request_id.take();
             }
-            let (data, should_quit) = dispatch(&mut session, value)?;
+            if restricted {authorize(&value)?;}
+            let capabilities=value["op"]=="capabilities";
+            let (mut data, should_quit) = dispatch(&mut session, value)?;
+            if capabilities {
+                data["candidate_only"]=json!(restricted);
+                if restricted {
+                    for field in ["commands","unavailable"] {
+                        if let Some(obj)=data[field].as_object_mut(){obj.retain(|name,_|permitted(name));}
+                    }
+                }
+            }
             quit = should_quit;
             Ok(data)
         })();
@@ -622,8 +680,10 @@ fn run() -> Result<()> {
         "用法：barstride --project <文件> 或 barstride --help",
     )?;
     let path = args.next().map(PathBuf::from).ok_or("请指定工程文件")?;
+    let restricted=match args.next(){None=>false,Some(flag) if flag=="--candidate-only"=>true,_=>return Err("只接受一个工程文件和可选 --candidate-only".into())};
     ensure(args.next().is_none(), "只接受一个工程文件")?;
-    serve(StudioSession::open(path)?)
+    ensure(!restricted || (path.is_file() && path.extension().is_some_and(|x|x.eq_ignore_ascii_case("bar"))),"受限模式请指定现有 .bar 工程")?;
+    serve(StudioSession::open(path)?,restricted)
 }
 
 fn main() {

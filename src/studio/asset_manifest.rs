@@ -56,7 +56,7 @@ pub(crate) struct AssetRef {
     clip_ids: Vec<u32>,
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut output = String::with_capacity(bytes.len() * 2);
     for value in bytes {
@@ -97,6 +97,11 @@ impl AssetRef {
     }
     pub(crate) fn id(&self) -> &str {
         &self.id
+    }
+
+    pub(crate) fn audio_hash(&self, file: &str) -> Option<&str> {
+        (self.path == file && self.ready() && matches!(self.kind, Kind::Audio | Kind::Recording))
+            .then_some(self.sha256.as_deref()).flatten()
     }
 
     fn observe(&mut self, engine: &Engine, path: &Path) -> Result<()> {

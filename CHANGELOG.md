@@ -1,5 +1,11 @@
 # Changes
 
+## Unreleased
+
+- Search project audio by estimated pitch and duration. Stage slicing, arrangement, pitch, length, gain and fade edits together through the Agent, Music Script or the [restricted CLI and Python client](docs/cli.md).
+- Compare measured mix variants and refine gain under a render budget. Inspect the loudness, peak and stopping reason before auditioning.
+- Review personal sounds for reuse across projects. Compare transcription voices against the source and audition instrument settings with a selected phrase.
+
 ## 0.1.0-alpha.2 · Windows x64
 
 - Switch between English and Simplified Chinese, customize keyboard shortcuts and choose Agent preferences.
