@@ -460,6 +460,7 @@ pub enum Action {
     StageScriptReplay { preview_id: String },
     CancelScriptReplay { change_set_id: String },
     RestoreCandidate,
+    RegenerateCandidate,
     Undo,
     Redo,
     Save,
@@ -873,21 +874,64 @@ impl StudioSession {
 
     pub fn project_file(&self) -> &Path { &self.workbench.path }
 
-    pub fn prepare_project_switch(&mut self, save_changes: Option<bool>) -> Result<()> {
+    fn prepare_leave(&mut self, switching: bool, decide: impl FnOnce() -> Option<bool>) -> Result<bool> {
+        if self.workbench.recording.is_some() {
+            self.workbench.stop_recording()?;
+        }
         self.poll();
         ensure(!self.conversations.busy() && !self.conversations.goal_busy(), "请先结束正在运行的制作任务")?;
-        ensure(self.workbench.recording.is_none() && !self.workbench.recording_pending(), "请先结束并保存录音")?;
+        ensure(!self.workbench.recording_pending(), "有未保存的录音，请重试保存或明确放弃录音")?;
         ensure(!self.separation.running() && !self.workbench.humming_processing() && !self.workbench.stretch_processing(), "请等待当前音频处理完成")?;
         ensure(!self.export_job.as_ref().is_some_and(|job| job.running), "请等待导出完成或取消导出")?;
-        ensure(self.plugin_windows.is_empty(), "请先关闭插件窗口以保存设置")?;
-        ensure(self.workbench.candidate.is_none(), "请先处理当前待审候选")?;
+        if switching {
+            ensure(self.workbench.candidate.is_none(), "请先处理当前待审候选")?;
+        } else if self.workbench.candidate.is_some() {
+            self.conversations.candidate_owner_mut(&self.workbench).save_draft(&self.workbench)?;
+        }
+        if !self.plugin_windows.is_empty() && self.workbench.audition.is_some() {
+            self.workbench.stop(None)?;
+        }
+        for (track, slot) in self.plugin_windows.clone() {
+            persist_plugin(&mut self.workbench, track, slot)?;
+        }
+        // 收尾和插件捕获都能产生新修订，最后再询问。
         if self.workbench.project.revision != self.workbench.saved_revision {
-            match save_changes {
+            match decide() {
                 Some(true) => self.workbench.save()?,
                 Some(false) => (),
-                None => return Err("工程有未保存的修改，请选择保存或放弃".into()),
+                None => return Ok(false),
             }
         }
+        Ok(true)
+    }
+
+    pub fn prepare_project_switch(&mut self, save_changes: Option<bool>) -> Result<()> {
+        ensure(self.prepare_leave(true, || save_changes)?, "工程有未保存的修改，请选择保存或放弃")
+    }
+
+    pub fn request_close(&mut self, decide: impl FnOnce() -> Option<bool>) -> Result<bool> {
+        if !self.prepare_leave(false, decide)? { return Ok(false); }
+        self.finish_leave()?;
+        Ok(true)
+    }
+
+    // 切换工程时等新工程成功打开才执行放弃，避免打开失败时丢掉录音恢复文件。
+    pub fn finish_leave(&mut self) -> Result<()> {
+        self.workbench.clear_saved_takes()?;
+        self.plugin_windows.clear();
+        self.close();
+        Ok(())
+    }
+
+    pub fn end_input(&mut self) -> Result<()> {
+        if self.workbench.recording.is_some() { self.workbench.stop_recording()?; }
+        if self.workbench.project.revision != self.workbench.saved_revision {
+            let parent=self.workbench.path.parent().ok_or("缺少工程目录")?;
+            let recovery=tempfile::Builder::new().prefix("BarStride-未保存-").tempdir_in(parent)?;
+            self.workbench.collect_project(&recovery.path().join("工程"),false)?;
+            eprintln!("输入中断，未保存修改已另存到 {}", recovery.keep().display());
+        }
+        self.close();
         Ok(())
     }
 
@@ -998,6 +1042,26 @@ impl StudioSession {
     pub fn set_drum_pad_bytes(&mut self, track: u32, key: u8, name: &str, wav: &[u8]) -> Result<()> {
         ensure(self.workbench.recording.is_none() && !self.workbench.stretch_processing(), "请先结束录音或音频拉伸")?;
         self.workbench.set_drum_pad(track, key, Some((name, wav)))
+    }
+
+    pub fn checked_dispatch(&mut self, action: Action, expected: Option<&str>) -> Result<Option<u32>> {
+        if matches!(&action,
+            Action::Accept | Action::Discard | Action::RegenerateCandidate | Action::ToggleCandidateGroup {..}
+            | Action::ToggleCandidateSection {..} | Action::SelectVariant {..}
+            | Action::RedoCandidateArrangement {..} | Action::EditHummingCandidate {..}
+            | Action::Audition {..} | Action::AuditionDifference {..} | Action::AuditionHumming
+            | Action::SetAuditionRange {..} | Action::SetAuditionSolo {..} | Action::ToggleAuditionPlayback
+            | Action::ReviewCandidate {..} | Action::Send {replace:true,..}
+            | Action::ProposeMelodyVariation {replace:true,..} | Action::ProposeRhythmVariation {replace:true,..}
+            | Action::ProposeTranspose {replace:true,..} | Action::ProposeInsert {replace:true,..}
+            | Action::ProposeArrangement {replace:true,..} | Action::ProposeVariants {replace:true,..}
+            | Action::ProposeSectionArrangement {replace:true,..} | Action::ProposeSectionsArrangement {replace:true,..}
+            | Action::ProposeDrumFill {replace:true,..} | Action::ProposeBassTransition {replace:true,..}
+            | Action::ProposeVoiceLeading {replace:true,..}
+        ) && self.workbench.review_id()?.as_deref()!=expected {
+            return Err(super::tool_contract::fault("STALE_REVIEW","inspect_candidate","候选已变化，请刷新并重新审查"));
+        }
+        self.dispatch(action)
     }
 
     pub fn dispatch(&mut self, action: Action) -> Result<Option<u32>> {
@@ -1882,6 +1946,13 @@ impl StudioSession {
             Action::CancelAgent => {
                 self.conversations.active_mut().cancel();
                 Ok(())
+            }
+            Action::RegenerateCandidate => {
+                self.conversations.require_task_slot()?;
+                ensure(!self.conversations.goal_busy() && workbench.candidate.is_some()
+                    && workbench.candidate_thread.as_deref()==Some(self.conversations.active_id()),
+                    "请在原制作对话中重新生成候选")?;
+                self.conversations.active_mut().regenerate(&workbench.project)
             }
             Action::ResumeAgent { clip, section } => {
                 self.conversations.require_task_slot()?;

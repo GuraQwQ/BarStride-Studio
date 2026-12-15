@@ -80,6 +80,14 @@ A synchronous question waits for your reply. An asynchronous question permits in
 | Export | Use `dispatch.export_wav`, `dispatch.export_flac` or `dispatch.start_stems` with a chosen path and spec. Poll the export status for asynchronous jobs. |
 | Close | Send `quit` and wait for exit before opening the same file in the desktop. |
 
+## Review and exit safely
+
+Bind approval, discard, group toggles and variant changes to the `candidate_review_id` returned by `inspect_candidate` or a snapshot. Pass that value as top-level `if_review`. A stale action returns `STALE_REVIEW`. Refresh the proposal and ask for a new decision. Without this field, the CLI uses the last proposal or project view returned on this connection. `candidate_version` still guards batch appends. `dispatch.regenerate_candidate` reuses the original task and checks the original scope before starting the Agent.
+
+If manual edits are unsaved, plain `quit` leaves the session open. Use `{"op":"quit","save_changes":true}` to save or choose `false` only after explicitly deciding to discard changes. Pending recordings must be resolved first. Restricted clients cannot make this decision.
+
+Offline exports check the actual plugin instances and the content of referenced assets. Restore missing inputs and retry. A frozen pre- or post-fader stem retains effect tails within the requested render window.
+
 ## Restore a staged change
 
 After reopening, compact snapshots may contain `recoverable_candidate` with no active `candidate_version`. Check the saved version before proceeding.

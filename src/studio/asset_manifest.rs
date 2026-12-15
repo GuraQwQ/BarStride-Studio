@@ -201,8 +201,11 @@ impl AssetRef {
 
 pub(crate) fn file_digest(path: &Path) -> Result<(String, u64)> {
     ensure(fs::symlink_metadata(path)?.is_file(), "请选择普通素材文件")?;
+    digest_reader(&mut File::open(path)?)
+}
+
+fn digest_reader(input: &mut File) -> Result<(String, u64)> {
     let mut hash = Sha256::new();
-    let mut input = File::open(path)?;
     let mut buffer = [0u8; 64 * 1024];
     let mut bytes = 0;
     loop {
@@ -217,6 +220,10 @@ pub(crate) fn file_digest(path: &Path) -> Result<(String, u64)> {
 }
 
 pub(crate) fn bundle_digest(path: &Path) -> Result<(String, u64)> {
+    digest_bundle_with(path, file_digest)
+}
+
+fn digest_bundle_with(path: &Path, mut read: impl FnMut(&Path) -> Result<(String,u64)>) -> Result<(String,u64)> {
     fn enumerate(
         root: &Path,
         folder: &Path,
@@ -245,7 +252,7 @@ pub(crate) fn bundle_digest(path: &Path) -> Result<(String, u64)> {
     let mut digest = Sha256::new();
     let mut bytes = 0;
     for (name, file) in entries {
-        let (hash, size) = file_digest(&file)?;
+        let (hash, size) = read(&file)?;
         digest.update((name.len() as u64).to_le_bytes());
         digest.update(name.as_bytes());
         digest.update(hash.as_bytes());
@@ -417,6 +424,62 @@ impl<'a> AssetScan<'a> {
 }
 
 impl Song {
+    // 正式导出只允许使用当前播放图中可验证的素材。冻结轨使用冻结文件，干声分轨使用原件。
+    pub(crate) fn render_inputs(&self, folder: &Path) -> Result<Vec<File>> {
+        let mut files = Vec::new();
+        let mut retain = |path: &Path| -> Result<(String, u64)> {
+            ensure(fs::symlink_metadata(path)?.is_file(), "请选择普通素材文件")?;
+            let mut options = File::options();
+            options.read(true);
+            // 原生渲染器会按需重开 WAV。持有本次投影的共享读句柄，避免文件被中途替换。
+            #[cfg(windows)]
+            std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 1);
+            let mut input = options.open(path)?;
+            let digest = digest_reader(&mut input)?;
+            files.push(input);
+            Ok(digest)
+        };
+        let routing = self.routing();
+        let mut needed = BTreeMap::new();
+        for t in &self.tracks {
+            if !routing.outputs.contains(&t.id) && !routing.triggers.contains(&t.id)
+                && !t.sends.iter().any(|s| routing.sends.contains(&(t.id, s.bus))) {
+                continue;
+            }
+            if let Some(frozen) = &t.frozen {
+                needed.insert(&frozen.audio.file, (t.id, Some(frozen.audio.id)));
+                continue;
+            }
+            for clip in &t.audio_clips {
+                needed.insert(&clip.file, (t.id, Some(clip.id)));
+            }
+            for pad in t.drum_pads.values() {
+                needed.insert(&pad.file, (t.id, None));
+            }
+            if let Some(sfz) = &t.user_sfz {
+                needed.insert(&sfz.sfz_bundle, (t.id, None));
+            }
+        }
+        for a in &self.assets {
+            let Some((track, clip)) = needed.remove(&a.path) else {continue};
+            let file = folder.join(&a.path);
+            let digest = if a.entry.is_some() {digest_bundle_with(&file,&mut retain)} else {retain(&file)};
+            if !a.ready() || !digest.is_ok_and(|(hash,_)| a.sha256.as_ref()==Some(&hash)) {
+                let clip = clip.map_or(String::new(),|id| format!(" 片段 #{id}"));
+                let kind=match a.kind {
+                    Kind::Audio=>"音频",Kind::Recording=>"录音",Kind::Freeze=>"冻结",
+                    Kind::DrumPad=>"鼓垫",Kind::Sfz=>"SFZ",
+                };
+                return Err(crate::studio::tool_contract::fault("MISSING_OBJECT","inspect_assets",
+                    &format!("导出已中止：轨道 #{track}{clip} 的{kind}素材 {}（{}）离线或内容变化，请恢复并刷新工程素材",a.id,a.path)));
+            }
+        }
+        if let Some((name,(track,_))) = needed.first_key_value() {
+            return Err(format!("轨道 #{track} 的素材 {name} 未登记，请刷新工程素材").into());
+        }
+        Ok(files)
+    }
+
     pub(crate) fn available_assets(&self, folder: &Path) -> Cow<'_, Song> {
         let offline: std::collections::HashSet<_> = self
             .assets

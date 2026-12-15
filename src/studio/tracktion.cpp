@@ -4172,9 +4172,9 @@ extern "C" __declspec(dllexport) std::uint32_t ma_render_window_spec(
     catch (...) { return 0; }
 }
 
-extern "C" __declspec(dllexport) std::uint32_t ma_export_start_spec(
+extern "C" __declspec(dllexport) std::uint32_t ma_export_start_checked(
     Session* session, const TrackView* values, size_t count, ProjectClock clock, const wchar_t* path,
-    RenderOptions* options) noexcept
+    RenderOptions* options, std::uint32_t* missing) noexcept
 {
     try
     {
@@ -4184,7 +4184,37 @@ extern "C" __declspec(dllexport) std::uint32_t ma_export_start_spec(
         auto copy = std::make_unique<ProjectEdit>(session->engine, session->project->factory);
         if (options->includeMaster == 0)
             clock.bypassMaster();
-        if (!copy->replaceProject(values, count, clock))
+        const auto ready = copy->replaceProject(values, count, clock);
+        // 允许抢救打开的空槽不能默默进入正式导出。检查本次离线实例，旁通主链时不检查主效果。
+        const auto unavailable = [missing](const RuntimeTrack& runtime, std::uint32_t track)
+        {
+            const auto failed = [](const PluginSlot& slot) {
+                return slot.path.endsWithIgnoreCase(".vst3") && slot.instance() == nullptr;
+            };
+            missing[0] = track;
+            missing[1] = 0;
+            if (failed(runtime.instrument))
+                return true;
+            for (const auto& [id, slot] : runtime.effects)
+                if (failed(slot))
+                {
+                    missing[1] = id;
+                    return true;
+                }
+            return false;
+        };
+        if (options->includeMaster && unavailable(copy->master, 0))
+            return 3;
+        for (const auto& value : std::span<const TrackView>(values, count))
+        {
+            const auto sends = std::span<const SendView>(value.sends, value.sendCount);
+            if (!value.outputEnabled && !value.triggerEnabled
+                && std::none_of(sends.begin(), sends.end(), [](const auto& s) { return s.enabled != 0; }))
+                continue;
+            if (auto it = copy->tracks.find(value.id); it != copy->tracks.end() && unavailable(it->second, value.id))
+                return 3;
+        }
+        if (!ready)
             return 2;
         if (options->tailMs != 0)
             prepareTail(*copy, *options, {values, count});

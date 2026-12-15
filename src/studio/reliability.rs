@@ -1,0 +1,511 @@
+//! 用 studio.ps1 -VerifyCore 加载同一构建的原生库。所有输入在临时工程内生成。
+use super::*;
+use crate::studio::{
+    render::ExportJob,
+    session::StudioSession,
+    song::{
+        BuiltinEffect, EffectSource, MidiControlEvent, MidiController, ParamTarget,
+        PluginParameterValue,
+    },
+};
+use std::fs;
+
+fn project() -> Result<(tempfile::TempDir, Workbench)> {
+    let dir = tempfile::tempdir_in(std::path::absolute(".barstride")?)?;
+    let wb = Workbench::open(dir.path().join("回归.bar"), true)?;
+    Ok((dir, wb))
+}
+
+fn signal(wb: &mut Workbench, seconds: usize, start: usize) -> Result<u32> {
+    let path = wb.path.with_file_name("输入.wav");
+    let frames = seconds * 48000;
+    let data = (0..frames).flat_map(|i| {
+        let sample = if (start..start + 960).contains(&i) {
+            (i as f64 * 440. * std::f64::consts::TAU / 48000.).sin() * 0.35
+        } else {
+            0.
+        };
+        [sample, sample]
+    });
+    fs::write(&path, analysis::wave(data, frames, None))?;
+    let id = wb.import_audio(None, 0, &path)?;
+    Ok(wb.project.audio_clip(id).unwrap().0.id)
+}
+
+fn proposal(wb: &mut Workbench, change: Change) -> Result<()> {
+    let group = Workbench::build_group(
+        &wb.project,
+        PlannedGroup {
+            title: "回归".into(),
+            rationale: String::new(),
+            depends_on: vec![],
+            changes: vec![change],
+        },
+        1,
+    )?;
+    wb.install_variants(
+        vec![(
+            "主方案".into(),
+            Candidate {
+                groups: vec![group],
+            },
+        )],
+        true,
+    )
+}
+
+#[test]
+#[ignore = "需要同版本引擎"]
+fn bs_25_saved_edit_reopens() -> Result<()> {
+    let (_dir, mut wb) = project()?;
+    wb.dispatch(Command::CreateFirstClip(None))?;
+    let expected = wb.project.clone();
+    let path = wb.path.clone();
+    drop(wb);
+    let mut wb = Workbench::open(path, true)?;
+    assert!(wb.project == expected);
+    wb.dispatch(Command::Undo)?;
+    assert!(wb.project.tracks.is_empty());
+    wb.dispatch(Command::Redo)?;
+    assert_eq!(wb.project.end(), expected.end());
+    Ok(())
+}
+
+#[test]
+#[ignore = "需要同版本引擎"]
+fn bs_02_retry_requires_persistence() -> Result<()> {
+    let (_dir, mut wb) = project()?;
+    let track = wb.dispatch(Command::Edit(Change::AddTrack))?.unwrap();
+    let path = wb.path.clone();
+    let journal = wb.recovery_path();
+    wb.pending_midi = Some((
+        track,
+        120,
+        MidiTake {
+            length: 960,
+            notes: vec![Note {
+                id: 0,
+                start: 40,
+                length: 180,
+                pitch: 62,
+                velocity: 91,
+            }],
+            controls: vec![MidiControlEvent {
+                tick: 8,
+                controller: MidiController::Cc64,
+                value: 127,
+            }],
+        },
+    ));
+    use std::os::windows::fs::OpenOptionsExt;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&path)?;
+    assert!(wb.stop_recording().is_err() && journal.is_file());
+    drop(lock);
+    wb.set_autosave(false)?;
+    wb.stop_recording()?;
+    assert!(journal.is_file(), "手动保存前不能删除恢复数据");
+    drop(wb);
+    let mut wb = Workbench::open(path.clone(), true)?;
+    assert!(wb.recording_pending());
+    let clip = wb.stop_recording()?.unwrap();
+    wb.pending_midi = Some((
+        track,
+        1440,
+        MidiTake {
+            length: 960,
+            notes: vec![Note {
+                id: 0,
+                start: 0,
+                length: 240,
+                pitch: 72,
+                velocity: 84,
+            }],
+            controls: Vec::new(),
+        },
+    ));
+    wb.stop_recording()?;
+    drop(wb);
+    let mut wb = Workbench::open(path.clone(), true)?;
+    assert_eq!(wb.stop_recording()?, Some(clip));
+    assert!(wb.recording_pending());
+    wb.stop_recording()?;
+    assert!(!wb.recording_pending());
+    let backup = fs::read(&journal)?;
+    wb.dispatch(Command::Undo)?;
+    wb.save()?;
+    assert!(!journal.exists());
+    drop(wb);
+    fs::write(&journal, backup)?;
+    let mut wb = Workbench::open(path, true)?;
+    assert!(!wb.recording_pending() && !journal.exists());
+    let (t, c) = wb.project.clip(clip).unwrap();
+    let p = wb.project.pattern(c);
+    assert_eq!((t.clips.len(), c.start, p.length), (1, 120, 960));
+    assert_eq!(
+        (
+            p.notes[0].pitch,
+            p.notes[0].velocity,
+            p.notes[0].start,
+            p.notes[0].length
+        ),
+        (62, 91, 40, 180)
+    );
+    assert_eq!(p.midi_controls[0].value, 127);
+    wb.dispatch(Command::Redo)?;
+    assert_eq!(wb.project.tracks[0].clips.len(), 2);
+    let second = wb.project.tracks[0].clips.last().unwrap();
+    assert_eq!(wb.project.pattern(second).notes[0].pitch, 72);
+    Ok(())
+}
+
+#[test]
+#[ignore = "需要同版本引擎"]
+fn bs_05_only_deleted_send_depends_on_its_curve() -> Result<()> {
+    let (_dir, mut wb) = project()?;
+    let track = wb.dispatch(Command::Edit(Change::AddTrack))?.unwrap();
+    let b = wb.dispatch(Command::Edit(Change::AddBus))?.unwrap();
+    let c = wb.dispatch(Command::Edit(Change::AddBus))?.unwrap();
+    let send = |bus, db| Change::SetTrackSend {
+        track,
+        bus,
+        db,
+        tap: None,
+    };
+    for bus in [b, c] {
+        wb.dispatch(Command::Edit(send(bus, Some(-6))))?;
+    }
+    proposal(&mut wb, send(b, None))?;
+    let curve = |bus| Change::SetMixAutomation {
+        track,
+        lane: crate::studio::song::MixAutomationLane {
+            target: ParamTarget::Send { bus },
+            points: serde_json::from_str(
+                r#"[{"tick":0,"value":220000},{"tick":96,"value":800000}]"#,
+            )
+            .unwrap(),
+        },
+    };
+    wb.dispatch(Command::Edit(curve(c)))?;
+    wb.candidate_preview(wb.candidate.as_ref().unwrap())?;
+    wb.dispatch(Command::Edit(curve(b)))?;
+    let prior = wb.project.clone();
+    assert!(
+        wb.accept().is_err() && wb.project == prior,
+        "新绘制的同目标曲线未触发冲突"
+    );
+    proposal(&mut wb, send(b, None))?;
+    assert!(
+        wb.candidate.as_ref().unwrap().groups[0]
+            .details()
+            .iter()
+            .any(|s| s.contains("停用"))
+    );
+    wb.accept()?;
+    assert_eq!(wb.project.tracks[0].mix_automation.len(), 1);
+    assert!(wb.project.tracks[0].mix_automation[0].target == ParamTarget::Send { bus: c });
+    wb.dispatch(Command::Undo)?;
+    assert_eq!(wb.project.tracks[0].mix_automation.len(), 2);
+    wb.dispatch(Command::Redo)?;
+    let path = wb.path.clone();
+    drop(wb);
+    let wb = Workbench::open(path, true)?;
+    assert_eq!(wb.project.tracks[0].detached_automation.len(), 1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "需要同版本引擎"]
+fn bs_06_missing_plugin_blocks_final_render() -> Result<()> {
+    let (dir, mut wb) = project()?;
+    let track = signal(&mut wb, 1, 2000)?;
+    let output = dir.path().join("总混.wav");
+    ExportJob::export_wav(&wb, &output)?;
+    let before = fs::read(&output)?;
+    let path = dir.path().join("缺失.vst3").to_string_lossy().into_owned();
+    wb.project.apply(Change::AddEffect {
+        track,
+        source: EffectSource::Vst3 {
+            path,
+            class_uid: Some("1234567890ABCDEF1234567890ABCDEF".into()),
+        },
+    })?;
+    let error = ExportJob::export_wav(&wb, &output).expect_err("缺失插件不应无提示导出");
+    assert!(error.to_string().contains("VST3"), "{error}");
+    assert_eq!(fs::read(&output)?, before);
+    Ok(())
+}
+
+#[test]
+#[ignore = "需要同版本引擎"]
+fn bs_07_changed_asset_preserves_output() -> Result<()> {
+    let (dir, mut wb) = project()?;
+    signal(&mut wb, 1, 2000)?;
+    signal(&mut wb, 1, 8000)?;
+    let output = dir.path().join("总混.wav");
+    ExportJob::export_wav(&wb, &output)?;
+    let before = fs::read(&output)?;
+    let clip = &wb.project.tracks[0].audio_clips[0];
+    let source = wb.path.with_extension("barstride-audio").join(&clip.file);
+    let offline = dir.path().join("离线.wav");
+    wb.engine
+        .release_audio_file_paths(std::slice::from_ref(&source))?;
+    fs::rename(&source, &offline)?;
+    assert!(
+        ExportJob::export_wav(&wb, &output).is_err(),
+        "打开工程后丢失的文件被忽略"
+    );
+    assert_eq!(fs::read(&output)?, before);
+    let mut modified = fs::read(&offline)?;
+    let last = modified.len() - 1;
+    modified[last] ^= 1;
+    fs::write(&source, &modified)?;
+    assert!(ExportJob::export_wav(&wb, &output).is_err());
+    fs::rename(&offline, &source)?;
+    ExportJob::export_wav(&wb, &output)?;
+    let before = fs::read(&output)?;
+    let project = wb.path.clone();
+    drop(wb);
+    let mut session = StudioSession::open(project)?;
+    session.begin_render(output.clone(), Default::default(), false, true, false)?;
+    assert!(
+        fs::rename(&source, &offline).is_err(),
+        "导出未持有正在使用的文件"
+    );
+    session.dispatch(crate::studio::session::Action::CancelExport)?;
+    session
+        .workbench
+        .engine
+        .release_audio_file_paths(std::slice::from_ref(&source))?;
+    fs::rename(&source, &offline)?;
+    assert_eq!(fs::read(&output)?, before);
+    Ok(())
+}
+
+#[test]
+#[ignore = "需要同版本引擎"]
+fn bs_08_frozen_stem_tail() -> Result<()> {
+    let (dir, mut wb) = project()?;
+    let track = signal(&mut wb, 2, 91200)?;
+    signal(&mut wb, 10, 480000)?;
+    let fx = wb
+        .dispatch(Command::Edit(Change::AddEffect {
+            track,
+            source: EffectSource::Builtin {
+                effect: BuiltinEffect::Delay,
+            },
+        }))?
+        .unwrap();
+    for (parameter, value) in [(0, 499499), (1, 0), (2, 500000)] {
+        wb.dispatch(Command::Edit(Change::PluginParameter {
+            track,
+            value: PluginParameterValue {
+                instrument: false,
+                effect_id: Some(fx),
+                parameter,
+                value,
+            },
+        }))?;
+    }
+    let path = wb.path.clone();
+    wb.save()?;
+    drop(wb);
+    let mut session = StudioSession::open(path)?;
+    let peak = |file: &Path| -> Result<f32> {
+        let mut high = 0f32;
+        crate::studio::reference_audio::read_mono_frames(file, 112800, 4800, |data, sr| {
+            assert_eq!(sr, 48000);
+            high = data.iter().map(|v| v.abs()).fold(high, f32::max);
+            Ok(())
+        })?;
+        Ok(high)
+    };
+    let mut controls: Vec<f32> = vec![];
+    for frozen in [false, true] {
+        let wb = &mut session.workbench;
+        if frozen {
+            wb.set_track_frozen(track, true)?;
+            let audio = &wb.project.tracks[0].frozen.as_ref().unwrap().audio;
+            assert!(peak(&wb.path.with_extension("barstride-audio").join(&audio.file))? > 0.01);
+        }
+        let folder = dir.path().join(if frozen { "冻结" } else { "现场" });
+        let spec = serde_json::from_str(
+            r#"{"bits":32,"stems":["isolated","pre_fader","post_fader","dry"]}"#,
+        )?;
+        session.begin_render(folder.clone(), spec, true, false, true)?;
+        let mut levels = vec![];
+        for label in ["独奏", "推子前", "推子后", "干声"] {
+            let name = format!("{track:03}-{label}-");
+            let file = fs::read_dir(&folder)?
+                .flatten()
+                .find(|e| e.file_name().to_string_lossy().starts_with(&name))
+                .ok_or("缺少分轨")?;
+            levels.push(peak(&file.path())?);
+        }
+        eprintln!("冻结 {frozen}，回声峰值 {levels:?}");
+        assert!(levels[..3].iter().all(|p| *p > 0.01) && levels[3] < 0.0001);
+        if frozen {
+            for (a, b) in levels.iter().zip(&controls) {
+                assert!((a - b).abs() < 0.002);
+            }
+        }
+        controls = levels;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "需要同版本引擎"]
+fn bs_01_close_checks_final_revision() -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir_in(std::path::absolute(".barstride")?)?;
+    let path = dir.path().join("退出.bar");
+    let mut session = StudioSession::open(path.clone())?;
+    session.workbench.dispatch(Command::CreateFirstClip(None))?;
+    session.workbench.set_autosave(false)?;
+    let baseline = fs::read(&path)?;
+    session
+        .workbench
+        .dispatch(Command::Edit(Change::AddTrack))?;
+    assert!(!session.request_close(|| None)?);
+    assert!(session.prepare_project_switch(None).is_err());
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&path)?;
+    assert!(session.request_close(|| Some(true)).is_err());
+    assert_eq!(fs::read(&path)?, baseline);
+    assert_eq!(session.workbench.project.tracks.len(), 2);
+    drop(lock);
+    assert!(session.request_close(|| Some(true))?);
+    drop(session);
+    let mut session = StudioSession::open(path.clone())?;
+    assert_eq!(session.workbench.project.tracks.len(), 2);
+    session
+        .workbench
+        .dispatch(Command::Edit(Change::AddTrack))?;
+    assert!(session.request_close(|| Some(false))?);
+    drop(session);
+    let mut session = StudioSession::open(path)?;
+    assert_eq!(session.workbench.project.tracks.len(), 2);
+    assert!(session.request_close(|| panic!("干净工程不应弹窗"))?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "需要同版本引擎"]
+fn bs_03_replacement_rejects_stale_review() -> Result<()> {
+    use crate::studio::session::Action;
+    let dir = tempfile::tempdir_in(std::path::absolute(".barstride")?)?;
+    let mut session = StudioSession::open(dir.path().join("替换.bar"))?;
+    let wb = &mut session.workbench;
+    let track = wb.dispatch(Command::Edit(Change::AddTrack))?.unwrap();
+    let mix = |db| Change::Mix {
+        track,
+        mix: Mix {
+            db,
+            ..Default::default()
+        },
+    };
+    proposal(wb, mix(-10))?;
+    let old = wb.review_id()?.unwrap();
+    proposal(wb, mix(-12))?;
+    let current = wb.review_id()?.unwrap();
+    let before = wb.project.clone();
+    let history = wb.history();
+    for action in [
+        Action::Accept,
+        Action::Discard,
+        Action::ToggleCandidateGroup {
+            group: 1,
+            enabled: false,
+        },
+        Action::ToggleCandidateSection {
+            section: 1,
+            enabled: false,
+        },
+        Action::SelectVariant { variant: 0 },
+    ] {
+        let err = session.checked_dispatch(action, Some(&old)).unwrap_err();
+        assert!(err.to_string().contains("重新审查"));
+        assert!(session.workbench.project == before);
+        assert_eq!(session.workbench.history(), history);
+        assert_eq!(session.review_id()?.as_deref(), Some(current.as_str()));
+    }
+    session
+        .workbench
+        .dispatch(Command::Edit(Change::AddTrack))?;
+    session.checked_dispatch(Action::Accept, Some(&current))?;
+    assert_eq!(session.workbench.project.tracks[0].mix.db, -12);
+    assert!(
+        session
+            .checked_dispatch(Action::Accept, Some(&current))
+            .is_err()
+    );
+    session.workbench.dispatch(Command::Undo)?;
+    assert_eq!(session.workbench.project.tracks.len(), 2);
+    assert!(session.workbench.project.tracks[0].mix == before.tracks[0].mix);
+    Ok(())
+}
+
+#[test]
+#[ignore = "由核心验收统一运行"]
+fn bs_04_missing_target_never_widens_scope() -> Result<()> {
+    use crate::studio::agent::TaskTarget;
+    let mut song = Song::empty();
+    let track = song.apply(Change::AddTrack)?.unwrap();
+    let other = song.apply(Change::AddTrack)?.unwrap();
+    let clip = song.add_midi_take(
+        track,
+        0,
+        4 * BAR,
+        vec![Note {
+            id: 0,
+            start: 0,
+            length: 120,
+            pitch: 61,
+            velocity: 88,
+        }],
+        vec![],
+    )?;
+    let note = song.pattern(song.clip(clip).unwrap().1).notes[0].id;
+    let mut target = TaskTarget {
+        clip,
+        track: 1,
+        track_id: Some(track),
+        start: 0,
+        length: 4 * BAR,
+        section: None,
+        first_bar: Some(1),
+        last_bar: Some(2),
+        note_ids: vec![note],
+        bar_ticks: Some(BAR),
+    };
+    let original = target.resolve(&song, None, None)?;
+    assert_eq!(original.notes, vec![note]);
+    assert_eq!(original.range, Some((1, 2)));
+    let mut changed = song.clone();
+    changed.apply(Change::MoveClipToTrack {
+        clip,
+        track: other,
+        start: 0,
+    })?;
+    assert!(target.resolve(&changed, None, None).is_err());
+    target.note_ids.push(999);
+    assert!(target.resolve(&song, None, None).is_err());
+    target.note_ids.pop();
+    song.apply(Change::DeleteClip { clip })?;
+    assert!(target.resolve(&song, None, None).is_err());
+    target.clip = 0;
+    target.note_ids.clear();
+    let bars = target.resolve(&song, None, None)?;
+    assert!(bars.clip.is_none() && bars.range == Some((1, 2)));
+    target.section = Some(999);
+    assert!(target.resolve(&song, None, None).is_err());
+    target.section = None;
+    target.last_bar = None;
+    assert!(target.resolve(&song, None, None).is_err());
+    Ok(())
+}

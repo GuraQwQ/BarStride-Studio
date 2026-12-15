@@ -36,6 +36,9 @@ barstride --project <工程.bar> --candidate-only 仅开放查询、无路径测
 发现：{"op":"capabilities"} 列出操作，command 指定 op、dispatch.<kind>、agent_control.<op> 或 propose_batch.<tool> 获取参数。
       snapshot、dispatch、import_midi、propose_batch 可加顶层 "reply":"compact" 省略完整快照。
       capabilities 返回 registry_id、context_id，可按 access 和 available_only 过滤。
+      dispatch.regenerate_candidate 沿用原制作任务、连接与选区。目标变化时请重新选择并发起新的编辑任务。
+      审查动作可传顶层 if_review（最近的 candidate_review_id 或 candidate.reviewId），旧标识返回 STALE_REVIEW。
+      省略时绑定本连接上一次返回候选的快照或提案回执。transport 不更新审查标识。
       顶层 if_context 严格校验，if_reads 仅检查 inspect_resources(scopes) 返回的 read_set。
       propose_studio_pass(context_id,pass:{mode:"expression"|"mix"|"dynamics",energy?,tracks,first_bar,last_bar,take_b?,whole_track?,polish?,target_lufs?,rounds?,target_peak_dbtp?,render_budget?})
       mix 可迭代 1–4 轮，渲染预算为轨数加二到 13。optimization 记录每轮响度与真峰值、最佳版本、停止原因。
@@ -112,7 +115,7 @@ barstride --project <工程.bar> --candidate-only 仅开放查询、无路径测
       preview_instrument（path；profile_id 或 vst3_path 二选一，独立渲染试奏 WAV）
 导出：export_midi（path 为绝对 .mid 或 .midi 路径；标准 MIDI Format 1，可选 overwrite）
 执行：dispatch（action），使用 action.kind 指定动作。
-退出：quit
+退出：quit（工程有未保存修改时必须指定 save_changes:true 保存或 false 放弃，省略则保留会话）
 
 工程动作：
   add_track、set_track、delete_track、create_first_clip、add_clip、move_clip、move_clip_to_track
@@ -344,11 +347,16 @@ enum Request {
     Dispatch {
         action: Action,
     },
-    Quit,
+    Quit { save_changes:Option<bool> },
 }
 
-fn dispatch(session: &mut StudioSession, mut input: Value) -> Result<(Value, bool)> {
+fn dispatch(session: &mut StudioSession, mut input: Value, observed: Option<&str>) -> Result<(Value, bool)> {
     use barstride_studio::studio::tool_contract::fault;
+    let review=input.as_object_mut().and_then(|obj|obj.remove("if_review"));
+    let expected=review.as_ref().map(|v|v.as_str().ok_or("if_review 需要字符串")).transpose()?;
+    if expected.is_some() && session.review_id()?.as_deref()!=expected {
+        return Err(fault("STALE_REVIEW","inspect_candidate","候选已变化，请刷新并重新审查"));
+    }
     if let Some(value) = input.as_object_mut().and_then(|obj| obj.remove("if_reads")) {
         let reads: Vec<barstride_studio::studio::resource::EvidenceRef> = serde_json::from_value(value)?;
         session.check_resources(&reads)?;
@@ -385,17 +393,23 @@ fn dispatch(session: &mut StudioSession, mut input: Value) -> Result<(Value, boo
     }
     if let Some(obj)=input.as_object_mut(){obj.remove("id");obj.remove("reply");}
     let request: Request = serde_json::from_value(input)?;
-    let quit = matches!(request, Request::Quit);
+    let quit = matches!(request, Request::Quit{..});
     let versioned = matches!(request, Request::InspectArrangement{..} | Request::InspectMusicBlocks{..} | Request::InspectResources{..} | Request::InspectPluginParameters{..}
         | Request::InspectClip{..} | Request::InspectSong{..} | Request::InspectCandidate{..} | Request::InspectRouting{..}
         | Request::AnalyzeMix{..} | Request::SearchAudio{..} | Request::ProposeBatch{..} | Request::InspectAssets{..}
         | Request::AnalyzeTranscription{..} | Request::MatchTimbre{..} | Request::CompareTranscription{..} | Request::Dispatch { action: Action::ProposeBatch{..} });
-    let mut data = execute(session, request, compact, target)?;
+    let review_response=matches!(request, Request::InspectCandidate{..} | Request::Snapshot
+        | Request::ProposeBatch{..} | Request::ProposeStudioPass{..} | Request::ProposeMusicScript{..}
+        | Request::Dispatch{..});
+    let mut data = execute(session, request, compact, target, expected.or(observed))?;
+    if data.is_object() && review_response {
+        data["candidate_review_id"]=json!(session.review_id()?);
+    }
     if versioned && data.is_object() { data["context_id"] = json!(session.context_id()?); }
     Ok((data, quit))
 }
 
-fn execute(session: &mut StudioSession, request: Request, compact: bool, target: Value) -> Result<Value> {
+fn execute(session: &mut StudioSession, request: Request, compact: bool, target: Value, review:Option<&str>) -> Result<Value> {
     match request {
         Request::Capabilities { thread_id, command, access, available_only } => {
             let mut report=catalog::describe(session.cli_context(thread_id.as_deref())?, command.as_deref())?;
@@ -508,7 +522,7 @@ fn execute(session: &mut StudioSession, request: Request, compact: bool, target:
             expected_candidate.as_deref(),
         )?)?),
         Request::Dispatch { action } => {
-            let created = session.dispatch(action)?;
+            let created = session.checked_dispatch(action,review)?;
             if compact {
                 let mut state = session.compact_result(&target)?;
                 if target["kind"]=="collect_project"{state["collection"]=json!(session.collection);}
@@ -534,7 +548,10 @@ fn execute(session: &mut StudioSession, request: Request, compact: bool, target:
             request,
             measure_audio,
         )?)?),
-        Request::Quit => Ok(Value::Null),
+        Request::Quit{save_changes} => {
+            ensure(session.request_close(||save_changes)?, "工程有未保存的修改，请指定 save_changes 或取消退出")?;
+            Ok(Value::Null)
+        },
     }
 }
 
@@ -556,7 +573,7 @@ fn permitted(name:&str)->bool {
 fn authorize(input:&Value)->Result<()> {
     let op=input["op"].as_str().unwrap_or_default();
     let key=if op=="dispatch"{format!("dispatch.{}",input["action"]["kind"].as_str().unwrap_or_default())}else{op.to_owned()};
-    if !permitted(&key) || input.get("path").is_some_and(|p|!p.is_null()) ||
+    if !permitted(&key) || (op=="quit" && !input["save_changes"].is_null()) || input.get("path").is_some_and(|p|!p.is_null()) ||
         (op=="capabilities" && input["command"].as_str().is_some_and(|name|!permitted(name)&& !name.starts_with("propose_batch."))) {
         return Err(barstride_studio::studio::tool_contract::fault("CANDIDATE_ONLY","capabilities","受限 CLI 仅允许查询和暂存，确认或直接编辑请由用户操作"));
     }
@@ -591,6 +608,7 @@ fn serve(mut session: StudioSession,restricted:bool) -> Result<()> {
         }
     });
     let mut output = io::stdout().lock();
+    let mut observed:Option<String>=None;
     loop {
         // 播放与候选始终在持有工程会话的线程推进。
         session.advance_headless();
@@ -598,8 +616,7 @@ fn serve(mut session: StudioSession,restricted:bool) -> Result<()> {
             Ok(line) => line?,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => {
-                session.close();
-                return Ok(());
+                return session.end_input();
             }
         };
         let mut id = Value::Null;
@@ -613,7 +630,10 @@ fn serve(mut session: StudioSession,restricted:bool) -> Result<()> {
             }
             if restricted {authorize(&value)?;}
             let capabilities=value["op"]=="capabilities";
-            let (mut data, should_quit) = dispatch(&mut session, value)?;
+            let (mut data, should_quit) = dispatch(&mut session, value, observed.as_deref())?;
+            if let Some(id)=data.get("candidate_review_id") && !capabilities {
+                observed=id.as_str().map(str::to_owned);
+            }
             if capabilities {
                 data["candidate_only"]=json!(restricted);
                 if restricted {
@@ -646,7 +666,6 @@ fn serve(mut session: StudioSession,restricted:bool) -> Result<()> {
         writeln!(output)?;
         output.flush()?;
         if quit {
-            session.close();
             return Ok(());
         }
     }

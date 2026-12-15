@@ -363,21 +363,7 @@
   }
 
   function regenerate() {
-    if (!snapshot) return;
-    const request = snapshot.conversation.entries[snapshot.conversation.pendingTask ?? -1];
-    if (request?.role !== 'user') return;
-    const target = request.target;
-    if (target?.section) {
-      void act({ kind: 'send', section: target.section, prompt: request.text, replace: true });
-      return;
-    }
-    const clip = target && snapshot.project.tracks.some(track => track.clips.some(clip => clip.id === target.clip)) ? target.clip : undefined;
-    const range = clip && target ? {
-      firstBar: target.firstBar ?? barNumber(target.start, timeline),
-      lastBar: target.lastBar ?? barNumber(target.start + target.length - 1, timeline),
-      noteIds: target.noteIds,
-    } : {};
-    void act({ kind: 'send', clip, prompt: request.text, replace: true, ...range });
+    void act({ kind: 'regenerate_candidate' });
   }
 
   function toggleLoop() {
@@ -581,6 +567,10 @@
       error = '';
       showSnapshot(next);
       await tick();
+    } catch (cause) {
+      // 录音收尾或捕获插件设置可能已改变原工程的未保存状态。
+      if (snapshot) showSnapshot(await studio.snapshot());
+      throw cause;
     } finally {
       projectSwitching = false;
     }
@@ -601,13 +591,15 @@
     }
     busy = true;
     mutation += 1;
+    // 记录点击时看到的候选，排队期间收到的新快照不能替用户更换操作对象。
+    const reviewId = snapshot.candidate?.reviewId;
     queuedActions += 1;
     pendingMix = null;
     clearTimeout(mixTimer);
     mixTimer = undefined;
     actionQueue = actionQueue.then(async () => {
       await mixInFlight;
-      return dispatch(action);
+      return dispatch(action, reviewId);
     });
     return actionQueue;
   }
@@ -642,14 +634,14 @@
     }, 32);
   }
 
-  async function dispatch(action: StudioAction): Promise<boolean> {
+  async function dispatch(action: StudioAction, reviewId?: string | null): Promise<boolean> {
     error = '';
     status = '';
     try {
       const midi = action.kind === 'import_midi' ? await studio.importMidi(action.path, action.start) : null;
       const next = midi ? { snapshot: await studio.snapshot(), created: midi.first_clip }
         : action.kind === 'drop_drum_pad' ? { snapshot: await studio.dropDrumPad(action.track, action.key, action.file), created: null }
-        : await studio.dispatch(action);
+        : await studio.dispatch(action, reviewId);
       const hadCandidate = !!snapshot?.candidate;
       showSnapshot(next.snapshot, action, next.created);
       if (action.kind === 'save') status = `已保存 ${next.snapshot.project.name}`;
@@ -660,6 +652,9 @@
       if (next.snapshot.candidate || action.kind === 'accept' || action.kind === 'restore_candidate') discarded = false;
       return true;
     } catch (cause) {
+      if (reviewId) {
+        try { showSnapshot(await studio.snapshot()); } catch { /* 保留原操作的错误信息 */ }
+      }
       error = String(cause);
       return false;
     } finally {

@@ -25,6 +25,8 @@ Run `install.ps1` again after an interrupted download. It prepares the Node work
 
 ## Verification
 
+Run `pwsh -NoProfile -File .\studio.ps1 -VerifyCore` after installation on Windows x64. It builds the native engine, generates its own audio and MIDI in temporary projects and checks each of nine cases. This suite requires no model credentials or external test media. Run it separately from the following checks.
+
 ~~~powershell
 $env:CARGO_HOME = "$PWD\.barstride\cargo"
 $env:CARGO_TARGET_DIR = "$PWD\.barstride\rust-build"

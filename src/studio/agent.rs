@@ -88,6 +88,8 @@ pub struct Entry {
 pub struct TaskTarget {
     pub clip: u32,
     pub track: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_id: Option<u32>,
     pub start: u32,
     pub length: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -110,7 +112,40 @@ pub struct ProposalSummary {
     end: u32,
 }
 
+#[derive(Default)]
+pub(super) struct ResolvedTarget {
+    pub clip: Option<ClipContext>,
+    pub range: Option<(u32,u32)>,
+    pub section: Option<u32>,
+    pub notes: Vec<u32>,
+}
+
 impl TaskTarget {
+    pub(super) fn resolve(&self, song:&Song, selected:Option<u32>, selected_section:Option<u32>) -> Result<ResolvedTarget> {
+        let section = if let Some(id)=self.section {
+            let id=if song.section(id).is_ok() {id} else {selected_section.ok_or("原段落已移除，请重新选择")?};
+            song.section(id)?;
+            Some(id)
+        } else {None};
+        let range=match (self.first_bar,self.last_bar) {
+            (Some(a),Some(b)) if a>0 && a<=b && b<=song.timing().last_bar()=>Some((a,b)),
+            (None,None)=>None,
+            _=>return Err("原小节范围已变化，请重新选择".into()),
+        };
+        let clip=if self.clip==0 {None} else {
+            let id=if song.clip(self.clip).is_some() {self.clip} else {selected.ok_or("原片段已移除，请重新选择")?};
+            let c=ClipContext::capture(song,id)?;
+            if id==self.clip {
+                ensure(self.track_id.map_or(self.track==c.track_number,|t|t==c.track),"原片段已移轨，请在新轨道重新选择")?;
+            }
+            Some(c)
+        };
+        ensure(clip.is_some() || range.is_some() || section.is_some(),"原编辑范围已丢失，请重新选择")?;
+        ensure(self.note_ids.is_empty() || clip.as_ref().is_some_and(|c|c.clip==self.clip &&
+            self.note_ids.iter().all(|id|c.notes.iter().any(|note|note.id==*id))),"原音符选区已变化，请重新选择")?;
+        Ok(ResolvedTarget{clip,range,section,notes:self.note_ids.clone()})
+    }
+
     pub fn label(&self) -> String {
         let bars = if let Some((first, last)) = self.first_bar.zip(self.last_bar) {
             super::workbench::bar_span_numbers(first, last)
@@ -441,60 +476,23 @@ impl Conversation {
         selected_section: Option<u32>,
     ) -> Result<()> {
         let (_, index) = self.recovery.ok_or("没有可继续的任务")?;
-        let prior = self
-            .transcript
-            .entries
-            .get(index)
-            .ok_or("无法读取原始制作指令")?;
-        let prompt = prior.text.clone();
-        let anchor = prior.target.clone();
-        let old_clip = anchor
-            .as_ref()
-            .and_then(|target| (target.clip != 0).then_some(target.clip));
-        let clip = match old_clip {
-            Some(id) if song.clip(id).is_none() => {
-                Some(selected.ok_or("原片段已移除，请选择要继续编辑的片段")?)
-            }
-            _ => old_clip,
-        }
-        .map(|id| ClipContext::capture(song, id))
-        .transpose()?;
-        let companions = clip
-            .as_ref()
-            .map_or_else(Vec::new, |clip| clip.companions(song));
-        let note_ids = anchor
-            .as_ref()
-            .filter(|target| Some(target.clip) == clip.as_ref().map(|clip| clip.clip))
-            .map_or_else(Vec::new, |target| target.note_ids.clone());
-        ensure(
-            note_ids.is_empty()
-                || clip.as_ref().is_some_and(|clip| {
-                    note_ids
-                        .iter()
-                        .all(|id| clip.notes.iter().any(|note| note.id == *id))
-                }),
-            "原音符选区已变化，请选择当前音符重新发起任务",
-        )?;
-        let range = anchor
-            .and_then(|target| target.first_bar.zip(target.last_bar))
-            .filter(|(first, last)| {
-                *first > 0
-                    && *first <= *last
-                    && *last <= song.timing().last_bar()
-            });
-        let section = if let Some(id) = prior.target.as_ref().and_then(|target| target.section) {
-            Some(if song.section(id).is_ok() {
-                id
-            } else {
-                selected_section.ok_or("原段落已移除，请选择当前段落")?
-            })
-        } else {
-            None
-        };
-        let options = prior.options.clone().unwrap_or_default();
-        self.start_project(
-            song, clip, companions, range, section, note_ids, &prompt, false, options,
-        )
+        self.restart(song,index,selected,selected_section,false)
+    }
+
+    pub(super) fn regenerate(&mut self,song:&Song)->Result<()> {
+        let index=self.pending_task.ok_or("没有可重新生成的原任务")?;
+        self.restart(song,index,None,None,true)
+    }
+
+    fn restart(&mut self,song:&Song,index:usize,selected:Option<u32>,selected_section:Option<u32>,replace:bool)->Result<()> {
+        let prior=self.transcript.entries.get(index).ok_or("无法读取原始制作指令")?;
+        ensure(prior.role==Role::User,"请选择原始用户任务")?;
+        let options=prior.options.clone().unwrap_or_default();
+        ensure(!replace || options.mode==Mode::Edit,"只能重新生成编辑任务")?;
+        let target=prior.target.as_ref().map(|t|t.resolve(song,selected,selected_section)).transpose()?.unwrap_or_default();
+        let companions=target.clip.as_ref().map_or_else(Vec::new,|c|c.companions(song));
+        let prompt=prior.text.clone();
+        self.start_project(song,target.clip,companions,target.range,target.section,target.notes,&prompt,replace,options)
     }
 
     #[cfg(barstride_local_verify)]
@@ -682,6 +680,7 @@ impl Conversation {
             Some(TaskTarget {
                 clip: clip.as_ref().map_or(0, |clip| clip.clip),
                 track: clip.as_ref().map_or(0, |clip| clip.track_number),
+                track_id: clip.as_ref().map(|c|c.track),
                 start,
                 length,
                 section,
@@ -1394,6 +1393,7 @@ impl Conversation {
                                         TaskTarget {
                                             section: group.section_id(),
                                             clip: group.clip,
+                                            track_id: (group.track!=0).then_some(group.track),
                                             track: workbench
                                                 .project
                                                 .tracks

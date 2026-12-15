@@ -482,7 +482,12 @@ impl CandidateGroup {
                         };
                         format!("轨道 #{track} {stage}发送至 Bus #{bus} · {db} dB")
                     }
-                    None => format!("移除轨道 #{track} 至 Bus #{bus} 的发送"),
+                    None => {
+                        let detached = matches!(&self.dependency, Some(GroupDependency::Project(song))
+                            if song.tracks.iter().any(|t|t.id==*track && t.mix_automation.iter()
+                                .any(|lane|lane.target == super::song::ParamTarget::Send {bus:*bus})));
+                        format!("移除轨道 #{track} 至 Bus #{bus} 的发送{}", if detached {"，并停用这条发送的自动化"} else {""})
+                    },
                 }),
                 Change::AddClip { start, length, .. } => {
                     Some(format!("在 {start} tick 新增 {length} ticks 的 MIDI 片段"))
@@ -1520,7 +1525,13 @@ fn project_dependency(before: &Song, current: &Song, change: &Change) -> bool {
             (if *id == 0 { before.master_effects == current.master_effects } else { track(*id) })
                 && sidechain.is_none_or(|link| track(link.source))
         }
-        Change::SetTrackSend { track: id, bus, .. } => {
+        Change::SetTrackSend { track: id, bus, db, .. } => {
+            // 只有删除会分离曲线。调整电平可保留用户刚画的同目标自动化。
+            if db.is_none() {
+                let lane = |song: &Song| song.tracks.iter().find(|t| t.id == *id)
+                    .and_then(|t| t.mix_automation.iter().find(|l| l.target == super::song::ParamTarget::Send {bus:*bus})).cloned();
+                if lane(before) != lane(current) {return false;}
+            }
             let send = |song: &Song| {
                 song.tracks
                     .iter()

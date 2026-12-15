@@ -210,6 +210,7 @@ struct FileEntry {
 }
 
 struct Pending {
+    inputs: Vec<fs::File>,
     source: Song,
     staged: tempfile::TempDir,
     stems: bool,
@@ -344,12 +345,6 @@ impl ExportJob {
         let options = spec.options(source)?;
         spec.end_tick = Some(options.end);
         let mut warnings = Vec::new();
-        let unavailable = source.assets.iter().filter(|a| !a.ready()).count();
-        if unavailable != 0 {
-            warnings.push(format!(
-                "有 {unavailable} 项素材不可用，导出采用当前播放占位。请在工程素材中核对。"
-            ));
-        }
         if stems {
             ensure(!path.try_exists()?, "请为分轨选择新目录")?;
             ensure(!spec.stems.is_empty(), "请选择分轨类型")?;
@@ -426,6 +421,7 @@ impl ExportJob {
             .prefix(".barstride-export-")
             .tempdir_in(parent)?;
         let mut pending = Pending {
+            inputs: wb.engine.render_inputs(source)?,
             source: source.clone(),
             staged,
             stems,
@@ -468,12 +464,20 @@ impl ExportJob {
         }
         let folder = pending.staged.path();
         let current = &mut self.files[pending.index];
+        // 设备断开或目录被整体换掉时，文件句柄仍可能有效。发布前再次核对路径与摘要。
+        pending.inputs.clear();
+        if let (Some(id),Some(tap)) = (current.track,current.tap) {
+            engine.render_inputs(&stem_song(&pending.source,id,tap))?;
+        } else {
+            engine.render_inputs(&pending.source)?;
+        }
         current.frames = inspect(&folder.join(&current.file), &self.spec)?;
         pending.index += 1;
         if let Some(next) = self.files.get(pending.index) {
             self.progress = pending.index as f32 / self.files.len() as f32;
             let song = stem_song(&pending.source, next.track.unwrap(), next.tap.unwrap());
             pending.options.include_master = 0;
+            pending.inputs = engine.render_inputs(&song)?;
             return engine.start_render(&song, &folder.join(&next.file), &mut pending.options);
         }
         let timing = pending.source.timing();

@@ -23,7 +23,8 @@ fn main() {
     fs::write(Path::new(&out).join("factory_sfz.rs"), profiles).expect("写入内置音色入口");
 
     let source = Path::new("src/studio/verify.rs");
-    let local = source.is_file();
+    println!("cargo::rerun-if-env-changed=BARSTRIDE_CORE_ONLY");
+    let local = env::var_os("BARSTRIDE_CORE_ONLY").is_none() && source.is_file();
     let watched = if local {
         source
     } else {

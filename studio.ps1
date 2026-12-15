@@ -1,4 +1,5 @@
 param(
+    [switch]$VerifyCore,
     [switch]$Verify,
     [switch]$VerifyAgent,
     [switch]$BuildCli,
@@ -10,6 +11,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($VerifyCore -and $PSBoundParameters.Count -ne 1) { throw '请单独运行 -VerifyCore' }
 if ($BuildCli -and ($Verify -or $VerifyAgent -or $Project -or $Instrument -or $Effect)) {
     throw '单独使用 -BuildCli 构建命令行。'
 }
@@ -37,7 +39,7 @@ $env:BARSTRIDE_AGENT_ENTRY = Join-Path $PSScriptRoot 'agent/worker.mjs'
 $agentConfig = if ($env:BARSTRIDE_AGENT_CONFIG) {
     [IO.Path]::GetFullPath($env:BARSTRIDE_AGENT_CONFIG, $PSScriptRoot)
 } else { Join-Path $cache 'agent.json' }
-if (Test-Path -LiteralPath $agentConfig) {
+if (!$VerifyCore -and (Test-Path -LiteralPath $agentConfig)) {
     $agent = Get-Content -LiteralPath $agentConfig -Raw -Encoding utf8 | ConvertFrom-Json
     if (!$env:BARSTRIDE_NODE -and $agent.node) {
         $env:BARSTRIDE_NODE = [IO.Path]::GetFullPath($agent.node, $PSScriptRoot)
@@ -70,7 +72,7 @@ if (!(Get-Command cl.exe -ErrorAction SilentlyContinue)) {
 
 Push-Location $PSScriptRoot
 try {
-    $verifyMode = $Verify -or $VerifyAgent
+    $verifyMode = $Verify -or $VerifyAgent -or $VerifyCore
     if (!$verifyMode -or $VerifyAgent) {
         & (Join-Path $PSScriptRoot 'install.ps1') -AgentOnly
     }
@@ -93,6 +95,29 @@ try {
     & $cmake --build $build --config Release --target music_agent_engine
     if ($LASTEXITCODE -ne 0) { throw 'Tracktion 适配库构建失败' }
 
+    if ($VerifyCore) {
+        $dll = Join-Path $build 'Release/music_agent_engine.dll'
+        if (!(Test-Path -LiteralPath $dll)) { $dll = Join-Path $build 'music_agent_engine.dll' }
+        $deps = Join-Path $env:CARGO_TARGET_DIR 'release/deps'
+        $null = New-Item -ItemType Directory -Path $deps -Force
+        Copy-Item -LiteralPath $dll -Destination $deps -Force
+        $priorCore, $priorAudio, $priorPresets = $env:BARSTRIDE_CORE_ONLY, $env:BARSTRIDE_AUDIO_CONFIG, $env:BARSTRIDE_PRESET_DIR
+        try {
+            $env:BARSTRIDE_CORE_ONLY = '1'
+            $env:BARSTRIDE_AUDIO_CONFIG = Join-Path $cache 'core-audio.json'
+            $env:BARSTRIDE_PRESET_DIR = Join-Path $cache 'core-presets'
+            cargo test --locked --release --lib 'reliability::bs_' -- --ignored --test-threads=1 --color never | Tee-Object -Variable report
+            if ($LASTEXITCODE) { throw '核心回归失败' }
+        } finally {
+            $env:BARSTRIDE_CORE_ONLY = $priorCore
+            $env:BARSTRIDE_AUDIO_CONFIG = $priorAudio
+            $env:BARSTRIDE_PRESET_DIR = $priorPresets
+        }
+        foreach ($id in '01','02','03','04','05','06','07','08','25') {
+            if (!($report -match "reliability::bs_${id}_.* \.\.\. ok$")) { throw "未执行 BS-$id" }
+        }
+        return
+    }
     if ($verifyMode) {
         cargo build --locked --release --bin barstride-verify
     } elseif ($BuildCli) {

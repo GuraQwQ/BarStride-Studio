@@ -110,6 +110,15 @@ struct StretchEdit {
     job: super::engine::StretchPreparation,
 }
 
+// 旧的单条恢复记录和新的连续录音队列使用相同的单条格式。
+type Take = (u32, Option<(u32, AudioClip)>, Option<(u32, u32, MidiTake)>);
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TakeFile {
+    Multiple { takes: Vec<Take> },
+    Single(Take),
+}
+
 pub struct Workbench {
     pub project: Song,
     pub path: PathBuf,
@@ -119,6 +128,9 @@ pub struct Workbench {
     pub(super) pending_recording: Option<(u32, AudioClip)>,
     pub(super) recording_kind: Option<RecordingKind>,
     pending_midi: Option<(u32, u32, MidiTake)>,
+    unsaved_takes: Vec<Take>,
+    recovery_queue: std::collections::VecDeque<Take>,
+    recovery_blocked: bool,
     recording_start: u32,
     humming_target: Option<u32>,
     humming_worker: Option<(u32, super::engine::AudioWorker)>,
@@ -130,6 +142,7 @@ pub struct Workbench {
     pub(super) metronome: bool,
     pub(super) count_in: bool,
     pub candidate: Option<Candidate>,
+    review_generation: u64,
     pub(super) candidate_thread: Option<String>,
     pub audition: Option<Audition>,
     pub(super) difference: difference::Difference,
@@ -186,6 +199,9 @@ impl Workbench {
             pending_recording: None,
             recording_kind: None,
             pending_midi: None,
+            unsaved_takes: Vec::new(),
+            recovery_queue: Default::default(),
+            recovery_blocked: false,
             recording_start: 0,
             humming_target: None,
             humming_worker: None,
@@ -198,6 +214,7 @@ impl Workbench {
             count_in: true,
             path,
             candidate: None,
+            review_generation: 0,
             candidate_thread: None,
             audition: None,
             difference: Default::default(),
@@ -218,6 +235,7 @@ impl Workbench {
         // 保留可编辑的工程，插件缺失时可以从轨道移除或重新选择。
         let _ = app.sync_committed();
         if let Err(error) = app.recover_take() {
+            app.recovery_blocked = true;
             app.sync_error = Some(format!("读取待保存录音失败：{error}"));
         }
         Ok(app)
@@ -226,6 +244,7 @@ impl Workbench {
     pub fn save(&mut self) -> Result<()> {
         self.save_project(&self.project, None)?;
         self.saved_revision = self.project.revision;
+        self.clear_saved_takes()?;
         Ok(())
     }
 
@@ -742,6 +761,7 @@ impl Workbench {
         if self.candidate.is_none() {
             self.variant = 0;
         }
+        self.renew_review();
         self.candidate = Some(candidate);
         self.audition_solo = false;
         self.audition_window = None;
@@ -1147,6 +1167,7 @@ impl Workbench {
         ensure(self.candidate.is_none(), "请先审查当前候选")?;
         let (candidate, variants, index, thread) = self.discarded.take().ok_or_else(||super::tool_contract::fault("MISSING_OBJECT","music_script_history",
             "当前工作台没有已放弃的候选。重开工程后请从音乐脚本历史重放，Goal 请从检查点继续"))?;
+        self.renew_review();
         self.candidate = Some(candidate);
         self.candidate_thread = thread;
         self.variants = variants;
@@ -1197,7 +1218,7 @@ impl Workbench {
         self.engine.play(true, Some(tick))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, barstride_local_verify))]
     pub(super) fn start_recording(&mut self, track: u32, tick: u32) -> Result<()> {
         self.start_take(track, tick, None, false)
     }
@@ -1218,6 +1239,7 @@ impl Workbench {
     }
 
     pub(super) fn start_take(&mut self, track: u32, tick: u32, device: Option<&str>, count_in: bool) -> Result<()> {
+        ensure(!self.recovery_blocked, "请先处理无法读取的录音恢复文件，避免覆盖")?;
         ensure(!self.recording_pending(), "请先重试保存上一段录音")?;
         ensure(tick < self.project.timing().end_tick(), "录音起点超出时间轴")?;
         let kind = if device.is_some() { TrackKind::Midi } else { TrackKind::Audio };
@@ -1489,9 +1511,8 @@ impl Workbench {
             stopped?;
         }
         if self.recording_pending() {
-            self.remove_recovery()?;
-            self.pending_recording = None;
-            self.pending_midi = None;
+            self.write_recovery(false)?;
+            self.next_recovery();
             self.recording_kind = None;
         }
         Ok(())
@@ -1508,46 +1529,84 @@ impl Workbench {
         }
     }
 
+    fn write_recovery(&self, include_pending: bool) -> Result<()> {
+        if self.unsaved_takes.is_empty() && self.recovery_queue.is_empty() && !include_pending {
+            return self.remove_recovery();
+        }
+        let mut takes: Vec<_> = self.unsaved_takes.iter().map(|(id,a,m)| (*id,a,m)).collect();
+        if include_pending {
+            takes.push((self.project.next_id, &self.pending_recording, &self.pending_midi));
+        }
+        takes.extend(self.recovery_queue.iter().map(|(id,a,m)| (*id,a,m)));
+        write_file(&self.recovery_path(), |file| {
+            serde_json::to_writer(file, &serde_json::json!({"takes":takes}))?;
+            Ok(())
+        })
+    }
+
+    pub(super) fn clear_saved_takes(&mut self) -> Result<()> {
+        if !self.unsaved_takes.is_empty() {
+            let saved = std::mem::take(&mut self.unsaved_takes);
+            if let Err(error) = self.write_recovery(self.recording_pending()) {
+                self.unsaved_takes = saved;
+                return Err(format!("清理录音恢复记录失败：{error}").into());
+            }
+        }
+        Ok(())
+    }
+
+    fn next_recovery(&mut self) {
+        let (_, audio, midi) = self.recovery_queue.pop_front().unwrap_or_default();
+        self.pending_recording = audio;
+        self.pending_midi = midi;
+    }
+
     fn recover_take(&mut self) -> Result<()> {
         let path = self.recovery_path();
         if !path.try_exists()? { return Ok(()); }
-        let (next_id, audio, midi): (u32, Option<(u32, AudioClip)>, Option<(u32, u32, MidiTake)>) =
-            serde_json::from_reader(std::fs::File::open(path)?)?;
-        ensure(audio.is_some() != midi.is_some(), "待恢复录音格式错误")?;
-        // 恢复期间可能另存过无关修改。只在历史或当前工程确实已有同一录音时清理恢复文件。
-        let recorded = |song: &Song| {
-            if let Some((_, take)) = &audio {
-                return song.tracks.iter().any(|track| track.audio_clips.iter().any(|clip| clip.file == take.file));
-            }
-            let Some((track, start, take)) = &midi else { return false; };
-            song.tracks.iter().filter(|item| item.id == *track).any(|item| item.clips.iter().any(|clip| {
-                if clip.id < next_id || clip.start != *start { return false; }
-                let pattern = song.pattern(clip);
-                pattern.length == take.length && pattern.midi_controls == take.controls
-                    && pattern.notes.iter().map(|&note| Note { id: 0, ..note }).eq(take.notes.iter().copied())
-            }))
+        let takes = match serde_json::from_reader(std::fs::File::open(path)?)? {
+            TakeFile::Single(take) => vec![take],
+            TakeFile::Multiple { takes } => takes,
         };
-        if recorded(&self.project) || self.undo.iter().chain(&self.redo).any(|(song, _)| recorded(song)) {
-            return self.remove_recovery();
+        ensure(!takes.is_empty() && takes.iter().all(|(_,a,m)|a.is_some()!=m.is_some()),"待恢复录音格式错误")?;
+        for (next_id, audio, midi) in takes {
+            // 同时检查撤销与重做历史，覆盖正式文件已替换、恢复文件尚未清理的中断。
+            let recorded = |song: &Song| {
+                if let Some((_, take)) = &audio {
+                    return song.tracks.iter().any(|track| track.audio_clips.iter().any(|clip| clip.file == take.file));
+                }
+                let Some((track, start, take)) = &midi else { return false; };
+                song.tracks.iter().filter(|item| item.id == *track).any(|item| item.clips.iter().any(|clip| {
+                    if clip.id < next_id || clip.start != *start { return false; }
+                    let pattern = song.pattern(clip);
+                    pattern.length == take.length && pattern.midi_controls == take.controls
+                        && pattern.notes.iter().map(|&note| Note { id: 0, ..note }).eq(take.notes.iter().copied())
+                }))
+            };
+            if !recorded(&self.project) && !self.undo.iter().chain(&self.redo).any(|(song, _)| recorded(song)) {
+                self.recovery_queue.push_back((next_id,audio,midi));
+            }
         }
-        self.pending_recording = audio;
-        self.pending_midi = midi;
+        if self.recovery_queue.is_empty() { return self.remove_recovery(); }
+        self.next_recovery();
         Ok(())
     }
 
     pub(super) fn stop_recording(&mut self) -> Result<Option<u32>> {
+        let next_id = self.project.next_id;
         let retry = self.recording_pending();
         let result = self.finish_take();
+        if !self.recording_pending() { return result; }
         if let Err(error) = &result {
-            if self.recording_pending() {
-                write_file(&self.recovery_path(), |file| {
-                    serde_json::to_writer(file, &(self.project.next_id, &self.pending_recording, &self.pending_midi))?;
-                    Ok(())
-                }).map_err(|save| format!("{error}，录音仍在内存中，写入恢复文件失败：{save}"))?;
-            }
-        } else if retry && !self.recording_pending() && let Err(error) = self.remove_recovery() {
+            self.write_recovery(true).map_err(|save| format!("{error}，录音仍在内存中，写入恢复文件失败：{save}"))?;
+            return result;
+        }
+        if !self.autosave && result.as_ref().is_ok_and(Option::is_some) {
+            self.unsaved_takes.push((next_id,self.pending_recording.take(),self.pending_midi.take()));
+        } else if retry && let Err(error) = self.write_recovery(false) {
             self.sync_error = Some(format!("录音已处理，清理恢复文件失败：{error}"));
         }
+        self.next_recovery();
         result
     }
 
@@ -1580,12 +1639,23 @@ impl Workbench {
             }).collect::<Vec<_>>();
             let controls = take.controls.iter().copied().filter(|event| event.tick < length).collect::<Vec<_>>();
             let mut pending = self.project.clone();
-            let created = if notes.is_empty() && controls.is_empty() { None } else {
+            let created = if notes.is_empty() && controls.is_empty() {
+                ensure(take.notes.is_empty() && take.controls.is_empty(), "录音超出了当前时间轴，请调整工程范围后重试")?;
+                None
+            } else {
                 let clip = pending.add_midi_take(*track, *start, length, notes, controls)?;
+                if !self.autosave || self.recovery_path().try_exists()? {
+                    // 保存裁剪和控制器去重后的实际内容，便于重开识别已落盘的同一条录音。
+                    let pattern = pending.pattern(pending.clip(clip).unwrap().1);
+                    self.pending_midi = Some((*track,*start,MidiTake {
+                        length, notes:pattern.notes.iter().map(|&n|Note{id:0,..n}).collect(),
+                        controls:pattern.midi_controls.clone(),
+                    }));
+                    self.write_recovery(true)?;
+                }
                 self.commit(pending, History::New("录制 MIDI 片段".into()), false)?;
                 Some(clip)
             };
-            self.pending_midi = None;
             self.recording_kind = None;
             return Ok(created);
         }
@@ -1602,8 +1672,8 @@ impl Workbench {
             .write(true)
             .open(path)?
             .sync_all()?;
+        if !self.autosave { self.write_recovery(true)?; }
         let result = self.dispatch(Command::Edit(Change::AddAudioClip { track, clip }))?;
-        self.pending_recording = None;
         Ok(result)
     }
 
@@ -1764,6 +1834,8 @@ impl Workbench {
             }
         }
         gather_audio_files(&serde_json::to_value((&self.candidate, &self.variants, &self.discarded))?, &mut files);
+        files.extend(self.unsaved_takes.iter().chain(&self.recovery_queue)
+            .filter_map(|(_,audio,_)|audio.as_ref().map(|(_,clip)|clip.file.clone())));
         files.extend(self.pending_recording.as_ref().map(|(_, clip)| clip.file.clone()));
         files.extend(self.humming_audio.as_ref().map(|(clip, _)| clip.file.clone()));
         for path in [&self.path, &self.path.with_extension("agent.json")] {
@@ -1912,6 +1984,18 @@ impl Workbench {
                 && !output.as_os_str().as_encoded_bytes().contains(&0),
             "请输入有效的 WAV 输出路径",
         )
+    }
+
+    fn renew_review(&mut self) {
+        use std::hash::{BuildHasher, RandomState};
+        self.review_generation = RandomState::new().hash_one(());
+    }
+
+    // 供交互使用，不能用工程修订替代。相同内容被重新安装时也要重新审查。
+    pub fn review_id(&self) -> Result<Option<String>> {
+        Ok(self.candidate_version_id()?.map(|version| format!(
+            "{:016x}-{}-{version}", self.review_generation, self.candidate_thread.as_deref().unwrap_or("")
+        )))
     }
 
     pub fn candidate_version_id(&self) -> Result<Option<String>> {
@@ -2151,7 +2235,11 @@ fn change_label(change: &Change) -> &'static str {
     }
 }
 
-#[cfg(all(test, barstride_local_verify))]
+#[cfg(all(test, windows))]
+#[path = "reliability.rs"]
+mod reliability;
+
+#[cfg(test)]
 pub(super) static HOSTED_ENGINE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(all(test, barstride_local_verify))]

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Protect unsaved edits and recorded takes on close. Reject stale review actions, preserve the original editing scope and check send automation before removing a send.
+- Stop exports when required plugins or project assets are unavailable. Retain frozen stem tails. Run the [core regression suite](docs/building.md#verification) with generated inputs.
 - Search project audio by estimated pitch and duration. Stage slicing, arrangement, pitch, length, gain and fade edits together through the Agent, Music Script or the [restricted CLI and Python client](docs/cli.md).
 - Compare measured mix variants and refine gain under a render budget. Inspect the loudness, peak and stopping reason before auditioning.
 - Review personal sounds for reuse across projects. Compare transcription voices against the source and audition instrument settings with a selected phrase.

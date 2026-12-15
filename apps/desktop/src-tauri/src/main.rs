@@ -134,9 +134,9 @@ fn studio_switch_project(path: PathBuf, create: bool, save_changes: Option<bool>
             opened.prepare_project_switch(save_changes).map_err(|error| error.to_string())?;
         }
         let mut next = StudioSession::open_project(path, create).map_err(|error| error.to_string())?;
-        if let Some(mut previous) = desktop.opened.take() {
-            previous.close();
-            drop(previous);
+        if let Some(previous) = &mut desktop.opened {
+            previous.finish_leave().map_err(|e|e.to_string())?;
+            desktop.opened.take();
             next.restore_project_device();
         }
         desktop.project = next.project_file().to_path_buf();
@@ -204,10 +204,10 @@ fn studio_audio_waveform(clip: u32) -> Result<Value, String> {
 }
 
 #[tauri::command]
-fn studio_dispatch(action: Action) -> Result<Value, String> {
+fn studio_dispatch(action: Action, review_id: Option<String>) -> Result<Value, String> {
     with_session(|session| {
         let created = session
-            .dispatch(action)
+            .checked_dispatch(action, review_id.as_deref())
             .map_err(|error| error.to_string())?;
         Ok(json!({ "snapshot": session.snapshot(), "created": created }))
     })
@@ -330,6 +330,34 @@ fn studio_preview_instrument_macro(track: u32, macro_id: InstrumentMacro, value:
     with_session(|session| session.preview_instrument_macro(track, macro_id, value).map_err(|error| error.to_string()))
 }
 
+fn confirm_close(app: &tauri::AppHandle) -> bool {
+    use tauri::Manager;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_YESNOCANCEL, MB_DEFBUTTON3, MB_ICONWARNING, MB_ICONERROR, IDYES, IDNO};
+    let owner=app.get_webview_window(&app.config().app.windows[0].label)
+        .and_then(|w|w.hwnd().ok()).map_or(std::ptr::null_mut(), |h| h.0);
+    let ask=|message:&str,flags| {
+        let text:Vec<_>=message.encode_utf16().chain([0]).collect();
+        // 所有字符串和窗口句柄在同步对话框返回前有效。
+        let title:Vec<_>="BarStride Studio".encode_utf16().chain([0]).collect();
+        unsafe {MessageBoxW(owner,text.as_ptr(),title.as_ptr(),flags)}
+    };
+    SESSION.with(|slot| {
+        // 原生对话框有自己的消息循环，重复关闭不能再弹第二个。
+        let Ok(mut state)=slot.try_borrow_mut() else {return false};
+        let Some(desktop)=state.as_mut() else {return true};
+        let Some(session)=desktop.opened.as_mut() else {return true};
+        match session.request_close(|| match ask(
+            "工程有未保存的修改。关闭前要保存吗？\n\n是：保存并关闭\n否：放弃未保存修改并关闭\n取消：继续编辑",
+            MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON3) {
+                IDYES=>Some(true), IDNO=>Some(false), _=>None
+            }) {
+            Ok(true)=>{desktop.opened.take(); true},
+            Ok(false)=>false,
+            Err(e)=>{ask(&format!("工程仍保持打开。\n{e}"), MB_ICONERROR); false}
+        }
+    })
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
@@ -393,13 +421,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             studio_preview_instrument_macro,
         ])
         .build(tauri::generate_context!())?;
-    app.run(|_, event| {
-        if matches!(event, tauri::RunEvent::Exit) {
+    app.run(|app, event| {
+        match event {
+            tauri::RunEvent::WindowEvent {label,event:tauri::WindowEvent::CloseRequested {api,..},..}
+                if label==app.config().app.windows[0].label => {
+                if !confirm_close(app) { api.prevent_close(); }
+            }
+            tauri::RunEvent::ExitRequested {api,..} => {
+                if !confirm_close(app) { api.prevent_exit(); }
+            }
+            tauri::RunEvent::Exit => {
             SESSION.with(|slot| {
                 if let Some(Desktop { opened: Some(mut session), .. }) = slot.borrow_mut().take() {
                     session.close();
                 }
             });
+            }
+            _ => {}
         }
     });
     Ok(())

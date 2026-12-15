@@ -173,6 +173,7 @@ export interface CandidateGroup {
 }
 
 export interface Candidate {
+  reviewId: string | null;
   humming?: boolean;
   threadId?: string | null;
   fresh: boolean;
@@ -445,7 +446,7 @@ export type StudioAction =
   | { kind: 'set_track_output'; track: number; bus: number | null }
   | { kind: 'set_track_send'; track: number; bus: number; db: number | null; tap?: SendTap }
   | { kind: 'set_sidechain'; track: number; effectId: number; sidechain: Sidechain | null }
-  | { kind: 'add_track' | 'undo' | 'redo' | 'save' | 'stop' | 'rewind' | 'accept' | 'discard' | 'cancel_agent' | 'reopen_device' | 'cancel_export' | 'restore_candidate' }
+  | { kind: 'add_track' | 'undo' | 'redo' | 'save' | 'stop' | 'rewind' | 'accept' | 'discard' | 'cancel_agent' | 'reopen_device' | 'cancel_export' | 'restore_candidate' | 'regenerate_candidate' }
   | { kind: 'play'; resume?: boolean }
   | { kind: 'create_first_clip'; track?: number }
   | { kind: 'add_clip'; track: number; start: number; length: number }
@@ -538,7 +539,7 @@ export const studio = {
   audioWaveform: (clip: number) => invoke<AudioWaveform | null>('studio_audio_waveform', { clip }),
   analyzeSectionHarmony: (section: number) => invoke<SectionHarmony>('studio_analyze_section_harmony', { section }),
   transport: () => invoke<Transport>('studio_transport'),
-  dispatch: (action: StudioAction) => invoke<{ snapshot: Snapshot; created: number | null }>('studio_dispatch', { action }),
+  dispatch: (action: StudioAction, reviewId?: string | null) => invoke<{ snapshot: Snapshot; created: number | null }>('studio_dispatch', { action, reviewId: reviewId ?? null }),
   previewNote: (track: number, pitch: number, velocity: number) => invoke<void>('studio_preview_note', { track, pitch, velocity }),
   computerMidiNote: (track: number, pitch: number, velocity: number) => invoke<void>('studio_computer_midi_note', { track, pitch, velocity }),
   chooseVst3: () => invoke<string | null>('studio_choose_vst3'),

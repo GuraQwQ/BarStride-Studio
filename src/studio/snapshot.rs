@@ -69,6 +69,10 @@ impl StudioSession {
         transport
     }
 
+    pub fn review_id(&self) -> crate::project::Result<Option<String>> {
+        self.workbench.review_id()
+    }
+
     pub fn context_id(&self) -> crate::project::Result<String> {
         use sha2::{Digest, Sha256};
         let wb = &self.workbench;
@@ -88,7 +92,7 @@ impl StudioSession {
             "context_id":self.context_id()?,
             "revision":wb.project.revision, "saved_revision":wb.saved_revision,
             "playback_revision":wb.playback_revision, "sync_error":wb.sync_error,
-            "candidate_version":wb.candidate_version_id()?, "candidate_thread":wb.candidate_thread,
+            "candidate_review_id":wb.review_id()?, "candidate_version":wb.candidate_version_id()?, "candidate_thread":wb.candidate_thread,
             "thread_id":id, "active_thread":active, "perception":self.conversations.perception(id)?,
             "busy":self.conversations.busy() || self.conversations.goal_busy(),
             "recording":wb.recording.is_some() || wb.recording_pending(),
@@ -188,6 +192,7 @@ impl StudioSession {
                     entry
                 }).collect();
                 json!({
+                    "reviewId":workbench.review_id().ok().flatten(),
                     "fresh": preview.is_ok(), "threadId": workbench.candidate_thread,
                     "humming": candidate.groups.iter().any(|group| group.humming.is_some()),
                     "start": range.start, "end": range.end, "groups": groups,

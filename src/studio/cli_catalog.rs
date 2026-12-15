@@ -64,6 +64,8 @@ fn schema(command: &str) -> Result<Value> {
     };
     selected["properties"]["id"] = json!({});
     selected["properties"]["reply"] = json!({"enum":["compact","full"],"default":"full"});
+    selected["properties"]["if_review"] =
+        json!({"type":"string","description":"审查时看到的 candidate_review_id，候选被替换或改动时拒绝旧动作"});
     selected["properties"]["if_context"] =
         json!({"type":"string","description":"由 capabilities 或精简快照取得的 context_id"});
     selected["properties"]["if_reads"] = json!({"type":"array","minItems":1,"maxItems":32,
@@ -96,6 +98,7 @@ fn access(command: &str) -> &'static str {
         "dispatch.agent_control"
         | "dispatch.send"
         | "dispatch.review_candidate"
+        | "dispatch.regenerate_candidate"
         | "dispatch.resume_agent"
         | "dispatch.cancel_agent" => "agent",
         name if name.starts_with("agent_control.") => "agent",
@@ -162,6 +165,7 @@ fn blocked(command: &str, state: &Value) -> Option<&'static str> {
         | "compare_render"
         | "inspect_candidate"
         | "dispatch.accept"
+        | "dispatch.regenerate_candidate"
         | "dispatch.discard"
         | "dispatch.audition_difference"
             if state["candidate_version"].is_null() =>
@@ -290,7 +294,7 @@ fn contract(name: &str, access: &str) -> Value {
     };
     json!({"name":name,"version":2,"access":access,"projection":projection,
         "dependencies":dependencies,"output_schema":output,
-        "error_codes":["STALE_CONTEXT","MISSING_OBJECT","OUT_OF_SCOPE","LOCKED_OBJECT","UNSUPPORTED_CAPABILITY",
+        "error_codes":["STALE_CONTEXT","STALE_REVIEW","MISSING_OBJECT","OUT_OF_SCOPE","LOCKED_OBJECT","UNSUPPORTED_CAPABILITY",
             "NEEDS_USER_INPUT","BUDGET_EXHAUSTED","ENGINE_FAILURE","IO_FAILURE","INVALID_ARGUMENT"],
         "pagination":match name {"inspect_clip"|"inspect_plugin_parameters"|"inspect_song"|"inspect_assets"|"analyze_transcription"=>Some("next_offset"), _=>None},
         "comparison_render_budget":renders,"fallback":fallback,

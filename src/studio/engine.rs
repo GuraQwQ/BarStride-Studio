@@ -65,7 +65,7 @@ pub(super) struct RenderOptions {
 }
 
 type StartExport =
-    unsafe extern "C" fn(Handle, *const TrackView, usize, ProjectClock, *const u16, *mut RenderOptions) -> u32;
+    unsafe extern "C" fn(Handle, *const TrackView, usize, ProjectClock, *const u16, *mut RenderOptions, *mut u32) -> u32;
 type StepExport = unsafe extern "C" fn(Handle, *mut f32) -> u32;
 type PumpMessages = unsafe extern "C" fn();
 #[cfg(barstride_local_verify)]
@@ -445,7 +445,7 @@ pub struct Engine {
     export_start: StartExport,
     export_step: StepExport,
     export_cancel: Destroy,
-    render_window: StartExport,
+    render_window: unsafe extern "C" fn(Handle, *const TrackView, usize, ProjectClock, *const u16, *mut RenderOptions) -> u32,
     pump_messages: PumpMessages,
     #[cfg(barstride_local_verify)]
     test_block: TestBlock,
@@ -603,7 +603,7 @@ impl Engine {
             let builtin_effect_parameters = *library.get(b"ma_builtin_effect_parameters")?;
             let vst3_effect_parameters = *library.get(b"ma_vst3_effect_parameters")?;
             let set_plugin_parameter = *library.get(b"ma_set_plugin_parameter")?;
-            let export_start = *library.get(b"ma_export_start_spec")?;
+            let export_start = *library.get(b"ma_export_start_checked")?;
             let export_step = *library.get(b"ma_export_step")?;
             let export_cancel = *library.get(b"ma_export_cancel")?;
             let render_window = *library.get(b"ma_render_window_spec")?;
@@ -891,7 +891,10 @@ impl Engine {
     }
 
     fn with_tracks<T>(&self, song: &Song, call: impl FnOnce(&[TrackView], ProjectClock) -> T) -> Result<T> {
-        let project_end = song.end();
+        self.with_tracks_until(song, song.end(), call)
+    }
+
+    fn with_tracks_until<T>(&self, song:&Song, project_end:u32, call:impl FnOnce(&[TrackView], ProjectClock)->T)->Result<T> {
         let available = song.available_assets(&self.asset_folder);
         let song = available.as_ref();
         let projection;
@@ -1488,20 +1491,34 @@ impl Engine {
         )
     }
 
+    pub(super) fn render_inputs(&self, song: &Song) -> Result<Vec<std::fs::File>> {
+        song.render_inputs(&self.asset_folder)
+    }
+
     pub(super) fn start_render(&self, song: &Song, path: &Path, options: &mut RenderOptions) -> Result<()> {
         let path = wide(path);
-        let result = self.with_tracks(song, |tracks, clock| unsafe {
+        let mut missing = [0u32; 2];
+        // 分轨会裁剪路由。冻结音频的尾音仍由原始导出区间决定。
+        let result = self.with_tracks_until(song, options.end, |tracks, clock| unsafe {
             (self.export_start)(
                 self.handle.as_ptr(),
                 tracks.as_ptr(),
                 tracks.len(),
                 clock,
-                path.as_ptr(), options,
+                path.as_ptr(), options, missing.as_mut_ptr(),
             )
         })?;
         match result {
             1 => Ok(()),
-            2 => Err("无法在 WAV 渲染副本中加载轨道乐器、效果或插件参数".into()),
+            3 => {
+                let [track, slot] = missing;
+                let (_, _, path, uid) = song.vst3_slots().find(|s| s.0 == track && s.1 == slot)
+                    .ok_or("离线 VST3 插件槽无效")?;
+                let name = Path::new(path).file_name().unwrap_or_default().to_string_lossy();
+                Err(super::tool_contract::fault("ENGINE_FAILURE", "inspect_engine",
+                    &format!("导出已中止：轨道 #{track} 槽 #{slot} 的 VST3 {name}（类 {}）未能实例化，请重新定位插件",uid.unwrap_or("未知"))))
+            }
+            2 => Err("无法在渲染副本中加载轨道乐器、效果或插件参数".into()),
             _ => Err("无法开始 WAV 导出，请检查输出目录及当前任务".into()),
         }
     }
