@@ -1009,7 +1009,14 @@
   @media (max-width: 1360px) { .arrangement-hint { display: none; } }
   label { font-size: 12px; color: var(--subtle); white-space: nowrap; }
   label input { width: 46px; text-align: center; }
-  .timeline-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; border-top: 1px solid var(--line); background: var(--paper); }
+  /* WebView2 中继承的 scrollbar-color 会覆盖滑块样式，透明边框保留拖动区域。 */
+  .timeline-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; border-top: 1px solid var(--line); background: var(--paper); scrollbar-color: auto; }
+  .timeline-scroll::-webkit-scrollbar:horizontal { height: 12px; }
+  .timeline-scroll::-webkit-scrollbar-button:horizontal { display: none; }
+  .timeline-scroll::-webkit-scrollbar-track:horizontal { background: var(--panel); margin-inline: 5px; }
+  .timeline-scroll::-webkit-scrollbar-thumb:horizontal { min-width: 32px; border-width: 4px 0; background-color: color-mix(in srgb, var(--scroll-thumb) 80%, var(--subtle)); }
+  .timeline-scroll::-webkit-scrollbar-thumb:horizontal:hover { border-width: 3px 0; background-color: var(--scroll-thumb-hover); }
+  .timeline-scroll::-webkit-scrollbar-thumb:horizontal:active { background-color: var(--brand); }
   .timeline { --track-head: clamp(160px, 17vw, 188px); display: grid; grid-template-columns: var(--track-head) var(--timeline-width); width: calc(var(--track-head) + var(--timeline-width)); min-height: 100%; }
   .track-head, .track-title { position: sticky; left: 0; z-index: 3; text-align: left; background: var(--paper); border-right: 1px solid var(--line); border-bottom: 1px solid var(--line-soft); }
   .track-title { z-index: 6; top: 0; padding: 4px 10px; color: var(--subtle); font-size: 11.5px; font-weight: 600; background: var(--panel); }

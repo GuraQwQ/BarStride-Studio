@@ -196,29 +196,7 @@ impl BatchRequest {
         for reference in &self.read_set {
             reference.check(&workbench.project)?;
         }
-        let mut sandbox = Sandbox::new(&workbench.project, None, None, Vec::new(), None);
-        if let Some(candidate) = &workbench.candidate {
-            sandbox.song = workbench.candidate_preview(candidate)?;
-            sandbox.groups = candidate.groups.clone();
-        }
-
-        let prior = sandbox.groups.iter().find_map(|g| g.write_scope.as_ref());
-        let scope = self
-            .scope
-            .map(|s| s.resolve(&workbench.project))
-            .transpose()?;
-        if let (Some(previous), Some(requested)) = (prior, &scope) {
-            ensure(
-                previous == requested,
-                "OUT_OF_SCOPE：追加时请沿用原候选的授权范围",
-            )?;
-        }
-        if let Some(scope) = scope.or_else(|| prior.cloned()) {
-            sandbox.clip = scope.clip;
-            sandbox.anchor = scope.range.clone();
-            sandbox.selected_notes = scope.notes.clone();
-            sandbox.write_scope = Some(scope);
-        }
+        let mut sandbox = Sandbox::from_candidate(workbench, self.scope)?;
         let mut replies = Vec::new();
         for (i, group) in self.groups.into_iter().enumerate() {
             let first = sandbox.groups.len();
@@ -266,6 +244,32 @@ impl BatchRequest {
 }
 
 impl Sandbox {
+    pub(in crate::studio) fn from_candidate(workbench: &Workbench, scope: Option<BatchScope>) -> Result<Self> {
+        let mut sandbox = Sandbox::new(&workbench.project, None, None, Vec::new(), None);
+        if let Some(candidate) = &workbench.candidate {
+            sandbox.song = workbench.candidate_preview(candidate)?;
+            sandbox.groups = candidate.groups.clone();
+        }
+
+        let prior = sandbox.groups.iter().find_map(|g| g.write_scope.as_ref());
+        let scope = scope
+            .map(|s| s.resolve(&workbench.project))
+            .transpose()?;
+        if let (Some(previous), Some(requested)) = (prior, &scope) {
+            ensure(
+                previous == requested,
+                "OUT_OF_SCOPE：追加时请沿用原候选的授权范围",
+            )?;
+        }
+        if let Some(scope) = scope.or_else(|| prior.cloned()) {
+            sandbox.clip = scope.clip;
+            sandbox.anchor = scope.range.clone();
+            sandbox.selected_notes = scope.notes.clone();
+            sandbox.write_scope = Some(scope);
+        }
+        Ok(sandbox)
+    }
+
     fn batch_group(
         &mut self,
         workbench: &Workbench,

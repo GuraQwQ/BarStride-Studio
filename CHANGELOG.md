@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Create a four-part score, revise a phrase and measure track balance with the [Python example](examples/cli/score.py). Review the proposed fader changes before applying them.
+- Reduce FourOsc playback overhead and skip idle pre-roll waits when the built-in drum kit has finished loading.
+
+- Attach external Agents to an open Windows project. Follow incoming edits in the piano roll, adjust proposed notes and review the combined changes before applying them.
+- Use stable stereo positions to keep separated piano and guitar voices together when they cross.
+
 - Compare candidate takes at original relative levels or matched loudness. See which part of each file to judge and whether the listener returned a usable answer.
 - Limit timbre trial renders, inspect close rankings and try paired brightness and body changes on a MIDI phrase. Rerun older staged tone trials to refresh their evidence.
 - Reduce duplicate note detections near the start of a sustained sound in local transcription.

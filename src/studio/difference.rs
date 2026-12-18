@@ -46,41 +46,41 @@ impl Request {
         )?;
         Ok(start)
     }
+}
 
-    fn dependencies(&self, factory: &std::path::Path) -> Vec<PathBuf> {
-        let mut files = std::collections::BTreeSet::new();
-        for song in [&self.original, &self.candidate] {
-            for track in &song.tracks {
-                files.extend(
-                    track
-                        .audio_clips
-                        .iter()
-                        .map(|clip| self.assets.join(&clip.file)),
-                );
-                files.extend(
-                    track
-                        .drum_pads
-                        .values()
-                        .map(|pad| self.assets.join(&pad.file)),
-                );
-                if let Some(frozen) = &track.frozen {
-                    files.insert(self.assets.join(&frozen.audio.file));
-                }
-                if let Some(sfz) = &track.user_sfz {
-                    files.insert(self.assets.join(&sfz.sfz_bundle));
-                }
-                if let Some(entry) =
-                    crate::studio::instrument::track_profile(track).and_then(|p| p.sfz)
-                {
-                    if let Some(folder) = crate::studio::instrument::factory_path(factory, entry).parent() {
-                        files.insert(folder.to_owned());
-                    }
+fn dependencies<'a>(songs: impl IntoIterator<Item = &'a Song>, assets: &std::path::Path, factory: &std::path::Path) -> Vec<PathBuf> {
+    let mut files = std::collections::BTreeSet::new();
+    for song in songs {
+        for track in &song.tracks {
+            files.extend(
+                track
+                    .audio_clips
+                    .iter()
+                    .map(|clip| assets.join(&clip.file)),
+            );
+            files.extend(
+                track
+                    .drum_pads
+                    .values()
+                    .map(|pad| assets.join(&pad.file)),
+            );
+            if let Some(frozen) = &track.frozen {
+                files.insert(assets.join(&frozen.audio.file));
+            }
+            if let Some(sfz) = &track.user_sfz {
+                files.insert(assets.join(&sfz.sfz_bundle));
+            }
+            if let Some(entry) =
+                crate::studio::instrument::track_profile(track).and_then(|p| p.sfz)
+            {
+                if let Some(folder) = crate::studio::instrument::factory_path(factory, entry).parent() {
+                    files.insert(folder.to_owned());
                 }
             }
-            files.extend(song.vst3_slots().map(|(_, _, path, _)| PathBuf::from(path)));
         }
-        files.into_iter().collect()
+        files.extend(song.vst3_slots().map(|(_, _, path, _)| PathBuf::from(path)));
     }
+    files.into_iter().collect()
 }
 
 fn fingerprint(files: &[PathBuf], stop: &Receiver<()>) -> Result<[u8; 32]> {
@@ -88,14 +88,14 @@ fn fingerprint(files: &[PathBuf], stop: &Receiver<()>) -> Result<[u8; 32]> {
     for path in files {
         ensure(
             matches!(stop.try_recv(), Err(TryRecvError::Empty)),
-            "差分任务已取消",
+            "离线渲染已取消",
         )?;
         let (digest, _) = if path.is_dir() {
             bundle_digest(path)
         } else {
             file_digest(path)
         }
-        .map_err(|e| format!("无法核验差分依赖 {}：{e}", path.display()))?;
+        .map_err(|e| format!("无法核验渲染依赖 {}：{e}", path.display()))?;
         hash.update(digest);
     }
     Ok(hash.finalize().into())
@@ -103,6 +103,7 @@ fn fingerprint(files: &[PathBuf], stop: &Receiver<()>) -> Result<[u8; 32]> {
 
 #[derive(Serialize, Deserialize)]
 struct Side {
+    mix: Option<(analysis::MixAnalysisRequest, Option<String>, Vec<u32>)>,
     song: Song,
     assets: PathBuf,
     range: Range<u32>,
@@ -112,9 +113,12 @@ impl Side {
     fn render(self, timing: &mut Timing) -> Result<Vec<u8>> {
         self.song.validate()?;
         let clock = self.song.timing();
+        if let Some((request, _, _)) = &self.mix {
+            ensure(request.range(&self.song)? == self.range, "测量选区与请求不一致")?;
+        }
         ensure(
             !self.range.is_empty() && self.range.end <= clock.end_tick(),
-            "差分选区无效",
+            "离线渲染选区无效",
         )?;
         let start = clock.before_bar(clock.bar_at(self.range.start).saturating_sub(1));
         ensure(
@@ -123,8 +127,31 @@ impl Side {
         )?;
         let folder = std::env::current_dir()?;
         let opened = Instant::now();
-        let engine = Engine::open_render(&folder, self.assets)?;
+        // 仅为独立混音测量分配并行预算。差分已有双进程，插件和采样库保持串行。
+        let threads = if self.mix.is_some() && can_parallelize(&self.song) {
+            let available = std::thread::available_parallelism().map_or(1, |n| n.get());
+            (available / 2).min(8).min(self.song.tracks.len()).max(1) as u32
+        } else {
+            1
+        };
+        let engine = Engine::open_render(&folder, self.assets, threads)?;
         timing.engine_open = micros(opened);
+        if let Some((request, projection, tracks)) = self.mix {
+            let mut measure = |song: &Song, req| analysis::measure_with(
+                &self.song, song, req, self.range.clone(), projection.as_deref(),
+                |excerpt, song| {
+                    let started = Instant::now();
+                    let pcm = engine.render_measurement(song, &folder, excerpt.audio_start..excerpt.end)?;
+                    let elapsed = micros(started);
+                    timing.render += elapsed;
+                    Ok((pcm, elapsed / 1000))
+                },
+            ).map(|(report, _)| report);
+            if tracks.is_empty() {
+                return Ok(serde_json::to_vec(&measure(&self.song, request)?)?);
+            }
+            return Ok(serde_json::to_vec(&analysis::calibrate(&self.song, &tracks, request, measure)?)?);
+        }
         let (pcm, stages) =
             analysis::verified_pcm(&engine, &folder, &self.song, start, self.range)?;
         [timing.render, timing.verify] = stages;
@@ -241,6 +268,73 @@ struct Job {
     paused: bool,
 }
 
+// 只有快照交给子进程。任务被取消、切换工程或关闭会话时，断开的通道会终止子进程。
+pub(in crate::studio) struct MixJob {
+    pub(in crate::studio) tracks: Vec<u32>,
+    pub(in crate::studio) request: analysis::MixAnalysisRequest,
+    revision: u32,
+    review: Option<String>,
+    result: Receiver<std::result::Result<serde_json::Value, String>>,
+    _cancel: mpsc::Sender<()>,
+}
+
+impl MixJob {
+    pub(in crate::studio) fn start(
+        wb: &Workbench,
+        song: Song,
+        request: analysis::MixAnalysisRequest,
+        projection: Option<String>,
+        version: Option<String>,
+        tracks: Vec<u32>,
+    ) -> Result<Self> {
+        let range = request.range(&song)?;
+        let timing = song.timing();
+        let start = timing.before_bar(request.first_bar.saturating_sub(1));
+        ensure(timing.seconds(range.end) - timing.seconds(start) <= 30.0,
+            "渲染文件含预卷最多 30 秒，请缩短范围")?;
+        let review = wb.review_id()?;
+        let assets = wb.path.with_extension("barstride-audio");
+        let files = dependencies([&song], &assets, &wb.engine.factory_folder);
+        let side = serde_json::to_vec(&Side {
+            song,
+            assets: assets.clone(),
+            range,
+            mix: Some((request, projection, tracks.clone())),
+        })?;
+        let (send, result) = mpsc::channel();
+        let (cancel, stop) = mpsc::channel();
+        std::thread::Builder::new().name("mix-measurement".into()).spawn(move || {
+            let run = || -> Result<serde_json::Value> {
+                let started = Instant::now();
+                let before = fingerprint(&files, &stop)?;
+                let (_, bytes) = Worker::start_bytes(&assets, &side)?.finish(started, &stop)?;
+                ensure(fingerprint(&files, &stop)? == before, "测量期间外部依赖已变化，请重试")?;
+                let mut data: serde_json::Value = serde_json::from_slice(&bytes)?;
+                if let Some(evidence) = data.get_mut("evidence") {
+                    evidence["candidate_version"] = serde_json::json!(version);
+                }
+                Ok(data)
+            };
+            let _ = send.send(run().map_err(|e| e.to_string()));
+        })?;
+        Ok(Self { revision: wb.project.revision, review, tracks, request, result, _cancel: cancel })
+    }
+
+    pub(in crate::studio) fn poll(&self, wb: &Workbench) -> Option<Result<serde_json::Value>> {
+        let result = match self.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => return Some(Err("混音测量任务中断".into())),
+        };
+        Some((|| {
+            if wb.project.revision != self.revision || wb.review_id()? != self.review {
+                return Err(crate::studio::tool_contract::fault("STALE_CONTEXT", "snapshot", "测量期间工程或候选已变化，请刷新"));
+            }
+            result.map_err(Into::into)
+        })())
+    }
+}
+
 struct Worker {
     child: Child,
     output: File,
@@ -249,9 +343,13 @@ struct Worker {
 
 impl Worker {
     fn start(side: Side) -> Result<Self> {
-        let scratch = tempfile::tempdir_in(side.assets.parent().ok_or("工程缺少目录")?)?;
+        Self::start_bytes(&side.assets, &serde_json::to_vec(&side)?)
+    }
+
+    fn start_bytes(assets: &std::path::Path, bytes: &[u8]) -> Result<Self> {
+        let scratch = tempfile::tempdir_in(assets.parent().ok_or("工程缺少目录")?)?;
         let mut input = tempfile::tempfile_in(scratch.path())?;
-        input.write_all(&serde_json::to_vec(&side)?)?;
+        input.write_all(bytes)?;
         input.rewind()?;
         let output = tempfile::tempfile_in(scratch.path())?;
         let child = Command::new(std::env::current_exe()?)
@@ -273,19 +371,19 @@ impl Worker {
         while self.child.try_wait()?.is_none() {
             ensure(
                 started.elapsed() < Duration::from_secs(90),
-                "差分渲染超时，请缩短选区或分别试听",
+                "离线渲染超时，请缩短选区",
             )?;
             ensure(
                 matches!(
                     stop.recv_timeout(Duration::from_millis(10)),
                     Err(mpsc::RecvTimeoutError::Timeout)
                 ),
-                "已取消差分",
+                "已取消离线渲染",
             )?;
         }
         ensure(
             self.child.wait()?.success(),
-            "差分渲染进程异常退出，请检查插件或分别试听",
+            "离线渲染进程异常退出，请检查插件",
         )?;
         self.output.rewind()?;
         let mut reader = std::io::BufReader::new(&self.output);
@@ -299,6 +397,13 @@ impl Worker {
         }
         Ok((timing, bytes))
     }
+}
+
+fn can_parallelize(song: &Song) -> bool {
+    use crate::studio::song::BuiltinInstrument::{DrumKit, Synth};
+    song.vst3_slots().next().is_none() && song.tracks.iter().all(|t| {
+        t.user_sfz.is_none() && t.drum_pads.is_empty() && matches!(t.builtin_instrument, Synth | DrumKit)
+    })
 }
 
 fn run_pair(
@@ -328,25 +433,16 @@ fn run_pair(
     let window = frame(request.range.start)..frame(request.range.end);
     // 不并发加载外部插件或大型采样库，避免双重占用和共享外部状态。
     let parallel = std::thread::available_parallelism().is_ok_and(|n| n.get() >= 4)
-        && [&request.original, &request.candidate].iter().all(|song| {
-            song.vst3_slots().next().is_none()
-                && song.tracks.len() <= 8
-                && song.tracks.iter().all(|t| {
-                    t.user_sfz.is_none()
-                        && t.drum_pads.is_empty()
-                        && matches!(
-                            t.builtin_instrument,
-                            crate::studio::song::BuiltinInstrument::Synth
-                                | crate::studio::song::BuiltinInstrument::DrumKit
-                        )
-                })
-        });
+        && [&request.original, &request.candidate].iter()
+            .all(|song| song.tracks.len() <= 8 && can_parallelize(song));
     let first = Worker::start(Side {
+        mix: None,
         song: request.original,
         assets: request.assets.clone(),
         range: request.range.clone(),
     })?;
     let second = Side {
+        mix: None,
         song: request.candidate,
         assets: request.assets,
         range: request.range,
@@ -528,7 +624,7 @@ impl Workbench {
             job.paused = paused;
             return Ok(());
         }
-        let files = request.dependencies(&self.engine.factory_folder);
+        let files = dependencies([&request.original, &request.candidate], &request.assets, &self.engine.factory_folder);
         let cached = self.difference.cache.clone().filter(|a| a.key == key);
         if let Some(audio) = &cached
             && audio.watches.as_ref().is_some_and(|list| {

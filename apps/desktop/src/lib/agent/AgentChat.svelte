@@ -314,6 +314,9 @@
     return { clip: clip.id, track: trackNumber, start: clip.start + first, length: last - first, noteIds: selected.map(note => note.id) };
   });
 
+  const promptHint = $derived(agentSelection.mode === 'ask' ? '询问当前工程或选区' : agentSelection.mode === 'plan' ? '描述要完成的制作目标'
+    : scope?.section ? '描述想为这个段落写怎样的伴奏' : scope && clip?.notes.length ? '描述想怎样修改这个片段' : '描述想写的旋律或节奏');
+
   const statusBadge = $derived.by(() => {
     if (conversation.question) return { label: '待回复', tone: 'warning' as const };
     if (running) return { label: '运行中', tone: 'running' as const };
@@ -961,8 +964,10 @@
         {/if}
         {#if scope || clip || section}
           <div class="anchors composer-scope">
-            {#if pending}<span class="scope-label">接下来修改</span>{/if}
-            {#if scope}<button class="context-chip" type="button" title="定位上下文" onclick={() => onAnchor(scope!)}>{describe(scope)}{scope.noteIds?.length ? ` · ${scope.noteIds.length} 个音符` : ''}</button>
+            {#if pending && !docked}<span class="scope-label">接下来修改</span>{/if}
+            {#if scope}
+              {@const label = describe(scope) + (scope.noteIds?.length ? ` · ${scope.noteIds.length} 个音符` : '')}
+              <button class="context-chip" type="button" title={docked ? `定位上下文 · ${label}` : '定位上下文'} onclick={() => onAnchor(scope!)}>{label}</button>
             {:else}<span class="context-chip muted">整个工程</span>{/if}
             {#if clip || section}<button class="plain context-switch" type="button" onclick={() => { useSelection = !useSelection; }}>{scope ? '切到整个工程' : '绑定当前选区'}</button>{/if}
           </div>
@@ -970,8 +975,7 @@
 
         <textarea id={docked ? 'dock-prompt' : 'agent-prompt'} aria-label="制作指令" bind:this={composer} bind:value={draft} rows="1" maxlength="4000"
           oninput={syncCaret} onclick={syncCaret} onkeyup={syncCaret}
-          onkeydown={composerKey} placeholder={suggestion || (agentSelection.mode === 'ask' ? '询问当前工程或选区（/ 命令 · @ 引用上下文）' : agentSelection.mode === 'plan' ? '描述要完成的制作目标（/ 命令 · @ 引用上下文）'
-            : scope?.section ? '描述想为这个段落写怎样的伴奏（/ 命令 · @ 引用上下文）' : scope && clip?.notes.length ? '描述想怎样修改这个片段（/ 命令 · @ 引用上下文）' : '描述想写的旋律或节奏（/ 命令 · @ 引用上下文）')}></textarea>
+          onkeydown={composerKey} placeholder={suggestion || (docked ? promptHint : `${promptHint}（/ 命令 · @ 引用上下文）`)}></textarea>
 
         {#if suggestion}
           <button type="button" class="suggestion" aria-label="接受预测输入" onclick={() => fill(suggestion!)}>Tab 填入</button>
@@ -1130,6 +1134,7 @@
               <button type="button" class="stop-btn" disabled={busy} onclick={() => void onAct({ kind: 'cancel_agent' })}>停止任务</button>
             {:else}
               {#if (pending || foreignCandidate) && sendMode === 'edit'}
+                {#if docked}<span class="command-hint">/ 命令 · @ 引用</span>{/if}
                 <button type="button" class="replace-btn" disabled={!canSend} onclick={() => void send(true)}>替换候选</button>
               {/if}
               <button class="primary send-btn" type="submit" aria-label="发送" title="发送 (Enter · Shift/Ctrl+Enter 换行)" disabled={!canSend || replacingForeign}>
@@ -1383,13 +1388,30 @@
 
   .conversation-error { margin: 2px 4px 0; color: var(--danger); font-size: 12px; animation: studio-fade-up 150ms var(--ease-out) both; }
   .docked .conversation-scroll { padding: 12px; }
-  .docked .composer-region { padding: 0 8px 8px; }
+  .docked .composer-region { padding: 0 8px 8px; container-type: inline-size; }
   .model-popover:global(.opens-down) {
     bottom: auto;
     top: calc(100% + 8px);
     transform-origin: top left;
     animation-name: studio-pop-down;
   }
-  .docked .composer { padding: 8px 9px 6px; }
-  .docked .model-pill { max-width: 19ch; }
+  .docked .composer { grid-template-columns: minmax(0, 1fr); padding: 10px; gap: 10px; border-radius: 10px; }
+  .docked .composer-scope { justify-content: space-between; flex-wrap: nowrap; gap: 4px; padding: 0; }
+  .docked .composer-scope .context-chip { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 20px; }
+  .docked .context-switch { flex: none; }
+  .docked .composer-bar { border-top: 1px solid var(--line-soft); padding-top: 8px; gap: 8px; }
+  .docked .composer-bar:has(.replace-btn) { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .docked .composer-left { flex: 1; flex-wrap: nowrap; }
+  .docked .mode-anchor { flex: none; }
+  .docked .model-anchor { min-width: 0; margin-left: auto; }
+  .docked .model-pill { max-width: 100%; padding-inline: 5px; }
+  .docked .mode-popover { width: min(224px, calc(100cqi - 64px)); }
+  .docked .submit-group { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+  .docked .replace-btn { font-size: 12px; border-radius: 6px; white-space: nowrap; }
+  .docked .replace-btn:disabled { background: transparent; }
+  .docked .send-btn { display: grid; place-items: center; width: 30px; height: 30px; padding: 0; border-radius: 50%; }
+  .command-hint { color: var(--subtle); font-size: 11.5px; margin-right: auto; white-space: nowrap; }
+  @container (width < 270px) {
+    .command-hint, .docked .assist-badge { display: none; }
+  }
 </style>

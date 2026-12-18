@@ -745,6 +745,12 @@ pub(super) fn connect_voices(notes: &mut [DetectedNote]) {
     let brightness = |n: &DetectedNote| n.evidence["brightness"].as_f64().unwrap_or_default();
     let upper = |n: &DetectedNote| n.evidence["upper_salience"].as_f64().unwrap_or_default();
     let duration = |n: &DetectedNote| (n.end_s - n.start_s).max(PERIOD);
+    let position = |n: &DetectedNote| n.evidence["fundamental_pan"].as_f64();
+    // 分离后的高声部是旋律角色。交叉时，同一音源可能暂时成为伴奏。
+    let stereo_lines = notes.iter().any(|n| n.evidence["upper_line"] == true)
+        && [-1., 1.].into_iter().all(|side| {
+            notes.iter().filter_map(position).filter(|p| p * side > 0.15).take(2).count() == 2
+        });
     let mut voices: Vec<Voice> = Vec::new();
     let mut start = 0;
     while start < notes.len() {
@@ -763,6 +769,16 @@ pub(super) fn connect_voices(notes: &mut [DetectedNote]) {
                 let gap = n.start_s - old.end_s;
                 let step = n.pitch as f64 - old.pitch as f64;
                 let melodic = |role: &str| matches!(role, "lead" | "accompaniment");
+                if stereo_lines && melodic(&n.role) && melodic(&old.role)
+                    && let Some((x, y)) = position(n).zip(position(old))
+                    && x.abs().min(y.abs()) > 0.15
+                {
+                    if (-PERIOD - 1e-6..=1.5).contains(&gap) {
+                        costs[row][col] = (x - y).abs() * 20. + step.abs() * 0.5
+                            + gap.max(0.) * 3. + (brightness(n) - voice.brightness).abs() * 5.;
+                    }
+                    continue;
+                }
                 if n.evidence["upper_line"] == true || old.evidence["upper_line"] == true {
                     if n.evidence["upper_line"] == old.evidence["upper_line"] {
                         costs[row][col] = step.abs().min(12.);
@@ -1040,6 +1056,29 @@ mod tests {
             "{notes:?}"
         );
         assert!(notes.iter().all(|n| n.end_s <= 1. && n.end_s > n.start_s));
+    }
+
+    #[test]
+    fn separated_voices_cross_without_changing_sides() {
+        let mut notes = Vec::new();
+        for (start_s, pitch, pan, upper) in [
+            (0., 60, -0.35, false), (0., 68, 0.35, true),
+            (0.5, 62, 0.35, false), (0.5, 66, -0.35, true),
+        ] {
+            let mut evidence = json!({"fundamental_pan":pan});
+            if upper { evidence["upper_line"] = json!(true); }
+            notes.push(DetectedNote {
+                start_s, end_s: start_s + 0.4, pitch, velocity: 90, confidence: 0.9,
+                role: if upper { "lead" } else { "accompaniment" }.into(),
+                instrument: "piano".into(), alternatives: vec![], evidence,
+            });
+        }
+        connect_voices(&mut notes);
+        assert_eq!(notes[2].evidence["previous_index"], 1);
+        assert_eq!(notes[3].evidence["previous_index"], 0);
+        for n in &mut notes { n.evidence["fundamental_pan"] = json!(0.); }
+        connect_voices(&mut notes);
+        assert_eq!(notes[3].evidence["previous_index"], 1);
     }
 
     #[test]

@@ -1,29 +1,22 @@
 use std::{
-    io::{self, BufRead, Write},
-    path::{Path, PathBuf},
+    io::{self, Read, Write},
+    path::PathBuf,
     sync::mpsc::{self, RecvTimeoutError},
     time::Duration,
 };
 
 use barstride_studio::{
-    project::{Result, ensure, write_file},
-    studio::{
-        transcription::{Query,Listen,Verify,Check},
-        analysis::{CompareRequest, MixAnalysisRequest, compare_render},
-        engine::Engine,
-        session::{script,Action, BatchError, BatchRequest, OverviewQuery, PluginQuery, StudioSession},
-        workbench::{ExcerptRequest, ExcerptSource},
-    },
+    project::{Result, ensure},
+    studio::{engine::Engine, protocol, session::StudioSession},
 };
-use serde::Deserialize;
-use serde_json::{Value, json};
 
-#[path = "cli_catalog.rs"]
-mod catalog;
-
-const VERSION: u32 = 2;
 const HELP: &str = r#"BarStride Studio CLI
-barstride --project <工程.bar> --candidate-only 仅开放查询、无路径测量、候选暂存与恢复。不给外部 Agent 完整命令权限。
+barstride --project <工程.bar> [--attach] [--candidate-only]
+桌面已打开同一工程时自动连接，--attach 要求桌面在线。在线或 --candidate-only 使用内置 Agent 的制作权限，quit 只断开在线连接。
+先用 snapshot(reply:compact) 取得 context_id，再调用 agent_tool(context_id,name,args,scope?)。后续使用最新回执，scope 仅在本轮开始指定。
+整轨授权后可用 propose_mix_calibration（tracks 为 1–8 条来源轨 ID、first_bar、last_bar）实测并暂存推子。propose_track_and_clip 新建轨道可设 db。
+示例 {"op":"agent_tool","context_id":"填写当前值","name":"inspect_song_overview","args":{}}
+listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio_input:true。仅生成本地临时文件，不自动上传。
 个人音色：list_personal_presets（search、instrument、style、pitch、favorite、clip 与 start_s/end_s、offset、limit）
   propose_personal_preset（track、name、instrument、style、range、favorite、preset_id，取候选轨请传 expected_candidate）
   preview_personal_preset（preset_id）返回受管试听路径。review_personal_preset（preset_id、approve）仅用户确认后写入个人库。
@@ -109,7 +102,7 @@ barstride --project <工程.bar> --candidate-only 仅开放查询、无路径测
       后两项另可选 backend=basic_pitch（需 Basic Pitch，鼓组用默认 dsp）。乐器标签仅为假设。核对声部、音头、延音和逐轨响度后再扩展整曲。
       verify_transcription（group、可选 expected_candidate、reference_clip。无 MIDI 参考时仅计检测一致性）
       analyze_mix（first_bar、last_bar，可选 track、source、path、expected_projection、expected_candidate）
-      浮点测量，写 path 时 output 可选 audition（默认 PCM16）或 measurement（Float32）。
+      桌面连接在后台测量，等待期间可手调，STALE_CONTEXT 时刷新后重测。独立非受限模式可写 path，output 可选 audition（默认 PCM16）或 measurement（Float32）。
       inspect_candidate（组摘要最多列 16 个编辑。tone_evidence 为原试奏依据，需同时核对 enabled、fresh 和 projectable。传 group、offset、limit 1–256 分页读取 edit_page.edits）
 渲染：render_excerpt（clip、first_bar、last_bar、path、source 可选 original 或 candidate）
       preview_instrument（path；profile_id 或 vst3_path 二选一，独立渲染试奏 WAV）
@@ -145,6 +138,7 @@ barstride --project <工程.bar> --candidate-only 仅开放查询、无路径测
   set_mix_automation（track、target、points，混音目标同上）
   set_track_frozen（track、frozen；冻结或解冻一条 MIDI 或音频来源轨）
   duplicate_clip、resize_clip、delete_clip、insert_note、edit_note、delete_note、edit_notes
+  edit_candidate_notes（clip、group、operations，只调整候选并保留依赖，需最新 if_review）
   set_midi_controls（clip、controller、points：{tick,value}；tick 小于片段长度，空数组清除该泳道）
     controller 可用 cc64、cc67、cc1、cc11、pitch_bend。CC 取 0–127，弯音取 0–16383，8192 居中。
   set_clip_agent_lock（clip、locked；保护该片段免于候选编辑，可撤销）
@@ -221,385 +215,17 @@ send 可带 mode（ask、plan、edit；默认 edit）、connection、model、thi
 Agent 可用 read_clip_notes_batch 同时读取 2–4 个范围，每个范围独立分页和返回证据。
 Agent 用 propose_mix_automation 或 propose_plugin_parameter 暂存曲线，保留选定小节以外的点。
 Agent 可用 list_instruments 查询音色，用 propose_track_instrument 与 propose_midi_cc 暂存音色或 MIDI 控制点。
-send 可带 tool_catalog（fixed、on_demand）与 music_skills（布尔）。
+send 可带 tool_catalog（默认 on_demand，Goal 默认 fixed）与 music_skills（布尔）。
 轮询 snapshot 的 conversation 查看用量、任务追踪、上下文、计划、Goal 存档与模型设置。
 涉及模型请求的操作为异步，退出前保持会话管道打开。
 "#;
 
-#[derive(schemars::JsonSchema, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-enum Request {
-    Capabilities {
-        thread_id: Option<String>,
-        command: Option<String>,
-        access: Option<String>,
-        #[serde(default)]
-        available_only: bool,
-    },
-    CompareRender {
-        #[serde(flatten)]
-        request: CompareRequest,
-    },
-    ProposeBatch {
-        #[serde(flatten)]
-        request: BatchRequest,
-    },
-    Snapshot,
-    Transport,
-    History,
-    InspectSong { page: Option<OverviewQuery> },
-    InspectPluginParameters {
-        #[serde(default)] source: ExcerptSource,
-        #[serde(flatten)]
-        query: PluginQuery,
-    },
-    TimeMap {
-        #[serde(flatten)]
-        input: barstride_studio::studio::time_map::TimeQuery,
-    },
-    InspectRouting { #[serde(default)] source: ExcerptSource },
-    InspectCandidate { group: Option<u32>, #[serde(default)] offset: usize, limit: Option<usize> },
-    AuthorizeMusicScript { context_id:String, scope:script::Scope, actions:Vec<script::Access>, #[serde(default)] assets:Vec<String> },
-    RunMusicScript { token:String, mode:script::Mode, script:script::Program },
-    PollMusicScript { token:String },
-    CancelMusicScript { token:String },
-    ProposeMusicScript { token:String, preview_id:String },
-    MusicScriptHistory,
-    PrepareBlindReview { audio_listening: bool, #[serde(default)] window_index: usize, #[serde(default)] level_mode: barstride_studio::studio::analysis::ReviewLevel },
-    SubmitBlindReview { review_id:String, judgment:String, status:Option<barstride_studio::studio::JudgmentStatus> },
-    CancelBlindReview,
-    ProposeStudioPass { context_id:String, pass:barstride_studio::studio::production::Pass },
-    InspectArrangement { query: barstride_studio::studio::arrangement_review::Query },
-    InspectMusicBlocks { query: barstride_studio::studio::resource::MusicBlocks },
-    InspectResources { scopes: Vec<barstride_studio::studio::resource::ReadScope> },
-    CheckAudioHypotheses { #[serde(flatten)] query:Check },
-    CompareTranscription { #[serde(flatten)] query: barstride_studio::studio::transcription::Compare },
-    SearchAudio { #[serde(flatten)] query: barstride_studio::studio::audio_index::Query },
-    MatchTimbre { #[serde(flatten)] query: barstride_studio::studio::tone::Query },
-    VerifyTranscription { #[serde(flatten)] query:Verify },
-    AnalyzeTranscription { #[serde(flatten)] query:Query },
-    RenderSource { #[serde(flatten)] listen:Listen, path:PathBuf },
-    InspectAssets { offset: Option<usize>, limit: Option<usize> },
-    ListPersonalPresets {#[serde(flatten)] query:barstride_studio::studio::personal::Search},
-    ProposePersonalPreset {#[serde(flatten)] proposal:barstride_studio::studio::personal::Proposal},
-    ReviewPersonalPreset {preset_id:String,approve:bool},
-    PreviewPersonalPreset {preset_id:String},
-    ListInstruments,
-    ListSurgePatches { #[serde(default)] query: barstride_studio::studio::surge::Query },
-    PreviewInstrument {
-        profile_id: Option<String>,
-        vst3_path: Option<String>,
-        path: PathBuf,
-    },
-    ImportMidi {
-        path: PathBuf,
-        #[serde(default)]
-        start: u32,
-    },
-    ExportMidi {
-        path: PathBuf,
-        #[serde(default)]
-        overwrite: bool,
-    },
-    InspectClip {
-        clip: u32,
-        offset: Option<usize>,
-        limit: Option<usize>,
-        #[serde(default)]
-        start: u32,
-        end: Option<u32>,
-    },
-    AnalyzeHarmony {
-        clip: u32,
-        #[serde(default)]
-        start: u32,
-        end: Option<u32>,
-    },
-    AnalyzeSectionHarmony {
-        section: u32,
-    },
-    FindMotif {
-        clip: u32,
-        start: u32,
-        end: u32,
-        section: u32,
-    },
-    RenderExcerpt {
-        clip: u32,
-        path: PathBuf,
-        #[serde(flatten)]
-        request: ExcerptRequest,
-    },
-    AnalyzeExcerpt {
-        clip: u32,
-        #[serde(default)]
-        measure_audio: bool,
-        #[serde(flatten)]
-        request: ExcerptRequest,
-    },
-    AnalyzeMix {
-        #[serde(flatten)]
-        request: MixAnalysisRequest,
-        path: Option<PathBuf>,
-        expected_projection: Option<String>,
-        expected_candidate: Option<String>,
-    },
-    Dispatch {
-        action: Action,
-    },
-    Quit { save_changes:Option<bool> },
-}
-
-fn dispatch(session: &mut StudioSession, mut input: Value, observed: Option<&str>) -> Result<(Value, bool)> {
-    use barstride_studio::studio::tool_contract::fault;
-    let review=input.as_object_mut().and_then(|obj|obj.remove("if_review"));
-    let expected=review.as_ref().map(|v|v.as_str().ok_or("if_review 需要字符串")).transpose()?;
-    if expected.is_some() && session.review_id()?.as_deref()!=expected {
-        return Err(fault("STALE_REVIEW","inspect_candidate","候选已变化，请刷新并重新审查"));
-    }
-    if let Some(value) = input.as_object_mut().and_then(|obj| obj.remove("if_reads")) {
-        let reads: Vec<barstride_studio::studio::resource::EvidenceRef> = serde_json::from_value(value)?;
-        session.check_resources(&reads)?;
-    }
-    if let Some(guard) = input.as_object_mut().and_then(|obj| obj.remove("if_context")) {
-        let id = guard.as_str().ok_or("if_context 需要 context_id 字符串")?;
-        if id != session.context_id()? { return Err(fault("STALE_CONTEXT","snapshot","工程或会话上下文已变化，请重新读取快照")); }
-    }
-    let compact = match input.get("reply") {
-        None => false,
-        Some(value) if value == "full" => false,
-        Some(value) if value == "compact" => true,
-        _ => return Err("reply 请选择 full 或 compact".into()),
-    };
-    let mut target = json!({});
-    if compact && let Some(action) = input.get("action") {
-        for key in ["kind", "track", "clip", "note", "section", "group", "effect_id", "bus", "tick", "start", "end"] {
-            if let Some(value) = action.get(key).filter(|v| v.is_u64() || key == "kind") {
-                target[key] = value.clone();
-            }
-        }
-        for field in ["note", "after", "before"] {
-            if let Some(id) = action[field]["id"].as_u64().filter(|id| *id != 0) {
-                target["note"] = json!(id);
-                break;
-            }
-        }
-        if action["kind"] == "agent_control" && action["operation"]["op"] == "set_perception_assist" {
-            target["thread_id"] = action["operation"]["thread_id"].clone();
-        }
-    }
-    if input["op"]=="run_music_script" {
-        barstride_studio::studio::tool_contract::budget("script_bytes",0,input["script"].to_string().len(),script::SOURCE)?;
-    }
-    if let Some(obj)=input.as_object_mut(){obj.remove("id");obj.remove("reply");}
-    let request: Request = serde_json::from_value(input)?;
-    let quit = matches!(request, Request::Quit{..});
-    let versioned = matches!(request, Request::InspectArrangement{..} | Request::InspectMusicBlocks{..} | Request::InspectResources{..} | Request::InspectPluginParameters{..}
-        | Request::InspectClip{..} | Request::InspectSong{..} | Request::InspectCandidate{..} | Request::InspectRouting{..}
-        | Request::AnalyzeMix{..} | Request::SearchAudio{..} | Request::ProposeBatch{..} | Request::InspectAssets{..}
-        | Request::AnalyzeTranscription{..} | Request::MatchTimbre{..} | Request::CompareTranscription{..} | Request::Dispatch { action: Action::ProposeBatch{..} });
-    let review_response=matches!(request, Request::InspectCandidate{..} | Request::Snapshot
-        | Request::ProposeBatch{..} | Request::ProposeStudioPass{..} | Request::ProposeMusicScript{..}
-        | Request::Dispatch{..});
-    let mut data = execute(session, request, compact, target, expected.or(observed))?;
-    if data.is_object() && review_response {
-        data["candidate_review_id"]=json!(session.review_id()?);
-    }
-    if versioned && data.is_object() { data["context_id"] = json!(session.context_id()?); }
-    Ok((data, quit))
-}
-
-fn execute(session: &mut StudioSession, request: Request, compact: bool, target: Value, review:Option<&str>) -> Result<Value> {
-    match request {
-        Request::Capabilities { thread_id, command, access, available_only } => {
-            let mut report=catalog::describe(session.cli_context(thread_id.as_deref())?, command.as_deref())?;
-            catalog::filter(&mut report, access.as_deref(), available_only)?;
-            Ok(report)
-        }
-        Request::CheckAudioHypotheses{query}=>session.check_audio_hypotheses(query),
-        Request::CompareTranscription{query}=>session.compare_transcription(query),
-        Request::SearchAudio{query}=>session.search_audio(query),
-        Request::MatchTimbre{query}=>session.match_timbre(query),
-        Request::VerifyTranscription{query}=>session.verify_transcription(query),
-        Request::AnalyzeTranscription{query}=>session.analyze_transcription(query),
-        Request::RenderSource{listen,path}=>session.render_source(listen,&path),
-        Request::CompareRender { request } => {
-            let mut report = compare_render(session, request)?;
-            report["context_id"] = json!(session.context_id()?);
-            Ok(report)
-        }
-        Request::ProposeBatch { request } | Request::Dispatch { action: Action::ProposeBatch { request } } => {
-            let mut data = session.propose_batch(request)?;
-            if !compact {
-                data["snapshot"] = session.snapshot();
-            }
-            Ok(data)
-        }
-        Request::Snapshot if compact => session.cli_context(None),
-        Request::Snapshot => Ok(session.snapshot()),
-        Request::Transport => Ok(serde_json::to_value(session.transport())?),
-        Request::History => Ok(session.history()),
-        Request::TimeMap { input } => session.time_map(input),
-        Request::InspectSong { page: None } => Ok(session.inspect_song()),
-        Request::InspectSong { page: Some(page) } => session.inspect_song_page(page),
-        Request::InspectPluginParameters { query, source } => session.inspect_plugin_parameters(query, source),
-        Request::InspectRouting { source } => session.inspect_routing(source),
-        Request::InspectCandidate {group,offset,limit} => session.inspect_candidate(group,offset,limit),
-        Request::AuthorizeMusicScript{context_id,scope,actions,assets}=>session.authorize_music_script(scope,actions,assets,&context_id),
-        Request::RunMusicScript{token,mode,script}=>session.run_music_script(&token,mode,script),
-        Request::PollMusicScript{token}=>session.poll_music_script(&token,compact),
-        Request::CancelMusicScript{token}=>session.cancel_music_script(&token),
-        Request::ProposeMusicScript{token,preview_id}=>session.propose_music_script(&token,&preview_id),
-        Request::MusicScriptHistory=>Ok(session.music_script_history()),
-        Request::PrepareBlindReview{audio_listening,window_index,level_mode} => session.prepare_blind_review(audio_listening,window_index,level_mode),
-        Request::SubmitBlindReview{review_id,judgment,status} => session.submit_blind_review(&review_id,&judgment,status),
-        Request::CancelBlindReview => { session.cancel_blind_review(); Ok(Value::Null) },
-        Request::ProposeStudioPass {context_id,pass} => session.propose_studio_pass(&context_id, pass),
-        Request::InspectArrangement { query } => session.inspect_arrangement(query),
-        Request::InspectMusicBlocks { query } => session.inspect_music_blocks(query),
-        Request::InspectResources { scopes } => session.inspect_resources(scopes),
-        Request::InspectAssets { offset, limit } => Ok(session.inspect_assets(offset, limit)),
-        Request::ListSurgePatches { query } => barstride_studio::studio::surge::list(query),
-        Request::ListPersonalPresets{query}=>session.list_personal_presets(query),
-        Request::ProposePersonalPreset{proposal}=>session.propose_personal_preset(proposal),
-        Request::ReviewPersonalPreset{preset_id,approve}=>session.review_personal_preset(&preset_id,approve),
-        Request::PreviewPersonalPreset{preset_id}=>Ok(json!({"path":session.preview_personal_preset(&preset_id)?})),
-        Request::ListInstruments => session.list_instruments(),
-        Request::PreviewInstrument {
-            profile_id,
-            vst3_path,
-            path,
-        } => {
-            validate_preview_path(&path)?;
-            let wave = session.preview_instrument(profile_id.as_deref(), vst3_path.as_deref())?;
-            write_file(&path, |file| Ok(file.write_all(&wave)?))?;
-            Ok(Value::Null)
-        }
-        Request::ImportMidi { path, start } => {
-            let imported = session.import_midi(&path, start)?;
-            if compact {
-                let mut state = session.cli_context(None)?;
-                state["imported"] = json!(imported);
-                return Ok(state);
-            }
-            Ok(json!({ "imported": imported, "snapshot": session.snapshot() }))
-        }
-        Request::ExportMidi { path, overwrite } => {
-            session.export_midi(&path, overwrite)?;
-            Ok(Value::Null)
-        }
-        Request::InspectClip { clip, start, end, offset, limit } => {
-            let mut context = session.inspect_clip(clip, start, end)?;
-            let mut data = json!({"start":start, "end":end.unwrap_or(context.length)});
-            if offset.is_some() || limit.is_some() {
-                let total = context.notes.len();
-                let first = offset.unwrap_or_default().min(total);
-                let next = first.saturating_add(limit.unwrap_or(128).clamp(1, 128)).min(total);
-                context.notes = context.notes[first..next].to_vec();
-                data["total"] = json!(total);
-                data["next_offset"] = json!((next < total).then_some(next));
-            }
-            data["clip"] = serde_json::to_value(context)?;
-            Ok(data)
-        }
-        Request::AnalyzeHarmony { clip, start, end } => session.analyze_harmony(clip, start, end),
-        Request::AnalyzeSectionHarmony { section } => session.analyze_section_harmony(section),
-        Request::FindMotif {
-            clip,
-            start,
-            end,
-            section,
-        } => session.find_motif(clip, start, end, section),
-        Request::AnalyzeMix {
-            request,
-            path,
-            expected_projection,
-            expected_candidate,
-        } => Ok(serde_json::to_value(session.analyze_mix(
-            request,
-            path.as_deref(),
-            expected_projection.as_deref(),
-            expected_candidate.as_deref(),
-        )?)?),
-        Request::Dispatch { action } => {
-            let created = session.checked_dispatch(action,review)?;
-            if compact {
-                let mut state = session.compact_result(&target)?;
-                if target["kind"]=="collect_project"{state["collection"]=json!(session.collection);}
-                state["created"] = json!(created);
-                state["target"] = target;
-                return Ok(state);
-            }
-            Ok(json!({ "created": created, "snapshot": session.snapshot() }))
-        }
-        Request::RenderExcerpt {
-            clip,
-            path,
-            request,
-        } => Ok(serde_json::to_value(
-            session.render_excerpt(clip, request, &path)?,
-        )?),
-        Request::AnalyzeExcerpt {
-            clip,
-            request,
-            measure_audio,
-        } => Ok(serde_json::to_value(session.analyze_excerpt(
-            clip,
-            request,
-            measure_audio,
-        )?)?),
-        Request::Quit{save_changes} => {
-            ensure(session.request_close(||save_changes)?, "工程有未保存的修改，请指定 save_changes 或取消退出")?;
-            Ok(Value::Null)
-        },
-    }
-}
-
-fn validate_preview_path(path: &Path) -> Result<()> {
-    ensure(
-        path.is_absolute()
-            && path
-                .extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("wav"))
-            && !path.as_os_str().as_encoded_bytes().contains(&0),
-        "请输入有效的 WAV 输出路径",
-    )
-}
-
-// 受限管道只开放明确列出的查询和候选命令。新增命令默认不开放。
-fn permitted(name:&str)->bool {
-    matches!(name,"capabilities"|"snapshot"|"transport"|"history"|"inspect_song"|"inspect_clip"|"inspect_resources"|"inspect_music_blocks"|"inspect_plugin_parameters"|"inspect_routing"|"inspect_candidate"|"inspect_assets"|"inspect_arrangement"|"time_map"|"analyze_harmony"|"analyze_section_harmony"|"find_motif"|"list_instruments"|"list_surge_patches"|"list_personal_presets"|"preview_personal_preset"|"match_timbre"|"search_audio"|"analyze_transcription"|"check_audio_hypotheses"|"verify_transcription"|"compare_transcription"|"analyze_excerpt"|"analyze_mix"|"propose_batch"|"propose_studio_pass"|"propose_personal_preset"|"dispatch.propose_batch"|"dispatch.restore_candidate"|"quit")
-}
-fn authorize(input:&Value)->Result<()> {
-    let op=input["op"].as_str().unwrap_or_default();
-    let key=if op=="dispatch"{format!("dispatch.{}",input["action"]["kind"].as_str().unwrap_or_default())}else{op.to_owned()};
-    if !permitted(&key) || (op=="quit" && !input["save_changes"].is_null()) || input.get("path").is_some_and(|p|!p.is_null()) ||
-        (op=="capabilities" && input["command"].as_str().is_some_and(|name|!permitted(name)&& !name.starts_with("propose_batch."))) {
-        return Err(barstride_studio::studio::tool_contract::fault("CANDIDATE_ONLY","capabilities","受限 CLI 仅允许查询和暂存，确认或直接编辑请由用户操作"));
-    }
-    Ok(())
-}
-
 fn serve(mut session: StudioSession,restricted:bool) -> Result<()> {
     let (tx, lines) = mpsc::sync_channel(8);
     std::thread::spawn(move || {
-        use barstride_studio::studio::tool_contract::MAX_LINE;
         let mut source = io::stdin().lock();
         loop {
-            let line = (|| -> io::Result<_> {
-                let mut bytes = Vec::new();
-                let mut length = 0usize;
-                loop {
-                    let block = source.fill_buf()?;
-                    if block.is_empty() { return Ok((length != 0).then_some((bytes,length))); }
-                    let newline = block.iter().position(|b| *b == b'\n');
-                    let end = newline.unwrap_or(block.len());
-                    length = length.saturating_add(end);
-                    if length <= MAX_LINE { bytes.extend_from_slice(&block[..end]); }
-                    source.consume(end + usize::from(newline.is_some()));
-                    if newline.is_some() { return Ok(Some((bytes,length))); }
-                }
-            })();
+            let line = protocol::read_request(&mut source);
             match line {
                 Ok(None) => break,
                 Ok(Some(data)) => if tx.send(Ok(data)).is_err() { break; },
@@ -608,7 +234,7 @@ fn serve(mut session: StudioSession,restricted:bool) -> Result<()> {
         }
     });
     let mut output = io::stdout().lock();
-    let mut observed:Option<String>=None;
+    let mut client = protocol::Client::standalone(restricted);
     loop {
         // 播放与候选始终在持有工程会话的线程推进。
         session.advance_headless();
@@ -619,49 +245,13 @@ fn serve(mut session: StudioSession,restricted:bool) -> Result<()> {
                 return session.end_input();
             }
         };
-        let mut id = Value::Null;
-        let mut quit = false;
-        let result = (|| -> Result<Value> {
-            use barstride_studio::studio::tool_contract::{budget,MAX_LINE};
-            budget("jsonl_bytes",0,line.1,MAX_LINE)?;
-            let mut value: Value = serde_json::from_slice(&line.0)?;
-            if let Some(request_id) = value.get_mut("id") {
-                id = request_id.take();
-            }
-            if restricted {authorize(&value)?;}
-            let capabilities=value["op"]=="capabilities";
-            let (mut data, should_quit) = dispatch(&mut session, value, observed.as_deref())?;
-            if let Some(id)=data.get("candidate_review_id") && !capabilities {
-                observed=id.as_str().map(str::to_owned);
-            }
-            if capabilities {
-                data["candidate_only"]=json!(restricted);
-                if restricted {
-                    for field in ["commands","unavailable"] {
-                        if let Some(obj)=data[field].as_object_mut(){obj.retain(|name,_|permitted(name));}
-                    }
-                }
-            }
-            quit = should_quit;
-            Ok(data)
-        })();
-        let reply = match result {
-            Ok(data) => json!({ "version": VERSION, "id": id, "ok": true, "data": data }),
-            Err(error) => {
-                let mut reply = json!({ "version": VERSION, "id": id, "ok": false, "error": error.to_string() });
-                let mut info = barstride_studio::studio::tool_contract::error_info(error.as_ref());
-                if let Some(issue) = error.downcast_ref::<BatchError>() {
-                    info = issue.info.clone();
-                    info["group"] = json!(issue.group);
-                    info["operation"] = json!(issue.operation);
-                    info["tool"] = json!(issue.tool);
-                    info["reason"] = json!(issue.reason);
-                    info["retry"] = json!("propose_batch");
-                }
-                reply["error_info"] = info;
-                reply
-            }
-        };
+        let mut response = client.handle(&mut session, line);
+        while response.is_none() {
+            std::thread::sleep(Duration::from_millis(10));
+            session.advance_headless();
+            response = client.poll_mix(&mut session);
+        }
+        let (reply, quit) = response.unwrap();
         serde_json::to_writer(&mut output, &reply)?;
         writeln!(output)?;
         output.flush()?;
@@ -669,6 +259,35 @@ fn serve(mut session: StudioSession,restricted:bool) -> Result<()> {
             return Ok(());
         }
     }
+}
+
+// 管道内用长度限定请求，超长行只传原始长度。对外仍为同一份 JSONL。
+fn relay(mut pipe: std::fs::File) -> Result<()> {
+    use barstride_studio::studio::tool_contract::MAX_LINE;
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    while let Some((bytes, len)) = protocol::read_request(&mut input)? {
+        let mut header = [0; 9];
+        let delivered = (|| -> io::Result<()> {
+            pipe.write_all(&(len as u64).to_le_bytes())?;
+            if len <= MAX_LINE { pipe.write_all(&bytes)?; }
+            pipe.read_exact(&mut header)
+        })();
+        if delivered.is_err() {
+            let input = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default();
+            writeln!(output, "{}", serde_json::json!({"version":protocol::VERSION,"id":input["id"],
+                "ok":false,"error":"桌面连接已断开。请重新连接并核对当前工程，勿直接重发操作。",
+                "error_info":{"code":"WORKBENCH_DISCONNECTED","recovery":"snapshot"}}))?;
+            output.flush()?;
+            return Ok(());
+        }
+        let length = u64::from_le_bytes(header[1..].try_into().unwrap());
+        ensure(io::copy(&mut (&mut pipe).take(length), &mut output)? == length, "桌面回执中断")?;
+        writeln!(output)?;
+        output.flush()?;
+        if header[0] != 0 { break; }
+    }
+    Ok(())
 }
 
 fn run() -> Result<()> {
@@ -699,8 +318,24 @@ fn run() -> Result<()> {
         "用法：barstride --project <文件> 或 barstride --help",
     )?;
     let path = args.next().map(PathBuf::from).ok_or("请指定工程文件")?;
-    let restricted=match args.next(){None=>false,Some(flag) if flag=="--candidate-only"=>true,_=>return Err("只接受一个工程文件和可选 --candidate-only".into())};
-    ensure(args.next().is_none(), "只接受一个工程文件")?;
+    let mut restricted = false;
+    let mut attach = false;
+    for arg in args {
+        if arg == "--candidate-only" { restricted = true; }
+        else if arg == "--attach" { attach = true; }
+        else { return Err("请指定 --attach 或 --candidate-only".into()); }
+    }
+    if let Ok(project) = std::fs::canonicalize(&path) {
+        use std::os::windows::fs::OpenOptionsExt;
+        // 匿名安全上下文，管道服务端不能模拟调用者权限。
+        match std::fs::File::options().read(true).write(true).security_qos_flags(0)
+            .open(protocol::pipe_name(&project)) {
+            Ok(pipe) => return relay(pipe),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("无法连接桌面工作台：{error}").into()),
+        }
+    }
+    ensure(!attach, "指定工程没有在线桌面工作台")?;
     ensure(!restricted || (path.is_file() && path.extension().is_some_and(|x|x.eq_ignore_ascii_case("bar"))),"受限模式请指定现有 .bar 工程")?;
     serve(StudioSession::open(path)?,restricted)
 }

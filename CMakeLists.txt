@@ -23,7 +23,7 @@ endfunction()
 
 apply_audio_patch("${TRACKTION_SOURCE_DIR}/modules/juce" juce-vst3)
 apply_audio_patch("${TRACKTION_SOURCE_DIR}/modules/juce" juce-vst3-sdk)
-foreach(patch IN ITEMS tracktion-sampler tracktion-count-in tracktion-midi-input tracktion-live-midi tracktion-fourosc-midi tracktion-fourosc-phase tracktion-vst3 tracktion-render-offset)
+foreach(patch IN ITEMS tracktion-sampler tracktion-count-in tracktion-midi-input tracktion-live-midi tracktion-fourosc-delay tracktion-fourosc-midi tracktion-fourosc-buffer tracktion-fourosc-phase tracktion-fourosc-voice tracktion-oscillator-memory tracktion-vst3 tracktion-render-offset tracktion-offline-warmup)
     apply_audio_patch("${TRACKTION_SOURCE_DIR}" ${patch})
 endforeach()
 

@@ -672,3 +672,52 @@ fn bs_23_matched_review_preserves_project() -> Result<()> {
     assert!(original == wb.project);
     Ok(())
 }
+
+#[test]
+#[ignore = "需要同版本引擎"]
+fn bs_26_desktop_and_external_agent_share_review() -> Result<()> {
+    use crate::studio::{protocol::Client, session::Action};
+    use serde_json::{Value, json};
+
+    let dir = tempfile::tempdir_in(std::path::absolute(".barstride")?)?;
+    let path = dir.path().join("在线.bar");
+    let mut session = StudioSession::open(path.clone())?;
+    let clip = session.dispatch(Action::CreateFirstClip { track: None })?.unwrap();
+    let mut client = Client::attached();
+    let mut request = |session: &mut StudioSession, value: Value| {
+        let bytes = serde_json::to_vec(&value).unwrap();
+        let size = bytes.len();
+        client.handle(session, (bytes, size)).expect("非测量命令应立即完成").0
+    };
+    let before = fs::read(&path)?;
+    let context = session.context_id()?;
+    let query = json!({"op":"agent_tool","context_id":context,"name":"time_map","args":{"tick":960}});
+    let clock = request(&mut session, query.clone());
+    assert_eq!(clock["data"]["result"], request(&mut session, json!({"op":"time_map","tick":960}))["data"]);
+    let note = Note { id: 0, start: 0, pitch: 68, length: 240, velocity: 88 };
+    let proposal = request(&mut session, json!({"op":"agent_tool","context_id":context,
+        "name":"propose_note_batch","args":{"clip":clip,"title":"动机",
+        "operations":[{"kind":"insert","note":note}]}}));
+    assert_eq!(proposal["ok"], true, "{proposal}");
+    let id = proposal["data"]["candidate_review_id"].as_str();
+    assert_eq!(id, session.desktop_snapshot(Some(0))["candidate"]["reviewId"].as_str());
+    assert_eq!(request(&mut session, query)["error_info"]["code"], "STALE_CONTEXT");
+    for kind in ["accept", "discard", "add_track"] {
+        let denied = request(&mut session, json!({"op":"dispatch","action":{"kind":kind}}));
+        assert_eq!(denied["error_info"]["code"], "CANDIDATE_ONLY");
+    }
+    let replace = || Action::ProposeInsert { clip, notes: vec![note.clone()], replace: true };
+    session.checked_dispatch(replace(), id)?;
+    let installed = session.review_id()?;
+    let version = session.workbench.candidate_version_id()?;
+    let review = session.prepare_blind_review(true, 0, Default::default())?;
+    session.checked_dispatch(replace(), installed.as_deref())?;
+    assert_eq!(version, session.workbench.candidate_version_id()?);
+    assert!(session.submit_blind_review(review["review_id"].as_str().unwrap(), "无法区分", None).is_err());
+    assert!(session.checked_dispatch(Action::Accept, installed.as_deref()).is_err());
+    let reply = request(&mut session, json!({"op":"quit"}));
+    assert_eq!(reply["ok"], true);
+    assert!(StudioSession::open(path.clone()).is_err());
+    assert_eq!(fs::read(path)?, before);
+    Ok(())
+}

@@ -9,6 +9,8 @@ use super::workbench::Workbench;
 pub(super) struct ReviewTarget {
     pub revision: u32,
     pub candidate_version: String,
+    #[serde(default)]
+    generation: u64,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -24,6 +26,7 @@ impl ReviewTarget {
     pub fn current(workbench: &Workbench) -> Result<Self> {
         Ok(Self {
             revision: workbench.project.revision,
+            generation: workbench.review_generation,
             candidate_version: workbench
                 .candidate_version_id()?
                 .ok_or("没有可复核的候选")?,
@@ -181,7 +184,7 @@ impl BlindReview {
         self.created.elapsed().as_secs() >= 900
             || self.owner != owner
             || wb.project.revision != self.target.revision
-            || wb.candidate.is_none()
+            || wb.candidate.is_none() || wb.review_generation != self.target.generation
     }
 }
 

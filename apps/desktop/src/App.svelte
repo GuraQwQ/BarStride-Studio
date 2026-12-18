@@ -1,5 +1,7 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
+  import { listen } from '@tauri-apps/api/event';
+  import { Follow, type Take } from './lib/agent/follow.svelte';
   import { agentEvent } from './lib/notifications';
   import { chord, commandIds } from './lib/shortcuts';
   import { setLanguage } from './lib/i18n.svelte';
@@ -269,6 +271,41 @@
   const editorEdits = $derived(candidate?.groups
     .filter(group => group.clip === activeClip?.id && group.fresh && group.enabled).flatMap(group => group.edits) ?? []);
 
+  const follow = new Follow();
+  const rollClip = $derived(follow.current?.clip ?? midiClip);
+  const rollTrack = $derived(follow.current
+    ? (candidate?.previewTracks ?? []).find(t => t.id === follow.current?.track)
+        ?? snapshot?.project.tracks.find(t => t.id === follow.current?.track)
+    : activeTrack);
+
+  function openTake(take: Take) {
+    if (mode.view === 'agent') dock();
+    else showEditor();
+    if (knownClips.has(take.clip.id)) select(take.track, take.clip.id);
+  }
+
+  function resumeFollow() {
+    if (snapshot) follow.sync(null, snapshot, true, openTake, true);
+  }
+
+  function takeControl(event: Event) {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    if (target.closest('.piano-roll') && (follow.current || snapshot?.conversation.running)) follow.interact();
+    else if (target.closest('.arrangement-dock, .topbar .switcher') && (follow.current || snapshot?.conversation.running)) follow.stop(true);
+  }
+
+  function editRoll(action: StudioAction) {
+    const take = follow.current;
+    if (!take || action.kind === 'preview_note' || action.kind === 'seek') return act(action);
+    const operations = action.kind === 'edit_notes' ? action.operations
+      : action.kind === 'insert_note' ? [{ kind: 'insert' as const, note: action.note }]
+      : action.kind === 'delete_note' ? [{ kind: 'delete' as const, note: action.note }] : [];
+    if (!operations.length || !('clip' in action) || action.clip !== take.clip.id) return;
+    follow.interact();
+    return act({ kind: 'edit_candidate_notes', clip: take.clip.id, group: take.group, preview: take.token, operations });
+  }
+
   let mutation = 0;
   let readingSnapshot = false;
   let readingTransport = false;
@@ -391,6 +428,7 @@
 
   function showSnapshot(next: Snapshot, action?: StudioAction, created?: number | null) {
     const first = snapshot === null;
+    const previous = snapshot;
     const oldThread = snapshot?.conversations?.activeId;
     const nextThread = next.conversations?.activeId;
     if (oldThread !== nextThread) {
@@ -451,6 +489,19 @@
       const ids = new Set(clip?.notes.map(note => note.id));
       const surviving = selection.notes.filter(id => ids.has(id));
       if (surviving.length !== selection.notes.length) selection.notes = surviving;
+    }
+    if (first || finishedHumming || recording || mode.view === 'diff') follow.stop();
+    else {
+      follow.sync(previous, next, preferences.followAgent, openTake);
+      if (preferences.followAgent && !follow.paused && !follow.current) {
+        const latest = next.candidate?.groups.at(-1);
+        const live = next.agentPreview;
+        if (live && live.token !== previous?.agentPreview?.token) status = live.title;
+        else if (latest && latest.enabled && latest.fresh && next.candidate?.reviewId !== previous?.candidate?.reviewId) {
+          status = latest.mixBefore && latest.mixAfter
+            ? `${latest.title} · ${latest.mixBefore.db} → ${latest.mixAfter.db} dB` : latest.title;
+        }
+      }
     }
     if (finishedHumming && mode.view === 'editor') showDiff();
     if (mode.view === 'diff' && !next.candidate) showEditor();
@@ -767,6 +818,13 @@
   }
 
   onMount(() => {
+    let pending = false;
+    const unlisten = listen('studio-changed', () => { pending = true; }).catch(cause => {
+      error = String(cause);
+    });
+    window.addEventListener('pointerdown', takeControl, true);
+    window.addEventListener('wheel', takeControl, true);
+    window.addEventListener('keydown', takeControl, true);
     void refresh().then(() => {
       if (snapshot?.conversation.settings && !snapshot.conversation.settings.running) {
         void act({ kind: 'agent_control', operation: { op: 'connection', request: { op: 'list' } } });
@@ -774,6 +832,11 @@
     });
     const playing = setInterval(() => { if (transport.playing || transport.countingIn || transport.instrumentPreviewPlaying) void refreshTransport(); }, 33);
     const conversation = setInterval(() => {
+      if (pending && !busy && !projectSwitching && !readingSnapshot) {
+        pending = false;
+        void refresh();
+        return;
+      }
       if (snapshot?.conversation.script_replay?.running || snapshot?.differenceJob.running || snapshot?.conversation.running || snapshot?.conversation.settings?.running || snapshot?.conversation.goal?.status === 'running'
         || snapshot?.conversations?.items.some(item => item.running)
         || snapshot?.separation?.state === 'running' || snapshot?.exportJob?.running || snapshot?.hummingProcessing || snapshot?.stretchProcessing || recording) void refresh();
@@ -784,6 +847,11 @@
     window.addEventListener('blur', releaseComputerKeys);
     document.addEventListener('focusin', pauseComputerTyping);
     return () => {
+      void unlisten.then(stop => stop?.());
+      follow.stop();
+      window.removeEventListener('pointerdown', takeControl, true);
+      window.removeEventListener('wheel', takeControl, true);
+      window.removeEventListener('keydown', takeControl, true);
       window.removeEventListener('keydown', computerKeyDown, true);
       window.removeEventListener('keyup', computerKeyUp, true);
       window.removeEventListener('blur', releaseComputerKeys);
@@ -901,6 +969,10 @@
   function updatePreferences(next: AppPreferences) {
     const octaveChanged = next.keyboardOctave !== preferences.keyboardOctave;
     const velocityChanged = next.keyboardVelocity !== preferences.keyboardVelocity;
+    if (next.followAgent !== preferences.followAgent) {
+      if (next.followAgent) resumeFollow();
+      else follow.stop();
+    }
     preferences = next;
     setLanguage(next.language);
     applyAppearance(next);
@@ -1271,7 +1343,23 @@
               <ReviewBar {candidate} audition={snapshot.audition} auditionSolo={Boolean(auditionConfig?.solo)} {transport} busy={busy || recording}
                 {timeline} onAct={act} onCompare={showDiff} />
             {/if}
-            {#if activeTrack?.kind === 'audio'}
+            {#if follow.current}
+              <div class="follow-strip" data-clip={follow.current.clip.id} data-notes={follow.current.clip.notes.length}>
+                <strong>{follow.current.token ? '制作预览' : '编辑候选'}</strong>
+                {#if follow.choices.length > 1}
+                  <select aria-label="候选片段" value={follow.current.clip.id} onchange={event => follow.choose(Number(event.currentTarget.value), openTake)}>
+                    {#each follow.choices as take}
+                      <option value={take.clip.id}>#{take.group} · {take.title}</option>
+                    {/each}
+                  </select>
+                {/if}
+                <span>{follow.current.title}</span>
+                {#if follow.total}<span class="mono">{follow.count} / {follow.total}</span>{/if}
+                {#if follow.paused}<button class="plain" onclick={resumeFollow}>继续跟随</button>{/if}
+                <button class="plain" onclick={() => follow.stop(true)}>返回工程</button>
+              </div>
+            {/if}
+            {#if !follow.current && activeTrack?.kind === 'audio'}
               <div class="audio-detail">
                 <h2>{activeTrack.name || `音频轨 ${trackNumber}`}</h2>
                 {#if recording && snapshot.recording === activeTrack.id}
@@ -1346,14 +1434,16 @@
               </div>
             {:else}
             {#if snapshot.recordingKind === 'midi' && snapshot.recording === activeTrack?.id}<p class="recording-note" role="status">{transport.countingIn ? '预备拍…' : '正在录弹'}</p>{/if}
-            <PianoRoll clip={midiClip} drumKeys={activeTrack?.instrumentFallback?.drumMap ?? activeTrack?.instrumentProfile?.drumMap} clipLabel={midiClip ? `${activeTrack?.name || `MIDI 轨 ${trackNumber}`} · 全曲${barSpan(midiClip.start, midiClip.start + midiClip.length, timeline)}` : ''}
-              tick={transport.tick} edits={editorEdits} {focus} selectedIds={selection.notes} {loopRange} onLoopRange={changeLoopRange}
-              trackId={selection.track} tracks={snapshot.project.tracks} {timeline}
-              canEditControls={!busy && !recording && !activeTrack?.frozen} canEditNotes={!busy && !recording && !activeTrack?.frozen && !midiClip?.agentLocked}
+            {#key follow.current ? 'candidate' : 'project'}
+            <PianoRoll clip={rollClip} drumKeys={rollTrack?.instrumentFallback?.drumMap ?? rollTrack?.instrumentProfile?.drumMap} clipLabel={rollClip ? `${rollTrack?.name || 'MIDI'} · 全曲${barSpan(rollClip.start, rollClip.start + rollClip.length, timeline)}` : ''}
+              tick={transport.tick} edits={follow.current ? [] : editorEdits} focus={follow.current ? follow.focus : focus} selectedIds={follow.current ? follow.selected : selection.notes} {loopRange} onLoopRange={changeLoopRange}
+              trackId={follow.current && !knownClips.has(follow.current.clip.id) ? null : selection.track} tracks={snapshot.project.tracks} {timeline}
+              canEditControls={!follow.current && !busy && !recording && !activeTrack?.frozen} canEditNotes={!busy && !recording && !rollTrack?.frozen && !rollClip?.agentLocked}
               clipboard={noteClipboard} onCopy={notes => { noteClipboard = notes.map(note => ({ ...note })); }} onGhost={locateGhost}
               onDock={!visibleSidebar || mode.editorPanel !== 'agent' ? dock : undefined}
-              canVary={Boolean(midiClip && !midiClip.agentLocked && !busy && !candidate && !recording)}
-              onSelect={(ids) => { selection.notes = ids; if (ids.length) sectionId = null; }} onEdit={act} />
+              canVary={Boolean(!follow.current && midiClip && !midiClip.agentLocked && !busy && !candidate && !recording)}
+              onSelect={(ids) => { if (follow.current) follow.selected = ids; else selection.notes = ids; if (ids.length) sectionId = null; }} onEdit={editRoll} />
+            {/key}
             {/if}
           </div>
         </main>
@@ -1466,6 +1556,11 @@
 
   <footer class="statusbar" role="status" title={error || snapshot?.hummingError || status || snapshot?.syncError || undefined}>
     {#if snapshot}
+      <button class="plain follow-switch" aria-pressed={preferences.followAgent}
+        onclick={() => updatePreferences({ ...preferences, followAgent: !preferences.followAgent })}>跟随智能体</button>
+      {#if follow.paused && !follow.current && preferences.followAgent}
+        <button class="plain" onclick={resumeFollow}>继续跟随</button>
+      {/if}
       <span>工程修订 {snapshot.project.revision} · {snapshot.project.autosave ? '自动保存' : '手动保存'}</span>
       {#if snapshot.project.dirty}<span class="unsaved">* 未保存</span>{/if}
       <span class:sync-warning={Boolean(snapshot.syncError) || !transport.deviceReady} class="sync-state">
@@ -1750,6 +1845,12 @@
   .editor-main { display: grid; grid-template-rows: var(--arrangement-height) 8px minmax(0,1fr); overflow: hidden; }
   .diff-main { display: flex; flex-direction: column; gap: 8px; overflow: auto; }
   .arrangement-dock { min-height: 0; overflow: auto; }
+  .follow-switch[aria-pressed="true"], .follow-strip strong { color: var(--brand-text); }
+  .follow-strip select { max-width: 32%; font-size: inherit; }
+  .follow-switch::before { content: '○'; margin-right: 5px; }
+  .follow-switch[aria-pressed="true"]::before { content: '●'; }
+  .follow-strip { display: flex; gap: 10px; padding: 3px 10px; align-items: center; background: var(--paper); font-size: 12px; }
+  .follow-strip span:first-of-type { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .roll-panel { flex: 1; display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
   .sidebar { display: flex; flex-direction: column; overflow: hidden; }
   .project-context { display: grid; gap: 8px; padding: 14px; min-width: 0; border-bottom: 1px solid var(--line-soft); }

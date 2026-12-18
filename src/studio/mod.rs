@@ -36,6 +36,7 @@ mod mix_recipe;
 pub mod direction;
 mod project_assets;
 pub mod session;
+pub mod protocol;
 mod snapshot;
 pub mod tool_contract;
 mod user_sfz;

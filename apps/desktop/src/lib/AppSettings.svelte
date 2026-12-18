@@ -92,7 +92,7 @@
   const isDefault = $derived(
     (!limits || limits.batch === 12 && limits.candidate === 64)
     && preferences.language === DEFAULT_PREFERENCES.language
-    && !preferences.asyncQuestions && preferences.notifications && !preferences.predictInput
+    && !preferences.asyncQuestions && preferences.notifications && preferences.followAgent && !preferences.predictInput
     && commandIds.every(id => preferences.shortcuts[id] === defaults[id])
     && preferences.defaultView === DEFAULT_PREFERENCES.defaultView
     && preferences.keyboardOctave === DEFAULT_PREFERENCES.keyboardOctave
@@ -265,6 +265,10 @@
             <label class="field-row">
               <span class="field-label"><strong>系统通知</strong><small>提问、任务完成或候选待审时发送 Windows 通知，不显示对话内容。</small></span>
               <input type="checkbox" role="switch" checked={preferences.notifications} onchange={e => update({notifications: e.currentTarget.checked})} />
+            </label>
+            <label class="field-row">
+              <span class="field-label"><strong>跟随智能体</strong><small>在卷帘中逐步显示制作改动。手动编辑时暂停定位。</small></span>
+              <input type="checkbox" role="switch" checked={preferences.followAgent} onchange={e => update({followAgent: e.currentTarget.checked})} />
             </label>
             <label class="field-row">
               <span class="field-label"><strong>预测输入</strong><small>由当前模型根据对话和可用的工程记忆建议下一条指令。仅在采纳后填入，不自动发送。</small></span>

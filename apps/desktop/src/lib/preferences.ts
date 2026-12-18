@@ -9,6 +9,7 @@ export interface AppPreferences {
   language: 'zh-CN' | 'en';
   asyncQuestions: boolean;
   notifications: boolean;
+  followAgent: boolean;
   predictInput: boolean;
   shortcuts: Shortcuts;
   defaultView: DefaultView;
@@ -25,6 +26,7 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
   language: 'zh-CN',
   asyncQuestions: false,
   notifications: true,
+  followAgent: true,
   predictInput: false,
   shortcuts: defaults,
   defaultView: 'agent',
@@ -54,6 +56,7 @@ export function normalizePreferences(raw: unknown): AppPreferences {
     language: data.language === 'en' ? 'en' : 'zh-CN',
     asyncQuestions: data.asyncQuestions === true,
     notifications: data.notifications !== false,
+    followAgent: data.followAgent !== false,
     predictInput: data.predictInput === true,
     shortcuts: normalizeShortcuts(data.shortcuts),
     defaultView,

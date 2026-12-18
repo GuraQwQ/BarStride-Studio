@@ -25,6 +25,7 @@ pub use super::candidate::{
 #[path = "difference.rs"]
 mod difference;
 pub use difference::run_difference_worker;
+pub(super) use difference::MixJob;
 
 pub enum Command {
     Edit(Change),
@@ -142,7 +143,7 @@ pub struct Workbench {
     pub(super) metronome: bool,
     pub(super) count_in: bool,
     pub candidate: Option<Candidate>,
-    review_generation: u64,
+    pub(super) review_generation: u64,
     pub(super) candidate_thread: Option<String>,
     pub audition: Option<Audition>,
     pub(super) difference: difference::Difference,

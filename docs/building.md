@@ -25,7 +25,7 @@ Run `install.ps1` again after an interrupted download. It prepares the Node work
 
 ## Verification
 
-Run `pwsh -NoProfile -File .\studio.ps1 -VerifyCore` after installation on Windows x64. It builds the native engine, generates its own audio and MIDI in temporary projects and checks all twelve cases, including legacy drum samples, phrase-based tone suggestions and loudness-matched review. This suite requires no model credentials or external test media. Run it separately from the following checks.
+Run `pwsh -NoProfile -File .\studio.ps1 -VerifyCore` after installation on Windows x64. It builds the native engine, generates its own audio and MIDI in temporary projects and checks all thirteen cases, including legacy drum samples, phrase-based tone suggestions and loudness-matched review. This suite requires no model credentials or external test media. Run it separately from the following checks.
 
 ~~~powershell
 $env:CARGO_HOME = "$PWD\.barstride\cargo"

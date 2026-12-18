@@ -161,6 +161,7 @@ enum GroupDependency {
         before: Mix,
         measured: Option<Arc<Song>>,
     },
+    Calibrated(Arc<Song>),
     Project(Arc<Song>),
 }
 
@@ -185,7 +186,7 @@ impl Candidate {
             group.enabled
                 && matches!(
                     &group.dependency,
-                    Some(GroupDependency::Mix { measured: Some(_), .. })
+                    Some(GroupDependency::Mix { measured: Some(_), .. } | GroupDependency::Calibrated(_))
                 )
         })
     }
@@ -534,6 +535,11 @@ impl CandidateGroup {
 
     pub fn range(&self) -> Range<u32> {
         self.clip_start + self.scope.start..self.clip_start + self.scope.end
+    }
+
+    pub(super) fn set_calibration(&mut self, range: Range<u32>, song: &Song) {
+        self.scope = range;
+        self.dependency = Some(GroupDependency::Calibrated(Arc::new(song.clone())));
     }
 
     pub(super) fn set_mix_window(&mut self, range: Range<u32>, measured_song: &Song) {
@@ -1179,6 +1185,14 @@ impl Workbench {
                         .as_ref()
                         .is_none_or(|reference| mix_source_matches(reference, song))
             }
+            Some(GroupDependency::Calibrated(before)) => mix_source_matches(before, song)
+                && before.tracks.iter().zip(&song.tracks).all(|(a, b)| a.role == b.role)
+                && group.changes.iter().all(|change| match change {
+                    Change::Mix { track, .. } => song.tracks.iter().find(|t| t.id == *track).is_some_and(|t|
+                        !t.clips.iter().any(|c| song.clip_agent_locked(c.id))
+                        && !t.audio_clips.iter().any(|c| song.clip_agent_locked(c.id))),
+                    _ => false,
+                }),
             Some(GroupDependency::Project(before)) => group
                 .changes
                 .iter()

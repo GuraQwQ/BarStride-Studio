@@ -306,7 +306,7 @@ pub struct Conversation {
     prediction: Option<String>,
 }
 
-fn memory_view(mut overview: Value, enabled: bool) -> Value {
+pub(super) fn memory_view(mut overview: Value, enabled: bool) -> Value {
     if !enabled {
         overview["memory"] = json!([]);
     }
@@ -444,6 +444,20 @@ impl Conversation {
 
     pub fn is_running(&self) -> bool {
         self.running.is_some()
+    }
+
+    pub(super) fn live_preview(&self) -> Option<&Sandbox> {
+        self.running.as_ref().and_then(|run| run.sandbox.as_ref())
+    }
+
+    pub(super) fn edit_preview(&mut self, wb: &Workbench, token: &str, clip: u32, group: u32,
+        operations: Vec<super::candidate::NoteOperation>) -> Result<()> {
+        let run = self.running.as_mut().ok_or("制作已结束，请在最新候选上修改")?;
+        ensure(run.options.mode == Mode::Edit && run.script.is_none(), "请等待当前工具完成")?;
+        let sandbox = run.sandbox.as_mut().ok_or("未取得制作预览")?;
+        ensure(sandbox.preview_id() == token && sandbox.revision() == wb.project.revision,
+            "制作预览已更新，请重新选择音符")?;
+        sandbox.edit_preview(wb, clip, group, operations)
     }
 
     pub fn active_task(&self) -> Option<usize> {
@@ -760,6 +774,7 @@ impl Conversation {
             reference_notes: note_ids,
             response: String::new(),
             script:None,
+            mix:None,
             last_tool: None,
         };
         let old_clip = self.transcript.last_clip;
@@ -1010,7 +1025,26 @@ impl Conversation {
                 }
             }
             let mut completed=None;
-            let event = if let Some((event,started,mut job))=run.script.take(){
+            let mut mix_ms = None;
+            let mut mix_renders = 0;
+            let event = if let Some((event, started, preview, job)) = run.mix.take() {
+                let pending = if run.sandbox.as_ref().is_some_and(|s| s.preview_id() == preview) {
+                    job.poll(workbench)
+                } else {
+                    Some(Err(super::tool_contract::fault("STALE_CONTEXT", "snapshot", "测量期间预览已手动修改，请重新测量")))
+                };
+                let Some(result) = pending else {
+                    run.mix = Some((event, started, preview, job));
+                    break;
+                };
+                mix_renders = if job.tracks.is_empty() { 1 } else { job.tracks.len() as u64 + 2 };
+                let result = result.and_then(|data| run.sandbox.as_mut().expect("已有测量工作副本")
+                    .finish_mix(workbench, &job, data));
+                mix_ms = Some(result.as_ref().ok().and_then(|v| v["render_ms"].as_u64())
+                    .unwrap_or_else(|| milliseconds(started.elapsed())));
+                completed = Some((started, result));
+                event
+            } else if let Some((event,started,mut job))=run.script.take(){
                 match job.tick(workbench) {
                     Ok(false)=>{run.script=Some((event,started,job));break;}
                     result=>{
@@ -1137,6 +1171,7 @@ impl Conversation {
                         }
                         continue;
                     }
+                    let calibration = name == "propose_mix_calibration" && run.options.mode == Mode::Edit;
                     let budget_exhausted = goal_run
                         && (matches!(
                             name.as_str(),
@@ -1168,6 +1203,15 @@ impl Conversation {
                         Err("用户尚未回复，只可继续与问题无关的只读工作".into())
                     } else if budget_exhausted {
                         Err("已达到 Goal 渲染预算，请提高预算后继续。".into())
+                    } else if name == "analyze_mix" || calibration {
+                        let sandbox = run.sandbox.as_mut().expect("已载入工作副本");
+                        match sandbox.start_mix(workbench, &name, args.clone()) {
+                            Ok(job) => {
+                                run.mix = Some((Event::ToolCall { call_id, name, args, request_id }, started, sandbox.preview_id(), job));
+                                break;
+                            }
+                            Err(e) => Err(e),
+                        }
                     } else if name=="inspect_music_script" && matches!(run.options.mode,Mode::Ask|Mode::Edit) {
                         let sandbox=run.sandbox.as_mut().expect("已有脚本工作副本");
                         match sandbox.start_script(workbench,args,run.options.mode==Mode::Edit,run.deadline) {
@@ -1206,8 +1250,8 @@ impl Conversation {
                     let elapsed_ms = milliseconds(started.elapsed());
                     workbench.render_ceiling.set(None);
                     let (render_count, render_total) = workbench.excerpt_render_stats();
-                    let renders = render_count.saturating_sub(render_stats.0);
-                    let render_ms = milliseconds(render_total.saturating_sub(render_stats.1));
+                    let renders = render_count.saturating_sub(render_stats.0) + mix_renders;
+                    let render_ms = mix_ms.unwrap_or_else(|| milliseconds(render_total.saturating_sub(render_stats.1)));
                     if goal_run && let Some(goal) = self.transcript.goal.as_mut() {
                         goal.renders_used = goal.renders_used.saturating_add(renders);
                         if let Some(a) = goal.attempts.last_mut() {
@@ -1647,6 +1691,7 @@ fn tool_label(name: &str) -> &'static str {
         "propose_track_and_clip" => "暂存编排改动",
         "propose_mix_adjust" => "暂存混音改动",
         "propose_mix_gain" => "测量并暂存轨道增益",
+        "propose_mix_calibration" => "校准分轨响度",
         "refine_mix_gain" => "精修并暂存轨道增益",
         "inspect_plugin_parameters" => "读取插件参数",
         "propose_mix_automation" => "暂存混音自动化",
@@ -1712,6 +1757,7 @@ struct Run {
     reference_notes: Vec<u32>,
     response: String,
     script:Option<(Event,Instant,super::agent_tools::script::Job)>,
+    mix: Option<(Event, Instant, String, super::workbench::MixJob)>,
     last_tool: Option<(String, Value, bool, u8)>,
 }
 

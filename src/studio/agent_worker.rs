@@ -128,7 +128,11 @@ pub fn installed_data_directory() -> Option<PathBuf> {
 }
 
 impl Worker {
-    pub(super) fn spawn() -> Result<Self> {
+    pub(super) fn listening_enabled() -> Result<bool> {
+        Ok(Self::configuration()?.2.audio_listening)
+    }
+
+    fn configuration() -> Result<(PathBuf, PathBuf, AgentConfig)> {
         let installed = installed_runtime();
         let entry = std::env::var_os("BARSTRIDE_AGENT_ENTRY")
             .map(PathBuf::from)
@@ -166,6 +170,13 @@ impl Worker {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => AgentConfig::default(),
             Err(error) => return Err(format!("无法读取模型连接配置：{error}").into()),
         };
+        Ok((entry, config_path, config))
+    }
+
+    pub(super) fn spawn() -> Result<Self> {
+        let installed = installed_runtime();
+        let (entry, config_path, config) = Self::configuration()?;
+        let root = entry.parent().and_then(Path::parent).ok_or("缺少 Agent 工作区目录")?;
         let node = std::env::var_os("BARSTRIDE_NODE")
             .or_else(|| config.node.map(|path| root.join(path).into_os_string()))
             .or_else(|| {

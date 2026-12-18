@@ -1,0 +1,43 @@
+--- a/modules/tracktion_engine/plugins/effects/tracktion_FourOscPlugin.cpp
++++ b/modules/tracktion_engine/plugins/effects/tracktion_FourOscPlugin.cpp
+@@ -1531,2 +1531,3 @@
+         int pos  = fc.bufferStartSample;
++        constexpr int blockSize = 32;
+
+@@ -1534,6 +1535,8 @@
+         {
+-            int thisBlock = std::min (32, todo);
+-
+-            AudioScratchBuffer workBuffer (2, thisBlock);
+-            workBuffer.buffer.clear();
++            const int thisBlock = std::min (blockSize, todo);
++
++            // 每个合成器只需两路 32 帧，不在音频线程上争用全局暂存池。
++            float left[blockSize] {}, right[blockSize] {};
++            float* channels[] { left, right };
++            juce::AudioBuffer<float> workBuffer (channels, 2, thisBlock);
+
+@@ -1552,3 +1555,3 @@
+
+-            applyToBuffer (workBuffer.buffer, midi);
++            applyToBuffer (workBuffer, midi);
+
+@@ -1556,3 +1559,3 @@
+             {
+-                fc.destBuffer->copyFrom (0, pos, workBuffer.buffer, 0, 0, thisBlock);
++                fc.destBuffer->copyFrom (0, pos, workBuffer, 0, 0, thisBlock);
+             }
+@@ -1560,8 +1563,8 @@
+             {
+-                fc.destBuffer->copyFrom (0, pos, workBuffer.buffer, 0, 0, thisBlock);
+-                fc.destBuffer->copyFrom (1, pos, workBuffer.buffer, 1, 0, thisBlock);
+-            }
+-
+-            levelMeasurer.processBuffer (workBuffer.buffer, 0, thisBlock);
++                fc.destBuffer->copyFrom (0, pos, workBuffer, 0, 0, thisBlock);
++                fc.destBuffer->copyFrom (1, pos, workBuffer, 1, 0, thisBlock);
++            }
++
++            levelMeasurer.processBuffer (workBuffer, 0, thisBlock);
+
+             todo -= thisBlock;

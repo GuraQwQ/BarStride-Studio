@@ -2,14 +2,13 @@ diff --git a/modules/tracktion_engine/plugins/effects/tracktion_FourOscPlugin.cp
 index 86acf83..e1bae1e 100644
 --- a/modules/tracktion_engine/plugins/effects/tracktion_FourOscPlugin.cpp
 +++ b/modules/tracktion_engine/plugins/effects/tracktion_FourOscPlugin.cpp
-@@ -387,6 +387,7 @@ public:
+@@ -387,5 +387,6 @@ public:
              lastLegato = paramValue (synth.legato);
              activeNote.reset (newRate, paramValue (synth.legato) / 1000.0f);
              filterFrequencySmoother.reset (newRate, 0.05f);
 +            expression.reset (newRate, 0.005);
  
              for (auto& itr : smoothers)
-                 itr.second.reset (newRate, 0.01f);
 @@ -444,6 +445,19 @@ public:
  
          // Apply ADSR

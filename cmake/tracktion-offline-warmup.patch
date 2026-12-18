@@ -1,0 +1,17 @@
+--- a/modules/tracktion_engine/model/export/tracktion_Renderer.h
++++ b/modules/tracktion_engine/model/export/tracktion_Renderer.h
+@@ -78,4 +78,5 @@
+         bool usePlugins = true;                                 ///< If false, clip/tracks plugins will be ommited from the render
+         bool useMasterPlugins = false;                          ///< If true, master plugins will be included
++        bool waitDuringPrecount = true;
+         bool realTimeRender = false;                            ///< If true, there will be a pause between each rendered block to simulate real-time
+         bool ditheringEnabled = false;                          ///< If true, low-level noise will be added to the output for non-float formats
+--- a/modules/tracktion_engine/playback/graph/tracktion_NodeRenderContext.cpp
++++ b/modules/tracktion_engine/playback/graph/tracktion_NodeRenderContext.cpp
+@@ -294,5 +294,5 @@
+         }
+     }
+-    else
++    else if (r.waitDuringPrecount || r.realTimeRender)
+     {
+         // for the pre-count blocks, sleep to give things a chance to get going

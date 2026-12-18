@@ -235,6 +235,7 @@ pub enum Action {
         clip: u32,
         note: Note,
     },
+    EditCandidateNotes { clip: u32, group: u32, preview: Option<String>, operations: Vec<NoteOperation> },
     EditNotes {
         clip: u32,
         operations: Vec<NoteOperation>,
@@ -1048,9 +1049,16 @@ impl StudioSession {
         self.workbench.set_drum_pad(track, key, Some((name, wav)))
     }
 
+    pub(super) fn check_review(&self, expected: Option<&str>) -> Result<()> {
+        if self.review_id()?.as_deref() != expected {
+            return Err(super::tool_contract::fault("STALE_REVIEW","inspect_candidate","候选已变化，请刷新并重新审查"));
+        }
+        Ok(())
+    }
+
     pub fn checked_dispatch(&mut self, action: Action, expected: Option<&str>) -> Result<Option<u32>> {
         if matches!(&action,
-            Action::Accept | Action::Discard | Action::RegenerateCandidate | Action::ToggleCandidateGroup {..}
+            Action::EditCandidateNotes { .. } | Action::Accept | Action::Discard | Action::RegenerateCandidate | Action::ToggleCandidateGroup {..}
             | Action::ToggleCandidateSection {..} | Action::SelectVariant {..}
             | Action::RedoCandidateArrangement {..} | Action::EditHummingCandidate {..}
             | Action::Audition {..} | Action::AuditionDifference {..} | Action::AuditionHumming
@@ -1062,8 +1070,8 @@ impl StudioSession {
             | Action::ProposeSectionArrangement {replace:true,..} | Action::ProposeSectionsArrangement {replace:true,..}
             | Action::ProposeDrumFill {replace:true,..} | Action::ProposeBassTransition {replace:true,..}
             | Action::ProposeVoiceLeading {replace:true,..}
-        ) && self.workbench.review_id()?.as_deref()!=expected {
-            return Err(super::tool_contract::fault("STALE_REVIEW","inspect_candidate","候选已变化，请刷新并重新审查"));
+        ) {
+            self.check_review(expected)?;
         }
         self.dispatch(action)
     }
@@ -1137,6 +1145,17 @@ impl StudioSession {
                 ensure(!self.conversations.busy() && !self.conversations.goal_busy(), "请先结束当前制作任务")?;
                 limits.save()?;
                 workbench.group_limits=limits;
+                return Ok(None);
+            }
+            Action::EditCandidateNotes { clip, group, preview, operations } => {
+                if let Some(token) = preview {
+                    self.conversations.active_mut().edit_preview(workbench, &token, clip, group, operations)?;
+                } else {
+                    self.check_proposal_ready()?;
+                    let mut sandbox = super::agent_tools::Sandbox::from_candidate(&self.workbench, None)?;
+                    sandbox.edit_preview(&self.workbench, clip, group, operations)?;
+                    sandbox.publish(self)?;
+                }
                 return Ok(None);
             }
             Action::ProposeBatch { request } => return self.propose_batch(request).map(|_| None),

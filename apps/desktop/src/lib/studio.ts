@@ -304,6 +304,7 @@ export type RenderSpec = {
 
 type PatternData = Pick<Clip, 'notes' | 'midiControls'>;
 export interface Snapshot {
+  agentPreview?: { token: string; track: number; group: number; title: string; clip: Clip | null; edits: CandidateEdit[] };
   patternTable?: { token: number; base: number; items: Record<string, PatternData | null> };
   recoverableCandidate?: {version: string; revision: number; groups: number; variants: number} | null;
   groupLimits: { batch: number; candidate: number };
@@ -478,6 +479,7 @@ export type StudioAction =
   | { kind: 'all_notes_off'; track?: number }
   | { kind: 'insert_note' | 'delete_note'; clip: number; note: Note }
   | { kind: 'edit_note'; clip: number; before: Note; after: Note }
+  | { kind: 'edit_candidate_notes'; clip: number; group: number; preview?: string; operations: NoteOperation[] }
   | { kind: 'edit_notes'; clip: number; operations: NoteOperation[] }
   | { kind: 'set_midi_controls'; clip: number; controller: MidiController; points: MidiControlPoint[] }
   | { kind: 'mix'; track: number; mix: Mix }
@@ -544,7 +546,8 @@ function hydrate(view: Snapshot, previous?: Snapshot | null): Snapshot {
     if (!cached) throw new Error('乐句缓存已失效');
     table.items[key] = cached;
   }
-  for (const track of [...view.project.tracks, ...(view.candidate?.previewTracks ?? [])]) {
+  const live = view.agentPreview?.clip;
+  for (const track of [...view.project.tracks, ...(view.candidate?.previewTracks ?? []), ...(live ? [{ clips: [live] }] : [])]) {
     for (const clip of track.clips) {
       if (clip.audio) continue;
       const data = clip.patternKey && table.items[clip.patternKey];

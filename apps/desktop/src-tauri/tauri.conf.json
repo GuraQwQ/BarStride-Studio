@@ -22,6 +22,9 @@
       }
     ],
     "security": {
+      "capabilities": [
+        { "identifier": "studio-events", "windows": ["main"], "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"] }
+      ],
       "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'"
     }
   },

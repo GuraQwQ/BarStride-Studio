@@ -1,5 +1,5 @@
 use super::{Request, Result, Value, json};
-use barstride_studio::studio::session::{BATCH_TOOLS, batch_schema};
+use crate::studio::session::{BATCH_TOOLS, batch_schema};
 use std::sync::OnceLock;
 
 fn catalog() -> &'static Value {
@@ -20,7 +20,7 @@ fn variant(root: &Value, tag: &str, name: &str) -> Result<Value> {
         .find(|(key, _)| *key == name)
         .map(|(_, schema)| schema.clone())
         .ok_or_else(|| {
-            barstride_studio::studio::tool_contract::fault(
+            crate::studio::tool_contract::fault(
                 "UNSUPPORTED_CAPABILITY",
                 "capabilities",
                 &format!("未知命令 {name}，请用 capabilities 查询目录"),
@@ -92,8 +92,10 @@ fn access(command: &str) -> &'static str {
         | "dispatch.toggle_candidate_section"
         | "dispatch.select_variant"
         | "dispatch.redo_candidate_arrangement"
+        | "dispatch.edit_candidate_notes"
         | "dispatch.edit_humming_candidate" => "candidate",
         name if name.starts_with("dispatch.propose_") => "candidate",
+        "agent_tool" => "agent",
         "dispatch" => "by_action",
         "dispatch.agent_control"
         | "dispatch.send"
@@ -222,6 +224,7 @@ fn contract(name: &str, access: &str) -> Value {
         _ => ("project", 0, None),
     };
     let dependencies = match name {
+        "agent_tool" => vec!["context_id","name","args"],
         "dispatch.replay_music_script" | "dispatch.cancel_script_replay" => vec!["change_set_id"],
         "dispatch.stage_script_replay" => vec!["preview_id"],
         "authorize_music_script" => vec!["context_id","scope","actions"],
@@ -239,6 +242,7 @@ fn contract(name: &str, access: &str) -> Value {
         _ => vec![],
     };
     let required = match name {
+        "agent_tool" => vec!["context_id","candidate_review_id","candidate_version","result"],
         "authorize_music_script" => vec!["token","revision","expires_in_seconds"],
         "run_music_script" | "poll_music_script" => vec!["running"],
         "propose_music_script" => vec!["candidate_version","preview_only","change_set_id","groups"],
@@ -302,7 +306,7 @@ fn contract(name: &str, access: &str) -> Value {
 }
 
 pub fn describe(mut state: Value, command: Option<&str>) -> Result<Value> {
-    use barstride_studio::studio::tool_contract::{
+    use crate::studio::tool_contract::{
         GroupLimits, MAX_BATCH_BYTES, MAX_BATCH_ITEMS, MAX_LINE,
     };
     let root = catalog();
@@ -327,12 +331,12 @@ pub fn describe(mut state: Value, command: Option<&str>) -> Result<Value> {
                 digest.update(schema.to_string());
             }
         }
-        barstride_studio::studio::tool_contract::version_id("registry", &digest.finalize())
+        crate::studio::tool_contract::version_id("registry", &digest.finalize())
     }));
     let defs = &root["definitions"];
     let limits: GroupLimits =
         serde_json::from_value(state["group_limits"].clone()).unwrap_or_default();
-    state["limits"] = json!({"music_script":barstride_studio::studio::session::script::limits(),"audio_format":"wav", "seconds_including_preroll":30,
+    state["limits"] = json!({"music_script":crate::studio::session::script::limits(),"audio_format":"wav", "seconds_including_preroll":30,
         "transcription":{"seconds":180,"stem":"HTDemucs 6s","backend":["dsp","basic_pitch"],"models_query":"analyze_transcription","page_limit":256,"timbre_seconds":12,"verify_any_midi":"compare_transcription"},
         "audio_attachments_per_turn":2, "compare_render":{"ab":2,"with_repeats":4},
         "batch_groups":limits.batch, "candidate_groups":limits.candidate,"jsonl_bytes":MAX_LINE,"batch_bytes":MAX_BATCH_BYTES,"batch_items":MAX_BATCH_ITEMS,
@@ -384,6 +388,7 @@ pub fn describe(mut state: Value, command: Option<&str>) -> Result<Value> {
             "inspect_resources" => {
                 json!({"op":name,"scopes":[{"kind":"timeline"},{"kind":"track","track":1}]})
             }
+            "agent_tool" => json!({"op":name,"context_id":state["context_id"].as_str().unwrap_or("填写 context_id"),"name":"inspect_song_overview","args":{}}),
             "prepare_blind_review" => json!({"op":name,"audio_listening":true}),
             "submit_blind_review" => {
                 json!({"op":name,"review_id":"填写当前令牌","status":"indistinguishable","judgment":"无法区分"})

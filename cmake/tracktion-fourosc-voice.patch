@@ -1,0 +1,120 @@
+--- a/modules/tracktion_engine/plugins/effects/tracktion_FourOscPlugin.cpp
++++ b/modules/tracktion_engine/plugins/effects/tracktion_FourOscPlugin.cpp
+@@ -286,4 +286,11 @@
+     {
+-        for (auto p : synth.getAutomatableParameters())
+-            smoothers[p] = {};
++        // 参数及调制矩阵在复音创建前已建立。每个参数只查一次，逐块遍历连续的平滑器。
++        auto params = synth.getAutomatableParameters();
++        slots.reserve ((size_t) params.size());
++        for (auto p : params)
++        {
++            auto mod = synth.modMatrix.find (p);
++            slots.emplace (p, Slot { smoothers.size(), mod == synth.modMatrix.end() ? nullptr : &mod->second });
++            smoothers.emplace_back();
++        }
+     }
+@@ -394,3 +401,3 @@
+             for (auto& itr : smoothers)
+-                itr.second.reset (newRate, 0.01f);
++                itr.reset (newRate, 0.01f);
+         }
+@@ -420,7 +427,8 @@
+
+-        renderBuffer.clear();
++        renderBuffer.clear (0, numSamples);
+
+         // Run oscillators
+-        for (auto& o : oscillators)
+-            o.process (renderBuffer, 0, numSamples);
++        for (size_t i = 0; i < std::size (oscillators); ++i)
++            if (enabled[i])
++                oscillators[i].process (renderBuffer, 0, numSamples);
+
+@@ -429,3 +437,3 @@
+         velocityGain = juce::jlimit (0.0f, 1.0f, velocityGain);
+-        renderBuffer.applyGain (velocityGain);
++        renderBuffer.applyGain (0, numSamples, velocityGain);
+
+@@ -491,3 +499,3 @@
+         for (auto& itr : smoothers)
+-            itr.second.process (numSamples);
++            itr.process (numSamples);
+     }
+@@ -688,5 +696,12 @@
+
++            const auto wave = static_cast<Oscillator::Waves> (int (synth.oscParams[idx]->waveShapeValue.get()));
++            enabled[idx] = wave != Oscillator::none;
++            if (! enabled[idx])
++            {
++                ++idx;
++                continue;
++            }
+             o.setNote (float (note));
+             o.setGain (juce::Decibels::decibelsToGain (paramValue (synth.oscParams[idx]->level)));
+-            o.setWave ((Oscillator::Waves)(int (synth.oscParams[idx]->waveShapeValue.get())));
++            o.setWave (wave);
+             o.setPulseWidth (paramValue (synth.oscParams[idx]->pulseWidth));
+@@ -713,3 +728,3 @@
+ private:
+-    float paramValue (AutomatableParameter::Ptr param)
++    float paramValue (const AutomatableParameter::Ptr& param)
+     {
+@@ -719,15 +734,16 @@
+
+-        auto smoothItr = smoothers.find (param.get());
+-        if (smoothItr == smoothers.end())
++        const auto slot = slots.find (param.get());
++        if (slot == slots.end())
+             return param->getCurrentValue();
+
+-        auto modItr = synth.modMatrix.find (param.get());
+-        if (modItr == synth.modMatrix.end() || ! modItr->second.isModulated())
+-        {
+-            smoothItr->second.setValue (param->getCurrentNormalisedValue());
++        auto& smoother = smoothers[slot->second.index];
++        auto* assignment = slot->second.modulation;
++        if (assignment == nullptr || ! assignment->isModulated())
++        {
++            smoother.setValue (param->getCurrentNormalisedValue());
+
+             if (snapAllValues)
+-                smoothItr->second.snapToValue();
+-
+-            return param->valueRange.convertFrom0to1 (smoothItr->second.getCurrentValue());
++                smoother.snapToValue();
++
++            return param->valueRange.convertFrom0to1 (smoother.getCurrentValue());
+         }
+@@ -737,3 +753,3 @@
+
+-            auto& mod = modItr->second;
++            auto& mod = *assignment;
+
+@@ -749,8 +765,8 @@
+
+-            smoothItr->second.setValue (val);
++            smoother.setValue (val);
+
+             if (snapAllValues)
+-                smoothItr->second.snapToValue();
+-
+-            return param->valueRange.convertFrom0to1 (smoothItr->second.getCurrentValue());
++                smoother.snapToValue();
++
++            return param->valueRange.convertFrom0to1 (smoother.getCurrentValue());
+         }
+@@ -760,4 +776,5 @@
+
+-    juce::AudioBuffer<float> renderBuffer {2, 512};
++    juce::AudioBuffer<float> renderBuffer {2, 32};
+     MultiVoiceOscillator oscillators[4];
++    bool enabled[4] {};
+     ExpEnvelope ampAdsr;
+@@ -776,3 +793,5 @@
+
+-    std::map<AutomatableParameter*, ValueSmoother<float>> smoothers;
++    struct Slot { size_t index; FourOscPlugin::ModAssign* modulation; };
++    std::unordered_map<AutomatableParameter*, Slot> slots;
++    std::vector<ValueSmoother<float>> smoothers;
+ };

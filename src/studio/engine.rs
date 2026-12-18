@@ -542,14 +542,15 @@ impl Engine {
                 }
             }
         }
-        Self::open_engine(folder,asset_folder,hosted,None)
+        Self::open_engine(folder, asset_folder, u32::from(hosted), None)
     }
 
-    pub(super) fn open_render(folder:&Path,asset_folder:PathBuf)->Result<Self> {
-        Self::open_engine(folder,asset_folder,true,Some(folder.to_owned()))
+    pub(super) fn open_render(folder: &Path, asset_folder: PathBuf, threads: u32) -> Result<Self> {
+        Self::open_engine(folder, asset_folder, threads.max(1), Some(folder.to_owned()))
     }
 
-    fn open_engine(folder:&Path,asset_folder:PathBuf,hosted:bool,scratch:Option<PathBuf>)->Result<Self> {
+    // 0 连接真实设备，非零值为虚拟设备的渲染线程预算。
+    fn open_engine(folder: &Path, asset_folder: PathBuf, hosted_threads: u32, scratch: Option<PathBuf>) -> Result<Self> {
         let dll = std::env::current_exe()?.with_file_name("music_agent_engine.dll");
         // 适配库只从当前可执行文件所在目录加载，句柄在库卸载前销毁。
         unsafe {
@@ -632,10 +633,10 @@ impl Engine {
             let factory_folder = std::path::absolute(factory)?;
             let factory = wide(&factory_folder);
             let devices = super::devices::DeviceControl::load(&library)?;
-            let handle = NonNull::new(create(path.as_ptr(), u32::from(hosted), factory.as_ptr()))
+            let handle = NonNull::new(create(path.as_ptr(), hosted_threads, factory.as_ptr()))
                 .ok_or("无法初始化 Tracktion")?;
             Ok(Self {
-                devices: devices.open(handle, hosted),
+                devices: devices.open(handle, hosted_threads != 0),
                 handle,
                 destroy,
                 project,

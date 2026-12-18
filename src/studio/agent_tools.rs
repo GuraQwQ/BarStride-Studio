@@ -33,6 +33,7 @@ use super::{
 pub mod script;
 #[path = "batch.rs"]
 mod batch;
+pub(super) use batch::BatchScope;
 pub use batch::{BATCH_TOOLS, BatchError, BatchGroup, BatchRequest, batch_schema};
 
 fn overview_header(song: &Song) -> Value {
@@ -272,6 +273,48 @@ impl Sandbox {
         )]
     }
 
+    pub(super) fn publish(&mut self, session: &mut super::session::StudioSession) -> Result<()> {
+        let wb = &mut session.workbench;
+        if self.alternatives.is_empty() {
+            wb.stage_batch(Candidate { groups: self.groups.clone() })?;
+        } else {
+            wb.install_variants(self.alternatives.clone(), false)?;
+        }
+        for record in self.script_records.drain(..) {
+            session.conversations.active_mut().record_script(record);
+        }
+        session.conversations.claim_candidate(wb, None)
+    }
+
+    pub(super) fn pending(&self) -> (&[CandidateGroup], &Song) {
+        (&self.groups, &self.song)
+    }
+
+    pub(super) fn preview_id(&self) -> String {
+        format!("{:016x}-{}", self.read_nonce, self.groups.len())
+    }
+
+    // 手势和模型都追加同一种音符组。先用完整 before 验证手势，防止覆盖途中替换的音符。
+    pub(super) fn edit_preview(&mut self, wb: &Workbench, clip: u32, group: u32,
+        ops: Vec<super::candidate::NoteOperation>) -> Result<()> {
+        use super::candidate::{apply_notes, NoteOperation::*};
+        ensure(self.groups.iter().any(|g| g.id == group && g.enabled && g.clip == clip),
+            "跟随的改动组已变化，请重新选择")?;
+        ensure((1..=128).contains(&ops.len()), "每次可修改 1–128 个音符")?;
+        apply_notes(&mut self.song.clone(), clip, ops.clone())?;
+        let operations = ops.into_iter().map(|op| match op {
+            Insert { note } => json!({"kind":"insert","note":note}),
+            Delete { note } => json!({"kind":"delete","id":note.id}),
+            Edit { before, after } => json!({"kind":"edit","id":before.id,"pitch":after.pitch,
+                "start":after.start,"length":after.length,"velocity":after.velocity}),
+        }).collect::<Vec<_>>();
+        self.execute(wb, "propose_note_batch", json!({"clip":clip,"title":"手动调整候选音符",
+            "operations":operations,"depends_on":[group]}))?;
+        Ok(())
+    }
+
+    pub(super) fn has_variants(&self) -> bool { !self.alternatives.is_empty() }
+
     pub(super) fn staged_song(&self) -> Option<&Song> {
         (!self.groups.is_empty()).then_some(&self.song)
     }
@@ -401,6 +444,80 @@ impl Sandbox {
         Ok(json!({"clip": clip.clip, "agent_locked": clip.agent_locked, "start": range.start,
             "end": range.end, "total": total, "notes": notes, "next_offset": (next < total).then_some(next),
             "source": source, "revision": revision, "evidence_ref": reference}))
+    }
+
+    fn mix_query(&self, wb: &Workbench, args: Value) -> Result<(&Song, MixAnalysisRequest)> {
+        let request: MixAnalysisRequest = read(args)?;
+        ensure(wb.project.revision == self.base.revision, "工程已修改，请重新发送分析请求")?;
+        let song = match request.source {
+            ExcerptSource::Original => &self.base,
+            ExcerptSource::Candidate => self.staged_song().ok_or("没有已暂存的候选")?,
+        };
+        Ok((song, request))
+    }
+
+    pub(super) fn start_mix(&mut self, wb: &Workbench, name: &str, args: Value) -> Result<super::workbench::MixJob> {
+        self.count_call()?;
+        if name == "analyze_mix" {
+            let (song, request) = self.mix_query(wb, args)?;
+            return super::workbench::MixJob::start(wb, song.clone(), request, None, None, vec![]);
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Query { tracks: Vec<u32>, first_bar: u32, last_bar: u32 }
+        let Query { tracks, first_bar, last_bar } = read(args)?;
+        ensure(self.base.revision == wb.project.revision && self.alternatives.is_empty(),
+            "请刷新后在单一候选上校准")?;
+        ensure(self.write_scope.is_none() && self.section.is_none(), "OUT_OF_SCOPE：整轨校准需在整个工程中操作")?;
+        ensure((1..=8).contains(&tracks.len()), "请指定 1–8 条校准轨道")?;
+        ensure(!self.song.tracks.iter().any(|t| t.mix.solo), "请先关闭独奏")?;
+        for (i, &id) in tracks.iter().enumerate() {
+            ensure(!tracks[..i].contains(&id), "轨道重复")?;
+            let t = self.song.tracks.iter().find(|t| t.id == id).ok_or("未找到目标轨道")?;
+            ensure(t.kind != super::song::TrackKind::Bus && t.frozen.is_none() && !t.mix.muted,
+                "请选择未冻结、未静音的来源轨")?;
+            ensure(!t.mix_automation.iter().any(|l| matches!(l.target, ParamTarget::Volume | ParamTarget::Mute)),
+                "轨道已有音量或静音自动化")?;
+            ensure(!self.song.creative_rules.iter().any(|r| r.track == id && r.hold_mix)
+                && !t.clips.iter().any(|c| self.song.clip_agent_locked(c.id))
+                && !t.audio_clips.iter().any(|c| self.song.clip_agent_locked(c.id)), "轨道混音或片段受保护")?;
+        }
+        wb.group_limits.check(&self.groups, 1, [tracks.len(), 0])?;
+        let request = MixAnalysisRequest {
+            first_bar, last_bar, track: None, output: analysis::MixOutput::Measurement,
+            source: if self.groups.is_empty() { ExcerptSource::Original } else { ExcerptSource::Candidate },
+        };
+        super::workbench::MixJob::start(wb, self.song.clone(), request, None, None, tracks)
+    }
+
+    pub(super) fn finish_mix(&mut self, wb: &Workbench, job: &super::workbench::MixJob, data: Value) -> Result<Value> {
+        if job.tracks.is_empty() { return Ok(data); }
+        let rows = data["tracks"].as_array().ok_or("缺少分轨测量")?;
+        ensure(rows.len() == job.tracks.len(), "分轨数不一致")?;
+        let mut changes = Vec::new();
+        for (&track, row) in job.tracks.iter().zip(rows) {
+            let mut mix = self.song.tracks.iter().find(|t| t.id == track).ok_or("目标轨道已变化")?.mix;
+            ensure(row["track"] == track && row["before_db"] == mix.db, "校准来源已变化")?;
+            let db = serde_json::from_value::<i32>(row["db"].clone())?;
+            if db != mix.db {
+                mix.db = db;
+                changes.push(Change::Mix { track, mix });
+            }
+        }
+        if changes.is_empty() { return Ok(data); }
+        let range = job.request.range(&self.song)?;
+        let mut group = Workbench::build_group(&self.song, PlannedGroup {
+            title: "校准分轨响度".into(),
+            rationale: format!("{}，按 {} 条分轨独听响度调整整轨推子，主输出 {:.1} LUFS，真峰值 {:.1} dBTP。",
+                self.song.bar_span(range.clone()), rows.len(), data["after_lufs"].as_f64().ok_or("缺少响度")?,
+                data["true_peak_dbtp"].as_f64().ok_or("缺少真峰值")?),
+            depends_on: self.groups.iter().filter(|g| g.enabled).map(|g| g.id).collect(),
+            changes,
+        }, self.groups.len() as u32 + 1)?;
+        group.set_calibration(range, &self.song);
+        wb.group_limits.check(&self.groups, 1, group.cost())?;
+        Workbench::append_built_group(&mut self.song, &mut self.groups, group)?;
+        Ok(data)
     }
 
     fn count_call(&mut self) -> Result<()> {
@@ -828,15 +945,7 @@ impl Sandbox {
                 self.lint(workbench, args.measure_audio.unwrap_or(false), args.variant, args.first_bar, args.last_bar)
             }
             "analyze_mix" => {
-                let request: MixAnalysisRequest = read(args)?;
-                ensure(
-                    workbench.project.revision == self.base.revision,
-                    "工程已修改，请重新发送分析请求",
-                )?;
-                let song = match request.source {
-                    ExcerptSource::Original => &self.base,
-                    ExcerptSource::Candidate => self.staged_song().ok_or("没有已暂存的候选")?,
-                };
+                let (song, request) = self.mix_query(workbench, args)?;
                 Ok(serde_json::to_value(measure_mix(
                     workbench, song, request,
                 )?)?)
@@ -1051,6 +1160,11 @@ impl Sandbox {
                             role: args.role,
                         });
                     }
+                    if let Some(db) = args.db {
+                        changes.push(Change::Mix { track: self.song.next_id, mix: Mix { db, ..Mix::default() } });
+                    }
+                } else {
+                    ensure(args.db.is_none(), "仅新建轨道可设初始推子")?;
                 }
                 let start = args
                     .start
@@ -1930,6 +2044,7 @@ struct Arrange {
     track: Option<u32>,
     name: Option<String>,
     role: Option<TrackRole>,
+    db: Option<i32>,
     start: Option<u32>,
     length: Option<u32>,
 }

@@ -284,15 +284,15 @@ private:
 class DeviceBehaviour final : public te::EngineBehaviour
 {
 public:
-    explicit DeviceBehaviour(bool deterministic) : hosted(deterministic) {}
+    explicit DeviceBehaviour(std::uint32_t threads) : hostedThreads(threads) {}
     bool autoInitialiseDeviceManager() override { return false; }
     bool shouldOpenAudioInputByDefault() override { return false; }
     int getNumberOfCPUsToUseForAudio() override
     {
-        return hosted ? 1 : EngineBehaviour::getNumberOfCPUsToUseForAudio();
+        return hostedThreads ? static_cast<int>(hostedThreads) : EngineBehaviour::getNumberOfCPUsToUseForAudio();
     }
 private:
-    bool hosted;
+    const std::uint32_t hostedThreads;
 };
 
 struct RuntimeClip
@@ -2379,6 +2379,12 @@ struct AudioRender
         };
         for (const auto& [id, track] : project.tracks) prime(track);
         if (options.includeMaster) prime(project.master);
+        // 内置鼓组在 createDrumKit 中同步读完采样，与合成器一样处理全部预卷块，无需逐块休眠。
+        params.waitDuringPrecount = !latency.empty() || !std::ranges::all_of(project.tracks, [](const auto& item) {
+            const auto& track = item.second;
+            return track.audioClips.empty() && (!track.instrument.plugin || track.instrument.synthDefaults.has_value()
+                || dynamic_cast<DrumKitPlugin*>(track.instrument.plugin.get()) != nullptr);
+        });
         params.ditheringEnabled = options.dither != 0;
         params.bitDepth = static_cast<int>(options.bits);
         params.canRenderInMono = false;
@@ -2486,9 +2492,9 @@ struct Recording : te::TransportControl::Listener, te::InputDeviceInstance::Cons
 
 struct Session
 {
-    Session(const wchar_t* folder, bool testMode, const wchar_t* instruments)
+    Session(const wchar_t* folder, std::uint32_t hostedThreads, const wchar_t* instruments)
         : engine(std::make_unique<Settings>(juce::File(juce::String(folder))),
-                 nullptr, std::make_unique<DeviceBehaviour>(testMode)), hosted(testMode)
+                 nullptr, std::make_unique<DeviceBehaviour>(hostedThreads)), hosted(hostedThreads != 0)
     {
         if (hosted)
         {
@@ -2714,9 +2720,9 @@ struct Session
 };
 }
 
-extern "C" __declspec(dllexport) Session* ma_create(const wchar_t* folder, std::uint32_t hosted, const wchar_t* instruments) noexcept
+extern "C" __declspec(dllexport) Session* ma_create(const wchar_t* folder, std::uint32_t hostedThreads, const wchar_t* instruments) noexcept
 {
-    try { return new Session(folder, hosted != 0, instruments); }
+    try { return new Session(folder, hostedThreads, instruments); }
     catch (...) { return nullptr; }
 }
 

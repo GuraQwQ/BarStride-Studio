@@ -5,13 +5,7 @@ description: 依据 ITU-R BS.1770 响度、真峰值与三频段实测证据进�
 
 # 混音平衡与响度控制
 
-1. 任何混音改动前先用 `inspect_song_overview` 查清来源轨、Bus 路由和已有效果器，再调用 `analyze_mix`（`source: "original"`）测量全曲高潮段落的主输出与关键单轨。始终区分客观数据（`integrated_lufs`、`true_peak_dbtp`、`clipped_samples`、`rms_dbfs`、三频段 `[250, 2500] Hz` 的 `band_rms_dbfs`）与主观听感。
-2. 遵循“先解决冲突与过载，再雕琢平衡与响度”的顺序：
-   - **频段归位**：利用三频段能量（低频 `<250 Hz`、中频 `250–2500 Hz`、高频 `>2500 Hz`）识别掩蔽。低频过重先查底鼓、贝斯与和弦轨低音区；中频拥挤优先通过声像错位（`propose_mix_adjust` 的 `pan` `-100..100`）和电平退让为主旋律腾出中心位置。
-   - **声像基本面**：底鼓、军鼓主干、主贝斯和主旋律保持居中（`pan: 0`）；双吉他、铺底键盘、打击乐点缀适当左右对称拉开。
-3. 按任务精细度选择合适的电平工具：
-   - 常规多轨推子/声像/静音平衡用 `propose_mix_adjust`。
-   - 针对指定小节做安全增量试探用 `propose_mix_gain`（单次 `-6` 至 `+6 dB`）。
-   - 需要贴近目标真峰值上限精修整轨推子时，先在按需模式下调用 `discover_music_tools` 启用 `refine_mix_gain`，设定合理 `target_peak_dbtp`（通常不超过 `-1.0`）。
-4. 响度与动态参照 EBU R128 / 现代流媒体实践：不盲目把动态细腻的原声作品硬压到极高响度；流媒体流行/电子参考区间常在 `-14` 至 `-10 LUFS`，原声/动态作品保持 `-16` 至 `-13 LUFS` 更自然，且**主输出真峰值须留足 `-1.0 dBTP` 及以上余量、`clipped_samples` 为 0**。
-5. 交付混音候选前，必须调用 `lint_candidate`（`measure_audio: true`，多方案时指定从 1 起的 `variant`）实测候选主输出真峰值与削波，并用 `analyze_mix`（`source: "candidate"`）对比原版与候选的响度与三频段变化；仅在用户明确要求主观听感且开启模型听音时再调用 `listen_excerpt`。
+1. 用 `inspect_song_overview` 核对来源轨 ID、Bus、效果器和保护范围。用户只要求测量或只授权局部时，用 `analyze_mix` 查主输出和关键单轨，勿调整整轨推子。缺少工具时用 `discover_music_tools` 一次启用所需工具，可与查轨同轮进行。
+2. 用户明确授权整轨混音平衡时优先用 `propose_mix_calibration`。传入 1–8 条授权来源轨的 `tracks`，选有代表性的全曲小节 `first_bar` 至 `last_bar`，含预卷不超过 30 秒。工具优先测当前候选，无候选才测原版。核对各轨 `lufs`、`before_db` 与 `db`，以及主输出 `before_lufs`、`after_lufs` 和 `true_peak_dbtp`。按 `changed` 报告是否暂存一组可撤销的静态推子调整。小节只限定测量窗口，推子影响整轨。遇到锁定、静音或音量自动化时保留现状。
+3. 另需调整时先查过载和频段掩蔽。按 `band_rms_dbfs` 的 250、2500 Hz 分界核对底鼓、贝斯、和弦低音和主奏中频。若 Reese 贝斯盖住主奏，先同窗独听对比。获准调整音色后在 `propose_track_instrument` 中试 `brightness=8`、`release=35`，保留拍频，重新实测推子。只获准调推子时保留原音色。按授权用 `propose_mix_adjust` 调绝对电平、静音或声像（−100 到 100），底鼓、主贝斯和主旋律通常居中，铺底适当分开。单轨增量试探用 `propose_mix_gain`（±1–6 dB），按目标真峰值精调用 `refine_mix_gain`。
+4. 交付前用 `lint_candidate` 传 `measure_audio: true`，多方案另传从 1 起的 `variant`，检查主输出真峰值不高于 −1 dBTP、`clipped_samples` 为 0。用 `analyze_mix` 同窗对比原版和候选的响度与频段，另查稀疏段和过渡。按作品保留动态，勿将局部 LUFS 当作全曲响度。区分测量与听感，仅在模型听音已授权且可用时调用 `listen_excerpt`。

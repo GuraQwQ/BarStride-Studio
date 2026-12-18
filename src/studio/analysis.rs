@@ -27,7 +27,7 @@ pub enum MixOutput {
     Measurement,
 }
 
-#[derive(Clone, Copy, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Copy, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct MixAnalysisRequest {
     pub first_bar: u32,
     pub last_bar: u32,
@@ -122,27 +122,36 @@ pub(super) fn analyze_mix(
     expected_projection: Option<&str>,
     expected_candidate: Option<&str>,
 ) -> Result<MixAnalysis> {
-    let candidate;
+    let (song, candidate_version) = mix_source(workbench, request, expected_candidate)?;
+    let mut report = measure_mix_window(workbench, &song, request, output, expected_projection)?;
+    report.evidence.candidate_version = candidate_version;
+    Ok(report)
+}
+
+pub(super) fn mix_source<'a>(
+    workbench: &'a Workbench,
+    request: MixAnalysisRequest,
+    expected_candidate: Option<&str>,
+) -> Result<(std::borrow::Cow<'a, Song>, Option<String>)> {
+    use std::borrow::Cow;
     let (song, candidate_version) = match request.source {
-        ExcerptSource::Original => (&workbench.project, None),
+        ExcerptSource::Original => (Cow::Borrowed(&workbench.project), None),
         ExcerptSource::Candidate => {
-            candidate = workbench.candidate_preview(
+            let candidate = workbench.candidate_preview(
                 workbench
                     .candidate
                     .as_ref()
                     .filter(|candidate| candidate.groups.iter().any(|group| group.enabled))
                     .ok_or("没有可试听的候选")?,
             )?;
-            (&candidate, workbench.candidate_version_id()?)
+            (Cow::Owned(candidate), workbench.candidate_version_id()?)
         }
     };
     ensure(
         expected_candidate.is_none_or(|version| candidate_version.as_deref() == Some(version)),
         "候选版本已变化，请重新试听并测量",
     )?;
-    let mut report = measure_mix_window(workbench, song, request, output, expected_projection)?;
-    report.evidence.candidate_version = candidate_version;
-    Ok(report)
+    Ok((song, candidate_version))
 }
 
 pub(super) fn measure_mix(
@@ -190,6 +199,61 @@ fn measure_mix_range(
     range: Range<u32>,
     expected_projection: Option<&str>,
 ) -> Result<(MixAnalysis, Measurement)> {
+    measure_with(&workbench.project, song, request, range, expected_projection, |excerpt, song| {
+        let (_, started) = workbench.excerpt_render_stats();
+        let pcm = workbench.render_measurement(excerpt, song)?;
+        Ok((pcm, (workbench.excerpt_render_stats().1 - started).as_millis() as u64))
+    })
+}
+
+pub(super) fn calibrate(
+    song: &Song,
+    ids: &[u32],
+    request: MixAnalysisRequest,
+    mut measure: impl FnMut(&Song, MixAnalysisRequest) -> Result<MixAnalysis>,
+) -> Result<serde_json::Value> {
+    use super::song::TrackRole;
+    let before = measure(song, request)?;
+    let mut proposed = song.clone();
+    let mut tracks = Vec::new();
+    let mut render_ms = before.render_ms;
+    let mut changed = false;
+    for &id in ids {
+        let stem = measure(song, MixAnalysisRequest { track: Some(id), ..request })?;
+        render_ms += stem.render_ms;
+        let lufs = stem.audio.integrated_lufs.filter(|v| v.is_finite() && *v > -60.)
+            .ok_or_else(|| format!("轨道 #{id} 在窗口内信号不足，请检查静音、路由或选区"))?;
+        let track = proposed.tracks.iter_mut().find(|t| t.id == id).ok_or("未找到目标轨道")?;
+        // 取自主旋律、节奏与伴奏的实测平衡，保留主输出叠加余量。
+        let target = match track.role {
+            Some(TrackRole::Lead) => -35.,
+            Some(TrackRole::Bass | TrackRole::Drums) => -37.,
+            _ => -39.,
+        };
+        let before_db = track.mix.db;
+        let db = (before_db + (target - lufs).round().clamp(-18., 18.) as i32).clamp(-60, 6);
+        track.mix.db = db;
+        changed |= db != before_db;
+        tracks.push(serde_json::json!({"track":id, "lufs":lufs, "target_lufs":target, "before_db":before_db, "db":db}));
+    }
+    let after = measure(&proposed, request)?;
+    ensure(after.audio.clipped_samples == 0 && after.audio.true_peak_dbtp.is_some_and(|p| p <= -1.)
+        && after.audio.integrated_lufs.is_some(), "校准后主输出静音或真峰值余量不足，未暂存")?;
+    Ok(serde_json::json!({
+        "tracks":tracks, "changed":changed, "preview_only":true, "renders":ids.len()+2,
+        "render_ms":render_ms+after.render_ms, "before_lufs":before.audio.integrated_lufs,
+        "after_lufs":after.audio.integrated_lufs, "true_peak_dbtp":after.audio.true_peak_dbtp
+    }))
+}
+
+pub(super) fn measure_with(
+    original: &Song,
+    song: &Song,
+    request: MixAnalysisRequest,
+    range: Range<u32>,
+    expected_projection: Option<&str>,
+    render: impl FnOnce(&Excerpt, &Song) -> Result<(Measurement, u64)>,
+) -> Result<(MixAnalysis, Measurement)> {
     let excerpt = Excerpt {
         clip: 0,
         revision: song.revision,
@@ -225,13 +289,12 @@ fn measure_mix_range(
         expected_projection.is_none_or(|expected| expected == projection_id),
         "音频测量来源已变化，请重新试听并测量",
     )?;
-    let (_, started) = workbench.excerpt_render_stats();
-    let pcm = workbench.render_measurement(&excerpt, song)?;
+    let (pcm, render_ms) = render(&excerpt, song)?;
     let audio = measure(&pcm, &excerpt)?;
     Ok((
         MixAnalysis {
             read_set: if matches!(request.source, ExcerptSource::Original) {
-                vec![super::resource::ReadScope::Mix.capture(&workbench.project)?]
+                vec![super::resource::ReadScope::Mix.capture(original)?]
             } else { Vec::new() },
             revision: excerpt.revision,
             source: excerpt.source,
@@ -239,7 +302,7 @@ fn measure_mix_range(
             start: excerpt.start,
             end: excerpt.end,
             audio_start: excerpt.audio_start,
-            render_ms: (workbench.excerpt_render_stats().1 - started).as_millis() as u64,
+            render_ms,
             evidence: MixEvidence {
                 evidence_id: content_id("mix-evidence", &serde_json::to_vec(&(&projection_id,
                     &render_spec_id, &audio.window_pcm_id, audio.algorithm))?),

@@ -14,7 +14,7 @@ pub(super) struct DesktopPatterns {
 impl DesktopPatterns {
     fn register(&mut self, pattern: &Rc<Pattern>) -> String {
         let mut key = pattern.id.to_string();
-        if self.items.get(&key).is_some_and(|base| base != pattern) {
+        while self.items.get(&key).is_some_and(|base| base != pattern) {
             key.insert(0, 'c');
         }
         self.items.entry(key.clone()).or_insert_with(|| pattern.clone());
@@ -114,7 +114,7 @@ impl StudioSession {
     pub fn context_id(&self) -> crate::project::Result<String> {
         use sha2::{Digest, Sha256};
         let wb = &self.workbench;
-        let bytes = serde_json::to_vec(&(&wb.path, &wb.project, wb.candidate_version_id()?,
+        let bytes = serde_json::to_vec(&(&wb.path, &wb.project, wb.review_id()?,
             &wb.candidate_thread, self.conversations.active().draft_view(wb), self.conversations.active_id(), self.conversations.memory_enabled()))?;
         Ok(super::tool_contract::version_id("ctx", &Sha256::digest(bytes)))
     }
@@ -187,6 +187,21 @@ impl StudioSession {
         let Some(base) = base else { return self.snapshot(); };
         let mut patterns = DesktopPatterns::default();
         let mut view = self.snapshot_view(Some(&mut patterns));
+        if let Some(sandbox) = self.conversations.active().live_preview()
+            && sandbox.revision() == self.workbench.project.revision
+            && !sandbox.has_variants()
+            && let Some(group) = sandbox.pending().0.last()
+        {
+            let song = sandbox.pending().1;
+            let clip = song.clip(group.clip).and_then(|(_, clip)| {
+                let pattern = song.patterns.iter().find(|p| p.id == clip.pattern)?;
+                Some(json!({"id":clip.id,"start":clip.start,"length":pattern.length,
+                    "agentLocked":song.clip_agent_locked(clip.id),"sharedPattern":false,
+                    "patternKey":patterns.register(pattern)}))
+            });
+            view["agentPreview"] = json!({"token":sandbox.preview_id(),"track":group.track,
+                "group":group.id,"title":group.title,"clip":clip,"edits":group.edits});
+        }
         view["patternTable"] = self.desktop_patterns.publish(patterns, base);
         view
     }

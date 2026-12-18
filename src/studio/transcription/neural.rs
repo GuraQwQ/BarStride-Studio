@@ -24,6 +24,9 @@ pub(super) fn algorithm(
     if let Some(name) = stem {
         ensure(STEMS.contains(&name), "未知分离声部")?;
         id.push_str(&format!("/{DEMIX}/{name}"));
+        if matches!(name, "piano" | "guitar") && follow.is_none() && algo != PITCH {
+            id.push_str("/voices3");
+        }
     }
     if let Some(at) = follow {
         ensure(

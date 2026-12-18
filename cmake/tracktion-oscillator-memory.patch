@@ -1,0 +1,11 @@
+--- a/modules/tracktion_engine/utilities/tracktion_Oscillators.h
++++ b/modules/tracktion_engine/utilities/tracktion_Oscillators.h
+@@ -79,5 +79,7 @@
+     BandlimitedWaveLookupTables::Ptr lookupTables;
+
+-    std::default_random_engine generator;
++    // 默认复音每轨常驻 2048 个振荡器，避免为每个噪声源保留 MSVC 默认引擎的 5 KB 状态。
++    std::minstd_rand generator;
++    static_assert (sizeof (decltype (generator)) <= 16);
+     std::normal_distribution<float> normalDistribution {0.0f, 0.1f};
+ };

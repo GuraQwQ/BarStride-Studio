@@ -1,6 +1,6 @@
 # JSONL CLI
 
-Build with `.\studio.ps1 -BuildCli`. Launch one process per project. Keep the DLL beside the executable. Read and write UTF-8 with one JSON object per line. An input line is limited to 4 MiB.
+Build with `.\studio.ps1 -BuildCli`. An open desktop project and CLI clients share one session. Keep the DLL beside the executable. Read and write UTF-8 with one JSON object per line. An input line is limited to 4 MiB.
 
 ~~~powershell
 Get-Content examples/cli/inspect.jsonl -Encoding utf8 | .\.barstride\cli\barstride.exe --project 'D:\Music\Night Keys.bar'
@@ -19,9 +19,26 @@ Use a real existing project path if you want to inspect it. A new path can creat
 
 Replies have `version`, echoed `id`, `ok` and `data` or `error`. Check `error_info` when present. Query `capabilities` with `command` set to an operation, `dispatch.<kind>`, `agent_control.<op>` or `propose_batch.<tool>`. Check `available_only`, current budgets and the saved revision. `if_context` protects the whole context. For specific dependencies use `inspect_resources` and its `read_set` with `if_reads`.
 
+## Scoring and stem balance
+
+The [score example](../examples/cli/score.py) takes the CLI path, an empty project, a score JSON file and an optional revision. Supply arrays named `drums`, `bass`, `chords` and `lead`. Each note is `[start, duration, pitch, velocity]` in quarter notes from beat zero and MIDI units. The example creates eight bars and replaces only lead onsets in bar seven. The default 12-group budget fits 128 notes per part. The example sets Reese bass brightness to 8 and release to 35 to leave room for the lead. These macros apply only to the new bass track. New tracks created with `propose_track_and_clip` accept an initial integer `db` from −60 to +6.
+
+With whole-track permission, call `agent_tool` with `name` set to `propose_mix_calibration` and arguments such as `{"tracks":[1,3],"first_bar":1,"last_bar":8}`. It measures the pending candidate or current project in a separate process. Allow one render per source track (1–8) plus two master renders and at most 30 seconds including pre-roll. Inspect `result.tracks`, `after_lufs` and `true_peak_dbtp`. A change adds one pending fader group. Refresh on `STALE_CONTEXT`.
+
 ## Sample search and batch editing
 
-The [Python client](../examples/cli/barstride.py) uses the standard library and starts the CLI with `--candidate-only`. Close the desktop project first. This mode requires an existing `.bar` file. It can inspect the project, measure a mix, restore a saved proposal and stage candidates. Keep approval, direct editing, script authorization and file output in the user-controlled workbench.
+The [Python client](../examples/cli/barstride.py) uses the standard library and starts the CLI with `--candidate-only`. An existing desktop session is used automatically. Add `--attach` or use `open_project(executable, project, attach=True)` to require a running desktop. Otherwise a closed project opens headlessly. The desktop retains the project lock. Online `quit` disconnects just that client. On `WORKBENCH_DISCONNECTED`, reconnect and inspect the project before retrying a change.
+
+While attached, `analyze_mix` measures a snapshot in a separate process. The desktop stays editable while the client waits for its reply. On `STALE_CONTEXT`, read a fresh snapshot and repeat the measurement. File output is unavailable to attached clients.
+
+Online clients and headless `--candidate-only` clients can use the same production tools as the built-in editing Agent. Pass the latest `context_id` to `agent_tool` and read the new context from its reply. An optional first-call `scope` uses the batch scope format. Each connection keeps its own read evidence. Check `result`, `candidate_version` and `candidate_review_id`. Proposals remain pending until user confirmation.
+
+~~~jsonl
+{"op":"snapshot","reply":"compact"}
+{"op":"agent_tool","context_id":"REPLACE_FROM_SNAPSHOT","name":"inspect_song_overview","args":{}}
+~~~
+
+Follow Agent is on by default. Use the status bar to pause or resume it. Manual edits in the proposed piano roll add a dependent group. Return to the project to edit the original. The two views share one transport and review history.
 
 Run this example from `examples/cli` after substituting your CLI path, project path and audio clip ID.
 

@@ -8,10 +8,13 @@ use barstride_studio::studio::{
 };
 use serde_json::{Value, json};
 
+mod live;
 mod projects;
 mod resources;
 
 struct Desktop {
+    app: tauri::AppHandle,
+    bridge: Option<live::Bridge>,
     data: PathBuf,
     project: PathBuf,
     opened: Option<StudioSession>,
@@ -35,6 +38,7 @@ fn with_session<T>(action: impl FnOnce(&mut StudioSession) -> Result<T, String>)
             let opened = StudioSession::open(desktop.project.clone()).map_err(|error| error.to_string())?;
             let _ = desktop.recent.remember(opened.project_file());
             desktop.project = opened.project_file().to_path_buf();
+            desktop.bridge = Some(live::Bridge::start(&desktop.app, &desktop.project));
             desktop.opened = Some(opened);
         }
         action(desktop.opened.as_mut().expect("工程已打开"))
@@ -142,6 +146,7 @@ fn studio_switch_project(path: PathBuf, create: bool, save_changes: Option<bool>
         desktop.project = next.project_file().to_path_buf();
         let _ = desktop.recent.remember(&desktop.project);
         let snapshot = next.snapshot();
+        desktop.bridge = Some(live::Bridge::start(&desktop.app, &desktop.project));
         desktop.opened = Some(next);
         Ok(snapshot)
     })
@@ -353,7 +358,7 @@ fn confirm_close(app: &tauri::AppHandle) -> bool {
             MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON3) {
                 IDYES=>Some(true), IDNO=>Some(false), _=>None
             }) {
-            Ok(true)=>{desktop.opened.take(); true},
+            Ok(true)=>{desktop.bridge.take(); desktop.opened.take(); true},
             Ok(false)=>false,
             Err(e)=>{ask(&format!("工程仍保持打开。\n{e}"), MB_ICONERROR); false}
         }
@@ -381,6 +386,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = tauri::Builder::default()
         .setup(move |app| {
             SESSION.with(|slot| *slot.borrow_mut() = Some(Desktop {
+                app: app.handle().clone(), bridge: None,
                 data, project, opened: None, recent,
             }));
             tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
