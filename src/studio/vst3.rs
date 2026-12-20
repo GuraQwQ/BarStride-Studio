@@ -79,19 +79,20 @@ fn select(entries: &[Vst3Plugin], instrument: bool, uid: Option<&str>) -> Result
     Ok(selected.class_uid.clone())
 }
 
-pub(super) fn resolve_edit(change: &mut Change) -> Result<()> {
+pub(super) fn resolve_edit(engine:&Engine,change: &mut Change) -> Result<()> {
     match change {
-        Change::Batch { changes } => changes.iter_mut().try_for_each(resolve_edit),
-        Change::Plugin { instrument, path: Some(path), class_uid, .. } => resolve(path, *instrument, class_uid),
-        Change::AddEffect { source: EffectSource::Vst3 { path, class_uid }, .. } => resolve(path, false, class_uid),
+        Change::Batch { changes } => changes.iter_mut().try_for_each(|c|resolve_edit(engine,c)),
+        Change::Plugin { instrument, path: Some(path), class_uid, .. } => resolve(engine,path, *instrument, class_uid),
+        Change::AddEffect { source: EffectSource::Vst3 { path, class_uid }, .. } => resolve(engine,path, false, class_uid),
         _ => Ok(()),
     }
 }
 
-fn resolve(path: &str, instrument: bool, uid: &mut Option<String>) -> Result<()> {
+fn resolve(engine:&Engine,path: &str, instrument: bool, uid: &mut Option<String>) -> Result<()> {
     if let Some(uid) = uid {
         uid.make_ascii_uppercase();
     } else {
+        ensure(!engine.safe_mode(),"安全模式下关闭 VST3 探测")?;
         ensure(Path::new(path).exists(), "未找到 VST3 文件")?;
         *uid = Some(select(&Engine::probe_vst3(Path::new(path))?, instrument, None)?);
     }
@@ -125,6 +126,7 @@ pub(super) fn relink(engine: &Engine, song: &mut Song, track: u32, slot: u32, pa
     if track != 0 { ensure(song.track_mut(track)?.frozen.is_none(), "请先解冻轨道")?; }
     let (_, _, _, current) = song.vst3_slots().find(|(owner, id, _, _)| (*owner, *id) == (track, slot))
         .ok_or("未找到 VST3 槽")?;
+    ensure(!engine.safe_mode(),"安全模式下关闭 VST3 重定位")?;
     let entries = Engine::probe_vst3(Path::new(&path))?;
     let selected = select(&entries, slot == 0, current.or(uid.as_deref()))?;
     ensure(uid.is_none_or(|id| id.eq_ignore_ascii_case(&selected)), "重定位须使用原有插件类")?;

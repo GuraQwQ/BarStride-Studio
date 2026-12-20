@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ArrangementTools from './ArrangementTools.svelte';
   import { tick as rendered } from 'svelte';
   import ClipWaveform from './ClipWaveform.svelte';
   import AutomationLane from './AutomationLane.svelte';
@@ -101,7 +102,7 @@
   const automationEnd = $derived([...tracks, master].reduce((latest, track) => [...track.automation, ...track.mixAutomation]
     .reduce((end, lane) => Math.max(end, lane.points.at(-1)?.tick ?? 0), latest), 0));
   const bars = $derived(Math.min(maxBars, Math.max(minimumBars, sectionEnd,
-    barNumber(Math.max(0, end - 1, automationEnd, tick - 1, (loopRange?.end ?? 0) - 1, (drag?.start ?? 0) + (drag?.length ?? 0) - 1), timeline) + 4)));
+    barNumber(Math.max(project.layout.markers.reduce((v,m)=>Math.max(v,m.end??m.start),0), end - 1, automationEnd, tick - 1, (loopRange?.end ?? 0) - 1, (drag?.start ?? 0) + (drag?.length ?? 0) - 1), timeline) + 4)));
   const ticks = $derived(Math.min(timelineLimit, barStart(bars + 1, timeline)));
   // 留出 WebView2 的布局宽度余量，只生成可见的标尺按钮。
   const tickWidth = $derived(Math.min(zoom, 16_777_216 / ticks));
@@ -142,6 +143,8 @@
   });
   const shownLoop = $derived(loopPreview ?? loopRange);
   const selectedMidi = $derived(tracks.some(track => track.id === trackId && track.kind === 'midi'));
+  const hidden = $derived(new Set(project.layout.folders.filter(f=>f.collapsed).flatMap(f=>f.tracks)));
+  const visibleTracks = $derived(tracks.filter(t=>!hidden.has(t.id)));
   const templateAvailable = $derived(!tracks.length && !sections.length);
   const selectedAudio = $derived(tracks.some(track => track.id === trackId && track.kind === 'audio'));
   const selectedClip = $derived(tracks.find(track => track.id === trackId)?.clips.find(clip => clip.id === clipId));
@@ -559,8 +562,8 @@
         onAct({ kind: 'move_clip', clip: clip.id, start });
       }
     } else if (!clip.audio && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
-      const index = tracks.findIndex(item => item.id === track.id);
-      const target = tracks[index + (event.key === 'ArrowUp' ? -1 : 1)];
+      const index = visibleTracks.findIndex(item => item.id === track.id);
+      const target = visibleTracks[index + (event.key === 'ArrowUp' ? -1 : 1)];
       if (target) onAct({ kind: 'move_clip_to_track', clip: clip.id, track: target.id, start: clip.start });
     } else {
       return;
@@ -603,6 +606,7 @@
 <section class="arrangement" aria-label="编排">
   <header class="arrangement-tools">
     <h2>编排</h2>
+    {#key project.path}<ArrangementTools {project} {tick} {trackId} {clipId} loop={loopRange} {busy} {onAct}/>{/key}
     <div class="add-clip-anchor add-track-anchor">
       <button type="button" class="tool-icon-btn accent-add" disabled={busy} aria-label="添加轨道" aria-expanded={addTrackOpen}
         use:hint={{ title: '添加轨道', detail: '新建 MIDI 乐器轨、音频录音轨或 Bus 编组总线' }}
@@ -783,6 +787,10 @@
               onpointerdown={rulerDown} onpointermove={rulerMove} onpointerup={rulerUp}
               onpointercancel={cancelRuler} onlostpointercapture={cancelRuler}>{bar}</button>
           {/each}
+          {#each project.layout.markers as m (m.id)}
+            <button type="button" class="named-mark" title={m.name} style:left={m.start*tickWidth+'px'}
+              style:width={m.end ? (m.end-m.start)*tickWidth+'px' : 'auto'} onclick={()=>{if(m.end) onLoopRange?.(m.start,m.end); seek(m.start);}}>⚑ {m.name}</button>
+          {/each}
           {#if shownLoop}
             <div class="loop-bracket" aria-hidden="true" style:left={shownLoop.start / ticks * 100 + '%'}
               style:width={(shownLoop.end - shownLoop.start) / ticks * 100 + '%'}></div>
@@ -791,7 +799,7 @@
             <div class="ruler-playhead" aria-hidden="true" style:left={tick / ticks * 100 + '%'}></div>
           {/if}
         </div>
-        {#each tracks as track, index (track.id)}
+        {#each visibleTracks as track, index (track.id)}
           {@const tint = track.color ? rgb(track.color) : null}
         {@const dim = !track.routed}
           <div class="track-head" class:chosen={trackId === track.id} data-track-color={index % 6} style:--track-tint={tint}>
@@ -955,6 +963,7 @@
 </section>
 
 <style>
+  .ruler button.named-mark { z-index: 3; max-width: 160px; overflow:hidden; white-space: nowrap; color:var(--brand-text); background:var(--panel); }
   .arrangement { display: flex; flex-direction: column; height: 100%; min-width: 0; min-height: 0; overflow: hidden; }
   .arrangement-tools, .add-clip-popover, label { display: flex; align-items: center; gap: 6px; }
   .arrangement-tools { position: relative; z-index: 12; flex: 0 0 auto; flex-wrap: wrap; gap: 4px 6px; padding: 5px 12px; background: var(--panel); }

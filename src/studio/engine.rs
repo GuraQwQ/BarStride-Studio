@@ -55,6 +55,7 @@ type BuiltinEffectText = unsafe extern "C" fn(Handle, u32) -> *const c_char;
 type Vst3EffectText = unsafe extern "C" fn(Handle, *const u16, *const u16) -> *const c_char;
 type SetParameter = unsafe extern "C" fn(Handle, u32, u32, u32, f32) -> u32;
 #[repr(C)]
+#[derive(Clone,Copy,serde::Serialize,serde::Deserialize)]
 pub(super) struct RenderOptions {
     pub start: u32,
     pub end: u32,
@@ -395,6 +396,7 @@ pub struct Engine {
     project: Project,
     difference: Project,
     play: Play,
+    prepare_capture: unsafe extern "C" fn(Handle, i32) -> *const c_char,
     record_start: RecordStart,
     input_routes: InputRoutes,
     record_stop: unsafe extern "C" fn(Handle, u32) -> *const c_char,
@@ -406,7 +408,9 @@ pub struct Engine {
     read_midi: ReadMidi,
     audio_waveform: AudioWaveform,
     release_audio_files: ReleaseAudioFiles,
-    asset_folder: PathBuf,
+    pub(super) asset_folder: PathBuf,
+    pub(super) interrupted_load: bool,
+    pub(super) guarded_session: bool,
     scratch: Option<PathBuf>,
     pub(super) factory_folder: PathBuf,
     vst3_catalog: RefCell<Vec<Vst3Plugin>>,
@@ -645,6 +649,7 @@ impl Engine {
                 project,
                 difference,
                 play,
+                prepare_capture: *library.get(b"ma_prepare_capture")?,
                 record_start,
                 input_routes: *library.get(b"ma_input_routes")?,
                 record_stop,
@@ -659,6 +664,7 @@ impl Engine {
                 asset_folder,
                 scratch,
                 factory_folder,
+                interrupted_load: false, guarded_session:false,
                 restored_plugins: HashMap::new(),
                 vst3_catalog: RefCell::new(super::surge::managed().into_iter().collect()),
                 state,
@@ -710,9 +716,11 @@ impl Engine {
         *SAFE.get_or_init(|| std::env::args_os().skip(1).any(|arg| arg == "--safe-plugins"))
     }
 
+    pub(super) fn safe_mode(&self) -> bool {self.guarded_session || Self::safe_plugins()}
+
     pub(super) fn skipped_plugins<'a>(&'a self, song: &'a Song) -> impl Iterator<Item=(u32,u32,&'a str)> {
         song.vst3_slots().filter_map(|(track,slot,path,uid)| {
-            (Self::safe_plugins() && !self.restored_plugins.get(&(track,slot))
+            (self.safe_mode() && !self.restored_plugins.get(&(track,slot))
                 .is_some_and(|(file,class)| file == path && Some(class.as_str()) == uid))
                 .then_some((track,slot,path))
         })
@@ -944,7 +952,7 @@ impl Engine {
     fn with_tracks_until<T>(&self, song:&Song, project_end:u32, call:impl FnOnce(&[TrackView], ProjectClock)->T)->Result<T> {
         let mut available = song.available_assets(&self.asset_folder);
         // 仅移除播放副本中的类标识。原生层在枚举插件前检查空 UID，保留缺件占位。
-        if Self::safe_plugins() {
+        if self.safe_mode() {
             for (track,slot,_) in self.skipped_plugins(song) {
                 let view = available.to_mut();
                 let effects = if track == 0 { &mut view.master_effects } else {
@@ -1174,6 +1182,11 @@ impl Engine {
             )
         };
         ensure(started == 1, "播放暂不可用，请检查音频输出设备")
+    }
+
+    pub(super) fn prepare_capture(&self) -> Result<String> {
+        let frames = self.devices.inspect(None)?.residual_frames;
+        native_response(unsafe { (self.prepare_capture)(self.handle.as_ptr(), frames) }, "无法登记本次录音")
     }
 
     pub(super) fn route_inputs(&self, routes: &[super::devices::TrackInput], start: Option<u32>, count_in: bool, loop_end: u32) -> Result<()> {
@@ -1427,7 +1440,7 @@ impl Engine {
     }
 
     pub fn scan_vst3(&self, retry: bool, file: Option<String>) -> Result<Vec<Vst3Plugin>> {
-        ensure(!Self::safe_plugins(), "安全模式下关闭 VST3 扫描")?;
+        ensure(!self.safe_mode(), "安全模式下关闭 VST3 扫描")?;
         let paths: Vec<String> = if let Some(path) = file {
             ensure(Path::new(&path).is_absolute() && Path::new(&path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("vst3")), "请指定 VST3 文件")?;
             self.scan_failures.borrow_mut().retain(|item| item != &path);
@@ -1484,7 +1497,7 @@ impl Engine {
     }
 
     pub fn choose_vst3(&self) -> Result<Option<String>> {
-        ensure(!Self::safe_plugins(), "安全模式下关闭 VST3 载入")?;
+        ensure(!self.safe_mode(), "安全模式下关闭 VST3 载入")?;
         let response = unsafe { (self.choose_vst3)(self.handle.as_ptr()) };
         let path = native_response(response, "无法打开 VST3 文件选择器")?;
         Ok((!path.is_empty()).then_some(path))
@@ -1533,7 +1546,7 @@ impl Engine {
     }
 
     pub(super) fn staged_instrument_parameters(&self,path:&str,uid:&str,state:Option<&str>)->Result<Vec<PluginParameter>>{
-        ensure(!Self::safe_plugins(), "安全模式下关闭暂存插件探测")?;
+        ensure(!self.safe_mode(), "安全模式下关闭暂存插件探测")?;
         let response=unsafe{(self.instrument_parameters)(self.handle.as_ptr(),wide_text(Some(path)).as_ptr(),wide_text(Some(uid)).as_ptr(),wide_text(state).as_ptr())};
         Ok(serde_json::from_str(&native_response(response,"无法读取候选乐器参数")?)?)
     }
@@ -1546,7 +1559,7 @@ impl Engine {
 
     pub(super) fn vst3_parameters(&self, path: &str, uid: &str) -> Result<Vec<PluginParameter>> {
         let response = unsafe {
-            ensure(!Self::safe_plugins(), "安全模式下关闭暂存插件探测")?;
+            ensure(!self.safe_mode(), "安全模式下关闭暂存插件探测")?;
             (self.vst3_effect_parameters)(self.handle.as_ptr(), wide_text(Some(path)).as_ptr(), wide_text(Some(uid)).as_ptr())
         };
         Ok(serde_json::from_str(&native_response(response, "无法读取候选 VST3 效果器参数")?)?)

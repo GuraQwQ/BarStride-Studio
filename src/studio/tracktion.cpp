@@ -2337,7 +2337,7 @@ void prepareTail(ProjectEdit& project, RenderOptions& options, std::span<const T
 
 struct AudioRender
 {
-    AudioRender(ProjectEdit& project, const juce::File& output, const RenderOptions& options)
+    AudioRender(ProjectEdit& project, const juce::File& output, RenderOptions& options, std::span<const TrackView> tracks = {})
         // 渲染只使用一次性工程副本，结束时无需为它重建实时播放图。
         : edit(*project.edit), rendering(edit, false), temporary(output)
     {
@@ -2356,16 +2356,13 @@ struct AudioRender
             const auto frame = std::round(project.timeAt(tick).inSeconds() * options.sampleRate);
             return tracktion::TimePosition::fromSeconds(frame / options.sampleRate);
         };
-        params.time = {boundary(options.start), boundary(options.end) + tracktion::TimeDuration::fromSeconds(options.tailMs / 1000.0)};
         params.sampleRateForAudio = options.sampleRate;
         // 部分 VST3 在收到第一块参数事件后才确定延迟。先在离线副本上完成初始化，
         // 再让 Tracktion 缓存并行路径延迟，避免直达声和发送声错位。
-        const auto prime = [&](const RuntimeTrack& track)
+        const auto primeSlot = [&](const PluginSlot& slot)
         {
-            for (const auto& [id, slot] : track.effects)
-            {
                 auto* fx = slot.instance();
-                if (!fx || !slot.plugin->isEnabled()) continue;
+                if (!fx || !slot.plugin->isEnabled()) return;
                 const int frames = params.blockSizeForAudio;
                 fx->setNonRealtime(true);
                 fx->prepareToPlay(options.sampleRate, frames);
@@ -2374,12 +2371,19 @@ struct AudioRender
                 juce::MidiBuffer midi;
                 fx->processBlock(silence, midi);
                 fx->reset();
-                latency.emplace_back(fx, 0);
-                fx->releaseResources();
-            }
+                latency.emplace_back(fx, fx->getLatencySamples(), fx->getTailLengthSeconds());
         };
-        for (const auto& [id, track] : project.tracks) prime(track);
-        if (options.includeMaster) prime(project.master);
+        for (const auto& [id, track] : project.tracks)
+        {
+            primeSlot(track.instrument);
+            for (const auto& [slot, effect] : track.effects) primeSlot(effect);
+        }
+        if (options.includeMaster)
+            for (const auto& [slot, effect] : project.master.effects) primeSlot(effect);
+        automaticTail = options.tailMs == UINT32_MAX;
+        if (options.tailMs != 0) prepareTail(project, options, tracks);
+        params.time = {boundary(options.start), boundary(options.end) + tracktion::TimeDuration::fromSeconds(options.tailMs / 1000.0)};
+        for (const auto& slot : latency) std::get<0>(slot)->releaseResources();
         // 内置鼓组在 createDrumKit 中同步读完采样，与合成器一样处理全部预卷块，无需逐块休眠。
         params.waitDuringPrecount = !latency.empty() || !std::ranges::all_of(project.tracks, [](const auto& item) {
             const auto& track = item.second;
@@ -2392,8 +2396,7 @@ struct AudioRender
         params.useMasterPlugins = options.includeMaster != 0;
         params.checkNodesForAudio = false;
         task = std::make_unique<te::Renderer::RenderTask>(juce::String{}, params, nullptr, nullptr);
-        for (auto& [fx, expected] : latency)
-            expected = fx->getLatencySamples();
+
     }
 
     ~AudioRender()
@@ -2406,11 +2409,13 @@ struct AudioRender
     {
         for (int block = 0; block < 16; ++block)
         {
-            if (task->runJob() == juce::ThreadPoolJob::jobNeedsRunningAgain)
+            const auto status = task->runJob();
+            // 延迟或报告的尾音增长会使已排定的补偿图、输出范围失效。
+            for (const auto& [fx, expected, tail] : latency)
+                if (fx->getLatencySamples() != expected || (automaticTail && fx->getTailLengthSeconds() > tail + 0.001))
+                    return 0;
+            if (status == juce::ThreadPoolJob::jobNeedsRunningAgain)
                 continue;
-            // 渲染途中改变处理延迟的自动化不能继续沿用旧补偿图。
-            for (const auto& [fx, expected] : latency)
-                if (fx->getLatencySamples() != expected) return 0;
             const auto rendered = task->errorMessage.isEmpty() && temporary.getFile().existsAsFile();
             task.reset();
             return rendered && temporary.overwriteTargetFileWithTemporary() ? 1 : 0;
@@ -2420,7 +2425,8 @@ struct AudioRender
     }
 
     te::Edit& edit;
-    std::vector<std::pair<juce::AudioPluginInstance*, int>> latency;
+    bool automaticTail = false;
+    std::vector<std::tuple<juce::AudioPluginInstance*, int, double>> latency;
     te::Edit::ScopedRenderStatus rendering;
     juce::TemporaryFile temporary;
     juce::WavAudioFormat format;
@@ -2431,8 +2437,8 @@ struct AudioRender
 struct PendingExport
 {
     PendingExport(std::unique_ptr<ProjectEdit> copy, const juce::File& output,
-                  const RenderOptions& options)
-        : snapshot(std::move(copy)), render(*snapshot, output, options) {}
+                  RenderOptions& options, std::span<const TrackView> tracks)
+        : snapshot(std::move(copy)), render(*snapshot, output, options, tracks) {}
 
     std::unique_ptr<ProjectEdit> snapshot;
     AudioRender render;
@@ -2643,6 +2649,13 @@ struct Session
         auto& sequence = edit.tempoSequence;
         const auto beats = sequence.getTimeSigAt(start).numerator.get();
         edit.setCountInBeatsOverride(beats * static_cast<int>(countIn));
+        if (!hosted && !take.midiDevice)
+        {
+            auto& dm = engine.getDeviceManager().deviceManager;
+            auto* device = dm.getCurrentAudioDevice();
+            initialXruns = device ? device->getXRunCount() : -1;
+            initialOverloads = dm.getXRunCount();
+        }
         take.transport.record(false, false);
     }
 
@@ -2759,6 +2772,11 @@ struct Session
     std::unique_ptr<Recording> recording;
     std::unordered_set<int> computerRecordingPitches;
     std::optional<juce::AudioDeviceManager::AudioDeviceSetup> previousRecordingSetup;
+    // 采集身份在开启写入器前交给 Rust，供异常退出后找回原始文件。
+    juce::String captureTag;
+    int calibrationFrames = 0;
+    int initialXruns = -1, lastXruns = -1;
+    int initialOverloads = -1, lastOverloads = -1;
     std::vector<std::pair<int, bool>> previousInputPairs;
     std::optional<int> midiScanInterval;
     struct WaveformScan
@@ -3010,7 +3028,7 @@ extern "C" __declspec(dllexport) TransportState ma_state(Session* session) noexc
     }
     const bool active = session->recording && transport.isRecording()
         && (!session->recording->midiDevice || session->recording->midiDevice->isEnabled())
-        && (!session->recording->owner || session->recording->checkWriters(*session->project->edit, false));
+        && (session->recording->midiDevice || session->recording->checkWriters(*session->project->edit, false));
     const bool countingIn = active && session->recording->countIn
         && seconds < session->recording->start.inSeconds();
     return { session->project->tickAt(seconds),
@@ -3031,6 +3049,25 @@ static void disconnectInputs(Session& session)
                 (void) input->removeTarget(target, nullptr);
 }
 
+extern "C" __declspec(dllexport) const char* ma_prepare_capture(Session* session, int residual) noexcept
+{
+    if (session->recording) return nullptr;
+    session->captureTag = juce::Uuid().toString();
+    session->calibrationFrames = residual;
+    return session->captureTag.toRawUTF8();
+}
+
+static void configureWriter(Session& session, te::WaveInputDevice& wave, juce::File folder, std::uint32_t owner)
+{
+    const auto rate = session.engine.getDeviceManager().getSampleRate();
+    const auto& tag = session.captureTag;
+    const auto prefix = tag.isEmpty() ? juce::Uuid().toString() : tag + "_" + juce::String(owner);
+    wave.setFilenameMask(folder.getChildFile("take-" + prefix + "_%take%").getFullPathName());
+    // 引擎另有设备和图延迟补偿，只叠加本机回环残差。
+    const auto ms = rate > 0 && tag.isNotEmpty() ? session.calibrationFrames * 1000.0 / rate : 0.0;
+    if (ms != wave.getRecordAdjustmentMs()) wave.setRecordAdjustmentMs(ms);
+}
+
 static juce::File recordingFolder(const wchar_t* folder)
 {
     auto path = juce::String(folder);
@@ -3047,6 +3084,7 @@ extern "C" __declspec(dllexport) std::uint32_t ma_input_routes(Session* session,
 {
     try
     {
+        const juce::ScopeGuard clearTag{[&] { if (folder) session->captureTag.clear(); }};
         if (session->recording || size > 32)
             return 0;
         disconnectInputs(*session);
@@ -3125,7 +3163,7 @@ extern "C" __declspec(dllexport) std::uint32_t ma_input_routes(Session* session,
                 wave->setOutputFormat(juce::WavAudioFormat().getFormatName());
                 wave->setBitDepth(24);
                 wave->setRecordTriggerDb(-100.0f);
-                wave->setFilenameMask(recordingFolder(folder).getChildFile("take-" + juce::Uuid().toString() + "_%take%").getFullPathName());
+                configureWriter(*session, *wave, recordingFolder(folder), r.track);
                 auto take = std::make_unique<Recording>(transport, id);
                 take->owner = r.track;
                 if (session->recording) session->recording->others.push_back(std::move(take));
@@ -3159,6 +3197,7 @@ extern "C" __declspec(dllexport) std::uint32_t ma_record_start(
     try
     {
         auto* target = session->findTrack(track);
+        const juce::ScopeGuard clearTag{[&] { session->captureTag.clear(); }};
         if (!target || session->recording || countIn > 2)
             return 0;
         const juce::ScopeGuard restore{[&]
@@ -3178,7 +3217,7 @@ extern "C" __declspec(dllexport) std::uint32_t ma_record_start(
         wave->setBitDepth(24);
         wave->setRecordTriggerDb(-100.0f);
         const auto folder = recordingFolder(assetFolder);
-        wave->setFilenameMask(folder.getChildFile("take-" + juce::Uuid().toString() + "_%take%").getFullPathName());
+        configureWriter(*session, *wave, folder, track);
         devices.dispatchPendingUpdates();
         auto& edit = *session->project->edit;
         auto& transport = edit.getTransport();
@@ -3217,14 +3256,22 @@ extern "C" __declspec(dllexport) const char* ma_finish_recording(Session* sessio
         auto recording = std::move(session->recording);
         const auto* context = recording->transport.getCurrentPlaybackContext();
         const auto end = context && recording->transport.isPlaying() ? context->getPosition() : recording->transport.getPosition();
-        const bool interrupted = recording->owner && !recording->checkWriters(*session->project->edit, false);
-        const bool discard = cancel != 0 || (!interrupted && !recording->loopEnd && end <= recording->start);
+        const bool interrupted = !recording->checkWriters(*session->project->edit, false) || !recording->transport.isPlaying();
+        const bool discard = cancel != 0 || (!interrupted && recording->countIn && !recording->loopEnd && end < recording->start);
         const juce::ScopeGuard restore{[&] { session->restoreRecordingDevice(); }};
         std::vector<Recording*> targets{recording.get()};
         for (auto& other : recording->others) targets.push_back(other.get());
         for (auto* input : session->project->edit->getAllInputDevices())
             for (auto* take : targets)
                 if (auto file = input->getRecordingFile(take->track); file.existsAsFile()) take->file = file;
+        if (!session->hosted)
+        {
+            auto& dm = session->engine.getDeviceManager().deviceManager;
+            auto* device = dm.getCurrentAudioDevice();
+            const auto delta = [](int before, int after) { return before < 0 || after < before ? -1 : after - before; };
+            session->lastXruns = delta(session->initialXruns, device && !interrupted ? device->getXRunCount() : -1);
+            session->lastOverloads = delta(session->initialOverloads, device && !interrupted ? dm.getXRunCount() : -1);
+        }
         recording->transport.stopRecording(discard);
         recording->transport.stop(false, false);
         disconnectInputs(*session);
@@ -3253,7 +3300,7 @@ extern "C" __declspec(dllexport) const char* ma_finish_recording(Session* sessio
                 const auto offset = std::max<juce::int64>(0, std::llround((position.getOffset() + (start - position.getStart())).inSeconds() * reader->sampleRate));
                 const auto stop = recording->loopEnd ? session->project->timeAt(recording->loopEnd) : end;
                 const auto available = reader->lengthInSamples - offset;
-                const auto frames = (interrupted || recording->loopEnd) && !take->clip ? available
+                const auto frames = (interrupted && end <= start) || ((interrupted || recording->loopEnd) && !take->clip) ? available
                     : std::min<juce::int64>(available, std::llround((stop - start).inSeconds() * reader->sampleRate));
                 if (frames <= 0) { complete = false; continue; }
                 juce::DynamicObject::Ptr data = new juce::DynamicObject;
@@ -3970,7 +4017,7 @@ extern "C" __declspec(dllexport) std::uint32_t ma_stretch_wav_cancelable(
     catch (...) { return 0; }
 }
 
-bool renderWav(ProjectEdit& project, const juce::File& output, const RenderOptions& options)
+bool renderWav(ProjectEdit& project, const juce::File& output, RenderOptions options)
 {
     if (options.start >= options.end || !output.getParentDirectory().exists())
         return false;
@@ -4430,9 +4477,7 @@ extern "C" __declspec(dllexport) std::uint32_t ma_export_start_checked(
         }
         if (!ready)
             return 2;
-        if (options->tailMs != 0)
-            prepareTail(*copy, *options, {values, count});
-        session->pendingExport = std::make_unique<PendingExport>(std::move(copy), output, *options);
+        session->pendingExport = std::make_unique<PendingExport>(std::move(copy), output, *options, std::span<const TrackView>(values, count));
         return 1;
     }
     catch (...) { return 0; }

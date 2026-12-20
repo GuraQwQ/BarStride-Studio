@@ -16,7 +16,7 @@ pub const BAR: u32 = 4 * TICKS_PER_BEAT;
 pub(super) use super::time_map::TimeMap;
 pub use super::time_map::TIMELINE_END;
 pub const PARAMETER_SCALE: u32 = 1_000_000;
-const SCHEMA: u32 = 9;
+const SCHEMA: u32 = 10;
 
 #[repr(C)]
 #[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -764,6 +764,8 @@ pub(super) fn bpm_at(micros: u32) -> u32 {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Song {
     schema: u32,
+    #[serde(default, skip_serializing_if="super::arrangement_edit::Layout::is_empty")]
+    pub(super) layout: super::arrangement_edit::Layout,
     #[serde(default)]
     pub(super) assets: Vec<super::project_assets::AssetRef>,
     pub revision: u32,
@@ -1145,6 +1147,7 @@ impl Song {
     pub(super) fn empty() -> Self {
         Self {
             schema: SCHEMA,
+            layout: Default::default(),
             assets: Vec::new(),
             revision: 0,
             next_id: 1,
@@ -1937,7 +1940,9 @@ impl Song {
                     .position(|item| item.id == track)
                     .ok_or("未找到目标轨道")?;
                 let removed = self.tracks.remove(index);
+                self.layout.remove_track(track);
                 for clip in removed.audio_clips {
+                    self.layout.remove_clip(clip.id);
                     self.agent_locked_clips.remove(&clip.id);
                 }
                 for clip in removed.clips {
@@ -2033,6 +2038,7 @@ impl Song {
             Change::DeleteClip { clip } => {
                 if let Some(track) = self.audio_clip(clip).map(|(track, _)| track.id) {
                     self.agent_locked_clips.remove(&clip);
+                    self.layout.remove_clip(clip);
                     self.track_mut(track)?
                         .audio_clips
                         .retain(|item| item.id != clip);
@@ -2496,6 +2502,7 @@ impl Song {
         )?;
         let mut ids = HashSet::new();
         let mut id = |value| value > 0 && value < self.next_id && ids.insert(value);
+        self.layout.validate(self,&mut id)?;
         for clip in &self.automation_clips {
             ensure(id(clip.id), "自动化片段标识无效")?;
             clip.validate()?;
@@ -2708,8 +2715,8 @@ impl TimingChange {
 
 pub(super) fn migrate_song(data: &mut serde_json::Value) -> Result<()> {
     migrate_snapshot_fields(data)?;
-    if data["schema"] == 8 {
-        // 旧片段的锚点默认为空，保留素材标识。旧读者必须拒绝含局部对拍的工程。
+    if matches!(data["schema"].as_u64(), Some(8 | 9)) {
+        // 新字段默认空，不根据旧轨名推断录音归属。
         data["schema"] = serde_json::json!(SCHEMA);
     }
     Ok(())

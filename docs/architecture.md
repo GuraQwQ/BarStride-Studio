@@ -27,7 +27,9 @@ flowchart LR
 
 ## Boundaries
 
-Input assignments and software monitoring last for the current device session. Armed tracks share one recording transport. The recovery journal preserves track IDs, take numbers and audio references together. Comping creates clips that reference the original recordings. Transcription checks use the candidate version and project time map, and corrections stay in the candidate until approval.
+Format 10 keeps folders, time markers and editable comp plans in the Rust project. Folders organize the view independently of audio routing. Automation uses the engine clock and commits one gesture at a time. File exports involving external plugins render in a separate process, with validation and publication in the owning session.
+
+Input assignments and software monitoring last for the current device session. Armed tracks share one recording transport. The recovery journal preserves track IDs, take numbers and audio references together. Comping creates clips that reference the original recordings. The editable plan retains the source clips and microphone assignments. Transcription checks use the candidate version and project time map, and corrections stay in the candidate until approval.
 
 A project has one owning session. Tracks contain clips that may share a pattern. A clip-specific edit separates a shared pattern on write. IDs identify objects across tools, and revision or read-set checks protect edits against stale assumptions.
 

@@ -40,6 +40,10 @@ fn relative(mut points: Vec<AutomationPoint>) -> Result<Vec<AutomationPoint>> {
 }
 
 impl AutomationClip {
+    pub(super) fn linked_to(&self, reference:ParamRef)->bool {
+        self.links.iter().any(|link|link.reference==reference)
+    }
+
     pub(super) fn validate(&self) -> Result<()> {
         ensure(!self.name.trim().is_empty() && self.name.chars().count() <= 64, "片段名须为 1 至 64 字")?;
         ensure(self.points.len() >= 2 && self.points[0].tick == 0 && valid_automation_points(&self.points),

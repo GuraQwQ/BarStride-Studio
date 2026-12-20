@@ -125,7 +125,7 @@ impl StudioSession {
         let id = thread_id.unwrap_or(active);
         let thread = self.conversations.active();
         let mut state = json!({
-            "safe_plugins":super::engine::Engine::safe_plugins(),
+            "safe_plugins":wb.engine.safe_mode(),"interrupted_load":wb.engine.interrupted_load,
             "skipped_plugins":wb.engine.skipped_plugins(&wb.project).map(|(track,slot,path)|json!({"track":track,"slot":slot,"path":path})).collect::<Vec<_>>(),
             "memory_enabled": self.conversations.memory_enabled(),
             "creative_rules":wb.project.creative_rules, "group_limits":wb.group_limits, "project_path":wb.path.to_string_lossy(),
@@ -136,7 +136,7 @@ impl StudioSession {
             "thread_id":id, "active_thread":active, "perception":self.conversations.perception(id)?,
             "busy":self.conversations.busy() || self.conversations.goal_busy(),
             "recording":wb.recording.is_some() || wb.recording_pending(),
-            "track_inputs":wb.inputs,"bank_active":wb.bank_active,"punch_end":wb.punch_end,
+            "layout":wb.project.layout,"track_inputs":wb.inputs,"bank_active":wb.bank_active,"automation_write":wb.gesture,"punch_end":wb.punch_end,
             "recording_pending":wb.recording_pending(),
             "stretch_processing":wb.stretch_processing(), "stretch_error":wb.stretch_error,
             "humming_processing":wb.humming_processing(), "humming_error":wb.humming_error,
@@ -301,7 +301,7 @@ impl StudioSession {
             }).as_object().expect("会话快照是对象").clone()
         );
         let mut snapshot = json!({
-            "safePlugins": super::engine::Engine::safe_plugins(),
+            "safePlugins": workbench.engine.safe_mode(), "interruptedLoad":workbench.engine.interrupted_load,
             "skippedPlugins":workbench.engine.skipped_plugins(song).map(|(track,slot,path)|json!({"track":track,"slot":slot,"path":path})).collect::<Vec<_>>(),
             "recoverableCandidate": thread.draft_view(workbench),
             "project": {
@@ -338,7 +338,9 @@ impl StudioSession {
             "conversation": conversation, "conversations": self.conversations.view(workbench),
             "instrumentProfiles": super::instrument::installed_profiles(&workbench.engine),
         });
+        snapshot["project"]["layout"] = serde_json::to_value(&song.layout).expect("编排数据可序列化");
         snapshot["trackInputs"] = json!(workbench.inputs);
+        snapshot["automationWrite"] = json!(workbench.gesture);
         snapshot["bankActive"] = json!(workbench.bank_active);
         snapshot["punchEnd"] = json!(workbench.punch_end);
         snapshot["project"]["tracks"] = Value::Array(tracks);

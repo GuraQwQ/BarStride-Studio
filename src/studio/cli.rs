@@ -132,9 +132,14 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
   set_audio_warp（clip、markers 为 [源绝对帧,片段内 tick] 对的数组，[] 清空）。非循环片段，最多 128 点。音频计划 edit.warp 同义。
   bounce_track（track、spec）推子后 WAV 选区与尾音到静音新轨，跳过主链及发送。轮询 exportJob.bounce_clip 或 error，可 cancel_export。
   set_audio_stretch（clip、beats、semitones）、clean_stretch_cache、start_stems（directory）
+  retry_plugin_startup 允许下次重开再尝试全部插件，本次会话仍逐槽授权。
+  arrange（edit.op=folder / fold / reorder / rename / shift / marker / remove_marker），快照 project.layout
+  write_automation（track、target.kind=volume|pan、mode=touch|latch、value 为 dB 或声像整数、release?）
+  finish_automation（cancel? 取消），非循环正式播放时写入；calibrate_input（config、residual_frames，偏晚为正）
   set_track_inputs（inputs 全量替换，每轨 track、channel 从 0 起按已启用通道计、stereo、armed、monitor=off|auto|in，空数组断开）
   record_armed（start、end?、looping?，循环需 end 且至少两秒），stop_recording 同组提交
-  comp_takes（segments 为 2–128 个 {clip,start,end}，使用绝对 tick，交叠处交叉淡化，返回新静音轨）
+  comp_takes（segments 为 2–128 个 {clip,start,end}，绝对 tick，交叠淡化。linked? 多麦联动，track? 重选原合成组）
+  preview_take（clip、start、end，试听原声）
   start_humming、transcribe_humming、audition_humming（group?）、edit_humming_candidate
   inspect_transcription_note（group、note、listen?，使用预览音符 ID，候选快照 noteReview 返回源帧、频谱峰和前两秒单音估计）
   import_wav（track、start、path；将 WAV 复制到工程素材目录）
@@ -316,6 +321,9 @@ fn run() -> Result<()> {
     if arg == "--help" || arg == "-h" {
         print!("{HELP}");
         return Ok(());
+    }
+    if arg == "--barstride-offline" {
+        return barstride_studio::studio::render::run_export_worker();
     }
     if arg == "--barstride-difference" {
         return barstride_studio::studio::workbench::run_difference_worker();

@@ -643,6 +643,11 @@
     if (action.kind === 'send') {
       action = { ...action, asyncQuestions: preferences.asyncQuestions, predictInput: preferences.predictInput, language: preferences.language };
     }
+    if (action.kind === 'write_automation' && !action.release) {
+      actionQueue = actionQueue.then(() => studio.automationSample(action))
+        .then(() => true, cause => { error = String(cause); return false; });
+      return actionQueue;
+    }
     if (action.kind === 'preview_note') {
       actionQueue = actionQueue.then(() => studio.previewNote(action.track, action.pitch, action.velocity))
         .then(() => true, cause => {
@@ -714,7 +719,7 @@
       if (next.snapshot.candidate || action.kind === 'accept' || action.kind === 'restore_candidate') discarded = false;
       return true;
     } catch (cause) {
-      if (reviewId || ['set_track_inputs','record_armed','configure_audio','reopen_device','stop_recording','cancel_recording','stop'].includes(action.kind)) {
+      if (reviewId || ['write_automation','finish_automation','set_track_inputs','record_armed','configure_audio','reopen_device','stop_recording','cancel_recording','stop'].includes(action.kind)) {
         try { showSnapshot(await studio.snapshot()); } catch { /* 保留原操作的错误信息 */ }
       }
       error = String(cause);
@@ -842,7 +847,7 @@
         void refresh();
         return;
       }
-      if (snapshot?.conversation.script_replay?.running || snapshot?.differenceJob.running || snapshot?.conversation.running || snapshot?.conversation.settings?.running || snapshot?.conversation.goal?.status === 'running'
+      if (snapshot?.automationWrite || snapshot?.conversation.script_replay?.running || snapshot?.differenceJob.running || snapshot?.conversation.running || snapshot?.conversation.settings?.running || snapshot?.conversation.goal?.status === 'running'
         || snapshot?.conversations?.items.some(item => item.running)
         || snapshot?.separation?.state === 'running' || snapshot?.exportJob?.running || snapshot?.hummingProcessing || snapshot?.stretchProcessing || recording) void refresh();
     }, 150);
@@ -1566,6 +1571,10 @@
     <form method="dialog"><button>关闭</button></form>
     <h2>安全模式 · 已跳过的 VST3</h2>
     <p>请先保存。恢复会在当前进程实际加载插件，故障插件可能导致程序退出。</p>
+    {#if snapshot?.interruptedLoad}
+      <p>上次插件加载中断。可逐槽确认恢复，或排除故障后再允许下次启动尝试全部插件。</p>
+      <button disabled={busy || recording} onclick={()=>void act({kind:'retry_plugin_startup'})}>下次重开尝试正常加载</button>
+    {/if}
     {#each snapshot?.skippedPlugins ?? [] as plugin}
       <p><button disabled={busy || recording} onclick={() => void act({kind:'restore_plugin', track:plugin.track, slot:plugin.slot})}>恢复轨道 #{plugin.track} · 槽 #{plugin.slot}</button> {plugin.path}</p>
     {:else}<p>本工程没有跳过的插件。</p>{/each}
@@ -1573,6 +1582,11 @@
   </dialog>
   <footer class="statusbar" role="status" title={error || snapshot?.hummingError || status || snapshot?.syncError || undefined}>
     {#if snapshot}
+      {#if snapshot.automationWrite}
+        <span>写入 #{snapshot.automationWrite.track} · {snapshot.automationWrite.mode}</span>
+        <button disabled={busy} onclick={() => void act({kind:'finish_automation',cancel:false})}>结束写入</button>
+        <button disabled={busy} onclick={() => void act({kind:'finish_automation',cancel:true})}>取消写入</button>
+      {/if}
       {#if snapshot.safePlugins}
         <button onclick={() => document.querySelector<HTMLDialogElement>('#safe-plugins')?.showModal()}>安全模式 · 跳过 {snapshot.skippedPlugins.length}</button>
       {/if}

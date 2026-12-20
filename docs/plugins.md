@@ -13,4 +13,8 @@ The [audio host](../src/studio/tracktion.cpp) and [build patches](../cmake) impl
 
 ## Recovery in development builds
 
+If initialization was interrupted, the next open skips external plugins. Restoring a slot authorizes that instance in this session. After resolving the issue, retry normal startup on the next open. Keep an independent backup.
+
+File exports with VST3 plugins use a separate process. Use an asynchronous export for cancellation. The host verifies the output and publishes it after rendering succeeds. Repeating an interrupted single-file export to the same destination checks the publication journal. Playback, freeze and manual slot restoration still load plugins in the host.
+
 Launch the desktop application with `--safe-plugins <project.bar>` or the CLI with `--project <project.bar> --safe-plugins`. Start with the project closed in other instances. VST3 slots are skipped for this session. Save a backup before restoring a slot. Restoration loads code in the host process and can crash it. Resolve skipped dependencies before rendering.

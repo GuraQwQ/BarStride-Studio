@@ -1,4 +1,7 @@
 //! 离线导出使用开始时的工程快照。所有分轨共用总混解析出的尾音和时间窗口。
+#[path="offline.rs"]
+mod offline;
+pub use offline::run_export_worker;
 use super::{
     analysis::content_id,
     engine::{Engine, RenderOptions},
@@ -210,6 +213,7 @@ struct FileEntry {
 }
 
 struct Pending {
+    worker: Option<offline::Worker>,
     inputs: Vec<fs::File>,
     source: Song,
     staged: tempfile::TempDir,
@@ -259,6 +263,10 @@ fn inspect(path: &Path, spec: &RenderSpec) -> Result<u64> {
                 && file.metadata()?.len() > 42,
             "FLAC 规格或长度与请求不符",
         )?;
+        drop(file);
+        super::reference_audio::read_audio_frames(path,0,frames,|_,rate,channels|{
+            ensure(rate==spec.sample_rate && channels==2,"FLAC 解码规格不符")
+        })?;
         return Ok(frames);
     }
     let mut header = [0; 12];
@@ -363,6 +371,65 @@ fn manifest_path(path: &Path, stems: bool) -> PathBuf {
     }
 }
 
+// 两个目标分次替换，以不可变摘要判断进程中断时走到了哪一步。
+#[derive(Serialize,Deserialize)]
+struct Publication {
+    manifest: (String,u64),
+    audio: (String,u64),
+    previous: Option<Vec<u8>>,
+}
+
+impl Publication {
+    fn journal(path:&Path)->PathBuf {path.with_added_extension("barstride-publish.json")}
+
+    fn rollback(&self,manifest:&Path)->Result<()> {
+        use std::io::Write;
+        if let Some(bytes)=&self.previous {
+            crate::project::write_file(manifest,|out|{out.write_all(bytes)?;Ok(())})
+        } else {
+            Ok(fs::remove_file(manifest)?)
+        }
+    }
+
+    fn recover(path:&Path)->Result<()> {
+        use super::project_assets::file_digest;
+        let journal=Self::journal(path);
+        if !journal.try_exists()? {return Ok(());}
+        let data:Self=serde_json::from_reader(fs::File::open(&journal)?)?;
+        let manifest=manifest_path(path,false);
+        if manifest.try_exists()? && file_digest(&manifest)?==data.manifest {
+            if !path.try_exists()? || file_digest(path)?!=data.audio {
+                data.rollback(&manifest)?;
+            }
+        } else {
+            ensure(data.previous==if manifest.try_exists()? {Some(fs::read(&manifest)?)} else {None},
+                "导出清单在中断后已被修改，请先核对文件")?;
+        }
+        fs::remove_file(journal)?;
+        Ok(())
+    }
+
+    fn publish(path:&Path,audio:&Path,staged:&Path)->Result<()> {
+        use super::project_assets::file_digest;
+        let manifest=manifest_path(path,false);
+        let journal=Self::journal(path);
+        let data=Self{manifest:file_digest(staged)?,audio:file_digest(audio)?,
+            previous:if manifest.try_exists()? {Some(fs::read(&manifest)?)} else {None}};
+        let mut pending=tempfile::NamedTempFile::new_in(path.parent().ok_or("缺少输出目录")?)?;
+        serde_json::to_writer(&mut pending,&data)?;
+        pending.as_file().sync_all()?;
+        drop(pending.persist_noclobber(&journal)?);
+        fs::rename(staged,&manifest)?;
+        if let Err(error)=fs::rename(audio,path) {
+            data.rollback(&manifest)?;
+            fs::remove_file(journal)?;
+            return Err(error.into());
+        }
+        fs::remove_file(journal)?;
+        Ok(())
+    }
+}
+
 impl ExportJob {
     pub(super) fn export_wav(wb: &Workbench, output: &Path) -> Result<()> {
         Workbench::validate_wav_output(output)?;
@@ -417,6 +484,7 @@ impl ExportJob {
                     && !path.as_os_str().as_encoded_bytes().contains(&0),
                 "文件扩展名与导出格式不符",
             )?;
+            if bounce_track.is_none() {Publication::recover(&path)?;}
             ensure(
                 overwrite || (!path.try_exists()? && !manifest_path(&path, false).try_exists()?),
                 "音频或清单已存在，请确认覆盖",
@@ -511,6 +579,7 @@ impl ExportJob {
             source = stem_song(&source, track, Stem::PostFader);
         }
         let mut pending = Pending {
+            worker: None,
             inputs: wb.engine.render_inputs(&source)?,
             source,
             staged,
@@ -519,16 +588,13 @@ impl ExportJob {
             index: 0,
             options,
         };
-        wb.engine.start_render(
-            &pending.source,
-            &pending.staged.path().join(&files[0].file),
-            &mut pending.options,
-        )?;
-        if resolve_size && let Err(error) = check_size(pending.options.tail_ms) {
+        pending.worker=offline::Worker::start(&wb.engine,&pending.source,pending.staged.path().join(&files[0].file),&mut pending.options,files.len() as u64)?;
+        if pending.worker.is_some() {warnings.push("含 VST3 的离线任务在独立进程中渲染。".into());}
+        if pending.worker.is_none() && resolve_size && let Err(error) = check_size(pending.options.tail_ms) {
             wb.engine.cancel_wav_export();
             return Err(error);
         }
-        if matches!(spec.tail_ms, Tail::Automatic(_)) {
+        if pending.worker.is_none() && matches!(spec.tail_ms, Tail::Automatic(_)) {
             warnings.push(format!(
                 "自动保留 {} 毫秒尾音，最长 60 秒。按插件报告估算，内置混响按 5 秒、延迟按反馈衰减至 -80 dB 计算。",
                 pending.options.tail_ms
@@ -552,9 +618,16 @@ impl ExportJob {
         let Some(pending) = &mut self.pending else {
             return Ok(());
         };
-        if let Some(progress) = engine.step_wav_export()? {
+        let remaining = self.files.len()-pending.index-1;
+        let progress=if let Some(worker)=&mut pending.worker {
+            worker.step(&mut pending.options)?
+        } else {engine.step_wav_export()?};
+        if let Some(progress) = progress {
             self.progress = (pending.index as f32 + progress) / self.files.len() as f32;
             return Ok(());
+        }
+        if pending.worker.take().is_some() && pending.index==0 && matches!(self.spec.tail_ms,Tail::Automatic(_)) {
+            self.warnings.push(format!("自动保留 {} 毫秒尾音。",pending.options.tail_ms));
         }
         let folder = pending.staged.path();
         let current = &mut self.files[pending.index];
@@ -572,7 +645,8 @@ impl ExportJob {
             let song = stem_song(&pending.source, next.track.unwrap(), next.tap.unwrap());
             pending.options.include_master = 0;
             pending.inputs = engine.render_inputs(&song)?;
-            return engine.start_render(&song, &folder.join(&next.file), &mut pending.options);
+            pending.worker=offline::Worker::start(engine,&song,folder.join(&next.file),&mut pending.options,remaining as u64)?;
+            return Ok(());
         }
         let timing = pending.source.timing();
         let start = timing.frame(pending.options.start, self.spec.sample_rate);
@@ -611,20 +685,7 @@ impl ExportJob {
                 pending.overwrite || (!self.path.try_exists()? && !manifest.try_exists()?),
                 "导出位置已有同名文件",
             )?;
-            let previous = folder.join("previous.json");
-            let replace = manifest.try_exists()?;
-            if replace {
-                fs::copy(&manifest, &previous)?;
-            }
-            fs::rename(staged, &manifest)?;
-            if let Err(error) = fs::rename(folder.join(&self.files[0].file), &self.path) {
-                if replace {
-                    fs::rename(previous, &manifest)?;
-                } else {
-                    fs::remove_file(&manifest)?;
-                }
-                return Err(error.into());
-            }
+            Publication::publish(&self.path,&folder.join(&self.files[0].file),&staged)?;
         }
         self.pending = None;
         self.running = false;
@@ -671,7 +732,7 @@ impl ExportJob {
     }
 
     fn abort(&mut self, engine: &Engine, message: String) {
-        engine.cancel_wav_export();
+        if self.pending.as_ref().is_none_or(|p|p.worker.is_none()) {engine.cancel_wav_export();}
         self.pending = None;
         self.running = false;
         self.error = Some(message);

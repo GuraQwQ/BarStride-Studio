@@ -312,6 +312,14 @@ fn studio_choose_wav() -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
+fn studio_automation_sample(action: Action) -> Result<(), String> {
+    if !matches!(action, Action::WriteAutomation {release:false,..}) {
+        return Err("只接受自动化采样".into());
+    }
+    with_session(|s| s.dispatch(action).map(|_| ()).map_err(|e|e.to_string()))
+}
+
+#[tauri::command]
 fn studio_preview_mix(track: u32, mix: Mix) -> Result<(), String> {
     with_session(|session| {
         session
@@ -373,6 +381,9 @@ fn confirm_close(app: &tauri::AppHandle) -> bool {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
+    if first.as_deref().is_some_and(|arg| arg == "--barstride-offline") {
+        return barstride_studio::studio::render::run_export_worker();
+    }
     if first.as_deref().is_some_and(|arg| arg == "--barstride-difference") {
         return barstride_studio::studio::workbench::run_difference_worker();
     }
@@ -429,6 +440,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             studio_import_midi,
             studio_choose_audio,
             studio_choose_stems_directory,
+            studio_automation_sample,
             studio_preview_mix,
             studio_surge_patches,
             studio_instrument_preview,

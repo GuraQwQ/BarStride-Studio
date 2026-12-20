@@ -1,10 +1,12 @@
 <script lang="ts">
+  import ClipWaveform from './ClipWaveform.svelte';
   import { untrack } from 'svelte';
   import type { Snapshot, StudioAction, TakeSegment, TrackInput } from '../studio';
 
   let {snapshot, track, tick, busy, onAct}: {
     snapshot:Snapshot; track:number; tick:number; busy:boolean; onAct:(action:StudioAction)=>Promise<boolean>;
   } = $props();
+  let expanded = $state(false);
   let channel = $state(1);
   let stereo = $state(false);
   let monitor = $state<TrackInput['monitor']>('off');
@@ -29,6 +31,34 @@
       .map(c=>({id:c.id,start:c.start,end:c.start+c.length,label:(t.name || '音频轨')+' · #'+c.id}))));
   let sections = $state<TakeSegment[]>([]);
   let source = $state<number>();
+  let linked = $state(false);
+  let replacing = $state<number>();
+  const layout = $derived(snapshot.project.layout);
+  const groups = $derived(layout.comps.filter(c=>c.track===c.group));
+  const layers = $derived.by(()=>{
+    const list=snapshot.project.tracks.flatMap(t=>t.clips);
+    if(!expanded)return [];
+    const owned=new Set(snapshot.project.tracks.find(r=>r.id===track)?.clips.map(c=>c.id));
+    const batch=layout.takes.find(t=>owned.has(t.clip));
+    const byId=new Map(list.map(c=>[c.id,c]));
+    const available=new Set(clips.map(c=>c.id));
+    return layout.takes.filter(t=>t.source===track || (batch && t.batch===batch.batch && t.source===batch.source))
+      .flatMap(t=>{const c=byId.get(t.clip);return c?.audio && available.has(c.id)?[{...t,c}]:[];});
+  });
+  let drag = $state<{clip:number;start:number;end:number}|null>(null);
+  function at(event:PointerEvent,start:number,length:number) {
+    const r=(event.currentTarget as HTMLElement).getBoundingClientRect();
+    return start+Math.round(Math.min(1,Math.max(0,(event.clientX-r.left)/r.width))*length);
+  }
+  function loadComp(id?:number) {
+    replacing=id;
+    const saved=groups.find(g=>g.track===id);
+    sections=saved?.segments.map(s=>({...s}))??[];
+    linked=!!saved && layout.comps.filter(c=>c.group===id).length>1;
+  }
+  function audition(part:TakeSegment) {
+    void onAct({kind:'preview_take',...part});
+  }
   function apply(remove=false) {
     const plan = inputs.filter(r=>r.track!==track);
     if (!remove) plan.push({track, channel:channel-1, stereo, armed, monitor});
@@ -39,7 +69,7 @@
   }
 </script>
 
-<details class="record-panel">
+<details class="record-panel" bind:open={expanded}>
   <summary>录音输入与选段 · {armedCount} 轨待命</summary>
   <fieldset disabled={blocked}>
     <label>输入序号<input type="number" min="1" max="32" step={stereo ? 2 : 1} bind:value={channel}/></label>
@@ -64,6 +94,40 @@
   </fieldset>
   <fieldset disabled={blocked}>
     <legend>选段合成</legend>
+    {#if groups.length}
+      <button onclick={()=>loadComp()}>新建选段</button>
+      {#each groups as g (g.track)}
+        <button aria-pressed={replacing===g.track} onclick={()=>loadComp(g.track)}>重选 #{g.track}</button>
+      {/each}
+    {/if}
+    <label><input type="checkbox" disabled={replacing!=null} bind:checked={linked}/>同批多麦联动</label>
+    {#if expanded && layers.length}
+      <small>在波形上划选，或单击指定来源后添加选段。相同采集批次可以联动换遍。</small>
+      {#each layers as l (l.clip)}
+        {@const c=l.c}
+        <div class="take-row">
+          <span>{l.batch.slice(0,5)} · Take {l.pass}</span>
+          <button class="wave" aria-label={'划选录音 '+l.pass}
+            onpointerdown={e=>{e.currentTarget.setPointerCapture(e.pointerId); const start=at(e,c.start,c.length); drag={clip:c.id,start,end:start};}}
+            onpointermove={e=>{if(drag?.clip===c.id)drag.end=at(e,c.start,c.length);}}
+            onpointercancel={()=>drag=null}
+            onpointerup={e=>{
+              if(!drag || drag.clip!==c.id)return;
+              const a=drag.start,b=at(e,c.start,c.length);
+              if(sections.length<128 && a!==b) sections.push({clip:c.id,start:Math.min(a,b),end:Math.max(a,b)});
+              else source=c.id;
+              drag=null;
+            }}
+            onclick={e=>{if(e.detail===0)source=c.id;}}>
+            <ClipWaveform clipId={c.id} audio={c.audio!} width={520} sourceStart={c.start} start={c.start} length={c.length} timeline={snapshot.project} displayHeight={32}/>
+            {#if drag?.clip===c.id}
+              <i style:left={100*(Math.min(drag.start,drag.end)-c.start)/c.length+'%'} style:width={100*Math.abs(drag.end-drag.start)/c.length+'%'}></i>
+            {/if}
+          </button>
+          <button onclick={()=>audition({clip:c.id,start:c.start,end:c.start+c.length})}>独听</button>
+        </div>
+      {/each}
+    {/if}
     <select aria-label="选择录音来源" bind:value={source}>
       <option value={undefined}>选择来源片段</option>
       {#each clips as c}<option value={c.id}>{c.label} · {c.start}–{c.end}</option>{/each}
@@ -77,17 +141,26 @@
     }}>添加选段</button>
     <small>起止点使用工程 tick。相邻段可相接或交叠，交叠处自动淡化。新轨默认静音。</small>
     {#each sections as part,i}
-      <div>#{part.clip}
+      <div>
+        <select aria-label="更换录音来源" bind:value={part.clip}>
+          {#each clips.filter(c=>c.start<=part.start && c.end>=part.end || c.id===part.clip) as c (c.id)}
+            <option value={c.id}>{c.label}</option>
+          {/each}
+        </select>
+        <button onclick={()=>audition(part)}>试听选段</button>
         <input type="number" aria-label="选段起点" min="0" bind:value={part.start}/>
         <input type="number" aria-label="选段终点" min={part.start+1} bind:value={part.end}/>
         <button onclick={()=>sections.splice(i,1)}>移除</button>
       </div>
     {/each}
-    <button disabled={sections.length<2} onclick={async()=>{if(await onAct({kind:'comp_takes',segments:sections})) sections=[];}}>合成为新轨</button>
+    <button disabled={sections.length<2} onclick={async()=>{if(await onAct({kind:'comp_takes',segments:sections,track:replacing,linked})) loadComp();}}>{replacing?'更新选段':'合成为新轨'}</button>
   </fieldset>
 </details>
 
 <style>
+  .wave {position:relative;flex:1;min-width:130px;height:36px;overflow:hidden;touch-action:none;cursor:crosshair}
+  .wave i {position:absolute;inset-block:0;background:var(--accent);opacity:.28}
+  .take-row {font-size:11px}
   .record-panel { padding: 6px 10px; margin-bottom: 8px; border: 1px solid var(--line); border-radius: 7px; }
   summary { cursor: pointer; font-weight: 600; }
   fieldset, label, div { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }

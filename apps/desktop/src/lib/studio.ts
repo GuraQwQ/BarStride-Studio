@@ -307,7 +307,15 @@ export type RenderSpec = {
 type PatternData = Pick<Clip, 'notes' | 'midiControls'>;
 export type TrackInput = {track:number; channel:number; stereo:boolean; armed:boolean; monitor:'off'|'auto'|'in'};
 export type TakeSegment = {clip:number; start:number; end:number};
+export type Layout = {
+  folders:{id:number; name:string; tracks:number[]; collapsed:boolean}[];
+  markers:{id:number; name:string; start:number; end:number|null}[];
+  takes:{batch:string; source:number; pass:number; clip:number}[];
+  comps:{track:number; group:number; segments:TakeSegment[]; stamp:string}[];
+};
 export interface Snapshot {
+  automationWrite: {track:number; target:{kind:'volume'|'pan'}; mode:'touch'|'latch'} | null;
+  interruptedLoad:boolean;
   trackInputs:TrackInput[];
   bankActive:boolean;
   punchEnd:number|null;
@@ -337,7 +345,7 @@ export interface Snapshot {
   hummingError: string | null;
   metronome: { enabled: boolean; countIn: boolean };
   midiInputs: { id: string; name: string }[];
-  project: { name: string; path: string; revision: number; tracks: Track[]; end: number; timelineEnd: number; autosave: boolean; keySignature: string; sections: Section[]; memory: string[]; memoryEnabled: boolean; memorySources: (string | null)[]; creativeRules: CreativeRule[]; masterDb: number; masterEffects: TrackEffect[]; masterAutomation: Track['automation']; masterMixAutomation: Track['mixAutomation']; masterDetachedAutomation: Track['detachedAutomation']; automationClips: AutomationClip[]; dirty?: boolean } & Timeline;
+  project: { layout:Layout; name: string; path: string; revision: number; tracks: Track[]; end: number; timelineEnd: number; autosave: boolean; keySignature: string; sections: Section[]; memory: string[]; memoryEnabled: boolean; memorySources: (string | null)[]; creativeRules: CreativeRule[]; masterDb: number; masterEffects: TrackEffect[]; masterAutomation: Track['automation']; masterMixAutomation: Track['mixAutomation']; masterDetachedAutomation: Track['detachedAutomation']; automationClips: AutomationClip[]; dirty?: boolean } & Timeline;
   transport: Transport;
   syncError: string | null;
   playbackRevision: number | null;
@@ -424,7 +432,17 @@ export type StudioAction =
   | { kind: 'add_audio_track' | 'stop_recording' }
   | { kind:'set_track_inputs'; inputs:TrackInput[] }
   | { kind:'record_armed'; start:number; end?:number; looping?:boolean }
-  | { kind:'comp_takes'; segments:TakeSegment[] }
+  | { kind:'comp_takes'; segments:TakeSegment[]; track?:number; linked?:boolean }
+  | { kind:'preview_take'; clip:number; start:number; end:number }
+  | { kind:'retry_plugin_startup' }
+  | { kind:'calibrate_input'; config:DeviceConfig; residual_frames:number }
+  | { kind:'write_automation'; track:number; target:{kind:'volume'|'pan'}; mode:'touch'|'latch'; value:number; release:boolean }
+  | { kind:'finish_automation'; cancel:boolean; track?:number; target?:{kind:'volume'|'pan'} }
+  | { kind:'arrange'; edit:
+      {op:'folder'; tracks:number[]; name:string} | {op:'fold'; id:number; collapsed:boolean}
+      | {op:'reorder'; tracks:number[]; before:number|null} | {op:'rename'; tracks:number[]; prefix:string}
+      | {op:'shift'; clips:number[]; ticks:number} | {op:'marker'; name:string; start:number; end:number|null}
+      | {op:'remove_marker'; id:number} }
   | { kind:'remap_cc'; clip:number; from:MidiController; to:MidiController }
   | { kind:'perform_notes'; clip:number; ids:number[]; style:{kind:'legato'|'staccato'}|{kind:'swing';ticks:number}|{kind:'keyswitch';pitch:number} }
   | { kind: 'start_recording'; track: number; start: number; midiDevice?: string }
@@ -624,6 +642,7 @@ export const studio = {
   chooseAudio: () => invoke<string | null>('studio_choose_audio'),
   chooseSfz: () => invoke<string | null>('studio_choose_sfz'),
   chooseStemsDirectory: () => invoke<string | null>('studio_choose_stems_directory'),
+  automationSample: (action: StudioAction) => invoke<void>('studio_automation_sample', {action}),
   previewMix: (track: number, mix: Mix) => invoke<void>('studio_preview_mix', { track, mix }),
   previewInstrumentMacro: (track: number, macroId: string, value: number | null) => invoke<void>('studio_preview_instrument_macro', { track, macroId, value }),
   instrumentPreview: (profileId: string | null, vst3Path: string | null) => invoke<void>('studio_instrument_preview', { profileId, vst3Path }),

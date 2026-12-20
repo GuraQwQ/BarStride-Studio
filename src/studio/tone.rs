@@ -592,7 +592,7 @@ fn render(
         audio_start: 0,
         timing: song.timing(),
     };
-    instrument::check_preview(song)?;
+    instrument::check_preview(&wb.engine,song)?;
     let x = trial.map_or(&probe, |t| &t.window);
     let pcm = wb.render_measurement(x, song)?;
     let offset =

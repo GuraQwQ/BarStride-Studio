@@ -205,6 +205,9 @@ extern "C" __declspec(dllexport) const char* ma_audio_devices(Session* session, 
         juce::DynamicObject::Ptr report = new juce::DynamicObject;
         report->setProperty("drivers", drivers);
         report->setProperty("hosted", session->hosted);
+        report->setProperty("xruns", device && !session->hosted ? device->getXRunCount() : -1);
+        report->setProperty("last_xruns", session->lastXruns);
+        report->setProperty("last_overloads", session->lastOverloads);
         report->setProperty("error", error);
         report->setProperty("capabilities", !operation && limits.isObject() ? limits : audioDevices::capabilities(device));
         report->setProperty("input_latency", device ? std::max(0, device->getInputLatencyInSamples()) : 0);

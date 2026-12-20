@@ -17,9 +17,42 @@
 - `perform_notes` 传 clip、音符 ID 数组 ids 及 style。style.kind 取 legato（到下个选中起音）、staccato（时值减半）、swing（另传 ticks 1–240，延后正八分反拍并保留结束位置）、keyswitch（另传 pitch 0–127，在首个选中音之前插入不超过 60 tick 的切换音）。切换键功能取决于目标乐器。
 - 转录候选从完整快照 candidate.groups 定位 group，从 previewTracks 取音符 ID。带顶层 if_review 调用 `inspect_transcription_note`，传 group、note 和可选 listen。listen 为 true 时播放原声对应区间。完整快照 candidate.noteReview 给出绝对起止帧、频谱峰 peaks 和单声部 pitch 估计，重算最多取前两秒。使用 `edit_humming_candidate` 明确修正后刷新快照，正式写入仍需用户确认。doubtfulNotes 为低置信起音的 [片段内 tick, 音高]。整组试听用 `audition_humming` 的可选 group。
 
+## 多轨制作 · 格式 10
+
+在桌面编排顶部打开“整理”，可选择多轨和多个片段。录音分层及重选在音频轨的“录音输入与选段”中。自动化录制模式在调音台通道条上。下列动作使用用户工作台 `dispatch`，不向受限 Agent 开放直接写入权限。
+
+### 整理与时间标记
+
+```json
+{"op":"dispatch","action":{"kind":"arrange","edit":{"op":"folder","tracks":[1,4],"name":"弦乐"}}}
+{"op":"dispatch","action":{"kind":"arrange","edit":{"op":"reorder","tracks":[1,4],"before":8}}}
+{"op":"dispatch","action":{"kind":"arrange","edit":{"op":"shift","clips":[2,5],"ticks":-240}}}
+{"op":"dispatch","action":{"kind":"arrange","edit":{"op":"marker","name":"桥段","start":7680,"end":15360}}}
+```
+
+- 用实际稳定 ID 替换示例。folder 以名称创建或加入同名文件夹，空名称移出，轨道不改路由。fold 传文件夹 id 和 collapsed。reorder 保留选中轨相对顺序，before 为空时移至末尾。rename 传 tracks 和 prefix，按工程顺序编号。shift 在一次事务里平移所选片段，涉及拉伸时轮询 stretchProcessing、stretchError。
+- marker 的 end 可省略。remove_marker 传 id。完整快照 `project.layout` 与精简回执 `layout` 包含 folders、markers、takes、comps。文件夹和标记创建时返回 created。文件夹只控制编排可见性，音频 Bus 单独配置。
+- 新版按格式 10 保存当前工程和历史。格式 8、9 的编排元数据初始为空，保留原有片段和历史。旧候选内嵌的只读工程保留原始版本。需用旧版本回退时先备份工程、会话及素材目录。
+
+### 采集与可重选合成
+
+- 录音先写入同名 `.barstride-capture.json`。进程异常退出后，重开检查批次、源轨和遍次，读取可用 WAV。未回填长度的 24 位 PCM 尝试复制并修复，原件由保护标记保留。停止前未完成分遍的循环可能恢复为连续原声。遇文件占用或空间不足，解除障碍后再重开。恢复沿用 recordingPending 和 stop_recording。不要在恢复前移除侧车文件。
+- `audio_devices` 的 audioDevices 返回 xruns、last_xruns、last_overloads、residual_frames、calibration_error。计数为负表示无可用读数。硬件与设备管理器计数可能包含相同事件，不能相加。用同一脉冲物理回送测出录制相对源的残差，偏晚为正。首次校准前使残差为零。用 `calibrate_input` 传刚回读的 active 作为 config 和有符号 residual_frames（总校正值，最多半秒），按本机设备、通道、采样率和缓冲保存，后续录制生效。
+- `preview_take` 传 clip、start、end 独听源区间。comp_takes 增加可选 linked 和 track。先用同一输入的各遍指定 segments，linked=true 自动查找同批其他输入对应遍次。错位、缺遍及越界时拒绝整组。默认新建静音轨，created 是合成组首轨。传这个 ID 为 track 可更新同一组。已有手改、源片段改变或联动批次不符时需另建。旧录音仍可手工选段，不能仅凭轨名推断联动关系。
+
+### 播放写入与交付
+
+```json
+{"op":"dispatch","action":{"kind":"write_automation","track":1,"target":{"kind":"volume"},"mode":"touch","value":-12}}
+{"op":"dispatch","action":{"kind":"write_automation","track":1,"target":{"kind":"volume"},"mode":"touch","value":-6,"release":true}}
+```
+
+- 先在正式工程关闭循环并播放。音量值为 −60 至 6 dB 整数，pan 为 −100 至 100。引擎提供 tick，同一时刻后值覆盖。touch 松手结束，latch 松手保持，直到停止或 `finish_automation`。cancel=true 可取消，带 track、target 能核验归属。快照 automationWrite 指示当前写入。一轮只写一个参数、一次撤销。联动包络须先解除联动。写入不能跨越需要改变选区外形状的贝塞尔边界。
+- 上次 VST3 初始化中断后会提示按槽恢复。命令 `retry_plugin_startup` 只允许下次打开再尝试正常加载，本会话仍按槽授权。涉及外部插件的离线文件导出、分轨和回轨使用子进程。播放、手动恢复及冻结仍可能在宿主内运行。可取消任务用 start_export 或 start_stems 并轮询 exportJob，取消用 cancel_export。同步命令会等待完成。插件进程连续 120 秒无响应时中止。导出前后复核素材，自动尾音在预热后解析，监测延迟和尾音变化。单文件发布中断后再次导出到相同路径时核对清单与音频摘要。
+
 ## 音频制作与恢复 · 开发版
 
-工程格式升至 9。格式 8 的素材和历史保留，旧片段默认无锚点。下次保存时迁移，旧版不能打开格式 9。需与旧版协作时先保留副本。
+工程格式 9 引入局部对拍。当前保存格式为 10。
 
 以下操作使用工作台的 `dispatch`，由用户执行。受限外部 Agent 只能通过已授权的候选工具提案。涉及异步任务时轮询快照，开始成功只代表已受理。
 

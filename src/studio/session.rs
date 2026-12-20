@@ -28,7 +28,7 @@ use serde::Deserialize;
 use super::render::{ExportJob, RenderSpec};
 use serde_json::Value;
 
-#[derive(schemars::JsonSchema, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, schemars::JsonSchema, serde::Serialize, Deserialize)]
 pub struct TakeSegment {
     pub clip: u32,
     pub start: u32,
@@ -47,7 +47,11 @@ pub enum Phrasing {
 #[derive(schemars::JsonSchema, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Action {
-    CompTakes { segments: Vec<TakeSegment> },
+    WriteAutomation {track:u32,target:super::song::ParamTarget,mode:super::automation_write::Mode,value:i32,#[serde(default)] release:bool},
+    FinishAutomation { #[serde(default)] cancel:bool, track:Option<u32>, target:Option<super::song::ParamTarget> },
+    Arrange { edit: super::arrangement_edit::Edit },
+    CompTakes { segments: Vec<TakeSegment>, track: Option<u32>, #[serde(default)] linked: bool },
+    PreviewTake { clip: u32, start: u32, end: u32 },
     RemapCc { clip: u32, from: MidiController, to: MidiController },
     PerformNotes { clip: u32, ids: Vec<u32>, style: Phrasing },
     AddTrack,
@@ -56,6 +60,7 @@ pub enum Action {
     ImportMidi { path: PathBuf, start: u32 },
     ImportAudio { track: Option<u32>, path: PathBuf, start: u32 },
     SeparateAudio { clip: u32 },
+    RetryPluginStartup,
     RestorePlugin { track: u32, slot: u32 },
     BounceTrack { track: u32, #[serde(default)] spec: RenderSpec },
     CancelSeparation,
@@ -77,6 +82,7 @@ pub enum Action {
         #[serde(alias = "countIn")]
         count_in: Option<bool>,
     },
+    CalibrateInput { config: super::devices::DeviceConfig, residual_frames: i32 },
     SetTrackInputs { inputs: Vec<super::devices::TrackInput> },
     RecordArmed { start: u32, end: Option<u32>, #[serde(default)] looping: bool },
     StartRecording {
@@ -781,6 +787,10 @@ impl StudioSession {
     }
 
     pub fn poll(&mut self) {
+        if self.workbench.gesture.as_ref().is_some_and(|g|!g.failed) && self.workbench.transport().playing==0
+            && let Err(error)=self.workbench.finish_automation(false) {
+            self.workbench.sync_error=Some(error.to_string());
+        }
         self.advance_script();
         if self.blind_review.as_ref().is_some_and(|r| r.expired(&self.workbench, self.conversations.active_id())) {
             self.cancel_blind_review();
@@ -928,6 +938,7 @@ impl StudioSession {
     pub fn project_file(&self) -> &Path { &self.workbench.path }
 
     fn prepare_leave(&mut self, switching: bool, decide: impl FnOnce() -> Option<bool>) -> Result<bool> {
+        self.workbench.finish_automation(false)?;
         if self.workbench.recording.is_some() {
             self.workbench.stop_recording()?;
         }
@@ -978,6 +989,11 @@ impl StudioSession {
         } else {
             Ok(())
         };
+        let mut automation=self.workbench.finish_automation(false);
+        if automation.is_err() && self.workbench.autosave {
+            self.workbench.autosave=false;
+            automation=self.workbench.finish_automation(false);
+        }
         let mut plugins = self.persist_windows();
         if plugins.is_err() && self.workbench.autosave {
             // 管道已断开，保留可读取的插件状态到恢复副本。
@@ -992,7 +1008,7 @@ impl StudioSession {
         }
         self.plugin_windows.clear();
         self.close();
-        recording.and(plugins)
+        recording.and(automation).and(plugins)
     }
 
     pub fn restore_project_device(&mut self) {
@@ -1139,6 +1155,15 @@ impl StudioSession {
     }
 
     pub fn dispatch(&mut self, action: Action) -> Result<Option<u32>> {
+        if self.workbench.gesture.is_some() {
+            if matches!(action,Action::Stop | Action::Rewind) {
+                if let Err(error)=self.workbench.finish_automation(false) {
+                    self.workbench.stop(None)?;
+                    return Err(error);
+                }
+            }
+            else {ensure(matches!(action, Action::WriteAutomation{..}|Action::FinishAutomation{..}), "请先结束自动化录制")?;}
+        }
         match &action {
             Action::CancelRecording => return self.workbench.cancel_recording().map(|()| None),
             Action::CancelSeparation => { self.separation.cancel(); return Ok(None); }
@@ -1169,9 +1194,15 @@ impl StudioSession {
                 | Action::ProposeVoiceLeading { .. } | Action::RestoreCandidate
             ), "请先暂停制作或结束当前 Goal 审查")?;
         }
+        if let Action::RetryPluginStartup=action {
+            ensure(self.workbench.engine.interrupted_load,"没有待核对的启动标记")?;
+            std::fs::remove_file(self.workbench.path.with_extension("barstride-loading.json"))?;
+            self.workbench.engine.interrupted_load=false;
+            return Ok(None);
+        }
         if let Action::RestorePlugin { track, slot } = action {
             let workbench = &self.workbench;
-            ensure(super::engine::Engine::safe_plugins() && workbench.candidate.is_none()
+            ensure(workbench.engine.safe_mode() && workbench.candidate.is_none()
                 && !self.export_job.as_ref().is_some_and(|j| j.running)
                 && !self.conversations.busy() && !self.conversations.goal_busy(), "请在安全模式停止制作和审查后恢复插件")?;
             let (_,_,path,uid) = workbench.project.vst3_slots().find(|(t,s,_,_)| (*t,*s)==(track,slot)).ok_or("未找到插件槽")?;
@@ -1189,10 +1220,14 @@ impl StudioSession {
                 workbench.sync_committed()?;
                 return Err(error);
             }
+            if workbench.engine.interrupted_load && workbench.engine.skipped_plugins(&workbench.project).next().is_none() {
+                std::fs::remove_file(workbench.path.with_extension("barstride-loading.json"))?;
+                workbench.engine.interrupted_load=false;
+            }
             self.plugin_parameters = None;
             return Ok(None);
         }
-        if matches!(&action, Action::AuditionHumming {..} | Action::InspectTranscriptionNote {listen:true,..}) {
+        if matches!(&action, Action::PreviewTake {..} | Action::AuditionHumming {..} | Action::InspectTranscriptionNote {listen:true,..}) {
             self.persist_windows()?;
         }
         if let Action::PreviewSlice { track, key, from, to } = action {
@@ -1342,9 +1377,22 @@ impl StudioSession {
                 ensure(!self.export_job.as_ref().is_some_and(|job| job.running), "请等待导出完成后清理拉伸缓存")?;
                 return workbench.clean_stretch_cache().map(|()| None);
             }
-            Action::CompTakes { segments } => return workbench.comp_takes(segments).map(Some),
+            Action::WriteAutomation {track,target,mode,value,release} => {
+                ensure(!self.conversations.busy() && !self.conversations.goal_busy() && !self.export_job.as_ref().is_some_and(|j|j.running),"请先结束制作或导出")?;
+                return workbench.write_automation(track,target,mode,value,release).map(|()|None);
+            }
+            Action::FinishAutomation {cancel,track,target} => {
+                if let Some(g)=&workbench.gesture {
+                    ensure(track.is_none_or(|id|id==g.track) && target.is_none_or(|t|t==g.target),"写入目标已变化")?;
+                }
+                return workbench.finish_automation(cancel).map(|()|None);
+            }
+            Action::Arrange { edit } => return workbench.arrange(edit),
+            Action::CompTakes { segments, track, linked } => return workbench.comp_takes(segments,track,linked).map(Some),
+            Action::PreviewTake {clip,start,end} => return workbench.preview_take(clip,start,end).map(|()|None),
             Action::RemapCc { clip, from, to } => return workbench.remap_cc(clip, from, to).map(|()|None),
             Action::PerformNotes { clip, ids, style } => return workbench.perform_notes(clip, ids, style),
+            Action::CalibrateInput {config,residual_frames} => return workbench.engine.devices.calibrate(&config,residual_frames).map(|()|None),
             Action::SetTrackInputs { inputs } => return workbench.set_inputs(inputs).map(|()| None),
             Action::RecordArmed { start, end, looping } => {
                 ensure(!self.conversations.busy() && !self.conversations.goal_busy()

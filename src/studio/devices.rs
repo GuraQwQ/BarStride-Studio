@@ -72,6 +72,13 @@ pub struct DeviceReport {
     pub drivers: Vec<Driver>,
     pub capabilities: DeviceCapabilities,
     pub input_latency: u32,
+    pub xruns: i32,
+    pub last_xruns:i32,
+    pub last_overloads:i32,
+    #[serde(default)]
+    pub calibration_error:Option<String>,
+    #[serde(default)]
+    pub residual_frames: i32,
     pub output_latency: u32,
     pub hosted: bool,
     pub error: String,
@@ -155,6 +162,17 @@ impl DeviceControl {
         let raw = unsafe { (self.call)(self.handle.as_ptr(), body.as_ptr(), operation) };
         ensure(!raw.is_null(), "无法查询音频设备")?;
         let mut report: DeviceReport = serde_json::from_slice(unsafe { CStr::from_ptr(raw) }.to_bytes())?;
+        if let Some(active) = &report.active && !self.hosted {
+            let path = self.calibration_path(active)?;
+            match fs::read(&path) {
+                Ok(bytes) => match serde_json::from_slice::<i32>(&bytes) {
+                    Ok(frames) if frames.unsigned_abs() <= active.sample_rate/2 => report.residual_frames=frames,
+                    _=>report.calibration_error=Some("录音校正配置损坏，已暂用零偏差。可重新应用校正".into()),
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => report.calibration_error=Some(format!("校正读取失败，暂用零偏差。{e}")),
+            }
+        }
         match self.read_saved() {
             Ok(saved) => report.saved = saved,
             Err(error) if operation == 0 && report.error.is_empty() => report.error = error.to_string(),
@@ -162,6 +180,22 @@ impl DeviceControl {
         }
         self.cache.replace(Some(report.clone()));
         Ok(report)
+    }
+
+    fn calibration_path(&self, config: &DeviceConfig) -> Result<PathBuf> {
+        let id = super::analysis::content_id("loopback", &serde_json::to_vec(config)?);
+        Ok(self.path.with_extension(format!("{id}.json")))
+    }
+
+    pub(super) fn calibrate(&self, config: &DeviceConfig, residual: i32) -> Result<()> {
+        ensure(!self.hosted && self.inspect(None)?.active.as_ref() == Some(config)
+            && !config.input_channels.is_empty(), "设备已改变或没有可校准的输入")?;
+        ensure(residual.unsigned_abs() <= config.sample_rate / 2, "回环实测偏差须在半秒以内")?;
+        let path = self.calibration_path(config)?;
+        fs::create_dir_all(path.parent().ok_or("设备偏好目录无效")?)?;
+        crate::project::write_file(&path, |file| { serde_json::to_writer(file,&residual)?; Ok(()) })?;
+        self.inspect(None)?;
+        Ok(())
     }
 
     pub fn inspect(&self, probe: Option<&DeviceConfig>) -> Result<DeviceReport> {

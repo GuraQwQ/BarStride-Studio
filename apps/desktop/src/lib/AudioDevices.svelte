@@ -14,6 +14,11 @@
     hosted: boolean;
     drivers: { name: string; inputs: string[]; outputs: string[]; separate: boolean }[];
     capabilities: { input_names: string[]; output_names: string[]; sample_rates: number[]; buffer_sizes: number[] };
+    xruns:number;
+    last_xruns:number;
+    last_overloads:number;
+    calibration_error:string|null;
+    residual_frames:number;
     input_latency: number;
     output_latency: number;
     error: string;
@@ -49,6 +54,8 @@
   let pending = $state(false);
   let message = $state('');
   let failure = $state('');
+  let correction = $state(0);
+  $effect(() => {correction=report?.residual_frames ?? 0;});
   const active = $derived(report?.active);
   const driver = $derived(report?.drivers.find(item => item.name === draft.driver));
   const caps = $derived(report?.capabilities);
@@ -135,9 +142,18 @@
       {#if active.input}<span>{active.input} · 输入 {active.input_channels.map(i => i + 1).join(' + ')}</span>{/if}
       <span>{active.driver} · {active.sample_rate} Hz · {active.buffer_size} 帧</span>
       <div class="readings">
+        <span>上次录音 · 硬件掉帧事件 {report.last_xruns<0?'不可用':report.last_xruns} · 设备管理器计数 {report.last_overloads<0?'不可用':report.last_overloads}</span>
+        {#if report.calibration_error}<small class="failed">{report.calibration_error}</small>{/if}
+        <span>缓冲欠载 / 溢出　{report.xruns < 0 ? '不可用' : report.xruns}</span>
         <span>输出延迟　{latency(report.output_latency, active.sample_rate)}</span>
         {#if active.input}<span>输入延迟　{latency(report.input_latency, active.sample_rate)}</span>{/if}
       </div>
+      {#if active.input}
+        <label>回环残差（帧）<input type="number" step="1" bind:value={correction} disabled={locked} /></label>
+        <small>输入录下脉冲相对原声的偏差，录音偏晚填正值。校正按设备、通道、采样率和缓冲保存。</small>
+        <button type="button" disabled={locked || !Number.isInteger(correction) || Math.abs(correction)>active.sample_rate/2}
+          onclick={()=>active && issue({kind:'calibrate_input',config:active,residual_frames:correction})}>应用校正</button>
+      {/if}
     {:else}
       <strong>{pending ? '正在读取设备…' : '音频设备未就绪'}</strong>
     {/if}

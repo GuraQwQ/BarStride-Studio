@@ -50,10 +50,11 @@ pub(super) fn managed_audio_entry(name: &str) -> bool {
         return matches!(ext, "wav" | "part") && random.len() == 12 && random.bytes().all(|b| b.is_ascii_alphanumeric());
     }
     if let Some((uuid, take)) = base.strip_prefix("take-").and_then(|stem| stem.split_once('_')) {
+        let take=take.strip_suffix("_recovered").unwrap_or(take);
+        let digits = |s:&str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let (base,pass) = take.split_once("_take_").map_or((take,"1"), |pair|pair);
         return ext == "wav" && uuid.len() == 32 && uuid.bytes().all(|b| b.is_ascii_hexdigit())
-            && take.split_once("_take_").map_or_else(
-                || !take.is_empty() && take.bytes().all(|b| b.is_ascii_digit()),
-                |(id, pass)| [id, pass].iter().all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())));
+            && digits(pass) && base.split_once('_').map_or_else(||digits(base), |(track,n)| digits(track) && digits(n));
     }
     false
 }

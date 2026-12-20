@@ -2,10 +2,14 @@
 
 ## Unreleased
 
+- Recover interrupted recordings from a capture journal, retain originals and set a device-specific loopback correction in frames.
+- Organize tracks in folders, move clips as a batch, add time markers and revise linked microphone takes. Write volume and pan in Touch or Latch mode.
+- Reopen interrupted plugin loads with slots skipped. Render file exports with external plugins in a separate process. Playback still hosts plugins in-process.
+
 - Assign mono inputs or stereo pairs, monitor armed tracks and record synchronized takes. Punch in once or loop for at least two seconds. Comp source ranges with automatic crossfades to a muted track.
 - Move CC curves, shape selected notes and insert keyswitches. Check individual transcription notes against the source, inspect spectral peaks and preview a local pitch estimate.
 
-- Edit sample boundaries, create a MIDI rhythm and adjust local timing on non-looping clips. Saving upgrades projects to format 9. Keep a copy for older builds.
+- Edit sample boundaries, create a MIDI rhythm and adjust local timing on non-looping clips. Saving upgrades projects and history to format 10. Keep a copy for older builds.
 - Render a track range with tails to a new muted audio track. Use `--safe-plugins` to reopen a project with VST3 slots skipped.
 - Include audio operations in approved plans and resume interrupted checks with a cumulative render budget.
 

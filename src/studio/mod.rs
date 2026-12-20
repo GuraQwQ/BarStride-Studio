@@ -33,6 +33,8 @@ pub mod engine;
 pub mod render;
 mod music;
 mod mix_recipe;
+pub mod arrangement_edit;
+pub mod automation_write;
 pub mod direction;
 mod project_assets;
 pub mod session;

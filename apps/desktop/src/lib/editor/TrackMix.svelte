@@ -13,6 +13,8 @@
     strip?: boolean;
   } = $props();
 
+  let write = $state<'read'|'touch'|'latch'>('read');
+  let writing = $state<'volume'|'pan'>();
   let held = $state(0);
   $effect(() => {
     if (strip && track.peak > held) held = track.peak;
@@ -37,23 +39,34 @@
   function preview(parameter: 'db' | 'pan', value: number) {
     if (parameter === 'db') dbPreview = value;
     else panPreview = value;
-    onMixPreview(track.id, { ...track.mix, [parameter]: value });
+    if (write === 'read') onMixPreview(track.id, { ...track.mix, [parameter]: value });
+    else {
+      writing=parameter==='db'?'volume':'pan';
+      void onAct({kind:'write_automation',track:track.id,target:{kind:writing},mode:write,value,release:false});
+    }
   }
 
   async function commit(parameter: 'db' | 'pan', value: number) {
-    if (!await mix({ [parameter]: value })) onMixPreview(track.id, track.mix);
+    if (write !== 'read') await onAct({kind:'write_automation',track:track.id,target:{kind:parameter==='db'?'volume':'pan'},mode:write,value,release:true});
+    else if (!await mix({ [parameter]: value })) onMixPreview(track.id, track.mix);
+    writing=undefined;
     if (parameter === 'db') dbPreview = null;
     else panPreview = null;
   }
 
   function cancelPreview() {
     dbPreview = panPreview = null;
-    onMixPreview(track.id, track.mix);
+    if (write === 'read') onMixPreview(track.id, track.mix);
+    else if (writing) void onAct({kind:'finish_automation',cancel:true,track:track.id,target:{kind:writing}});
+    writing=undefined;
   }
 </script>
 
 <div class="track-mix" class:strip>
   {#if strip}
+    <select class="write-mode" aria-label="自动化录制模式" title="非循环播放时写入。Touch 松手回读，Latch 持续至停止" bind:value={write} disabled={busy}>
+      <option value="read">Read</option><option value="touch">Touch</option><option value="latch">Latch</option>
+    </select>
     <div class="strip-pan">
       <Knob
         label="声像"
@@ -148,6 +161,7 @@
 </div>
 
 <style>
+  .write-mode { width: 100%; min-height: 22px; font-size: 11px; padding-inline: 3px; }
   .track-mix { display: grid; gap: 8px; min-width: 0; }
   .inspector-mix-top { display: grid; gap: 10px; min-width: 0; }
   .gain-line { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--subtle); font-size: 12px; }

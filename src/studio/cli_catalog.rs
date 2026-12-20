@@ -119,6 +119,8 @@ fn access(command: &str) -> &'static str {
         "dispatch.get_plugin_parameters" | "dispatch.audio_devices" => "read",
         "dispatch.set_memory_enabled"
         | "dispatch.set_group_limits"
+        | "dispatch.preview_take"
+        | "dispatch.calibrate_input"
         | "dispatch.set_track_inputs"
         | "dispatch.configure_audio"
         | "dispatch.retry_projection"
@@ -134,6 +136,7 @@ fn access(command: &str) -> &'static str {
         | "dispatch.seek"
         | "dispatch.preview_note"
         | "dispatch.preview_slice"
+        | "dispatch.retry_plugin_startup"
         | "dispatch.restore_plugin"
         | "dispatch.audition"
         | "dispatch.audition_difference"
