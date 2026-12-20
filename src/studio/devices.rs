@@ -13,6 +13,28 @@ use libloading::Library;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TrackInput {
+    pub track: u32,
+    pub channel: u32,
+    #[serde(default)]
+    pub stereo: bool,
+    #[serde(default)]
+    pub armed: bool,
+    #[serde(default)]
+    pub monitor: Monitor,
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all="snake_case")]
+pub enum Monitor {
+    #[default]
+    Off,
+    Auto,
+    In,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DeviceConfig {
     pub driver: String,
     #[serde(default)]

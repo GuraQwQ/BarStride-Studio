@@ -104,9 +104,6 @@ fn instrument_track(song: &Song, track: &Track, channel: u8) -> Vec<u8> {
     if !track.name.is_empty() {
         meta(&mut data, 0, 0x03, track.name.as_bytes());
     }
-    if channel != 9 {
-        data.extend_from_slice(&[0, 0xc0 | channel, program(track)]);
-    }
     let mut events = Vec::new();
     let mut end = 0;
     for clip in &track.clips {
@@ -131,10 +128,18 @@ fn instrument_track(song: &Song, track: &Track, channel: u8) -> Vec<u8> {
                 MidiController::PitchBend => {
                     [0xe0 | channel, (value & 0x7f) as u8, (value >> 7) as u8]
                 }
-                controller => [0xb0 | channel, controller as u8, value as u8],
+                MidiController::Cc(id) => [0xb0 | channel, id, value as u8],
             };
-            events.push((clip.start + event.tick, 1, message));
+            if clip.start == 0 && event.tick == 0 && matches!(event.controller,MidiController::Cc(0 | 32)) {
+                data.push(0);
+                data.extend_from_slice(&message);
+            } else {
+                events.push((clip.start + event.tick, 1, message));
+            }
         }
+    }
+    if channel != 9 {
+        data.extend_from_slice(&[0, 0xc0 | channel, program(track)]);
     }
     // 同一位置先释放音符，再设置控制器，最后触发新音符。
     events.sort_by_key(|&(tick, priority, _)| (tick, priority));

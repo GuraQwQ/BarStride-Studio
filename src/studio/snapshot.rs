@@ -136,6 +136,7 @@ impl StudioSession {
             "thread_id":id, "active_thread":active, "perception":self.conversations.perception(id)?,
             "busy":self.conversations.busy() || self.conversations.goal_busy(),
             "recording":wb.recording.is_some() || wb.recording_pending(),
+            "track_inputs":wb.inputs,"bank_active":wb.bank_active,"punch_end":wb.punch_end,
             "recording_pending":wb.recording_pending(),
             "stretch_processing":wb.stretch_processing(), "stretch_error":wb.stretch_error,
             "humming_processing":wb.humming_processing(), "humming_error":wb.humming_error,
@@ -247,7 +248,7 @@ impl StudioSession {
                     let mut entry = json!({ "id": group.id, "enabled": group.enabled, "fresh": status.is_ok(), "dependsOn": group.depends_on,
                         "title": group.title, "impact":group.impact(song, created), "rationale": group.rationale, "clip": clip, "track": track, "clipStart": group.clip_start,
                         "start": range.start, "end": range.end, "edits": group.edits, "details": group.details() });
-                    if group.humming.is_some() { entry["transcription"] = json!(true); entry["transcriptionEvidence"]=super::transcription::summary(group); }
+                    if group.humming.is_some() { entry["transcription"] = json!(true); entry["transcriptionEvidence"]=super::transcription::summary(group); entry["doubtfulNotes"]=super::transcription::doubtful_notes(song,group); }
                     if let Some(tone) = &group.tone {
                         entry["toneEvidence"] = json!(tone);
                         if group.enabled && status.is_ok() && preview.is_ok() {
@@ -273,6 +274,10 @@ impl StudioSession {
                     "previewRouting": preview.as_ref().ok().map(|song| song.routing_view()),
                     "previewTracks": null,
                 });
+                if let Some(note) = &workbench.note_review
+                    && note["reviewId"] == view["reviewId"] && note["revision"] == song.revision {
+                    view["noteReview"] = note.clone();
+                }
                 view["groups"] = Value::Array(groups);
                 view["previewTracks"] = Value::Array(preview.map(|song|
                     track_views(&song, &transport.track_peaks, patterns.as_deref_mut())).unwrap_or_default());
@@ -333,6 +338,9 @@ impl StudioSession {
             "conversation": conversation, "conversations": self.conversations.view(workbench),
             "instrumentProfiles": super::instrument::installed_profiles(&workbench.engine),
         });
+        snapshot["trackInputs"] = json!(workbench.inputs);
+        snapshot["bankActive"] = json!(workbench.bank_active);
+        snapshot["punchEnd"] = json!(workbench.punch_end);
         snapshot["project"]["tracks"] = Value::Array(tracks);
         snapshot["candidate"] = candidate.unwrap_or(Value::Null);
         snapshot

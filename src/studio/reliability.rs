@@ -92,7 +92,7 @@ fn bs_02_retry_requires_persistence() -> Result<()> {
             }],
             controls: vec![MidiControlEvent {
                 tick: 8,
-                controller: MidiController::Cc64,
+                controller: MidiController::Cc(64),
                 value: 127,
             }],
         },
@@ -180,11 +180,11 @@ fn bs_02_recover_unsaved_recording_tracks() -> Result<()> {
     let audio = wb.dispatch(Command::Edit(Change::AddAudioTrack))?.unwrap();
     let folder = path.with_extension("barstride-audio");
     fs::create_dir_all(&folder)?;
-    fs::write(folder.join("take.wav"), analysis::wave(std::iter::repeat_n(0.1, 960), 480, None))?;
-    wb.pending_recording = Some((audio, AudioClip {
-        file: "take.wav".into(), sample_rate: 48000, frames: 480, source_frames: 480,
+    fs::write(folder.join("take-5001634291b54d3994772052773222db_1.wav"), analysis::wave(std::iter::repeat_n(0.1, 960), 480, None))?;
+    wb.pending_recording = Some(AudioTake::One((audio, AudioClip {
+        file: "take-5001634291b54d3994772052773222db_1.wav".into(), sample_rate: 48000, frames: 480, source_frames: 480,
         ..Default::default()
-    }));
+    })));
     wb.stop_recording()?;
     drop(wb);
 
@@ -732,7 +732,7 @@ fn bs_16_trial_rechecks_final_projection() -> Result<()> {
     )?;
     wb.dispatch(Command::Edit(Change::SetMidiControls {
         clip,
-        controller: MidiController::Cc11,
+        controller: MidiController::Cc(11),
         points: vec![MidiControlPoint {
             tick: 24,
             value: 45,

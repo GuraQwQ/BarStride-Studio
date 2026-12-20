@@ -29,8 +29,27 @@ use super::render::{ExportJob, RenderSpec};
 use serde_json::Value;
 
 #[derive(schemars::JsonSchema, Deserialize)]
+pub struct TakeSegment {
+    pub clip: u32,
+    pub start: u32,
+    pub end: u32,
+}
+
+#[derive(schemars::JsonSchema, Deserialize, Clone, Copy)]
+#[serde(tag="kind", rename_all="snake_case")]
+pub enum Phrasing {
+    Legato,
+    Staccato,
+    Swing { ticks: u32 },
+    Keyswitch { pitch: u32 },
+}
+
+#[derive(schemars::JsonSchema, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Action {
+    CompTakes { segments: Vec<TakeSegment> },
+    RemapCc { clip: u32, from: MidiController, to: MidiController },
+    PerformNotes { clip: u32, ids: Vec<u32>, style: Phrasing },
     AddTrack,
     AddBus,
     AddAudioTrack,
@@ -58,6 +77,8 @@ pub enum Action {
         #[serde(alias = "countIn")]
         count_in: Option<bool>,
     },
+    SetTrackInputs { inputs: Vec<super::devices::TrackInput> },
+    RecordArmed { start: u32, end: Option<u32>, #[serde(default)] looping: bool },
     StartRecording {
         track: u32,
         start: u32,
@@ -67,7 +88,8 @@ pub enum Action {
     StopRecording,
     StartHumming { start: u32, track: Option<u32> },
     TranscribeHumming { clip: u32, track: Option<u32> },
-    AuditionHumming,
+    AuditionHumming { group: Option<u32> },
+    InspectTranscriptionNote { group: u32, note: u32, #[serde(default)] listen: bool },
     SetGroupLimits { limits: super::tool_contract::GroupLimits },
     SetMemoryEnabled { enabled: bool },
     SetProjectMemory { revision: u32, memory: Vec<String> },
@@ -765,7 +787,7 @@ impl StudioSession {
         }
         if self.workbench.recording.is_some() {
             let state = self.workbench.transport();
-            if (state.playing == 0 || state.recording == 0 || state.device_ready == 0 || state.tick >= f64::from(self.workbench.project.timing().end_tick()))
+            if (state.playing == 0 || state.recording == 0 || state.device_ready == 0 || state.tick >= f64::from(self.workbench.punch_end.unwrap_or_else(|| self.workbench.project.timing().end_tick())))
                 && let Err(error) = self.workbench.stop_recording()
             {
                 self.workbench.sync_error = Some(error.to_string());
@@ -1101,7 +1123,7 @@ impl StudioSession {
             Action::EditCandidateNotes { .. } | Action::Accept | Action::Discard | Action::RegenerateCandidate | Action::ToggleCandidateGroup {..}
             | Action::ToggleCandidateSection {..} | Action::SelectVariant {..}
             | Action::RedoCandidateArrangement {..} | Action::EditHummingCandidate {..}
-            | Action::Audition {..} | Action::AuditionDifference {..} | Action::AuditionHumming
+            | Action::Audition {..} | Action::AuditionDifference {..} | Action::AuditionHumming {..} | Action::InspectTranscriptionNote {..}
             | Action::SetAuditionRange {..} | Action::SetAuditionSolo {..} | Action::ToggleAuditionPlayback
             | Action::ReviewCandidate {..} | Action::Send {replace:true,..}
             | Action::ProposeMelodyVariation {replace:true,..} | Action::ProposeRhythmVariation {replace:true,..}
@@ -1169,6 +1191,9 @@ impl StudioSession {
             }
             self.plugin_parameters = None;
             return Ok(None);
+        }
+        if matches!(&action, Action::AuditionHumming {..} | Action::InspectTranscriptionNote {listen:true,..}) {
+            self.persist_windows()?;
         }
         if let Action::PreviewSlice { track, key, from, to } = action {
             let mut audio = self.workbench.pad_audio(track, key)?;
@@ -1296,7 +1321,8 @@ impl StudioSession {
                 return workbench.transcribe_audio(clip, track).map(|()| None);
             }
             Action::EditHummingCandidate { group, operations } => return workbench.edit_humming_candidate(group, operations).map(|()| None),
-            Action::AuditionHumming => return workbench.audition_humming().map(|()| None),
+            Action::AuditionHumming { group } => return workbench.audition_humming(group).map(|()| None),
+            Action::InspectTranscriptionNote { group, note, listen } => return workbench.inspect_transcription_note(group,note,listen).map(|()| None),
             Action::ImportUserSfz { track, path } => return workbench.import_user_sfz(track, &path).map(|()| Some(track)),
             Action::CleanProjectAssets | Action::CollectProject { .. } => {
                 ensure(!self.separation.running(), "请先完成或取消音源分离")?;
@@ -1315,6 +1341,15 @@ impl StudioSession {
             Action::CleanStretchCache => {
                 ensure(!self.export_job.as_ref().is_some_and(|job| job.running), "请等待导出完成后清理拉伸缓存")?;
                 return workbench.clean_stretch_cache().map(|()| None);
+            }
+            Action::CompTakes { segments } => return workbench.comp_takes(segments).map(Some),
+            Action::RemapCc { clip, from, to } => return workbench.remap_cc(clip, from, to).map(|()|None),
+            Action::PerformNotes { clip, ids, style } => return workbench.perform_notes(clip, ids, style),
+            Action::SetTrackInputs { inputs } => return workbench.set_inputs(inputs).map(|()| None),
+            Action::RecordArmed { start, end, looping } => {
+                ensure(!self.conversations.busy() && !self.conversations.goal_busy()
+                    && !self.export_job.as_ref().is_some_and(|job|job.running), "请先结束制作和导出")?;
+                return workbench.record_armed(start,end,looping).map(|()|None);
             }
             Action::StartRecording { track, start, midi_device } => {
                 ensure(!self.conversations.busy(), "请先结束当前制作任务")?;
@@ -1653,12 +1688,16 @@ impl StudioSession {
                 end,
             } => workbench.set_loop(enabled.then_some(start..end)),
             Action::SetAutosave { enabled } => workbench.set_autosave(enabled),
-            Action::ReopenDevice => workbench.reconnect(),
+            Action::ReopenDevice => {
+                if !workbench.inputs.is_empty() { workbench.set_inputs(vec![])?; }
+                workbench.reconnect()
+            }
             Action::RetryProjection => workbench.sync_committed(),
             Action::AudioDevices { probe } => workbench.engine.devices.inspect(probe.as_ref()).map(|_| ()),
             Action::ConfigureAudio { config } => {
                 ensure(!self.export_job.as_ref().is_some_and(|job| job.running), "请先结束导出")?;
                 workbench.stop(None)?;
+                if !workbench.inputs.is_empty() { workbench.set_inputs(vec![])?; }
                 workbench.engine.devices.apply(&config)?;
                 workbench.sync_committed()
             }

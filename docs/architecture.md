@@ -27,6 +27,8 @@ flowchart LR
 
 ## Boundaries
 
+Input assignments and software monitoring last for the current device session. Armed tracks share one recording transport. The recovery journal preserves track IDs, take numbers and audio references together. Comping creates clips that reference the original recordings. Transcription checks use the candidate version and project time map, and corrections stay in the candidate until approval.
+
 A project has one owning session. Tracks contain clips that may share a pattern. A clip-specific edit separates a shared pattern on write. IDs identify objects across tools, and revision or read-set checks protect edits against stale assumptions.
 
 Manual edits use the project command path. The Agent stages groups in a candidate. Review projects the enabled groups against current dependencies. Acceptance creates a single undoable change. Session persistence is separate from the project so pending work can be restored explicitly. Device synchronization and saved revisions are distinct.

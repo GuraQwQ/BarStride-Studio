@@ -576,7 +576,7 @@ impl AudioClip {
         (timing.clock_units(end, self.sample_rate) - self.clock_start(timing)).max(0)
     }
 
-    fn frames_at(&self, tick: u32, timing: &TimeMap) -> u64 {
+    pub(super) fn frames_at(&self, tick: u32, timing: &TimeMap) -> u64 {
         if let Some(length) = self.stretch_ticks {
             return frames_for_ticks(tick.saturating_sub(self.start).min(length), self.frames, length);
         }
@@ -631,25 +631,42 @@ impl AudioClip {
     }
 }
 
-#[repr(u32)]
-#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub enum MidiController {
-    Cc1 = 1,
-    Cc11 = 11,
-    Cc64 = 64,
-    Cc67 = 67,
-    PitchBend = 0x1005,
+    Cc(u8),
+    PitchBend,
+}
+
+impl TryFrom<String> for MidiController {
+    type Error = &'static str;
+    fn try_from(name: String) -> std::result::Result<Self, Self::Error> {
+        if name == "pitch_bend" { return Ok(Self::PitchBend); }
+        if let Some(id) = name.strip_prefix("cc").and_then(|n| n.parse::<u8>().ok())
+            && id < 120 && name == format!("cc{id}") { return Ok(Self::Cc(id)); }
+        Err("控制器仅支持 cc0–cc119 或 pitch_bend")
+    }
+}
+
+impl From<MidiController> for String {
+    fn from(value: MidiController) -> String {
+        match value { MidiController::Cc(n) => format!("cc{n}"), MidiController::PitchBend => "pitch_bend".into() }
+    }
 }
 
 impl MidiController {
-    pub(super) fn label(self) -> &'static str {
+    pub(super) fn number(self) -> u32 {
+        match self { Self::Cc(n) => n.into(), Self::PitchBend => 0x1005 }
+    }
+
+    pub(super) fn label(self) -> String {
         match self {
-            Self::Cc1 => "CC1 调制",
-            Self::Cc11 => "CC11 表情",
-            Self::Cc64 => "CC64 延音踏板",
-            Self::Cc67 => "CC67 弱音踏板",
-            Self::PitchBend => "弯音",
+            Self::Cc(1) => "CC1 调制".into(),
+            Self::Cc(11) => "CC11 表情".into(),
+            Self::Cc(64) => "CC64 延音踏板".into(),
+            Self::Cc(67) => "CC67 弱音踏板".into(),
+            Self::Cc(n) => format!("CC{n}"),
+            Self::PitchBend => "弯音".into(),
         }
     }
 
@@ -674,9 +691,9 @@ pub struct MidiControlEvent {
     pub value: u32,
 }
 
-impl MidiControlEvent {
-    fn key(self) -> (u32, MidiController) {
-        (self.tick, self.controller)
+impl MidiController {
+    fn parameter_message(self) -> bool {
+        matches!(self, Self::Cc(6 | 38 | 96..=101))
     }
 }
 
@@ -1627,7 +1644,7 @@ impl Song {
 
     pub(super) fn add_midi_take(
         &mut self, track: u32, start: u32, length: u32,
-        mut notes: Vec<Note>, controls: Vec<MidiControlEvent>,
+        mut notes: Vec<Note>, mut controls: Vec<MidiControlEvent>,
     ) -> Result<u32> {
         let target = self.track_mut(track)?;
         ensure(target.kind == TrackKind::Midi && target.frozen.is_none(), "请选择未冻结的 MIDI 轨")?;
@@ -1637,8 +1654,13 @@ impl Song {
         for note in &mut notes {
             note.id = self.allocate()?;
         }
-        let controls: std::collections::BTreeMap<_, _> = controls.into_iter().map(|event| (event.key(), event)).collect();
-        self.patterns.push(Rc::new(Pattern { id: pattern, length, notes, midi_controls: controls.into_values().collect() }));
+        // RPN / NRPN 依靠同刻的选择、数据和复位顺序，普通曲线只保留末值。
+        controls.sort_by_key(|event| event.tick);
+        controls.reverse();
+        let mut seen = std::collections::HashSet::new();
+        controls.retain(|e| e.controller.parameter_message() || seen.insert((e.tick, e.controller)));
+        controls.reverse();
+        self.patterns.push(Rc::new(Pattern { id: pattern, length, notes, midi_controls: controls }));
         self.track_mut(track)?.clips.push(Clip { id: clip, start, pattern });
         Ok(clip)
     }
@@ -2225,19 +2247,29 @@ impl Song {
             Change::SetMidiControls { clip, controller, mut points } => {
                 let (_, target) = self.clip(clip).ok_or("未找到目标 MIDI 片段")?;
                 let pattern = self.pattern(target);
+                if controller.parameter_message() && pattern.midi_controls.iter().any(|e|e.controller == controller || e.controller.parameter_message()) {
+                    let mut ticks = pattern.midi_controls.iter().filter(|e| e.controller == controller).map(|e|e.tick);
+                    let mut seen = std::collections::HashSet::new();
+                    ensure(!pattern.midi_controls.iter().any(|e| matches!(e.controller, MidiController::Cc(98..=101)))
+                        && ticks.all(|t| seen.insert(t)), "片段含有序参数消息，不能用单条曲线替换")?;
+                }
                 points.sort_unstable_by_key(|point| point.tick);
                 ensure(
                     points.iter().all(|point| point.tick < pattern.length && point.value <= controller.max())
                         && points.windows(2).all(|pair| pair[0].tick != pair[1].tick),
                     "MIDI 控制点超出片段或数值范围，或存在重复位置",
                 )?;
+                if pattern.midi_controls.iter().filter(|e|e.controller == controller)
+                    .map(|e| (e.tick,e.value)).eq(points.iter().map(|p|(p.tick,p.value))) {
+                    return Ok(None);
+                }
                 let mut controls: Vec<_> = pattern.midi_controls.iter().copied()
                     .filter(|event| event.controller != controller)
                     .chain(points.into_iter().map(|point| MidiControlEvent {
                         tick: point.tick, controller, value: point.value,
                     }))
                     .collect();
-                controls.sort_unstable_by_key(|event| event.key());
+                controls.sort_by_key(|event| event.tick);
                 if controls != pattern.midi_controls {
                     self.editable_pattern(clip)?.midi_controls = controls;
                 }
@@ -2498,10 +2530,12 @@ impl Song {
                 id(pattern.id) && (1..=timeline_end).contains(&pattern.length),
                 "无效的乐句",
             )?;
+            let mut control_keys = HashSet::new();
             ensure(
                 pattern.midi_controls.iter().all(|event| {
                     event.tick < pattern.length && event.value <= event.controller.max()
-                }) && pattern.midi_controls.windows(2).all(|pair| pair[0].key() < pair[1].key()),
+                        && (event.controller.parameter_message() || control_keys.insert((event.tick,event.controller)))
+                }) && pattern.midi_controls.windows(2).all(|pair| pair[0].tick <= pair[1].tick),
                 "无效的 MIDI 控制点",
             )?;
             let mut note_ids = HashSet::new();

@@ -406,7 +406,7 @@ fn voices(
                 .midi_controls
                 .iter()
                 .filter(|p| {
-                    p.controller == MidiController::Cc64
+                    p.controller == MidiController::Cc(64)
                         && (e.start..e.end).contains(&(clip.start + p.tick))
                 })
                 .count();

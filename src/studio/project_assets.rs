@@ -51,7 +51,9 @@ pub(super) fn managed_audio_entry(name: &str) -> bool {
     }
     if let Some((uuid, take)) = base.strip_prefix("take-").and_then(|stem| stem.split_once('_')) {
         return ext == "wav" && uuid.len() == 32 && uuid.bytes().all(|b| b.is_ascii_hexdigit())
-            && !take.is_empty() && take.bytes().all(|b| b.is_ascii_digit());
+            && take.split_once("_take_").map_or_else(
+                || !take.is_empty() && take.bytes().all(|b| b.is_ascii_digit()),
+                |(id, pass)| [id, pass].iter().all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())));
     }
     false
 }

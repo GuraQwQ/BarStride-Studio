@@ -132,7 +132,11 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
   set_audio_warp（clip、markers 为 [源绝对帧,片段内 tick] 对的数组，[] 清空）。非循环片段，最多 128 点。音频计划 edit.warp 同义。
   bounce_track（track、spec）推子后 WAV 选区与尾音到静音新轨，跳过主链及发送。轮询 exportJob.bounce_clip 或 error，可 cancel_export。
   set_audio_stretch（clip、beats、semitones）、clean_stretch_cache、start_stems（directory）
-  start_humming、transcribe_humming、audition_humming、edit_humming_candidate
+  set_track_inputs（inputs 全量替换，每轨 track、channel 从 0 起按已启用通道计、stereo、armed、monitor=off|auto|in，空数组断开）
+  record_armed（start、end?、looping?，循环需 end 且至少两秒），stop_recording 同组提交
+  comp_takes（segments 为 2–128 个 {clip,start,end}，使用绝对 tick，交叠处交叉淡化，返回新静音轨）
+  start_humming、transcribe_humming、audition_humming（group?）、edit_humming_candidate
+  inspect_transcription_note（group、note、listen?，使用预览音符 ID，候选快照 noteReview 返回源帧、频谱峰和前两秒单音估计）
   import_wav（track、start、path；将 WAV 复制到工程素材目录）
   trim_audio_clip（clip、start、end；保留范围的全曲 tick）
   split_audio_clip（clip、at；拆分位置的全曲 tick）
@@ -150,7 +154,9 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
   duplicate_clip、resize_clip、delete_clip、insert_note、edit_note、delete_note、edit_notes
   edit_candidate_notes（clip、group、operations，只调整候选并保留依赖，需最新 if_review）
   set_midi_controls（clip、controller、points：{tick,value}；tick 小于片段长度，空数组清除该泳道）
-    controller 可用 cc64、cc67、cc1、cc11、pitch_bend。CC 取 0–127，弯音取 0–16383，8192 居中。
+    controller 可用 cc0–cc119、pitch_bend。CC 取 0–127，弯音取 0–16383，8192 居中。
+  remap_cc（clip、from、to，目标 CC 须为空），perform_notes（clip、ids、style）
+    style.kind 可用 legato、staccato、swing（ticks 为 1–240）、keyswitch（pitch 为 0–127）
   set_clip_agent_lock（clip、locked；保护该片段免于候选编辑，可撤销）
   set_section_chords（section、chords；JSON null 或留空可清除，支持撤销）
   set_timing、set_timing_points（points，绝对 tick）、set_timing_change（change：start_bar、bpm_tenths、time_sig_num、time_sig_den，null 清除）、set_context、set_autosave、save、undo、redo、play、stop、rewind、seek、set_loop

@@ -135,13 +135,7 @@ pub(super) fn apply(song: &mut Song, file: &MidiFile, start: u32) -> Result<Repo
 
 fn controller(event: &MidiFileEvent) -> Option<MidiController> {
     if event.kind == "pitch_bend" { return Some(MidiController::PitchBend); }
-    Some(match event.value {
-        1 => MidiController::Cc1,
-        11 => MidiController::Cc11,
-        64 => MidiController::Cc64,
-        67 => MidiController::Cc67,
-        _ => return None,
-    })
+    (event.value < 120).then_some(MidiController::Cc(event.value as u8))
 }
 
 fn instrument(channel: u32, program: Option<u32>) -> (BuiltinInstrument, Option<BuiltinPreset>, TrackRole) {

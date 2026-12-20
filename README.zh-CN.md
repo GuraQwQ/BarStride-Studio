@@ -70,7 +70,7 @@ node .\examples\demo-project\create.mjs
 
 ## 开发阶段与参与方式
 
-请保留重要工程的备份。插件实际播放仍在进程内，复杂音乐的扒谱、声部和乐器归属属于估计。专业多轨录音、Comping、神经音源分离和在线更新仍在路线图中。预览安装包未经签名。
+请保留重要工程的备份。插件实际播放仍在进程内，复杂音乐的扒谱、声部和乐器归属属于估计。开发版已接入逐轨监听、同步录音、循环多遍、交叉淡化合成、CC 映射与转录逐音复核。专用 Take 分层、实体回环验收、可靠分离和在线更新仍在路线图中。预览安装包未经签名。
 
 [构建任务](https://github.com/GuraQwQ/BarStride-Studio/actions/workflows/windows.yml) · [发行页](https://github.com/GuraQwQ/BarStride-Studio/releases) · [更新记录](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md) · [安全反馈](SECURITY.md) · [社区行为准则](CODE_OF_CONDUCT.md)
 

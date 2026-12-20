@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Assign mono inputs or stereo pairs, monitor armed tracks and record synchronized takes. Punch in once or loop for at least two seconds. Comp source ranges with automatic crossfades to a muted track.
+- Move CC curves, shape selected notes and insert keyswitches. Check individual transcription notes against the source, inspect spectral peaks and preview a local pitch estimate.
+
 - Edit sample boundaries, create a MIDI rhythm and adjust local timing on non-looping clips. Saving upgrades projects to format 9. Keep a copy for older builds.
 - Render a track range with tails to a new muted audio track. Use `--safe-plugins` to reopen a project with VST3 slots skipped.
 - Include audio operations in approved plans and resume interrupted checks with a cumulative render budget.

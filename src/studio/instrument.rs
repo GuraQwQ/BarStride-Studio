@@ -110,7 +110,7 @@ const fn synth(
         category,
         source: "builtin", source_bank: "Tracktion FourOSC",
         sfz: None,
-        supports_cc: &[MidiController::Cc1, MidiController::Cc11, MidiController::Cc64, MidiController::PitchBend],
+        supports_cc: &[MidiController::Cc(1), MidiController::Cc(11), MidiController::Cc(64), MidiController::PitchBend],
         timbre_tags,
         macros: &MACROS,
         polyphony: if matches!(preset, Some(BuiltinPreset::SubBass | BuiltinPreset::DeepSub | BuiltinPreset::ReeseBass)) {
@@ -151,10 +151,10 @@ const fn sampled(
         },
         sfz: factory_sfz(builtin), macros: &MIX_MACROS,
         supports_cc: match builtin {
-            BuiltinInstrument::Piano => &[MidiController::Cc64, MidiController::Cc67, MidiController::Cc11, MidiController::PitchBend],
-            BuiltinInstrument::Grand => &[MidiController::Cc64, MidiController::Cc11, MidiController::PitchBend],
-            BuiltinInstrument::SoloViolin => &[MidiController::Cc1, MidiController::Cc11, MidiController::PitchBend],
-            _ => &[MidiController::Cc11, MidiController::PitchBend],
+            BuiltinInstrument::Piano => &[MidiController::Cc(64), MidiController::Cc(67), MidiController::Cc(11), MidiController::PitchBend],
+            BuiltinInstrument::Grand => &[MidiController::Cc(64), MidiController::Cc(11), MidiController::PitchBend],
+            BuiltinInstrument::SoloViolin => &[MidiController::Cc(1), MidiController::Cc(11), MidiController::PitchBend],
+            _ => &[MidiController::Cc(11), MidiController::PitchBend],
         },
         timbre_tags: if matches!(builtin, BuiltinInstrument::Piano) {
             &["acoustic", "warm", "intimate"]
@@ -286,7 +286,7 @@ pub(super) const PROFILES: &[InstrumentProfile] = &[
     InstrumentProfile {
         id: "builtin:drums/custom", name: "自定义鼓垫", builtin: BuiltinInstrument::CustomDrums,
         preset: None, category: "drums", source_bank: "自定义", source: "builtin", sfz: None, macros: &MIX_MACROS,
-        supports_cc: &[MidiController::Cc11], timbre_tags: &[], polyphony: "poly",
+        supports_cc: &[MidiController::Cc(11)], timbre_tags: &[], polyphony: "poly",
         playable_range: None, comfort_range: None, attack_profile: "percussive", sustain_behavior: "one_shot",
         drum_map: Some(&[
             (36, "鼓垫 1"), (37, "鼓垫 2"), (38, "鼓垫 3"), (39, "鼓垫 4"),
@@ -306,7 +306,7 @@ pub(super) const PROFILES: &[InstrumentProfile] = &[
     InstrumentProfile {
         id: "builtin:drums/virtuosity",
         source: "sfz", source_bank: "Virtuosity Drums", sfz: factory_sfz(BuiltinInstrument::AcousticDrums), macros: &MIX_MACROS,
-        supports_cc: &[MidiController::Cc11], timbre_tags: &["acoustic"],
+        supports_cc: &[MidiController::Cc(11)], timbre_tags: &["acoustic"],
         name: "原声鼓组",
         builtin: BuiltinInstrument::AcousticDrums,
         preset: None,
@@ -368,7 +368,7 @@ pub(super) const PROFILES: &[InstrumentProfile] = &[
     },
     InstrumentProfile {
         timbre_tags: &["electronic", "digital"],
-        supports_cc: &[MidiController::Cc11], playable_range: None, comfort_range: None,
+        supports_cc: &[MidiController::Cc(11)], playable_range: None, comfort_range: None,
         drum_map: Some(&[
             (36, "底鼓"), (38, "军鼓"), (42, "闭镲"), (39, "拍手"), (37, "八位音"),
             (45, "低通鼓"), (46, "开镲"), (47, "中通鼓"), (49, "吊镲"), (50, "高通鼓"), (51, "叮叮镲"),
@@ -378,7 +378,7 @@ pub(super) const PROFILES: &[InstrumentProfile] = &[
     },
     InstrumentProfile {
         timbre_tags: &["electronic", "driven"],
-        supports_cc: &[MidiController::Cc11], playable_range: None, comfort_range: None,
+        supports_cc: &[MidiController::Cc(11)], playable_range: None, comfort_range: None,
         drum_map: Some(&[
             (36, "底鼓"), (38, "军鼓"), (42, "闭镲"), (39, "拍手"), (37, "边击"),
             (45, "低通鼓"), (46, "开镲"), (47, "中通鼓"), (49, "吊镲"), (50, "高通鼓"), (51, "叮叮镲"),
@@ -388,7 +388,7 @@ pub(super) const PROFILES: &[InstrumentProfile] = &[
     },
     InstrumentProfile {
         timbre_tags: &["electronic", "latin"],
-        supports_cc: &[MidiController::Cc11], playable_range: None, comfort_range: None,
+        supports_cc: &[MidiController::Cc(11)], playable_range: None, comfort_range: None,
         drum_map: Some(&[
             (36, "底鼓"), (38, "军鼓"), (42, "闭镲"), (39, "拍手"), (37, "边击"),
             (45, "低通鼓"), (46, "开镲"), (47, "中通鼓"), (49, "吊镲"), (50, "高通鼓"), (56, "牛铃"), (70, "沙锤"), (75, "响棒"),
@@ -418,7 +418,7 @@ pub(super) const PROFILES: &[InstrumentProfile] = &[
     },
     InstrumentProfile {
         timbre_tags: &["foley", "ambient", "guitar_fx"],
-        supports_cc: &[MidiController::Cc11], playable_range: None, comfort_range: None,
+        supports_cc: &[MidiController::Cc(11)], playable_range: None, comfort_range: None,
         drum_map: Some(&[(36,"碗击"),(37,"硬币弱摇"),(38,"硬币强摇"),(39,"玻璃"),(40,"盖子旋转"),(41,"雷声"),
             (42,"滑降一"),(43,"滑降二"),(44,"A 泛音"),(45,"D 泛音"),(46,"E 泛音"),(47,"刮弦")]),
         ..sampled("builtin:drums/found", "环境与吉他音效", BuiltinInstrument::FoundKit,
@@ -426,7 +426,7 @@ pub(super) const PROFILES: &[InstrumentProfile] = &[
     },
     InstrumentProfile {
         timbre_tags: &["shaker", "acoustic", "round_robin"],
-        supports_cc: &[MidiController::Cc11], playable_range: None, comfort_range: None,
+        supports_cc: &[MidiController::Cc(11)], playable_range: None, comfort_range: None,
         drum_map: Some(&[(36,"双摇下"),(37,"双摇上"),(38,"高摇下"),(39,"高摇上"),(40,"低摇下"),(41,"低摇上"),(42,"滚奏"),(43,"拍击")]),
         ..sampled("builtin:drums/shaker", "沙锤组", BuiltinInstrument::ShakerKit,
             "drums", [36,43],[36,43],"percussive","one_shot")

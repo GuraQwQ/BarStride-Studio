@@ -82,6 +82,13 @@
   let scale = $state('');
   let viewMenuOpen = $state(false);
   let noteMenuOpen = $state(false);
+  let switchPitch = $state(24);
+  let destination = $state(74);
+  function perform(style: Extract<StudioAction, {kind:'perform_notes'}>['style']) {
+    if (!clip || !selectedNotes.length || !canEditNotes) return;
+    onEdit({kind:'perform_notes', clip:clip.id, ids:selectedNotes.map(note => note.id), style});
+    noteMenuOpen = false;
+  }
   let ramp = $state(false);
   let noteStatus = $state('');
   let menu = $state<{ x: number; y: number } | null>(null);
@@ -121,6 +128,9 @@
   const controllerLabel = (id: MidiController) => midiControllers[id].label + (mappedControllers && !mappedControllers.includes(id) ? ' · 当前音色未映射' : '');
   const config = $derived(controller && midiControllers[controller]);
   const controlPoints = $derived(controller ? takeControlPoints(clip?.midiControls, controller) : []);
+  const orderedCC = $derived(controller && /^cc(6|38|9[6-9]|10[01])$/.test(controller) && (
+    clip?.midiControls?.some(event => /^cc(9[89]|10[01])$/.test(event.controller)) ||
+    controlPoints.some((point,i) => point.tick === controlPoints[i-1]?.tick)));
   const selectedPoint = $derived(controlPoints.find(point => point.tick === controlTick));
   const paintedPoints = $derived(controlDrag ? replaceControlPoint(controlPoints, controlDrag.previous, controlDrag.next) : comparisonPoints ?? controlPoints);
   const editablePoint = $derived(Boolean(clip && config && Number.isInteger(editTick) && editTick! >= 0 && editTick! < clip.length
@@ -374,6 +384,7 @@
 
   function submitControl(change: MidiController, previous: number | null, next?: MidiControlPoint) {
     if (!clip || !canEditControls) return;
+    if (orderedCC) return;
     const points = replaceControlPoint(controlPoints, previous, next);
     if (!compareControlPoints(controlPoints, points).length) return;
     onEdit({ kind: 'set_midi_controls', clip: clip.id, controller: change, points: points.map(({tick, value}) => ({tick, value})) });
@@ -805,6 +816,13 @@
                 <button type="button" disabled={!selectedNotes.length || !canEditNotes} title="Ctrl+D" onclick={() => { duplicate(); noteMenuOpen = false; }}>复制到选区后</button>
                 <button type="button" disabled={!selectedNotes.length || snap === 1 || !canEditNotes} onclick={() => { quantize(); noteMenuOpen = false; }}>量化到吸附网格</button>
                 <button type="button" disabled={!selectedNotes.length || !canEditNotes} onclick={() => { humanize(); noteMenuOpen = false; }}>人性化时序与力度</button>
+                {#if trackId != null && selectedNotes.length && canEditNotes && canEditControls}
+                  <button type="button" onclick={() => perform({kind:'legato'})}>连奏至下一音</button>
+                  <button type="button" onclick={() => perform({kind:'staccato'})}>断奏 · 时值减半</button>
+                  <button type="button" onclick={() => perform({kind:'swing',ticks:160})}>八分摇摆 · +160 tick</button>
+                  <label>切换键 <input type="number" min="0" max="127" bind:value={switchPitch} /></label>
+                  <button type="button" disabled={!(switchPitch >= 0 && switchPitch <= 127)} onclick={() => perform({kind:'keyswitch',pitch:switchPitch})}>在选区前插入切换音</button>
+                {/if}
                 <button type="button" disabled={!canEditNotes} aria-pressed={ramp} onclick={() => { lane = 'velocity'; ramp = !ramp; noteMenuOpen = false; }}>直线力度</button>
               </div>
             {/if}
@@ -911,7 +929,9 @@
         {@render rollCanvas()}
       </div>
     {/if}
-    {#if !readOnly && controller && config}
+    {#if !readOnly && orderedCC}
+      <small>有序参数消息 · 保留发送顺序，仅供查看</small>
+    {:else if !readOnly && controller && config}
       <form class="control-editor" aria-label="控制点编辑" onsubmit={saveControlPoint}>
         <select aria-label="选择控制点" value={selectedPoint?.tick ?? ''} disabled={!canEditControls} onchange={event => {
           const value = event.currentTarget.value;
@@ -931,6 +951,11 @@
         <label>值 <input type="number" aria-label="控制点值" min="0" max={config.max} step="1" required bind:value={editValue} disabled={!canEditControls} /></label>
         <button type="submit" title={controlPoints.some(point => point.tick === editTick && point.tick !== controlTick) ? '此位置已有控制点，请选择现有点或改用其它位置' : undefined}
           disabled={!canEditControls || !editablePoint}>{selectedPoint ? '更新控制点' : '添加控制点'}</button>
+        {#if trackId != null && controller !== 'pitch_bend' && controlPoints.length && canEditControls}
+          <label>映射至 CC <input type="number" min="0" max="119" bind:value={destination} /></label>
+          <button type="button" disabled={!(destination >= 0 && destination < 120) || controller === 'cc'+destination}
+            onclick={() => onEdit({kind:'remap_cc', clip:clip!.id, from:controller!, to:`cc${destination}`})}>迁移整条曲线</button>
+        {/if}
         {#if selectedPoint}<button type="button" class="plain" disabled={!canEditControls} onclick={deleteControlPoint}>删除控制点</button>{/if}
       </form>
     {/if}

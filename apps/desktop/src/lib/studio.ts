@@ -13,7 +13,7 @@ export interface Note {
   velocity: number;
 }
 
-export type MidiController = 'cc64' | 'cc67' | 'cc1' | 'cc11' | 'pitch_bend';
+export type MidiController = `cc${number}` | 'pitch_bend';
 export type MidiControlPoint = { tick: number; value: number };
 export type MidiControlEvent = MidiControlPoint & { controller: MidiController };
 
@@ -155,6 +155,7 @@ export interface CandidateGroup {
   canRedoArrangement?: boolean;
   memorySuggestion?: boolean;
   transcription?: boolean;
+  doubtfulNotes?: [number, number][] | null;
   transcriptionEvidence?: { low_confidence: number; start_frame: number; end_frame: number; sample_rate: number; algorithm: string } | null;
   id: number;
   section?: number;
@@ -178,6 +179,7 @@ export interface CandidateGroup {
 
 export interface Candidate {
   reviewId: string | null;
+  noteReview?: { group: number; note: number; startFrame: number; endFrame: number; pitch: number | null; peaks: { hz: number; relative_db: number }[] };
   humming?: boolean;
   threadId?: string | null;
   fresh: boolean;
@@ -303,7 +305,12 @@ export type RenderSpec = {
 };
 
 type PatternData = Pick<Clip, 'notes' | 'midiControls'>;
+export type TrackInput = {track:number; channel:number; stereo:boolean; armed:boolean; monitor:'off'|'auto'|'in'};
+export type TakeSegment = {clip:number; start:number; end:number};
 export interface Snapshot {
+  trackInputs:TrackInput[];
+  bankActive:boolean;
+  punchEnd:number|null;
   safePlugins: boolean;
   skippedPlugins: {track:number; slot:number; path:string}[];
   agentPreview?: { token: string; track: number; group: number; title: string; clip: Clip | null; edits: CandidateEdit[] };
@@ -415,6 +422,11 @@ export type StudioAction =
   | { kind: 'propose_batch'; expected_revision: number; expected_candidate: string | null; groups: { tool: 'propose_track_instrument'; args: { track: number; instrument: string } }[] }
   | { kind: 'add_bus' }
   | { kind: 'add_audio_track' | 'stop_recording' }
+  | { kind:'set_track_inputs'; inputs:TrackInput[] }
+  | { kind:'record_armed'; start:number; end?:number; looping?:boolean }
+  | { kind:'comp_takes'; segments:TakeSegment[] }
+  | { kind:'remap_cc'; clip:number; from:MidiController; to:MidiController }
+  | { kind:'perform_notes'; clip:number; ids:number[]; style:{kind:'legato'|'staccato'}|{kind:'swing';ticks:number}|{kind:'keyswitch';pitch:number} }
   | { kind: 'start_recording'; track: number; start: number; midiDevice?: string }
   | { kind: 'set_metronome'; enabled: boolean; countIn?: boolean }
   | { kind: 'import_midi'; path: string; start: number }
@@ -445,7 +457,8 @@ export type StudioAction =
   | { kind: 'import_user_sfz'; track: number; path: string }
   | { kind: 'start_humming'; start: number; track?: number }
   | { kind: 'transcribe_humming'; clip: number }
-  | { kind: 'audition_humming' }
+  | { kind: 'audition_humming'; group?: number }
+  | { kind: 'inspect_transcription_note'; group: number; note: number; listen: boolean }
   | { kind: 'edit_humming_candidate'; group: number; operations: NoteOperation[] }
   | { kind: 'import_wav'; track: number; start: number; path: string }
   | { kind: 'trim_audio_clip'; clip: number; start: number; end: number }

@@ -194,6 +194,10 @@ fn check_role(role: Option<&str>) -> Result<()> {
 impl Window {
     fn load<'a>(&self, wb: &Workbench, song: &'a Song, context: bool) -> Result<Input<'a>> {
         let (_, clip) = song.audio_clip(self.clip).ok_or("未找到音频片段")?;
+        self.load_clip(wb, clip, context)
+    }
+
+    fn load_clip<'a>(&self, wb: &Workbench, clip: &'a AudioClip, context: bool) -> Result<Input<'a>> {
         let rate = clip.sample_rate as f64;
         let start_s = self.start_s.unwrap_or(0.);
         let end_s = self
@@ -825,6 +829,30 @@ pub(crate) fn check_source(wb: &Workbench, group: &CandidateGroup) -> Result<()>
     }
     Ok(())
 }
+pub(super) fn inspect_note(wb: &Workbench, clip: &AudioClip, range: std::ops::Range<u32>) -> Result<Value> {
+    let timing = wb.project.timing();
+    let rate = clip.sample_rate;
+    let first = clip.frames_at(range.start, &timing);
+    let last = clip.frames_at(range.end, &timing).min(clip.frames).min(first + 2 * rate as u64);
+    ensure(first < last, "所选音符没有对应的源音频")?;
+    let input = Window {
+        clip: clip.id, start_s: Some(first as f64 / rate as f64), end_s: Some(last as f64 / rate as f64),
+    }.load_clip(wb, clip, false)?;
+    let peaks = spectrum(&input.samples, &input.side, rate);
+    let pitch = super::humming::dominant_pitch(&input.samples, rate)?;
+    Ok(json!({"startFrame":clip.offset+first,"endFrame":clip.offset+last,"peaks":peaks,"pitch":pitch}))
+}
+
+pub(super) fn doubtful_notes(song: &Song, group: &CandidateGroup) -> Value {
+    let Some(h) = &group.humming else { return Value::Null };
+    let (Some(audio),Some(e)) = (&h.audio_source,&h.transcription) else { return Value::Null };
+    let timing = song.timing();
+    let origin = timing.seconds(audio.start) + e.start_frame.saturating_sub(audio.offset) as f64 / audio.sample_rate as f64;
+    json!(e.notes.iter().filter(|n| e.algorithm != "yin-v1" && n.confidence < 0.6).map(|n| (
+        timing.tick_at_seconds(origin + n.start_s).saturating_sub(group.clip_start), n.pitch
+    )).collect::<Vec<_>>())
+}
+
 pub(crate) fn summary(group: &CandidateGroup) -> Value {
     let Some(e) = group
         .humming
@@ -841,7 +869,7 @@ pub(crate) fn summary(group: &CandidateGroup) -> Value {
         .and_then(|_| super::instrument::profile(builtin, preset));
     json!({"instrument":profile.map(|p|p.id),"source_id":e.source_id,"algorithm":e.algorithm,"start_frame":e.start_frame,"end_frame":e.end_frame,
         "sample_rate":e.sample_rate,"role":e.role,"voice_id":e.voice_id,"transcribed_notes":group.edits.len(),
-        "low_confidence":e.notes.iter().filter(|n|n.confidence<0.6).count()})
+        "low_confidence":e.notes.iter().filter(|n|e.algorithm != "yin-v1" && n.confidence<0.6).count()})
 }
 // 只有多数主奏起音与独立检测出的拍点相符，才校正慢起音造成的整体滞后。
 fn align_lead(notes: &mut [DetectedNote], x: &Input) {

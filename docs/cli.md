@@ -1,5 +1,22 @@
 # JSONL CLI
 
+## 逐轨录音、演奏法和逐音审查 · 开发版
+
+以下均为用户工作台的 `dispatch` 动作。录音使用同一设备时钟。设备设置最多启用 32 路输入、2 路输出。先用 `add_audio_track` 建轨，再用实际轨道 ID 替换示例。
+
+```json
+{"op":"dispatch","action":{"kind":"set_track_inputs","inputs":[{"track":1,"channel":0,"armed":true,"monitor":"off"},{"track":2,"channel":1,"armed":true,"monitor":"auto"}]}}
+{"op":"dispatch","action":{"kind":"record_armed","start":0,"end":7680,"looping":true}}
+{"op":"dispatch","action":{"kind":"stop_recording"}}
+```
+
+- `inputs` 全量替换，空数组断开。channel 是已启用输入的零基序号，桌面显示从 1 开始。stereo 默认 false，立体声对从偶数序号起，不可重复使用同一通道。armed 默认 false。monitor 可选 off（默认）、auto（待命时）、in（常开）。开启软件监听前先检查耳返与硬件直通。切换设备或重开工程需重绑。单轨 `start_recording` 录音和麦克风哼唱前先断开逐轨输入。
+- `start` 和可选 `end` 使用工程 tick，区间左闭右开。不传 end 就手动停止。指定 end 时轮询快照触发收尾并按时间图裁到边界。looping 默认 false，循环多遍要求指定至少两秒的范围，用 stop_recording 收尾。第二遍起保留在独立静音轨，整组一次撤销。设备或部分文件异常时检查 recordingPending 和 syncError，核对后用 stop_recording 重试或明确 cancel_recording 放弃。完整快照看 trackInputs、bankActive 和 punchEnd。
+- `comp_takes` 的 segments 为 2–128 段，每项给出 clip 和绝对 start、end。按时间递增且相接或交叠，最多两段重叠，交叠处交叉淡化。仅使用未冻结、未循环、未伸缩移调的原始音频。created 返回新静音轨，源轨仍保留。
+- `remap_cc` 的 clip、from、to 把整条曲线迁到空 CC。普通 CC 支持 cc0–cc119，值 0–127，通道模式消息不在其中。pitch_bend 是独立的 14 位弯音。RPN / NRPN 组合消息按顺序保留，不用单条曲线改写。标准 MIDI 文件按轨道和通道拆分导入，导出分配通道和音色，未保留原始 Program 序列。
+- `perform_notes` 传 clip、音符 ID 数组 ids 及 style。style.kind 取 legato（到下个选中起音）、staccato（时值减半）、swing（另传 ticks 1–240，延后正八分反拍并保留结束位置）、keyswitch（另传 pitch 0–127，在首个选中音之前插入不超过 60 tick 的切换音）。切换键功能取决于目标乐器。
+- 转录候选从完整快照 candidate.groups 定位 group，从 previewTracks 取音符 ID。带顶层 if_review 调用 `inspect_transcription_note`，传 group、note 和可选 listen。listen 为 true 时播放原声对应区间。完整快照 candidate.noteReview 给出绝对起止帧、频谱峰 peaks 和单声部 pitch 估计，重算最多取前两秒。使用 `edit_humming_candidate` 明确修正后刷新快照，正式写入仍需用户确认。doubtfulNotes 为低置信起音的 [片段内 tick, 音高]。整组试听用 `audition_humming` 的可选 group。
+
 ## 音频制作与恢复 · 开发版
 
 工程格式升至 9。格式 8 的素材和历史保留，旧片段默认无锚点。下次保存时迁移，旧版不能打开格式 9。需与旧版协作时先保留副本。

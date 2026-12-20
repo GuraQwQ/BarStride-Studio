@@ -1,12 +1,15 @@
 import type { MidiControlEvent, MidiControlPoint, MidiController } from '../studio';
 
-export const midiControllers = {
+export const midiControllers: Record<MidiController, { label: string; max: number; initial: number; pedal: boolean }> = {
+  ...Object.fromEntries(Array.from({length:120}, (_,n) => ['cc' + n, {
+    label: 'CC' + n, max:127, initial:0, pedal:n >= 64 && n <= 69
+  }])) as Record<`cc${number}`, {label:string; max:number; initial:number; pedal:boolean}>,
   cc64: { label: '延音踏板 · CC64', max: 127, initial: 0, pedal: true },
   cc67: { label: '弱音踏板 · CC67', max: 127, initial: 0, pedal: true },
   cc1: { label: '调制 · CC1', max: 127, initial: 0, pedal: false },
   cc11: { label: '表情 · CC11', max: 127, initial: 127, pedal: false },
   pitch_bend: { label: '弯音', max: 16383, initial: 8192, pedal: false },
-} satisfies Record<MidiController, { label: string; max: number; initial: number; pedal: boolean }>;
+};
 
 export const midiControllerIds = Object.keys(midiControllers) as MidiController[];
 

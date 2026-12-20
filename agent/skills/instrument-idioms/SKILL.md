@@ -5,6 +5,8 @@ description: 选择 BarStride 内置合成器、出厂 SFZ 或 VST3 音色，并
 
 # 乐器法与表现力编写
 
+工程可保存 cc0–cc119 和 pitch_bend。写入候选前以目标乐器实际映射为准。未经核实的键位切换可能发出普通音符。遇到 RPN / NRPN 顺序消息时保留原始顺序，避免用单条曲线改写。
+
 1. 选音色或写表现力前，先调用 `list_instruments` 核实当前工程实际可用的内置音色 ID、音域、宏和 `supportsCc`，以及已扫描的 VST3 类标识。换音色调用 `propose_track_instrument`；随后写音符或控制点时用 `depends_on` 引用该音色改动组。
    - 先决定主奏的起音和尾音、应答声部出现的位置，再按 `sourceBank` 和 `timbreTags` 选出两种不同发声方式。用同一短句比较候选，检查重叠时主奏是否仍清楚。已有作品先读 `inspect_arrangement.active_builtin_tracks` 核对音色复用，保留有意的统一音色。
    - VSCO 2 CE 的跳弓用于短音、长弓用于连线，长笛应答留换气，大提琴和合成低音错开。VCSL 三角钢琴与 FM 电钢琴可对照机械起音和金属泛音。过渡可抽掉一拍或改变织体，无需每段叠加扫频。

@@ -119,6 +119,7 @@ fn access(command: &str) -> &'static str {
         "dispatch.get_plugin_parameters" | "dispatch.audio_devices" => "read",
         "dispatch.set_memory_enabled"
         | "dispatch.set_group_limits"
+        | "dispatch.set_track_inputs"
         | "dispatch.configure_audio"
         | "dispatch.retry_projection"
         | "dispatch.refresh_assets"
@@ -137,6 +138,7 @@ fn access(command: &str) -> &'static str {
         | "dispatch.audition"
         | "dispatch.audition_difference"
         | "dispatch.cancel_difference"
+        | "dispatch.inspect_transcription_note"
         | "dispatch.audition_humming"
         | "dispatch.toggle_audition_playback"
         | "dispatch.set_audition_solo"
@@ -171,6 +173,7 @@ fn blocked(command: &str, state: &Value) -> Option<&'static str> {
         | "verify_transcription"
         | "compare_render"
         | "inspect_candidate"
+        | "dispatch.inspect_transcription_note"
         | "dispatch.accept"
         | "dispatch.regenerate_candidate"
         | "dispatch.discard"

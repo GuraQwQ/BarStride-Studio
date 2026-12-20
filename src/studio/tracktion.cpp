@@ -2476,6 +2476,27 @@ struct Recording : te::TransportControl::Listener, te::InputDeviceInstance::Cons
         midiEvents.emplace_back(message, time);
     }
 
+    bool checkWriters(te::Edit& edit, bool starting)
+    {
+        const auto inputs = edit.getAllInputDevices();
+        auto active = [&](Recording& take) {
+            for (auto* input : inputs)
+                if (input->isRecording(take.track))
+                {
+                    if (!starting) return true;
+                    take.file = input->getRecordingFile(take.track);
+                    return take.file.existsAsFile();
+                }
+            return false;
+        };
+        if (!active(*this)) return false;
+        for (auto& other : others)
+            if (!active(*other)) return false;
+        return true;
+    }
+
+    std::vector<std::unique_ptr<Recording>> others;
+    std::uint32_t owner = 0, loopEnd = 0, testFrames = 0;
     te::TransportControl& transport;
     te::EditItemID track;
     juce::CriticalSection midiMutex;
@@ -2501,6 +2522,7 @@ struct Session
         {
             auto& device = engine.getDeviceManager().getHostedAudioDeviceInterface();
             te::HostedAudioDeviceInterface::Parameters params;
+            params.inputChannels = 4;
             params.sampleRate = 48000.0;
             params.blockSize = testBlock;
             device.initialise(params);
@@ -2607,8 +2629,17 @@ struct Session
         clearLiveNotes();
         if (hosted)
             take.transport.ensureContextAllocated();
-        take.transport.looping = false;
+        if (take.loopEnd) take.transport.setLoopRange({start, project->timeAt(take.loopEnd)});
+        take.transport.looping = take.loopEnd != 0;
         take.transport.setPosition(start);
+        if (hosted)
+        {
+            // 软件宿主没有独立设备回调，先让播放头处理跳转，避免上一遍的位置被当作首块延迟。
+            juce::AudioBuffer<float> silence(4, testBlock);
+            silence.clear();
+            juce::MidiBuffer midi;
+            engine.getDeviceManager().getHostedAudioDeviceInterface().processBlock(silence, midi);
+        }
         auto& sequence = edit.tempoSequence;
         const auto beats = sequence.getTimeSigAt(start).numerator.get();
         edit.setCountInBeatsOverride(beats * static_cast<int>(countIn));
@@ -2672,6 +2703,22 @@ struct Session
     {
         project->edit->setCountInBeatsOverride(0);
         project->edit->setClickTrackRange({});
+        auto& manager = engine.getDeviceManager();
+        if (auto interval = std::exchange(midiScanInterval, std::nullopt))
+            manager.setMidiDeviceScanIntervalSeconds(*interval);
+        if (!previousInputPairs.empty())
+        {
+            for (const auto& [channel, stereo] : previousInputPairs)
+                manager.setDeviceInChannelStereo(channel, stereo);
+            previousInputPairs.clear();
+            manager.dispatchPendingUpdates();
+            if (auto* wave = manager.getWaveInDevice(0))
+            {
+                wave->setEnabled(true);
+                manager.dispatchPendingUpdates();
+                if (auto* first = manager.getWaveInDevice(0)) manager.setDefaultWaveInDevice(first->getDeviceID());
+            }
+        }
         if (auto setup = std::exchange(previousRecordingSetup, std::nullopt))
         {
             auto& devices = engine.getDeviceManager();
@@ -2712,6 +2759,8 @@ struct Session
     std::unique_ptr<Recording> recording;
     std::unordered_set<int> computerRecordingPitches;
     std::optional<juce::AudioDeviceManager::AudioDeviceSetup> previousRecordingSetup;
+    std::vector<std::pair<int, bool>> previousInputPairs;
+    std::optional<int> midiScanInterval;
     struct WaveformScan
     {
         std::unique_ptr<te::SmartThumbnail> thumbnail;
@@ -2960,12 +3009,148 @@ extern "C" __declspec(dllexport) TransportState ma_state(Session* session) noexc
         seconds = session->project->timeAt(session->project->endTick).inSeconds();
     }
     const bool active = session->recording && transport.isRecording()
-        && (!session->recording->midiDevice || session->recording->midiDevice->isEnabled());
+        && (!session->recording->midiDevice || session->recording->midiDevice->isEnabled())
+        && (!session->recording->owner || session->recording->checkWriters(*session->project->edit, false));
     const bool countingIn = active && session->recording->countIn
         && seconds < session->recording->start.inSeconds();
     return { session->project->tickAt(seconds),
              transport.isPlaying() ? 1u : 0u, session->deviceReady() ? 1u : 0u,
              active ? 1u : 0u, countingIn ? 1u : 0u };
+}
+
+struct InputRoute
+{
+    std::uint32_t track, channel, stereo, armed, monitor;
+};
+
+static void disconnectInputs(Session& session)
+{
+    for (auto* input : session.project->edit->getAllInputDevices())
+        if (input->getInputDevice().getDeviceType() == te::InputDevice::waveDevice)
+            for (auto target : input->getTargets())
+                (void) input->removeTarget(target, nullptr);
+}
+
+static juce::File recordingFolder(const wchar_t* folder)
+{
+    auto path = juce::String(folder);
+    if (path.startsWith("\\\\?\\UNC\\"))
+        path = "\\\\" + path.substring(8);
+    else if (path.startsWith("\\\\?\\"))
+        path = path.substring(4);
+    return juce::File(path);
+}
+
+// 仅在用户显式设置监听或开始录音时连接输入。回放、离线渲染不读取设备路由。
+extern "C" __declspec(dllexport) std::uint32_t ma_input_routes(Session* session, const InputRoute* routes,
+    std::size_t size, const wchar_t* folder, std::uint32_t start, std::uint32_t countIn, std::uint32_t loopEnd) noexcept
+{
+    try
+    {
+        if (session->recording || size > 32)
+            return 0;
+        disconnectInputs(*session);
+        session->restoreRecordingDevice();
+        if (size == 0)
+        {
+            auto& transport = session->project->edit->getTransport();
+            if (transport.getCurrentPlaybackContext()) transport.ensureContextAllocated(true);
+            return 1;
+        }
+        bool ready = false;
+        const juce::ScopeGuard cleanup{[&]
+        {
+            if (ready) return;
+            if (session->recording)
+                session->recording->transport.stop(true, false);
+            session->recording.reset();
+            disconnectInputs(*session);
+            session->restoreRecordingDevice();
+        }};
+        if (!session->openRecordingInput())
+            return 2;
+        auto& devices = session->engine.getDeviceManager();
+        auto* device = devices.deviceManager.getCurrentAudioDevice();
+        if (!device) return 2;
+        const auto count = device->getActiveInputChannels().countNumberOfSetBits();
+        const std::span<const InputRoute> plan(routes, size);
+        for (const auto& r : plan)
+        {
+            if (!session->findTrack(r.track) || r.channel + r.stereo >= static_cast<unsigned>(count)) return 2;
+            const int channel = static_cast<int>(r.channel);
+            if (devices.isDeviceInChannelStereo(channel) != (r.stereo != 0))
+            {
+                session->previousInputPairs.emplace_back(channel, devices.isDeviceInChannelStereo(channel));
+                devices.setDeviceInChannelStereo(channel, r.stereo != 0);
+            }
+        }
+        devices.dispatchPendingUpdates();
+        auto waveFor = [&](const InputRoute& r) -> te::WaveInputDevice*
+        {
+            for (int i = 0; i < devices.getNumWaveInDevices(); ++i)
+            {
+                auto* wave = devices.getWaveInDevice(i);
+                const auto& channels = wave->getChannels();
+                if (channels.size() == r.stereo + 1 && channels.front().indexInDevice == static_cast<int>(r.channel))
+                    return wave;
+            }
+            return nullptr;
+        };
+        for (const auto& r : plan)
+        {
+            auto* wave = waveFor(r);
+            if (!wave) return 2;
+            wave->setEnabled(true);
+            devices.dispatchPendingUpdates();
+        }
+        auto& edit = *session->project->edit;
+        auto& transport = edit.getTransport();
+        transport.ensureContextAllocated();
+        for (const auto& r : plan)
+        {
+            auto* wave = waveFor(r);
+            if (!wave) return 2;
+            const bool capture = folder && r.armed;
+            const bool listen = r.monitor == 2 || (r.monitor == 1 && r.armed);
+            wave->setMonitorMode(listen ? te::InputDevice::MonitorMode::on : te::InputDevice::MonitorMode::off);
+            if (!capture && !listen) continue;
+            const auto id = session->findTrack(r.track)->track->itemID;
+            te::InputDeviceInstance* input = nullptr;
+            for (auto* candidate : edit.getAllInputDevices())
+                if (&candidate->getInputDevice() == wave) input = candidate;
+            if (!input) return 3;
+            if (!input->setTarget(id, true, nullptr, 0)) return 4;
+            if (capture)
+            {
+                wave->setOutputFormat(juce::WavAudioFormat().getFormatName());
+                wave->setBitDepth(24);
+                wave->setRecordTriggerDb(-100.0f);
+                wave->setFilenameMask(recordingFolder(folder).getChildFile("take-" + juce::Uuid().toString() + "_%take%").getFullPathName());
+                auto take = std::make_unique<Recording>(transport, id);
+                take->owner = r.track;
+                if (session->recording) session->recording->others.push_back(std::move(take));
+                else session->recording = std::move(take);
+            }
+            input->setRecordingEnabled(id, capture);
+        }
+        // 输入目标的异步通知会重建监听节点，必须在启动写盘前完成。
+        ma_pump_messages();
+        edit.dispatchPendingUpdatesSynchronously();
+        transport.ensureContextAllocated(true);
+        if (folder)
+        {
+            if (!session->recording) return 0;
+            // 重扫 MIDI 会销毁全部输入上下文，录制期间延后。
+            session->midiScanInterval = devices.getMidiDeviceScanIntervalSeconds();
+            devices.setMidiDeviceScanIntervalSeconds(0);
+            session->recording->loopEnd = loopEnd;
+            session->startRecordingTransport(*session->recording, session->project->timeAt(start), countIn);
+            if (!transport.isRecording() || !session->recording->checkWriters(edit, true)) return 5;
+        }
+        ready = true;
+        return 1;
+    }
+    catch (...) { return 0; }
 }
 
 extern "C" __declspec(dllexport) std::uint32_t ma_record_start(
@@ -2992,13 +3177,7 @@ extern "C" __declspec(dllexport) std::uint32_t ma_record_start(
         wave->setOutputFormat(juce::WavAudioFormat().getFormatName());
         wave->setBitDepth(24);
         wave->setRecordTriggerDb(-100.0f);
-        auto path = juce::String(assetFolder);
-        // Tracktion 会在展开文件名模板时过滤 Windows 扩展路径前缀中的问号。
-        if (path.startsWith("\\\\?\\UNC\\"))
-            path = "\\\\" + path.substring(8);
-        else if (path.startsWith("\\\\?\\"))
-            path = path.substring(4);
-        const juce::File folder{path};
+        const auto folder = recordingFolder(assetFolder);
         wave->setFilenameMask(folder.getChildFile("take-" + juce::Uuid().toString() + "_%take%").getFullPathName());
         devices.dispatchPendingUpdates();
         auto& edit = *session->project->edit;
@@ -3038,46 +3217,69 @@ extern "C" __declspec(dllexport) const char* ma_finish_recording(Session* sessio
         auto recording = std::move(session->recording);
         const auto* context = recording->transport.getCurrentPlaybackContext();
         const auto end = context && recording->transport.isPlaying() ? context->getPosition() : recording->transport.getPosition();
-        const bool discard = cancel != 0 || end <= recording->start;
+        const bool interrupted = recording->owner && !recording->checkWriters(*session->project->edit, false);
+        const bool discard = cancel != 0 || (!interrupted && !recording->loopEnd && end <= recording->start);
         const juce::ScopeGuard restore{[&] { session->restoreRecordingDevice(); }};
+        std::vector<Recording*> targets{recording.get()};
+        for (auto& other : recording->others) targets.push_back(other.get());
         for (auto* input : session->project->edit->getAllInputDevices())
-            if (auto file = input->getRecordingFile(recording->track); file.existsAsFile())
-                recording->file = file;
+            for (auto* take : targets)
+                if (auto file = input->getRecordingFile(take->track); file.existsAsFile()) take->file = file;
         recording->transport.stopRecording(discard);
         recording->transport.stop(false, false);
-        for (auto* input : session->project->edit->getAllInputDevices())
-            if (input->getInputDevice().getDeviceType() == te::InputDevice::waveDevice)
-                (void) input->removeTarget(recording->track, nullptr);
-        const auto position = recording->clip ? recording->clip->getPosition()
-            : te::ClipPosition{{recording->start, recording->transport.getPosition()}, {}};
-        const auto file = recording->clip ? recording->clip->getOriginalFile() : recording->file;
-        if (recording->clip)
-            recording->clip->removeFromParent();
-        if (discard)
+        disconnectInputs(*session);
+        juce::Array<juce::var> clips;
+        bool complete = !interrupted;
+        for (auto* take : targets)
         {
-            (void) file.deleteFile();
-            return "null";
+            const auto position = take->clip ? take->clip->getPosition()
+                : te::ClipPosition{{recording->start, recording->loopEnd ? session->project->timeAt(recording->loopEnd) : end}, {}};
+            juce::Array<juce::File> files;
+            files.add(take->clip ? take->clip->getOriginalFile() : take->file);
+            // 无 Tracktion Project 时 TAKE 存直接文件引用，末尾还会重复首遍。
+            if (take->clip && recording->loopEnd)
+                for (auto node : take->clip->state.getChildWithName(te::IDs::TAKES))
+                    if (node.hasType(te::IDs::TAKE))
+                        files.addIfNotAlreadyThere(te::SourceFileReference(*session->project->edit, node, te::IDs::source).getFile());
+            int pass = 0;
+            if (!take->clip && recording->loopEnd) complete = false;
+            for (const auto& file : files)
+            {
+                ++pass;
+                if (discard) { (void) file.deleteFile(); continue; }
+                auto reader = openWav(file.createInputStream());
+                if (!reader || reader->sampleRate <= 0.0 || reader->lengthInSamples <= 0) { complete = false; continue; }
+                const auto start = std::max(recording->start, position.getStart());
+                const auto offset = std::max<juce::int64>(0, std::llround((position.getOffset() + (start - position.getStart())).inSeconds() * reader->sampleRate));
+                const auto stop = recording->loopEnd ? session->project->timeAt(recording->loopEnd) : end;
+                const auto available = reader->lengthInSamples - offset;
+                const auto frames = (interrupted || recording->loopEnd) && !take->clip ? available
+                    : std::min<juce::int64>(available, std::llround((stop - start).inSeconds() * reader->sampleRate));
+                if (frames <= 0) { complete = false; continue; }
+                juce::DynamicObject::Ptr data = new juce::DynamicObject;
+                data->setProperty("id", 0);
+                data->setProperty("start", static_cast<int>(std::round(session->project->tickAt(start.inSeconds()))));
+                data->setProperty("file", file.getFileName());
+                data->setProperty("sample_rate", static_cast<int>(reader->sampleRate));
+                data->setProperty("source_frames", reader->lengthInSamples);
+                data->setProperty("offset", offset);
+                data->setProperty("frames", frames);
+                if (take->owner)
+                {
+                    juce::Array<juce::var> row;
+                    row.add(static_cast<juce::int64>(take->owner));
+                    row.add(pass);
+                    row.add(juce::var(data.get()));
+                    clips.add(juce::var(row));
+                }
+                else clips.add(juce::var(data.get()));
+            }
+            if (take->clip) take->clip->removeFromParent();
         }
-        if (!file.existsAsFile())
-            return nullptr;
-        auto reader = openWav(file.createInputStream());
-        if (!reader || reader->sampleRate <= 0.0 || reader->lengthInSamples <= 0)
-            return nullptr;
-        const auto start = std::max(recording->start, position.getStart());
-        const auto offset = std::max<juce::int64>(0, std::llround((position.getOffset() + (start - position.getStart())).inSeconds() * reader->sampleRate));
-        const auto frames = std::min<juce::int64>(reader->lengthInSamples - offset,
-            std::llround((end - start).inSeconds() * reader->sampleRate));
-        if (frames <= 0)
-            return nullptr;
-        auto data = std::make_unique<juce::DynamicObject>();
-        data->setProperty("id", 0);
-        data->setProperty("start", static_cast<int>(std::round(session->project->tickAt(start.inSeconds()))));
-        data->setProperty("file", file.getFileName());
-        data->setProperty("sample_rate", static_cast<int>(reader->sampleRate));
-        data->setProperty("source_frames", reader->lengthInSamples);
-        data->setProperty("offset", offset);
-        data->setProperty("frames", frames);
-        session->response = juce::JSON::toString(juce::var(data.release()), true);
+        if (discard) return "null";
+        if (clips.isEmpty()) return nullptr;
+        session->response = juce::JSON::toString(recording->owner
+            ? juce::var(juce::Array<juce::var>{juce::var(clips), complete}) : clips[0], true);
         return session->response.toRawUTF8();
     }
     catch (...) { return nullptr; }
@@ -3209,7 +3411,7 @@ extern "C" __declspec(dllexport) const char* ma_midi_record_stop(Session* sessio
         if (length == 0)
             return "null";
         juce::Array<juce::var> notes, controls;
-        std::map<std::pair<long long, int>, int> ordered;
+        std::vector<std::tuple<long long, int, int>> ordered;
         std::map<std::pair<int, int>, std::pair<long long, int>> playing;
         const auto appendNote = [&](int pitch, const std::pair<long long, int>& held, long long finish) {
             const auto [begin, velocity] = held;
@@ -3240,26 +3442,18 @@ extern "C" __declspec(dllexport) const char* ma_midi_record_stop(Session* sessio
                         playing.emplace(key, std::pair{position, static_cast<int>(message.getVelocity())});
                 }
                 else if (message.isPitchWheel())
-                    ordered[{position, te::MidiControllerEvent::pitchWheelType}] = message.getPitchWheelValue();
+                    ordered.emplace_back(position, te::MidiControllerEvent::pitchWheelType, message.getPitchWheelValue());
                 else
-                    ordered[{position, message.getControllerNumber()}] = message.getControllerValue();
+                    ordered.emplace_back(position, message.getControllerNumber(), message.getControllerValue());
             }
         }
         for (const auto& [key, held] : playing)
             appendNote(key.second, held, length);
-        for (const auto& [key, raw] : ordered)
+        for (const auto& [position, type, raw] : ordered)
         {
-            const auto [position, type] = key;
-            const char* controller = nullptr;
-            switch (type)
-            {
-                case 1: controller = "cc1"; break;
-                case 11: controller = "cc11"; break;
-                case 64: controller = "cc64"; break;
-                case 67: controller = "cc67"; break;
-                case te::MidiControllerEvent::pitchWheelType: controller = "pitch_bend"; break;
-                default: continue;
-            }
+            if (type != te::MidiControllerEvent::pitchWheelType && (type < 0 || type >= 120)) continue;
+            const juce::String controller = type == te::MidiControllerEvent::pitchWheelType
+                ? juce::String("pitch_bend") : "cc" + juce::String(type);
             juce::DynamicObject::Ptr item = new juce::DynamicObject;
             item->setProperty("tick", static_cast<int>(position));
             item->setProperty("controller", controller);
@@ -4285,13 +4479,17 @@ extern "C" __declspec(dllexport) float ma_test_block(Session* session) noexcept
 {
     if (!session->hosted)
         return 0.0f;
-    juce::AudioBuffer<float> audio(2, testBlock);
+    juce::AudioBuffer<float> audio(4, testBlock);
     juce::MidiBuffer midi;
     audio.clear();
     if (session->recording && !session->recording->midiDevice)
+    {
+        const auto base = session->recording->testFrames < 96000 ? 750.0 : 1500.0;
+        session->recording->testFrames += testBlock;
         for (int channel = 0; channel < audio.getNumChannels(); ++channel)
             for (int frame = 0; frame < testBlock; ++frame)
-                audio.setSample(channel, frame, 0.35f * std::sin(6.28318530718 * 750.0 * frame / 48000.0));
+                audio.setSample(channel, frame, 0.35f * std::sin(6.28318530718 * (base + channel * 375.0) * frame / 48000.0));
+    }
     session->engine.getDeviceManager().getHostedAudioDeviceInterface().processBlock(audio, midi);
     return audio.getRMSLevel(0, 0, testBlock);
 }

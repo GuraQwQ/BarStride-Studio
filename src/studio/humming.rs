@@ -146,6 +146,14 @@ impl Humming {
     }
 }
 
+pub(super) fn dominant_pitch(samples: &[f32], rate: u32) -> Result<Option<u32>> {
+    let mut detector = Humming::new(rate)?;
+    detector.push(samples);
+    Ok(detector.finish(samples.len() as u64).into_iter()
+        .max_by(|a,b| (a.end_seconds-a.start_seconds).total_cmp(&(b.end_seconds-b.start_seconds)))
+        .map(|n| n.pitch))
+}
+
 pub(super) fn transcribe(path: &Path, offset: u64, frames: u64) -> Result<Vec<HummedNote>> {
     transcribe_until(path, offset, frames, &std::sync::atomic::AtomicBool::new(false))
 }

@@ -2,7 +2,7 @@
   import { untrack } from 'svelte';
   import CandidateInstruments from './CandidateInstruments.svelte';
   import PianoRoll from '../editor/PianoRoll.svelte';
-  import type { Candidate, CandidateEdit, MidiController, Snapshot, StudioAction, Track, Transport, Timeline } from '../studio';
+  import type { Clip, Candidate, CandidateEdit, MidiController, Snapshot, StudioAction, Track, Transport, Timeline } from '../studio';
   import { auditionSource, barNumber, barSpan, barStart, beatPosition } from '../studio';
   import { alignClips, compareInstruments, compareNotes, noteChange } from './candidate';
   import { compareControlPoints, describeControlValue, midiControllerIds, midiControllers, takeControlPoints } from '../editor/midi-controls';
@@ -37,6 +37,10 @@
       clip, track: track.id, drumKeys, label: track.name || `MIDI 轨 ${index + 1}`,
     }] as const);
   }));
+  function lanes(a: Clip, b: Clip) {
+    const used = new Set([...(a.midiControls ?? []), ...(b.midiControls ?? [])].map(point => point.controller));
+    return midiControllerIds.filter(id => used.has(id));
+  }
   const clips = $derived(collect(tracks));
   const preview = $derived(collect(candidate.previewTracks));
   const instrumentChanges = $derived(compareInstruments(tracks, candidate.previewTracks));
@@ -46,7 +50,7 @@
     for (const [id, next] of preview) {
       const previous = clips.get(id);
       if (!previous || previous.track !== next.track || previous.clip.start !== next.clip.start || previous.clip.length !== next.clip.length
-        || midiControllerIds.some(controller => compareControlPoints(takeControlPoints(previous.clip.midiControls, controller), takeControlPoints(next.clip.midiControls, controller)).length)) ids.add(id);
+        || lanes(previous.clip, next.clip).some(controller => compareControlPoints(takeControlPoints(previous.clip.midiControls, controller), takeControlPoints(next.clip.midiControls, controller)).length)) ids.add(id);
     }
     if (hadProjection) for (const id of clips.keys()) if (!preview.has(id)) ids.add(id);
     return [...ids].flatMap(id => {
@@ -64,7 +68,7 @@
   let requestedLane = $state<MidiController | 'velocity' | null>(null);
   let selectedComparison = $state<number>();
   const drumKeys = $derived(clipId == null ? undefined : (preview.get(clipId)?.drumKeys ?? clips.get(clipId)?.drumKeys));
-  const controllerDiffs = $derived.by(() => original && alternate ? midiControllerIds.flatMap(controller => {
+  const controllerDiffs = $derived.by(() => original && alternate ? lanes(original, alternate).flatMap(controller => {
     const before = takeControlPoints(original.midiControls, controller);
     const after = takeControlPoints(alternate.midiControls, controller);
     const changes = compareControlPoints(before, after);
@@ -132,6 +136,28 @@
   let selectedHummingNotes = $state<number[]>([]);
   const hummingEditor = $derived(editHumming && projected && hummingGroup && candidate.fresh && hummingGroup.enabled);
 
+  const notes = $derived([...(projected?.notes ?? [])].sort((a,b) => a.start - b.start || a.pitch - b.pitch));
+  const activeNote = $derived(notes.find(n => n.id === selectedHummingNotes[0]) ?? notes[0]);
+  const doubts = $derived.by(() => {
+    const flags = new Set(hummingGroup && hummingGroup.doubtfulNotes ? hummingGroup.doubtfulNotes.map(([t,p]) => t+':'+p) : []);
+    return notes.filter(n => flags.has(n.start+':'+n.pitch));
+  });
+  const evidence = $derived(hummingGroup && candidate.noteReview?.group === hummingGroup.id
+    && candidate.noteReview.note === activeNote?.id ? candidate.noteReview : null);
+
+  let noteFocus = $state<CandidateEdit | null>(null);
+  function nextNote(list: Clip['notes'], step: number) {
+    if (!list.length) return;
+    const current = list.indexOf(activeNote);
+    const index = current < 0 ? list.findIndex(n => n.start >= activeNote.start) : current + step;
+    const after = list[index < 0 && current < 0 ? 0 : (index + list.length) % list.length];
+    selectedHummingNotes = [after.id];
+    noteFocus = {before:null, after};
+  }
+  function inspect(listen: boolean) {
+    if (activeNote && hummingGroup) onAct({kind:'inspect_transcription_note', group:hummingGroup.id, note:activeNote.id, listen});
+  }
+
   function editHummingNotes(action: StudioAction) {
     if (!hummingGroup) return;
     if (action.kind === 'edit_notes') onAct({ kind: 'edit_humming_candidate', group: hummingGroup.id, operations: action.operations });
@@ -147,9 +173,9 @@
     {#snippet controls()}
       {#if candidate.humming}
         <div class="diff-viewport-controls">
-          <button type="button" disabled={busy || !transport.deviceReady} aria-pressed={auditionSource(audition) === 'reference'} onclick={() => onAct({ kind: 'audition_humming' })}>试听原录音</button>
+          <button type="button" disabled={busy || !transport.deviceReady} aria-pressed={auditionSource(audition) === 'reference'} onclick={() => onAct({ kind: 'audition_humming', group:hummingGroup ? hummingGroup.id : undefined })}>试听原录音</button>
           <button type="button" disabled={busy || !hummingGroup || !candidate.fresh || !hummingGroup.enabled} aria-pressed={Boolean(hummingEditor)}
-            onclick={() => { editHumming = !editHumming; selectedHummingNotes = []; }}>{hummingEditor ? '返回对比' : '编辑转录音符'}</button>
+            onclick={() => { editHumming = !editHumming; selectedHummingNotes = []; noteFocus = null; }}>{hummingEditor ? '返回对比' : '编辑转录音符'}</button>
         </div>
       {/if}
       {#if original && alternate && !hummingEditor}
@@ -188,8 +214,34 @@
 {/if}
 
 {#if hummingEditor}
-  <div class="panel comparison compact" aria-label="编辑哼唱候选">
-    <PianoRoll clip={projected} clipLabel="哼唱旋律候选" {tick} edits={[]} focus={null} selectedIds={selectedHummingNotes}
+  {#if activeNote && hummingGroup}
+    <nav class="diff-viewport-controls note-review" aria-label="逐音核对">
+      <button type="button" onclick={() => nextNote(notes,-1)}>上一音</button>
+      <span>{notes.indexOf(activeNote)+1}/{notes.length} · MIDI {activeNote.pitch}</span>
+      <button type="button" onclick={() => nextNote(notes,1)}>下一音</button>
+      {#if doubts.length}<button type="button" onclick={() => nextNote(doubts,1)}>下一疑点 · {doubts.length}</button>{/if}
+      <button type="button" disabled={busy || !transport.deviceReady} onclick={() => inspect(true)}>复听该音原声</button>
+      <button type="button" disabled={busy} onclick={() => inspect(false)}>局部重算</button>
+      {#if evidence}
+        <svg width="172" height="42" role="img" aria-label="原声频谱峰值，横轴按音高排列">
+          {#each evidence.peaks as peak}
+            {@const height = Math.max(2,40 + peak.relative_db * 0.7)}
+            <rect x={(69+12*Math.log2(peak.hz/440))*1.32} y={41-height} width="3" {height} fill="currentColor">
+              <title>{peak.hz.toFixed(1)} Hz · {peak.relative_db.toFixed(1)} dB</title>
+            </rect>
+          {/each}
+          <path d={`M${activeNote.pitch*1.32+1} 0v42`} stroke="var(--brand-text)" stroke-dasharray="3,2" />
+        </svg>
+        <span title={`源帧 ${evidence.startFrame}–${evidence.endFrame}，最多取前两秒`}>单音估计 {evidence.pitch ?? '不确定'}</span>
+        {#if evidence.pitch != null && evidence.pitch !== activeNote.pitch}
+          <button type="button" disabled={busy} onclick={() => editHummingNotes({kind:'edit_notes',clip:clipId!,operations:[
+            {kind:'edit',before:activeNote,after:{...activeNote,pitch:evidence!.pitch!}}]})}>仅修正此候选音</button>
+        {/if}
+      {/if}
+    </nav>
+  {/if}
+  <div class="panel comparison compact" aria-label="编辑转录候选">
+    <PianoRoll clip={projected} clipLabel="哼唱旋律候选" {tick} edits={[]} focus={noteFocus} selectedIds={selectedHummingNotes}
       onSelect={ids => { selectedHummingNotes = ids; }} onEdit={editHummingNotes} {timeline} {drumKeys} canEditNotes={!busy} canEditControls={false} />
   </div>
 {:else if original && alternate}
@@ -259,6 +311,7 @@
 {/if}
 
 <style>
+  .note-review { font-size: 12px; max-height: 100px; overflow: auto; flex: none; }
   .diff-bar { flex: none; max-height: 40%; overflow: auto; }
   .change-nav { display: flex; align-items: center; gap: 8px; color: var(--subtle); font-size: 12px; padding-inline: 6px; }
   .change-nav button { min-height: 24px; min-width: 26px; font-size: 18px; line-height: 1; padding: 0 4px; }

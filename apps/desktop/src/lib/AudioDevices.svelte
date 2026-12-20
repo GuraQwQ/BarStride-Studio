@@ -180,6 +180,10 @@
         onchange={event => draft.input_channels = event.currentTarget.value.split(',').map(Number)}>
         {#if !draft.input}<option value="">未启用</option>
         {:else}
+          {#if (caps?.input_names.length ?? 0)>2}
+            {@const all = caps!.input_names.slice(0,32).map((_,i)=>i)}
+            <option value={all.join()}>启用全部输入 · {all.length}</option>
+          {/if}
           {#each channels(caps?.input_names ?? [], draft.input_channels) as item}
             <option value={item.value}>{item.label}</option>
           {/each}

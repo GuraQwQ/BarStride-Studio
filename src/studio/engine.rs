@@ -30,6 +30,7 @@ type StartInstrumentPreview = unsafe extern "C" fn(Handle, *const u16, *const Tr
 type InstrumentPreviewStatus = unsafe extern "C" fn(Handle) -> InstrumentPreviewState;
 type InstrumentFallback = unsafe extern "C" fn(Handle, u32) -> u32;
 type Play = unsafe extern "C" fn(Handle, u32, f64) -> u32;
+type InputRoutes = unsafe extern "C" fn(Handle, *const [u32; 5], usize, *const u16, u32, u32, u32) -> u32;
 type RecordStart = unsafe extern "C" fn(Handle, u32, f64, u32, *const u16) -> u32;
 type MidiRecordStart = unsafe extern "C" fn(Handle, u32, u32, u32, *const u16) -> u32;
 type SetMetronome = unsafe extern "C" fn(Handle, u32) -> u32;
@@ -395,6 +396,7 @@ pub struct Engine {
     difference: Project,
     play: Play,
     record_start: RecordStart,
+    input_routes: InputRoutes,
     record_stop: unsafe extern "C" fn(Handle, u32) -> *const c_char,
     midi_inputs: HostText,
     midi_record_start: MidiRecordStart,
@@ -644,6 +646,7 @@ impl Engine {
                 difference,
                 play,
                 record_start,
+                input_routes: *library.get(b"ma_input_routes")?,
                 record_stop,
                 midi_inputs,
                 midi_record_start,
@@ -1004,7 +1007,7 @@ impl Engine {
                 }
                 let controls: Vec<Vec<_>> = track.clips.iter().map(|clip| {
                     song.pattern(clip).midi_controls.iter().map(|event| MidiControlView {
-                        tick: event.tick, controller: event.controller as u32, value: event.value,
+                        tick: event.tick, controller: event.controller.number(), value: event.value,
                     }).collect()
                 }).collect();
                 Ok(TrackBacking {
@@ -1171,6 +1174,27 @@ impl Engine {
             )
         };
         ensure(started == 1, "播放暂不可用，请检查音频输出设备")
+    }
+
+    pub(super) fn route_inputs(&self, routes: &[super::devices::TrackInput], start: Option<u32>, count_in: bool, loop_end: u32) -> Result<()> {
+        let rows: Vec<_> = routes.iter().map(|r| [r.track, r.channel, r.stereo as u32, r.armed as u32, r.monitor as u32]).collect();
+        if start.is_some() { std::fs::create_dir_all(&self.asset_folder)?; }
+        let folder = wide(&self.asset_folder);
+        match unsafe { (self.input_routes)(self.handle.as_ptr(), rows.as_ptr(), rows.len(),
+            if start.is_some() {folder.as_ptr()} else {std::ptr::null()}, start.unwrap_or(0), count_in.into(), loop_end) } {
+            1 => Ok(()),
+            2 => Err("输入通道不可用，请在音频设备设置中核对启用的输入和通道顺序".into()),
+            3 => Err("录音输入尚未接入播放图".into()),
+            4 => Err("录音目标正在使用，无法重新绑定".into()),
+            5 => Err("录音走带未启动，请检查待命和录音目录".into()),
+            _ => Err("无法建立录音输入，请核对录音目录与设备状态".into())
+        }
+    }
+
+    pub(super) fn finish_bank(&self) -> Result<(Vec<(u32, u32, AudioClip)>, bool)> {
+        let raw = unsafe { (self.record_stop)(self.handle.as_ptr(), 0) };
+        let text = native_response(raw, "录音未生成可用片段，请核对工程素材目录")?;
+        Ok(serde_json::from_str::<Option<_>>(&text)?.unwrap_or_default())
     }
 
     pub fn start_recording(&self, track: u32, tick: u32) -> Result<()> {

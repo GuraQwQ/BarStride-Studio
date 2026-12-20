@@ -16,4 +16,4 @@ Contributions are welcome through the [contribution guide](../CONTRIBUTING.md).
 
 ## Audio editing in development
 
-Manual sample cuts, MIDI generation, non-looping warp markers, rendering to a muted track, plugin recovery and audio-plan checkpoints are under development. See the changelog for the released baseline. Next priorities include independent input monitoring, multi-track capture, comping, MIDI controller round trips and local transcription corrections.
+The development branch supports sample slicing, local warp, bounce, plugin recovery and plan checkpoints. It also includes track input monitoring, synchronized recording, loop takes, range-based comping, CC mapping and note-level transcription review. Next steps are four-channel hardware loopback tests, device-loss recovery, dedicated take lanes and resumable long-form transcription. See the changelog for release status.

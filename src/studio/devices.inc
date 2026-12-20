@@ -14,9 +14,9 @@ juce::Array<juce::var> indices(const juce::BigInteger& bits)
     return result;
 }
 
-bool readChannels(const juce::var& values, int limit, juce::BigInteger& channels)
+bool readChannels(const juce::var& values, int limit, juce::BigInteger& channels, int maximum = 2)
 {
-    if (!values.isArray() || values.size() > 2)
+    if (!values.isArray() || values.size() > maximum)
         return false;
     int previous = -1;
     for (const auto& value : *values.getArray())
@@ -144,10 +144,10 @@ juce::String select(Session& session, juce::AudioIODeviceType* type,
         limits = capabilities(device);
         if (!operation)
             return {};
-        if (!readChannels(config["input_channels"], device->getInputChannelNames().size(), setup.inputChannels)
+        if (!readChannels(config["input_channels"], device->getInputChannelNames().size(), setup.inputChannels, 32)
             || !readChannels(config["output_channels"], device->getOutputChannelNames().size(), setup.outputChannels)
             || setup.outputChannels.isZero() || (setup.inputDeviceName.isEmpty() != setup.inputChannels.isZero()))
-            return juce::String::fromUTF8("请选择一个通道或升序排列的两个通道，启用输入时需指定输入通道");
+            return juce::String::fromUTF8("输入支持 1–32 个通道，输出支持 1–2 个通道，请按升序选择");
         setup.sampleRate = static_cast<double>(config["sample_rate"]);
         setup.bufferSize = static_cast<int>(config["buffer_size"]);
         if ((setup.sampleRate && !device->getAvailableSampleRates().contains(setup.sampleRate)

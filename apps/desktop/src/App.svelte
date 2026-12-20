@@ -5,6 +5,7 @@
   import { agentEvent } from './lib/notifications';
   import { chord, commandIds } from './lib/shortcuts';
   import { setLanguage } from './lib/i18n.svelte';
+  import RecordingPanel from './lib/editor/RecordingPanel.svelte';
   import AudioEditor from './lib/editor/AudioEditor.svelte';
   import { onMount, tick } from 'svelte';
   import { cubicOut } from 'svelte/easing';
@@ -713,7 +714,7 @@
       if (next.snapshot.candidate || action.kind === 'accept' || action.kind === 'restore_candidate') discarded = false;
       return true;
     } catch (cause) {
-      if (reviewId) {
+      if (reviewId || ['set_track_inputs','record_armed','configure_audio','reopen_device','stop_recording','cancel_recording','stop'].includes(action.kind)) {
         try { showSnapshot(await studio.snapshot()); } catch { /* 保留原操作的错误信息 */ }
       }
       error = String(cause);
@@ -804,6 +805,10 @@
     releaseComputerKeys();
     await computerNoteQueue;
     if (activeTrack && canRecord) {
+      if (activeTrack.kind === 'audio' && snapshot?.trackInputs.some(r=>r.armed)) {
+        void act({kind:'record_armed',start:Math.round(transport.tick)});
+        return;
+      }
       const midiSource = activeTrack.kind === 'midi' ? currentMidiDevice : undefined;
       if (midiSource === computerMidiId) computerPlaying = true;
       void act({ kind: 'start_recording', track: activeTrack.id, start: Math.round(transport.tick), midiDevice: midiSource });
@@ -1335,7 +1340,7 @@
               {sections} {sectionId} onSection={selectSection} clipId={selection.clip} busy={busy || recording} pluginParameters={snapshot.pluginParameters}
               {timeline}
               onSelect={(track, clip) => { sectionId = null; select(track, clip); }} onAct={act} onMixPreview={previewMix} onImport={importMedia}
-              canHum={canRecord && hummingAvailable} canTranscribe={hummingAvailable} />
+              canHum={canRecord && hummingAvailable && !snapshot.trackInputs.length} canTranscribe={hummingAvailable} />
           </div>
           <SplitHandle axis="y" label="调整编排区高度" onDelta={(delta) => { arrangementHeight = Math.max(arrangementMinimum, Math.min(arrangementLimit, Math.min(arrangementHeight, arrangementLimit) + delta)); }} />
           <div class="roll-panel panel">
@@ -1362,7 +1367,10 @@
             {#if !follow.current && activeTrack?.kind === 'audio'}
               <div class="audio-detail">
                 <h2>{activeTrack.name || `音频轨 ${trackNumber}`}</h2>
-                {#if recording && snapshot.recording === activeTrack.id}
+                {#key snapshot.project.path}
+                  <RecordingPanel {snapshot} track={activeTrack.id} tick={transport.tick} busy={busy || !!activeTrack.frozen || snapshot.conversation.running} onAct={act}/>
+                {/key}
+                {#if recording && (snapshot.recording === activeTrack.id || snapshot.bankActive && snapshot.trackInputs.some(r => r.track === activeTrack?.id && r.armed))}
                   <p>正在录音</p>
                 {:else if activeClip?.audio}
                   {@const clipId = activeClip.id}

@@ -115,6 +115,8 @@ pub struct CandidateGroup {
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct HummingTarget {
     pub track: Option<u32>,
+    #[serde(default)]
+    micros_per_quarter: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) audio_source: Option<super::song::AudioClip>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -303,7 +305,7 @@ impl CandidateGroup {
             edits: notes.into_iter().map(|after| CandidateEdit { before: None, after, deleted: false }).collect(),
             scope: 0..length, before: Vec::new(), clip_start: start, clip_length: length,
             timing: (song.time_sig_num, song.time_sig_den), timing_points: song.timing_points.clone(), changes: Vec::new(),
-            humming: Some(HummingTarget { track: target, audio_source: None, transcription: None }), dependency: None, section: None, section_pedal: None, arrangement_progression: None,
+            humming: Some(HummingTarget { track: target, micros_per_quarter: song.timing().micros_per_quarter, audio_source: None, transcription: None }), dependency: None, section: None, section_pedal: None, arrangement_progression: None,
             transition_target: None, variation: None, staged_section_target: false, staged_notes: Vec::new(), read_evidence: Vec::new(), tone: None,
         }
     }
@@ -363,7 +365,7 @@ impl CandidateGroup {
 
     fn pedal_points<'a>(&self, song: &'a Song, clip: u32) -> impl Iterator<Item = MidiControlPoint> + 'a {
         song.clip(clip).into_iter().flat_map(|(_, clip)| &song.pattern(clip).midi_controls)
-            .filter(|event| event.controller == MidiController::Cc64)
+            .filter(|event| event.controller == MidiController::Cc(64))
             .map(|event| MidiControlPoint { tick: event.tick, value: event.value })
     }
 
@@ -671,7 +673,7 @@ impl CandidateGroup {
                 .filter(|point| !self.scope.contains(&point.tick))
                 .chain(pedal.after.iter().copied())
                 .collect();
-            song.apply(Change::SetMidiControls { clip, controller: MidiController::Cc64, points })?;
+            song.apply(Change::SetMidiControls { clip, controller: MidiController::Cc(64), points })?;
         }
         Ok(created)
     }
@@ -1140,7 +1142,7 @@ impl Workbench {
         }
         if let Some(humming) = &group.humming {
             return (song.time_sig_num, song.time_sig_den) == group.timing
-                && humming.transcription.as_ref().is_none_or(|e| e.bpm_tenths == song.bpm_tenths)
+                && humming.micros_per_quarter == song.timing().micros_per_quarter
                 && humming.audio_source.as_ref().is_none_or(|source| song.audio_clip(source.id).is_some_and(|(_, current)| source == current))
                 && humming.track.is_none_or(|id| song.tracks.iter().any(|track| track.id == id && track.kind == super::song::TrackKind::Midi && track.frozen.is_none()));
         }
