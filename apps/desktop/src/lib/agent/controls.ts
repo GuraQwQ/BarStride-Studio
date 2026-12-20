@@ -133,6 +133,7 @@ export type PerceptionTask = {
 export type PerceptionState = PerceptionTask & { next_requested?: PerceptionAssist; last_task?: PerceptionTask };
 
 export type AgentControl =
+  | {op:'project_quota';tasks:number|null;tokens:number|null;reset:boolean}
   | { op: 'set_perception_assist'; thread_id: string; value: PerceptionAssist }
   | { op: 'thread_create'; title?: string }
   | { op: 'thread_select' | 'thread_delete'; id: string }

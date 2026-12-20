@@ -14,6 +14,8 @@ struct Request {
     options: RenderOptions,
     flac: bool,
     files: u64,
+    #[serde(default)]
+    probe: bool,
 }
 
 pub fn run_export_worker() -> Result<()> {
@@ -23,6 +25,7 @@ pub fn run_export_worker() -> Result<()> {
         mut options,
         flac,
         files,
+        probe,
     } = serde_json::from_reader(std::io::stdin().lock())?;
     let folder = std::env::current_dir()?;
     ensure(
@@ -41,6 +44,9 @@ pub fn run_export_worker() -> Result<()> {
     )?;
     let engine = Engine::open_render(&folder, assets, 1)?;
     let _inputs = engine.render_inputs(&source)?;
+    if probe {
+        return probe_graph(&engine, &source, &folder, options.start);
+    }
     engine.start_render(&source, &file, &mut options)?;
     if !flac {
         let t = source.timing();
@@ -76,7 +82,158 @@ pub fn run_export_worker() -> Result<()> {
     Ok(())
 }
 
-pub(super) struct Worker {
+pub(in crate::studio) fn check_plugins(
+    engine: &Engine,
+    source: &Song,
+    options: &RenderOptions,
+) -> Result<()> {
+    let active = |track: u32| {
+        if track == 0 {
+            options.include_master != 0
+        } else {
+            source
+                .tracks
+                .iter()
+                .any(|t| t.id == track && t.frozen.is_none())
+        }
+    };
+    if let Some((t, s, _)) = engine.skipped_plugins(source).find(|(t, _, _)| active(*t)) {
+        return Err(format!("安全模式已跳过轨道 #{t} 插件槽 #{s}，请恢复后再导出").into());
+    }
+    for (track, slot, path, _) in source.vst3_slots().filter(|(t, _, _, _)| active(*t)) {
+        ensure(
+            Path::new(path).exists(),
+            &format!("轨道 #{track} 插件槽 #{slot} 缺少 VST3 文件"),
+        )?;
+    }
+    Ok(())
+}
+
+fn probe_graph(engine: &Engine, song: &Song, folder: &Path, start: u32) -> Result<()> {
+    engine.set_project(song)?;
+    let latencies = || -> Result<Vec<_>> {
+        song.vst3_slots()
+            .filter(|(id, _, _, _)| {
+                *id == 0
+                    || song
+                        .tracks
+                        .iter()
+                        .any(|t| t.id == *id && t.frozen.is_none())
+            })
+            .map(|(track, slot, _, _)| {
+                let info = engine.plugin_info(track, slot)?;
+                ensure(info["missing"] == false, "探测工程缺少插件")?;
+                Ok((
+                    track,
+                    slot,
+                    info["latencySamples"].as_i64().ok_or("插件未回报延迟")?,
+                ))
+            })
+            .collect()
+    };
+    engine.pump_messages();
+    engine.set_loop(None)?;
+    engine.play(true, Some(f64::from(start)))?;
+    let mut previous = latencies()?;
+    let mut changes = Vec::new();
+    let fallback: Vec<_> = song
+        .tracks
+        .iter()
+        .filter_map(|t| {
+            engine
+                .instrument_fallback(t.id)
+                .map(|p| json!({"track":t.id,"instrument":p.id}))
+        })
+        .collect();
+    let mut peak = 0.0f32;
+    let mut right_peak = 0.0f32;
+    let mut max_us = 0u128;
+    let mut overruns = 0u32;
+    let clock = Instant::now();
+    // 复用 JUCE HostedAudioDeviceInterface 的 48 kHz、256 帧回调。子进程不占用物理设备。
+    for index in 0..375u64 {
+        let (rms, right, nanos) = engine.hosted_block();
+        let elapsed = Duration::from_nanos(nanos);
+        ensure(rms.is_finite() && right.is_finite(), "播放图返回非有限电平")?;
+        right_peak = right_peak.max(right);
+        peak = peak.max(rms);
+        overruns += u32::from(elapsed.as_nanos() * 48000 > 256_000_000_000);
+        max_us = max_us.max(elapsed.as_micros());
+        engine.pump_messages();
+        if index % 16 == 0 || index == 374 {
+            let now = latencies()?;
+            if now != previous {
+                changes.push(json!({"block":index,"before":previous,"after":now}));
+                previous = now;
+            }
+        }
+        std::thread::sleep(
+            Duration::from_secs_f64((index + 1) as f64 * 256. / 48000.)
+                .saturating_sub(clock.elapsed()),
+        );
+    }
+    let final_tick = engine.status().tick;
+    ensure(
+        final_tick > f64::from(start),
+        "播放图未推进，请检查设备和工程范围",
+    )?;
+    engine.play(false, None)?;
+    let reply = json!({"state":"ready","final_tick":final_tick,"revision":song.revision,"blocks":375,"frames_per_block":256,"sample_rate":48000,
+        "max_left_rms":peak,"max_right_rms":right_peak,"fallback":fallback,"silent":peak==0. && right_peak==0.,"max_callback_us":max_us,"overruns":overruns,"latencies":previous,"changes":changes});
+    serde_json::to_writer(fs::File::create_new(folder.join("probe.json"))?, &reply)?;
+    Ok(())
+}
+
+#[derive(Default)]
+pub(crate) struct Probe {
+    worker: Option<(Worker, RenderOptions)>,
+    pub status: serde_json::Value,
+}
+impl Probe {
+    pub fn start(&mut self, wb: &Workbench, at: u32) -> Result<()> {
+        ensure(
+            self.worker.is_none() && at < wb.project.end(),
+            "请先结束探测并选择工程内的起点",
+        )?;
+        let mut options = RenderSpec::window(at, wb.project.end(), false);
+        let worker = Worker::start_mode(
+            &wb.engine,
+            &wb.project,
+            wb.path.clone(),
+            &mut options,
+            1,
+            true,
+        )?
+        .ok_or("隔离进程未启动")?;
+        self.worker = Some((worker, options));
+        self.status = json!({"state":"running","revision":wb.project.revision});
+        Ok(())
+    }
+    pub fn cancel(&mut self) {
+        if self.worker.take().is_some() {
+            self.status = json!({"state":"cancelled"});
+        }
+    }
+    pub fn poll(&mut self) {
+        let Some((worker, options)) = &mut self.worker else {
+            return;
+        };
+        self.status = match worker.step(options).and_then(|p| {
+            if p.is_some() {
+                return Ok(None);
+            }
+            let file = fs::File::open(worker.folder.path().join("probe.json"))?;
+            Ok(Some(serde_json::from_reader(file.take(1024 * 1024))?))
+        }) {
+            Ok(None) => return,
+            Ok(Some(v)) => v,
+            Err(e) => json!({"state":"error","error":e.to_string()}),
+        };
+        self.worker = None;
+    }
+}
+
+pub(in crate::studio) struct Worker {
     child: Child,
     error: fs::File,
     folder: tempfile::TempDir,
@@ -100,26 +257,19 @@ impl Worker {
         options: &mut RenderOptions,
         files: u64,
     ) -> Result<Option<Self>> {
-        let active = |track: u32| {
-            if track == 0 {
-                options.include_master != 0
-            } else {
-                source
-                    .tracks
-                    .iter()
-                    .any(|t| t.id == track && t.frozen.is_none())
-            }
-        };
-        if let Some((t, s, _)) = engine.skipped_plugins(source).find(|(t, _, _)| active(*t)) {
-            return Err(format!("安全模式已跳过轨道 #{t} 插件槽 #{s}，请恢复后再导出").into());
-        }
-        for (track, slot, path, _) in source.vst3_slots().filter(|(t, _, _, _)| active(*t)) {
-            ensure(
-                Path::new(path).exists(),
-                &format!("轨道 #{track} 插件槽 #{slot} 缺少 VST3 文件"),
-            )?;
-        }
-        if source.vst3_slots().next().is_none() {
+        Self::start_mode(engine, source, path, options, files, false)
+    }
+
+    fn start_mode(
+        engine: &Engine,
+        source: &Song,
+        path: PathBuf,
+        options: &mut RenderOptions,
+        files: u64,
+        probe: bool,
+    ) -> Result<Option<Self>> {
+        check_plugins(engine, source, options)?;
+        if !probe && source.vst3_slots().next().is_none() {
             engine.start_render(source, &path, options)?;
             return Ok(None);
         }
@@ -157,6 +307,7 @@ impl Worker {
                 options: *options,
                 flac,
                 files,
+                probe,
             },
         )?;
         input.rewind()?;
@@ -180,7 +331,7 @@ impl Worker {
             child,
             error,
             folder,
-            output: path,
+            output: if probe { PathBuf::new() } else { path },
             activity: Instant::now(),
             reported: 0,
         }))
@@ -196,8 +347,13 @@ impl Worker {
                 self.activity = Instant::now();
             }
             ensure(
-                self.activity.elapsed() < Duration::from_secs(120),
-                "离线插件连续 120 秒无响应，已中止导出",
+                self.activity.elapsed()
+                    < Duration::from_secs(if self.output.as_os_str().is_empty() {
+                        20
+                    } else {
+                        120
+                    }),
+                "插件进程无响应，任务已中止",
             )?;
             std::thread::sleep(Duration::from_millis(2));
             return Ok(Some(
@@ -218,6 +374,9 @@ impl Worker {
                 String::from_utf8_lossy(&bytes)
             )
             .into());
+        }
+        if self.output.as_os_str().is_empty() {
+            return Ok(None);
         }
         let tail = latest
             .filter(|(_, p)| *p == "1")

@@ -452,7 +452,7 @@
       clearTimeout(markTimer);
       markPulse = null;
     } else if ((next.candidate && !snapshot?.candidate && action?.kind !== 'restore_candidate')
-      || (action?.kind === 'accept' && snapshot?.candidate && !next.candidate)) {
+      || ((action?.kind === 'accept' || action?.kind==='deliver_goal') && snapshot?.candidate && !next.candidate)) {
       clearTimeout(markTimer);
       markPulse = next.candidate ? 'ready' : 'accepted';
       markTimer = setTimeout(() => { markPulse = null; }, 540);
@@ -506,7 +506,7 @@
     }
     if (finishedHumming && mode.view === 'editor') showDiff();
     if (mode.view === 'diff' && !next.candidate) showEditor();
-    if (action?.kind === 'select_variant' || action?.kind === 'discard' || action?.kind === 'accept') focus = null;
+    if (action?.kind === 'select_variant' || action?.kind === 'discard' || action?.kind === 'accept'||action?.kind==='deliver_goal') focus = null;
   }
 
   const missingPacks = $derived(new Set(snapshot?.project.tracks.filter(t => t.resourcePack &&
@@ -716,10 +716,10 @@
       if (action.kind === 'import_wav' || action.kind === 'import_audio') status = '已导入音频';
       if (midi) status = `已导入 MIDI · ${midi.tracks.length} 条轨道${midi.ignored_events ? ` · 跳过 ${midi.ignored_events} 个事件` : ''}`;
       if (action.kind === 'discard') discarded = hadCandidate;
-      if (next.snapshot.candidate || action.kind === 'accept' || action.kind === 'restore_candidate') discarded = false;
+      if (next.snapshot.candidate || action.kind==='deliver_goal' || action.kind === 'accept' || action.kind === 'restore_candidate') discarded = false;
       return true;
     } catch (cause) {
-      if (reviewId || ['write_automation','finish_automation','set_track_inputs','record_armed','configure_audio','reopen_device','stop_recording','cancel_recording','stop'].includes(action.kind)) {
+      if (reviewId || ['verify_package','restore_folder','deliver_goal','measure_loopback','write_automation','finish_automation','set_track_inputs','record_armed','configure_audio','reopen_device','stop_recording','cancel_recording','stop'].includes(action.kind)) {
         try { showSnapshot(await studio.snapshot()); } catch { /* 保留原操作的错误信息 */ }
       }
       error = String(cause);
@@ -849,6 +849,7 @@
       }
       if (snapshot?.automationWrite || snapshot?.conversation.script_replay?.running || snapshot?.differenceJob.running || snapshot?.conversation.running || snapshot?.conversation.settings?.running || snapshot?.conversation.goal?.status === 'running'
         || snapshot?.conversations?.items.some(item => item.running)
+        || ['running','cancelling'].includes(snapshot?.longAnalysis?.state??'') || snapshot?.probe?.state==='running'
         || snapshot?.separation?.state === 'running' || snapshot?.exportJob?.running || snapshot?.hummingProcessing || snapshot?.stretchProcessing || recording) void refresh();
     }, 150);
     const idle = setInterval(() => { if (!transport.playing && !transport.countingIn && !transport.instrumentPreviewPlaying) void refreshTransport(); }, 600);
@@ -1245,7 +1246,8 @@
         {#if snapshot?.project.dirty}<i class="dirty-dot" transition:scale={{ duration: motionDuration(150), start: 0.35 }} aria-hidden="true"></i>{/if}
       </button>
       {#if snapshot}
-        <ExportControl bounceTrack={activeTrack?.id} exportJob={snapshot.exportJob} projectName={snapshot.project.name} {timeline}
+        <ExportControl review={snapshot.conversation.goal?.review_open ? snapshot.candidate?.reviewId : null}
+          revision={snapshot.project.revision} bounceTrack={activeTrack?.id} exportJob={snapshot.exportJob} projectName={snapshot.project.name} {timeline}
           projectEnd={snapshot.project.end} {loopRange}
           bind:exportPath busy={busy || recording} canExport={snapshot.project.end > 0}
           canExportMidi={snapshot.project.tracks.some(track => track.kind === 'midi' && track.clips.length > 0)} onAct={act} {error} />
@@ -1297,7 +1299,7 @@
   </AppSettings>
 
   {#if snapshot}
-    <ProjectSettings bind:this={projectSettings} hideTrigger collection={snapshot.collection} assets={snapshot.assets} project={snapshot.project} history={snapshot.history} {busy}
+    <ProjectSettings probe={snapshot.probe} packageCheck={snapshot.packageCheck} bind:this={projectSettings} hideTrigger collection={snapshot.collection} assets={snapshot.assets} project={snapshot.project} history={snapshot.history} {busy}
       onMemory={() => openAppSettings('memory')}
       cacheBusy={recording || snapshot.separation?.state === 'running' || snapshot.stretchProcessing || Boolean(snapshot.exportJob?.running)} onAct={act} {error} />
     {#key snapshot.project.path}
@@ -1341,7 +1343,7 @@
       {:else}
         <main class="editor-main" bind:clientHeight={editorHeight} style:--arrangement-height={`${Math.min(arrangementHeight, arrangementLimit)}px`}>
           <div class="panel arrangement-dock">
-            <Arrangement project={snapshot.project} tracks={tracksWithPeaks} end={snapshot.project.end} timelineLimit={snapshot.project.timelineEnd} tick={transport.tick} trackId={selection.track} {loopRange} onLoopRange={changeLoopRange}
+            <Arrangement playing={transport.playing} loopback={snapshot.loopback} assets={snapshot.assets} project={snapshot.project} tracks={tracksWithPeaks} end={snapshot.project.end} timelineLimit={snapshot.project.timelineEnd} tick={transport.tick} trackId={selection.track} {loopRange} onLoopRange={changeLoopRange}
               {sections} {sectionId} onSection={selectSection} clipId={selection.clip} busy={busy || recording} pluginParameters={snapshot.pluginParameters}
               {timeline}
               onSelect={(track, clip) => { sectionId = null; select(track, clip); }} onAct={act} onMixPreview={previewMix} onImport={importMedia}
@@ -1399,7 +1401,7 @@
                       {/if}
                     {/if}
                   </div>
-                  <AudioEditor clip={activeClip} {timeline} tick={transport.tick} bind:fadeInMs bind:fadeOutMs busy={busy || recording || !!activeTrack.frozen} onAct={act} />
+                  <AudioEditor analysis={snapshot.longAnalysis} clip={activeClip} {timeline} tick={transport.tick} bind:fadeInMs bind:fadeOutMs busy={busy || recording || !!activeTrack.frozen} onAct={act} />
                   {#if fadeClip}
                     <form class="clip-fades" onsubmit={event => {
                       event.preventDefault();
@@ -1576,6 +1578,13 @@
       <button disabled={busy || recording} onclick={()=>void act({kind:'retry_plugin_startup'})}>下次重开尝试正常加载</button>
     {/if}
     {#each snapshot?.skippedPlugins ?? [] as plugin}
+      {#if snapshot?.portablePlugins}
+        <button disabled={busy || recording} onclick={async()=>{
+          try{const path=await studio.chooseVst3();
+            if(path) await act({kind:'relink_plugin',track:plugin.track,slot:plugin.slot,path});
+          }catch(e){error=String(e);}
+        }}>选择本机插件并授权此槽 #{plugin.track} / {plugin.slot}</button>
+      {/if}
       <p><button disabled={busy || recording} onclick={() => void act({kind:'restore_plugin', track:plugin.track, slot:plugin.slot})}>恢复轨道 #{plugin.track} · 槽 #{plugin.slot}</button> {plugin.path}</p>
     {:else}<p>本工程没有跳过的插件。</p>{/each}
     {#if error}<p role="alert">{error}</p>{/if}

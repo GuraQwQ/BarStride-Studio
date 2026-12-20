@@ -77,7 +77,10 @@ pub(super) fn apply(song: &mut Song, file: &MidiFile, start: u32) -> Result<Repo
                     let part = parts.entry((index, channel)).or_insert_with(|| Part { name: &track.name, ..Part::default() });
                     match event.kind.as_str() {
                         "note_on" | "note_off" => part.note_event(event, tick, &mut report.ignored_events),
-                        "program" if part.program.is_none() => part.program = Some(event.value),
+                        "program" => {
+                            part.program.get_or_insert(event.value);
+                            part.controls.push(MidiControlEvent {tick,controller:MidiController::Program,value:event.value});
+                        }
                         "control" | "pitch_bend" => {
                             if let Some(controller) = controller(event) {
                                 let value = if controller == MidiController::PitchBend { event.value } else { event.extra };
@@ -119,6 +122,7 @@ pub(super) fn apply(song: &mut Song, file: &MidiFile, start: u32) -> Result<Repo
         let (builtin, preset, role) = instrument(channel, part.program);
         let id = song.add_track(builtin)?;
         let track = song.tracks.last_mut().expect("刚创建轨道");
+        track.midi_channel = Some(u8::try_from(channel)?);
         track.builtin_preset = preset;
         track.role = Some(role);
         track.name = if part.name.trim().is_empty() { format!("MIDI 通道 {channel}") }

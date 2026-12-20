@@ -14,6 +14,10 @@
 
 In the included **Night Keys** example, a four-track arrangement ends with a proposed A5 pickup. The left pane shows the saved melody. The right pane includes the new note. The same proposal can start in a CLI session, survive a restart and be reviewed in the desktop app.
 
+## Source build
+
+Browse and tag project audio, drag a clip back to the timeline, expand recording takes and save built-in track setups. Warped clips support trimming, splitting and looping. MIDI tracks retain explicit channels and ordered bank and program events. The CLI can resume long-form DSP transcription in 30-second blocks. Saving writes format 11. Back up the project, conversation and media before editing in this build.
+
 ## Try it without a model account
 
 Use PowerShell 7 on Windows x64. Choose a short writable path on a local drive other than C. Install Git, Rust stable MSVC, Visual Studio 2022 C++ Build Tools with the Windows SDK, CMake 3.22+, Node.js 22.19+ with npm and WebView2. The first build downloads dependencies and factory sounds.
@@ -70,7 +74,7 @@ The core installation includes upright piano, finger bass, classical guitar and 
 
 ## Preview boundaries
 
-Keep backups of important sessions. Plugin scanning has isolation, while playback uses in-process plugins. Polyphonic transcription and instrument roles are estimates. The development build adds per-track monitoring, synchronized recording, loop takes, crossfaded comps, CC mapping and source checks for individual transcribed notes. The recording panel now supports waveform selection and linked comps. The editor includes track folders and batch moves, and mixer strips can record volume and pan. Hardware loopback tests, inline take lanes, real-time plugin isolation and online updates remain open. No independent hardware qualification or signed installer is claimed.
+Keep backups of important sessions. Plugin scanning has isolation, while playback uses in-process plugins. Polyphonic transcription and instrument roles are estimates. The development build adds per-track monitoring, synchronized recording, loop takes, crossfaded comps, CC mapping and source checks for individual transcribed notes. The recording panel now supports waveform selection and linked comps. The editor includes track folders and batch moves, and mixer strips can record volume and pan. The source build supports inline take changes, cancellable transcription, controller reconnection, and transfer of built-in track templates. You can verify collected projects and stems, relink external plugins one slot at a time, and explicitly approve a final Goal checkpoint for export. A two-second virtual playback diagnostic runs in a separate process. Hardware qualification, live plugin isolation and online updates remain open. No independent hardware qualification or signed installer is claimed.
 
 [Windows build workflow](https://github.com/GuraQwQ/BarStride-Studio/actions/workflows/windows.yml) · [Releases](https://github.com/GuraQwQ/BarStride-Studio/releases) · [Changes](CHANGELOG.md)
 

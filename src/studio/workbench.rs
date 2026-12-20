@@ -149,12 +149,14 @@ pub struct Workbench {
     pub(super) inputs: Vec<super::devices::TrackInput>,
     pub(super) bank_active: bool,
     pub(super) gesture: Option<super::automation_write::Gesture>,
+    space_check: std::time::Instant,
     pub(super) punch_end: Option<u32>,
     pub(super) recording_kind: Option<RecordingKind>,
     pending_midi: Option<(u32, u32, MidiTake)>,
     unsaved_takes: Vec<Take>,
     recovery_queue: std::collections::VecDeque<Take>,
     recovery_blocked: bool,
+    pub(super) portable:bool,
     recording_start: u32,
     humming_target: Option<u32>,
     humming_worker: Option<(u32, super::engine::AudioWorker)>,
@@ -212,7 +214,8 @@ impl Workbench {
         let has_plugins=project.vst3_slots().next().is_some() || history.undo.iter().chain(&history.redo)
             .any(|(s,_)|s.vst3_slots().any(|(_,_,_,uid)|uid.is_none()));
         engine.interrupted_load=has_plugins && marker.try_exists()?;
-        engine.guarded_session=engine.interrupted_load;
+        let portable=history.portable;
+        engine.guarded_session=engine.interrupted_load || portable;
         let guard=has_plugins && !engine.safe_mode();
         if guard {
             write_file(&marker,|f| {
@@ -239,12 +242,13 @@ impl Workbench {
             engine,
             recording: None,
             pending_recording: None,
+            space_check:std::time::Instant::now(),
             inputs: Vec::new(), bank_active: false, punch_end: None, gesture:None,
             recording_kind: None,
             pending_midi: None,
             unsaved_takes: Vec::new(),
             recovery_queue: Default::default(),
-            recovery_blocked: false,
+            recovery_blocked: false, portable,
             recording_start: 0,
             humming_target: None,
             humming_worker: None,
@@ -280,6 +284,9 @@ impl Workbench {
         let loaded=app.sync_committed();
         if guard && loaded.is_ok() {
             std::fs::remove_file(marker)?;
+        }
+        if portable && app.project.vst3_slots().next().is_some() {
+            app.sync_error=Some("归集工程已隔离外部插件，请核对依赖并按槽恢复".into());
         }
         if app.engine.interrupted_load {
             app.sync_error=Some("上次插件加载未完成，本次跳过外部插件。请核对并逐槽恢复".into());
@@ -324,6 +331,10 @@ impl Workbench {
             use std::io::{BufWriter, Write};
             let mut out = BufWriter::with_capacity(64 * 1024, file);
             let mut doc = serde_json::to_value(song)?;
+            if self.portable || (path!=self.path && (song.vst3_slots().next().is_some()
+                || undo.iter().chain(&redo).any(|(s,_)|s.vst3_slots().next().is_some()))) {
+                doc["portable_plugins"]=serde_json::json!(true);
+            }
             doc["history"] = super::song::ProjectHistory::encode(undo, redo)?;
             super::plugin_states::pack(&mut doc)?;
             serde_json::to_writer(&mut out, &doc)?;
@@ -1334,6 +1345,16 @@ impl Workbench {
             ensure(previous.len()==rows.len(),"合成轨已变化，请按原有联动方式重选")?;
             for old in &previous {
                 ensure(comp_stamp(&self.project,old.track,&old.segments)?==old.stamp,"合成轨或来源已手改，请另建新轨")?;
+                let output=self.project.tracks.iter().find(|t|t.id==old.track).ok_or("合成轨已移除")?;
+                ensure(output.audio_clips.len()==old.segments.len(),"原选段数量已变更")?;
+                for (part,placed) in old.segments.iter().zip(&output.audio_clips) {
+                    let mut original=self.project.audio_clip(part.clip).ok_or("原选段已移除")?.1.clone();
+                    original.trim(part.start,part.end,&self.project.timing())?;
+                    ensure((original.offset,original.frames,original.start_remainder)==(placed.offset,placed.frames,placed.start_remainder),
+                        "时间图已改变原选段的帧边界，请另建合成轨")?;
+                    ensure(!layout.comps.iter().any(|c|c.segments.iter().any(|s|s.clip==placed.id)),
+                        "其他合成计划仍依赖此成品，请另建合成轨")?;
+                }
             }
         }
         let mut draft=self.project.clone();
@@ -1367,26 +1388,7 @@ impl Workbench {
     }
 
     fn place_comp(&self, draft:&mut Song, track:u32, segments:&[super::session::TakeSegment])->Result<()> {
-        let mut prior = None;
-        let timing = self.project.timing();
-        for (i, section) in segments.iter().enumerate() {
-            let (owner, source) = self.project.audio_clip(section.clip).ok_or("未找到录音来源")?;
-            ensure(owner.frozen.is_none() && source.loop_ticks.is_none() && source.stretch_ticks.is_none() && source.semitones == 0,
-                "请选择未冻结、未变速移调或循环的原始录音")?;
-            ensure(section.start >= source.start && section.start < section.end
-                && section.end <= source.start + source.length(&timing) as u32, "选段超出录音范围")?;
-            if i > 0 {
-                let prev = &segments[i-1];
-                ensure(section.start > prev.start && section.end > prev.end && section.start <= prev.end
-                    && (i < 2 || section.start >= segments[i-2].end), "选段须依序相连，最多两段交叠")?;
-            }
-            let id = draft.apply(Change::AddAudioClip { track, clip:source.clone() })?.ok_or("无法复制录音区间")?;
-            draft.apply(Change::TrimAudioClip {clip:id,start:section.start,end:section.end})?;
-            if let Some(left) = prior && segments[i-1].end > section.start {
-                draft.apply(Change::CrossfadeAudioClips {left,right:id})?;
-            }
-            prior = Some(id);
-        }
+        self.project.comp_clips(segments, |change|draft.apply(change).map(|v|v.unwrap_or_default()), track)?;
         let mut isolated = draft.clone();
         isolated.tracks.retain(|t|t.id == track);
         isolated.tracks[0].mix.muted = false;
@@ -1881,6 +1883,17 @@ impl Workbench {
         self.pending_midi = midi;
     }
 
+    pub(super) fn retry_capture(&mut self)->Result<()>{
+        ensure(!self.recording_pending() && self.recovery_queue.is_empty(),"请先处理待保存的录音")?;
+        ensure(self.recovery_blocked || self.capture_path().try_exists()?,"没有待恢复的采集日志")?;
+        if self.recovery_blocked {
+            self.recover_take()?;
+        }
+        self.recover_capture()?;
+        self.recovery_blocked=false;
+        Ok(())
+    }
+
     fn recover_take(&mut self) -> Result<()> {
         let path = self.recovery_path();
         if !path.try_exists()? { return Ok(()); }
@@ -1934,7 +1947,10 @@ impl Workbench {
         if bank { self.resume_inputs(); }
         if capturing {let _=self.engine.devices.inspect(None);}
         if !self.recording_pending() {
-            if capturing && result.is_ok() {self.clear_capture()?;}
+            if capturing {
+                if result.is_ok(){self.clear_capture()?;}
+                else {self.recover_capture()?;}
+            }
             return result;
         }
         if let Err(error) = &result {
@@ -1971,7 +1987,8 @@ impl Workbench {
             let audio = self.engine.finish_recording();
             self.sync_committed()?;
             let mut audio = match audio {
-                Ok(Some(audio)) => audio,
+                Ok(Some((audio,true))) => audio,
+                Ok(Some((_,false)))=>{self.humming_error=Some("哼唱录制被设备中断".into());return Ok(None);},
                 Ok(None) => return Ok(None),
                 Err(error) => { self.humming_error = Some(error.to_string()); return Ok(None); }
             };
@@ -2027,7 +2044,10 @@ impl Workbench {
                     }
                 }
                 clips.retain(|(_,_,c)|c.frames > 0);
-                if clips.is_empty() { return Ok(None); }
+                if clips.is_empty() {
+                    ensure(complete,"录音写入中断，请保留原件并重试恢复")?;
+                    return Ok(None);
+                }
                 let passes = clips.iter().map(|(_,pass,_)| *pass).max().unwrap();
                 let missing: Vec<_> = self.inputs.iter().filter(|r|r.armed)
                     .filter(|r| clips.iter().filter(|(id,_,_)| *id == r.track).count() != passes as usize)
@@ -2037,10 +2057,11 @@ impl Workbench {
                     return Err(format!("录音文件或遍次不完整，缺遍轨道 {missing:?}。已保留可读录音，请核对素材后重试保存").into());
                 }
             } else {
-                let Some(mut clip) = self.engine.finish_recording()? else { return Ok(None); };
+                let Some((mut clip,complete)) = self.engine.finish_recording()? else { return Ok(None); };
                 clip.fit_timeline(&self.project.timing());
                 ensure(clip.frames > 0, "录音范围内没有采样")?;
                 self.pending_recording = Some(AudioTake::One((track, clip)));
+                ensure(complete,"录音被中断，已保留可读片段，请核对后重试保存")?;
             }
         }
         let take = self.pending_recording.as_ref().ok_or("当前没有录音")?;
@@ -2370,10 +2391,13 @@ impl Workbench {
         for file in &files {
             if let Some(issue)=scan.copy(file, &folder)? {skipped.push(issue);}
         }
-        let copied=(files.len()-skipped.len()) as u32;
+        let report=super::delivery::collection(&path,&current,self.undo.iter().chain(&self.redo).map(|(s,_)|s),&files,&skipped,session_included)?;
         publish_collection(stage.path(), &target)?;
-        Ok((copied,serde_json::json!({"complete":skipped.is_empty(),"skipped":skipped,
-            "copied":copied,"session_included":session_included})))
+        Ok(((files.len()-skipped.len()) as u32,report))
+    }
+
+    pub(super) fn history_songs(&self)->impl Iterator<Item=&Song>{
+        self.undo.iter().chain(&self.redo).map(|(song,_)|song)
     }
 
     pub(super) fn refresh_assets(&mut self) -> Result<()> {

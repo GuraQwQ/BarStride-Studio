@@ -195,7 +195,7 @@ impl Conversation {
 
     pub fn agent_control(&mut self, workbench: &mut Workbench, operation: Control) -> Result<()> {
         match operation {
-            Control::SetPerceptionAssist { .. } | Control::Connection { .. } | Control::ConnectionCancel | Control::AuthReply { .. }
+            Control::ProjectQuota{..} | Control::SetPerceptionAssist { .. } | Control::Connection { .. } | Control::ConnectionCancel | Control::AuthReply { .. }
             | Control::AuthOpen { .. } | Control::ThreadCreate { .. } | Control::ThreadSelect { .. }
             | Control::ThreadRename { .. } | Control::ThreadPin { .. } | Control::ThreadDelete { .. } => {
                 unreachable!("工程会话管理器已处理此动作")
@@ -434,6 +434,7 @@ impl Conversation {
             run.options.model.clone(),
             range,
             run.clip.as_ref().map(|clip| clip.clip),
+            run.section,
         )?);
         Ok(json!({"plan_version":version,"status":"draft"}))
     }
@@ -492,6 +493,12 @@ impl Conversation {
         {
             return false;
         }
+        let amount = ["input", "output", "cache_read", "cache_write"].iter()
+            .filter_map(|key| data[*key].as_u64()).fold(0u64, u64::saturating_add);
+        {
+            let mut store=self.store.borrow_mut();
+            store.quota.tokens_used=store.quota.tokens_used.saturating_add(amount);
+        }
         if let Some(goal_id) = self.trace_mut(task).and_then(|trace| trace.goal_id) {
             data["goal_id"] = json!(goal_id);
             let transcript = &mut *self.transcript;
@@ -499,10 +506,6 @@ impl Conversation {
                 .chain(transcript.past_goals.iter_mut())
                 .find(|goal| goal.id == goal_id)
             {
-                let amount = ["input", "output", "cache_read", "cache_write"]
-                    .iter()
-                    .filter_map(|key| data[*key].as_u64())
-                    .fold(0u64, u64::saturating_add);
                 goal.tokens_used = goal.tokens_used.saturating_add(amount);
                 if let Some(attempt) = goal.attempts.iter_mut().rev().find(|a| a.task_id == task) {
                     attempt.tokens = attempt.tokens.saturating_add(amount);
@@ -1017,7 +1020,18 @@ impl Conversation {
         Ok(())
     }
 
-    pub fn accept_goal(&mut self, workbench: &mut Workbench) -> Result<()> {
+    pub(in crate::studio) fn delivery_receipt(&self, variant:usize,review:&str)->Result<Value>{
+        let goal=self.transcript.goal.as_ref().ok_or("没有待审查的制作任务")?;
+        let id=*goal.review_checkpoints.get(variant).ok_or("未找到当前审查存档")?;
+        ensure(goal.checkpoint(id).is_some_and(|c|c.milestone==goal.plan.spec.milestones.len()),"请先完成全部里程碑，再交付最终存档")?;
+        Ok(json!({"goal":goal.id,"checkpoint":id,"review_id":review,"tokens":goal.tokens_used,
+            "renders":goal.renders_used,"cost_usd":(!goal.cost_unknown()).then(||goal.cost_usd()),"cost_unknown":goal.cost_unknown()}))
+    }
+
+    pub fn accept_goal(&mut self, workbench: &mut Workbench, mut delivery: Option<Value>) -> Result<()> {
+        if let Some(receipt) = &mut delivery {
+            receipt["revision"] = workbench.project.revision.checked_add(1).ok_or("修订号已用尽")?.into();
+        }
         let goal = self
             .transcript
             .goal
@@ -1035,12 +1049,14 @@ impl Conversation {
         };
         self.change_goal(|goal| {
             goal.accept_label = Some(label.clone());
+            goal.delivery = delivery;
             goal.active = Some(checkpoint);
             Ok(())
         })?;
         if let Err(error) = workbench.accept_named(label) {
             self.change_goal(|goal| {
                 goal.accept_label = None;
+                goal.delivery = None;
                 goal.active = previous;
                 Ok(())
             })?;
@@ -1055,7 +1071,9 @@ impl Conversation {
             format!("已采纳 Goal · 工程修订 {}", workbench.project.revision),
             None,
         );
-        self.save()
+        self.save().map_err(|error| format!(
+            "已采纳到工程修订 {}，会话回执保存失败。{error}", workbench.project.revision
+        ).into())
     }
 
     pub(crate) fn mark_plan_accepted(&mut self) {
@@ -1086,6 +1104,7 @@ impl Conversation {
         } else if matches!(goal.status, GoalStatus::Accepted | GoalStatus::AwaitReview) {
             goal.status = GoalStatus::AwaitReview;
             goal.accept_label = None;
+            goal.delivery = None;
             goal.error = Some("工程没有落盘的采纳记录，可以重新打开审查。".into());
         }
         if self.save().is_err() {

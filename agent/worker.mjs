@@ -136,7 +136,7 @@ function toolsFor(task, mode, listening, project) {
   const audioTool = project?.tracks?.some(track => track.audio_clips?.length) ? tool : onDemand;
   const audioPlan = object({
       lanes:list(object({title:text,track:integer,new_track:text,operations:list(object({
-        kind:choice("place","edit","split","crossfade"),clip:integer,start:integer,length:integer,warp:list({...list(integer,2),minItems:2},128),from_frame:integer,to_frame:integer,cuts:list(integer,3072),slices:integer,repeat:integer,interval:integer,semitones:integer,gain_db:{type:"number"},fade_in_ms:{type:"number"},fade_out_ms:{type:"number"},crossfade_previous:{type:"boolean"},sha256:text,at:list(integer,3072),left:integer,right:integer
+        kind:choice("place","edit","split","crossfade","comp","curve"),segments:list(object({clip:integer,start:integer,end:integer},["clip","start","end"]),63),target:object({kind:choice("volume","pan","send"),bus:integer},["kind"]),points:automationPoints,clip:integer,start:integer,length:integer,warp:list({...list(integer,2),minItems:2},128),from_frame:integer,to_frame:integer,cuts:list(integer,3072),slices:integer,repeat:integer,interval:integer,semitones:integer,gain_db:{type:"number"},fade_in_ms:{type:"number"},fade_out_ms:{type:"number"},crossfade_previous:{type:"boolean"},sha256:text,at:list(integer,3072),left:integer,right:integer
       },["kind"]),3072)},["title","operations"]),24)
     },["lanes"]);
   const tools = [
@@ -148,7 +148,7 @@ function toolsFor(task, mode, listening, project) {
       tick: optionalIndex, bar: optionalId, beat: optionalId, tick_in_beat: optionalIndex,
       seconds: { type: ["number", "null"], minimum: 0 }, frame: optionalIndex, sample_rate: optionalId,
     })),
-    tool("inspect_song_overview", "读取工程编排", "读取当前工程速度、拍号、段落、记忆、轨道和片段保护状态。可按 track、section 的稳定 ID 筛选，空工程也支持。轨道默认每页 8 条，最多 16 条，用 next_offset 翻页。指定 track 后可用 next_clip_offset 和 clip_offset 翻该轨的片段，默认 16 个，最多 32 个。未用的参数填 null。", object({
+    tool("inspect_song_overview", "读取工程编排", "读取当前工程速度、拍号、段落、记忆、轨道、音频 take 批次与遍次、comp 来源和片段保护状态。可按 track、section 的稳定 ID 筛选，空工程也支持。轨道默认每页 8 条，最多 16 条，用 next_offset 翻页。指定 track 后可用 next_clip_offset 和 clip_offset 翻该轨的片段，默认 16 个，最多 32 个。未用的参数填 null。", object({
       track: optionalId, section: optionalId, offset: optionalIndex, limit: { ...optionalId, maximum: 16 },
       clip_offset: optionalIndex, clip_limit: { ...optionalId, maximum: 32 },
     })),
@@ -161,7 +161,7 @@ function toolsFor(task, mode, listening, project) {
       track: { ...integer, minimum: 1 }, instrument: text, tone_evidence: text, sample:object({key:{...integer,minimum:36,maximum:51},attack_ms:optionalIndex,decay_ms:optionalIndex,sustain:{...integer,minimum:0,maximum:100},release_ms:optionalIndex,tune_cents:{...integer,minimum:-3600,maximum:3600}},["key"]), macros: list(object({ id: choice("brightness", "body", "dynamics", "space", "attack", "release"), value: { ...integer, minimum: 0, maximum: 100 } }, ["id", "value"]), 6), rationale: text, depends_on: group.depends_on,
     }, ["track", "instrument"])),
     tool("propose_midi_cc", "暂存 MIDI 控制点", "替换指定 MIDI 片段小节中一类控制器的点，保留范围外和其他控制器。局部改动须在选区结束前恢复原值。tick 是从片段起点算的绝对偏移，first_bar/last_bar 是片段内从 1 起的小节。CC 值 0–127（延音 0 松开、127 踩下），弯音 0–16383（8192 居中）。空数组清除选区内同类控制点。若先为该片段所属轨换音色，可用 depends_on 引用音色改动组。", object({
-      clip: optionalId, first_bar: optionalId, last_bar: optionalId, controller: { type:"string", pattern:"^(?:cc(?:[0-9]|[1-9][0-9]|1[01][0-9])|pitch_bend)$" }, points: list(object({ tick: { ...integer, minimum: 0 }, value: { ...integer, minimum: 0, maximum: 16383 } }, ["tick", "value"]), 128), rationale: text, depends_on: group.depends_on,
+      clip: optionalId, first_bar: optionalId, last_bar: optionalId, controller: { type:"string", pattern:"^(?:cc(?:[0-9]|[1-9][0-9]|1[01][0-9])|pitch_bend|program)$" }, points: list(object({ tick: { ...integer, minimum: 0 }, value: { ...integer, minimum: 0, maximum: 16383 } }, ["tick", "value"]), 128), rationale: text, depends_on: group.depends_on,
     }, ["controller", "points"])),
     tool("read_clip_notes", "读取范围音符", "读取范围内及跨入范围的音符、稳定 ID、下一页和 evidence_ref。", object(notePage)),
     tool("read_clip_notes_batch", "同时读取多个音符范围", "读取 2–4 个独立范围，按请求顺序返回各自的分页、错误或 evidence_ref。", object({
@@ -176,18 +176,18 @@ function toolsFor(task, mode, listening, project) {
     onDemand("analyze_audio_clip", "分析音频片段", "用工程音频片段 ID 读取原素材裁剪范围、来源速度标签、BPM 估算、分段能量、起音和分频段统计。", object({ clip: integer }, ["clip"])),
     onDemand("compare_reference", "比较参考曲与混音", "以音频片段 clip 为参考，与指定全曲小节的混音比较 LUFS、真峰值及频段差。混音排除参考轨，可选原版或单一候选。", object({ clip: integer, ...mixRange, source }, ["clip", "first_bar", "last_bar"])),
     onDemand("search_audio","检索音频片段","在工程内按源素材起音分段，按目标 MIDI 音高和秒数排序，查找可放置的源帧区间。单片段可传 from_frame、to_frame，nominal_pitch 用于核对移调。每次最多180秒。音高是单音估计，试听确认。",object({clips:list(integer,512),from_frame:integer,to_frame:integer,target_pitch:{type:"number"},target_seconds:{type:"number"},max_semitones:{type:"number"},nominal_pitch:integer,voiced:{type:"boolean"},feature:choice("sustained","pitched","unpitched","silence"),offset:integer,limit:integer})),
-    onDemand("propose_audio_plan","暂存音频编排","每组指定标题及已有音频轨 track 或按用途 new_track。place 从工程原片段 clip 复制源帧 [from_frame,to_frame)，可指定绝对切点 cuts 或等分 slices，repeat 重复，间距 interval。start、length、split 的 at 均为 tick。edit 可移轨和修改属性，warp 为递增的 [源绝对帧,片段内目标tick] 锚点对，限非循环片段。crossfade 指定重叠片段 left、right，连续放置可用 crossfade_previous。先用 search_audio 查源帧和哈希。",audioPlan),
+    onDemand("propose_audio_plan","暂存音频编排","每组指定标题及已有音频轨 track 或按用途 new_track。place 从工程原片段 clip 复制源帧 [from_frame,to_frame)，可指定绝对切点 cuts 或等分 slices，repeat 重复，间距 interval。start、length、split 的 at 均为 tick。edit 可移轨和修改属性，warp 为递增的 [源绝对帧,片段内目标tick] 锚点对，限非循环片段。crossfade 指定重叠片段 left、right，连续放置可用 crossfade_previous。comp 独占一组，用 segments 传 2–63 个 {clip,start,end} 绝对 tick，连续原录音重叠区交叉淡化。curve 在已有音频轨写 target 和 points，替换首末点之间的曲线，插值也要覆盖在授权范围内。先用 search_audio 查源帧和哈希。",audioPlan),
     onDemand("propose_audio_stretch", "暂存音频跟速", "指定音频片段 ID，并提供原始四分音符拍数 beats 或经确认的 source_bpm（择一）。semitones 可选，范围 ±24。先读取素材与起音确认速度。", object({ clip: integer, beats: { type: "number" }, source_bpm: { type: "number" }, semitones: integer, rationale: text }, ["clip", "rationale"])),
     audioTool("check_audio_hypotheses", "核对听辨假设", "对音频 clip 内至多 30 秒的窗口分项核对。可选 stem。疑似八度错位传 octave_base 为较低音，repeat_of 引用同组较早的同一音对（从 0 开始），核对高低音能量与三次谐波。按需传 claims（音高与起音）或 chords（和弦），也可同时传，各 1–64 项。数组内秒数相对窗口起点。pitch 填 MIDI 音高，不确定可留空，confidence 填把握 0–1。chord 填和弦名，如 C、Em。复听时将 review_windows 加上外层 start_s。", object({
       clip: integer, start_s: seconds, end_s: seconds, stem,
       claims: { ...list(object({ at_s: seconds, pitch: optionalIndex, confidence: scoreRange, onset_s: seconds, octave_base: optionalIndex, repeat_of: optionalIndex }, ["at_s", "confidence"]), 64), minItems: 1 },
       chords: { ...list(object({ start_s: seconds, end_s: seconds, chord: text }, ["start_s", "end_s", "chord"]), 64), minItems: 1 },
     }, ["clip"])),
-    audioTool("analyze_transcription", "分析原音频声部", "对音频 clip 的原始采样做局部分析。可先选 stem 分离，backend=basic_pitch 用于有音高声部，鼓选 stem=drums 和 dsp。检查 models 可用性，乐器标签待试听。start_s/end_s 为从片段起点算起的秒数，默认 30 秒，显式分析上限 180 秒。结果时间相对窗口起点。notes 读复音、角色和和弦，rhythm 查节奏，spectrum 查频谱，full 合并。step_s 是和弦窗口。主副旋律交叉时可用 follow_at_s 标记窗口内清晰的主线时刻，转录时传相同值。voices 按同时起音、音高走向、音色与声像联合分配。按 voice_id、role 或 below_confidence 筛选后翻页。相同窗口可用 index 修正。", object({
-      clip:integer,backend,...sourceWindow, voice_id:optionalId, focus:choice("notes","rhythm","spectrum","full"), step_s:seconds, below_confidence:scoreRange, offset:optionalIndex,limit:optionalId
+    audioTool("analyze_transcription", "分析原音频声部", "对音频 clip 的原始采样做局部分析。可先选 stem 分离，backend=basic_pitch 用于有音高声部，鼓选 stem=drums 和 dsp。检查 models 可用性，乐器标签待试听。start_s/end_s 为从片段起点算起的秒数，默认 30 秒，显式分析上限 180 秒。整段最长 1800 秒用 backend=dsp_long、focus=notes，不传起止、stem 或跟随点，每次新算最多六块，重复到 complete=true。结果时间相对窗口起点。notes 读复音、角色和和弦，rhythm 查节奏，spectrum 查频谱，full 合并。step_s 是和弦窗口。主副旋律交叉时可用 follow_at_s 标记窗口内清晰的主线时刻，转录时传相同值。voices 按同时起音、音高走向、音色与声像联合分配。按 voice_id、role 或 below_confidence 筛选后翻页。相同窗口可用 index 修正。", object({
+      clip:integer,backend:choice("dsp","basic_pitch","dsp_long"),...sourceWindow, voice_id:optionalId, focus:choice("notes","rhythm","spectrum","full"), step_s:seconds, below_confidence:scoreRange, offset:optionalIndex,limit:optionalId
     }, ["clip"])),
-    onDemand("propose_audio_transcription", "暂存音频转 MIDI", "按原素材窗口生成一个声部的 MIDI 候选。沿用分析的 stem、backend 和窗口。默认提取全部有音高事件。需要多轨按 role 分组或按同窗 voice_id 和 expected_source 提取单线，单线保留原始检测时间。新轨用 instrument 选已安装的内置音色，默认用原声钢琴试奏旋律与和声。已有 track 保留原音源，不可同时指定 instrument。mono 用于哼唱。复音主线默认按可靠拍点校正起音，align_to_beats=false 保留原检测时间。长素材明确给出窗口边界。corrections 用返回的 source_id 作为 expected_source，index 为检测序号，省略 index 则按窗口秒数补音。", object({
-      clip:integer,backend,...sourceWindow,voice_id:optionalId,track:optionalId,instrument:text,mode:choice("mono","polyphonic"),align_to_beats:boolean,min_confidence:scoreRange,expected_source:text,rationale:text,depends_on:group.depends_on,
+    onDemand("propose_audio_transcription", "暂存音频转 MIDI", "按原素材窗口生成一个声部的 MIDI 候选。沿用分析的 stem、backend 和窗口。默认提取全部有音高事件。需要多轨按 role 分组或按同窗 voice_id 和 expected_source 提取单线，单线保留原始检测时间。新轨用 instrument 选已安装的内置音色，默认用原声钢琴试奏旋律与和声。已有 track 保留原音源，不可同时指定 instrument。mono 用于哼唱。复音主线默认按可靠拍点校正起音，align_to_beats=false 保留原检测时间。长素材明确给出窗口边界。dsp_long 省略边界，传完成分析的 expected_source，沿用原始时间。corrections 用返回的 source_id 作为 expected_source，index 为检测序号，省略 index 则按窗口秒数补音。", object({
+      clip:integer,backend:choice("dsp","basic_pitch","dsp_long"),...sourceWindow,voice_id:optionalId,track:optionalId,instrument:text,mode:choice("mono","polyphonic"),align_to_beats:boolean,min_confidence:scoreRange,expected_source:text,rationale:text,depends_on:group.depends_on,
       corrections:list(object({index:optionalIndex,delete:boolean,pitch:integer,velocity:integer,start_s:seconds,end_s:seconds}),128)
     }, ["clip","rationale"])),
     audioTool("compare_transcription","参考音频与 MIDI 分段核对","对齐工程小节比较参考 clip 与正式或已暂存 MIDI，自动排除音频轨。看 summary、voices（unison_layers、octave_layers 提示同音和八度跟奏）和 repair_windows。按 bars[].accent_gaps 和 impact_gaps 核对重拍电平与低频起音、鼓身和衰减，先查音头和声部电平再补音。local_recheck 为高风险小节重新检测的原音证据，按需通过 propose_note_batch 局部修订，随后用 retest 参数复测，报告失配与未知项。含预卷最多30秒。分轨实测较慢，预算有限传 measure_tracks=false。",object({clip:integer,...mixRange,source,measure_tracks:boolean,recheck:boolean},["clip","first_bar","last_bar"])),
@@ -276,7 +276,7 @@ function toolsFor(task, mode, listening, project) {
   }, ["question"])));
   if (mode === "ask" || mode === "edit") {
     const instructions = mode === "edit"
-      ? '音频需要将 audio_plan 放在首个写步骤，plan 参数与 propose_audio_plan 相同。可用 phrase（clip,start,repeat,velocity,events，每项 ticks 是格长、pitches 升序，空数组休止，可选 length、velocity、inversion、单音 approach_to。整句可选 swing 延迟 tick、jitter_velocity、pitch_range 和等长 fill 替代末次重复）；cc（clip,controller,start,end,from,to,points，区间左闭右开，支持 cc0–cc119 或 pitch_bend）；transform（source 加 transpose、shift、quantize、velocity_delta、velocity_curve:[首,尾]、jitter_velocity、jitter_ticks、length_percent 或 legato_ticks），delete（source），generate（clip,start,interval,count,length,pitches,velocity），mix（track,db,pan），ramp（track,target 为 volume 或 pan,start,end,from,to,points，值为 0–1000000，替换整条自动化）。同一快照，禁止重复写同一音符。先核对预演结果，再用 propose_music_script 暂存。'
+      ? '音频用 audio_plan 作为首个写步骤，小节选区限已有轨道，连同淡化和插值范围一起核对，plan 参数与 propose_audio_plan 相同。可用 phrase（clip,start,repeat,velocity,events，每项 ticks 是格长、pitches 升序，空数组休止，可选 length、velocity、inversion、单音 approach_to。整句可选 swing 延迟 tick、jitter_velocity、pitch_range 和等长 fill 替代末次重复）；cc（clip,controller,start,end,from,to,points，区间左闭右开，支持 cc0–cc119 或 pitch_bend）；transform（source 加 transpose、shift、quantize、velocity_delta、velocity_curve:[首,尾]、jitter_velocity、jitter_ticks、length_percent 或 legato_ticks），delete（source），generate（clip,start,interval,count,length,pitches,velocity），mix（track,db,pan），ramp（track,target 为 volume 或 pan,start,end,from,to,points，值为 0–1000000，替换整条自动化）。同一快照，禁止重复写同一音符。先核对预演结果，再用 propose_music_script 暂存。'
       : '本模式仅允许 select 和 audio_select。';
     tools.push(onDemand("inspect_music_script","预演音乐脚本",
       '多轨或大量音符优先用本工具。program 传 JSON 字符串，如 {"version":1,"seed":42,"steps":[{"op":"select","source":{"clip":2,"pitch":42}}]}。source 必须有 clip，可选 start、end（片段内 tick）、pitch、velocity:[低,高]、ids、limit、order（time/pitch/velocity）。audio_select 只读已有索引，query 与 search_audio 相同且必须指定 clips。最多 32 步、2048 项编辑，每 128 个音符为一组。' + instructions,
@@ -286,7 +286,7 @@ function toolsFor(task, mode, listening, project) {
       object({preview_id:text},["preview_id"])));
   }
   if (mode === "plan") {
-    tools.push(tool("submit_plan", "提交制作计划", "读取目标段落、轨道和片段的稳定 ID 后提交计划，等待用户批准。arrangement 使用 section，可指定 parts 和 arrangement_style，风格为长音铺底 sustained、切分 syncopated 或琶音 arpeggiated。衔接使用相邻的 sections。midi_expression 使用 section 和同名参数对象，仅调整目标片段段落内完整音符的力度。整个工程的计划可用 track_instrument 和 track_mix 调整现有整轨，分别填写同名参数对象，从 list_instruments 选择音色 ID 或路径，推子和声像填绝对值。audio_plan 仅用于整工程计划，按源片段 ID 编排，place 放置、split 拆分、edit 调整、crossfade 淡化。criterion 说明可验收的音乐结果。", object({
+    tools.push(tool("submit_plan", "提交制作计划", "读取目标段落、轨道和片段的稳定 ID 后提交计划，等待用户批准。arrangement 使用 section，可指定 parts 和 arrangement_style，风格为长音铺底 sustained、切分 syncopated 或琶音 arpeggiated。衔接使用相邻的 sections。midi_expression 使用 section 和同名参数对象，仅调整目标片段段落内完整音符的力度。整个工程的计划可用 track_instrument 和 track_mix 调整现有整轨，分别填写同名参数对象，从 list_instruments 选择音色 ID 或路径，推子和声像填绝对值。audio_plan 用于整工程或授权小节，局部计划限已有轨道。place 放置、split 拆分、edit 调整、crossfade 淡化、comp 连续选段、curve 参数曲线。criterion 说明可验收的音乐结果。", object({
       title: text,
       milestones: { ...list(object({
         title: { ...text, maxLength: 120 }, action: choice("arrangement", "drum_fill", "bass_transition", "voice_leading", "track_instrument", "track_mix", "midi_expression", "audio_plan"),

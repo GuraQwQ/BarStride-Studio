@@ -50,7 +50,8 @@ pub enum Action {
     WriteAutomation {track:u32,target:super::song::ParamTarget,mode:super::automation_write::Mode,value:i32,#[serde(default)] release:bool},
     FinishAutomation { #[serde(default)] cancel:bool, track:Option<u32>, target:Option<super::song::ParamTarget> },
     Arrange { edit: super::arrangement_edit::Edit },
-    CompTakes { segments: Vec<TakeSegment>, track: Option<u32>, #[serde(default)] linked: bool },
+    SwitchTake { group:u32, output:u32, stamp:String, index:usize, clip:u32 },
+    CompTakes { segments: Vec<TakeSegment>, track: Option<u32>, stamp:Option<String>, #[serde(default)] linked: bool },
     PreviewTake { clip: u32, start: u32, end: u32 },
     RemapCc { clip: u32, from: MidiController, to: MidiController },
     PerformNotes { clip: u32, ids: Vec<u32>, style: Phrasing },
@@ -59,6 +60,8 @@ pub enum Action {
     AddAudioTrack,
     ImportMidi { path: PathBuf, start: u32 },
     ImportAudio { track: Option<u32>, path: PathBuf, start: u32 },
+    AnalyzeLong { clip:u32, redo:Option<[u64;2]> },
+    CancelLong,
     SeparateAudio { clip: u32 },
     RetryPluginStartup,
     RestorePlugin { track: u32, slot: u32 },
@@ -104,6 +107,13 @@ pub enum Action {
     EditHummingCandidate { group: u32, operations: Vec<NoteOperation> },
     CleanStretchCache,
     CleanProjectAssets,
+    ProbePlayback { #[serde(default)] start:u32 },
+    CancelProbe,
+    RetryCapture,
+    MeasureLoopback { clips: Vec<u32>, tick:u32, #[serde(default)] threshold:Option<f32> },
+    VerifyPackage { directory:PathBuf },
+    RestoreFolder { directory:PathBuf },
+    DeliverGoal { directory:PathBuf, #[serde(default)] spec:RenderSpec, revision:u32, review_id:String },
     CollectProject { directory: PathBuf, #[serde(default)] include_session:bool },
     ImportUserSfz { track: u32, path: PathBuf },
     TrimAudioClip {
@@ -563,11 +573,15 @@ pub enum Action {
 pub struct StudioSession {
     pub(super) script:Option<script::Grant>,
     pub collection:Option<Value>,
+    pub(crate) package_check: Option<Value>,
+    pub(crate) probe:super::render::offline::Probe,
+    pub(crate) loopback:Option<Value>,
     pub(super) blind_review: Option<super::candidate_review::BlindReview>,
     pub(crate) workbench: Workbench,
     pub(super) desktop_patterns: super::snapshot::DesktopPatterns,
     pub(super) conversations: Conversations,
     pub(crate) export_job: Option<ExportJob>,
+    pub(crate) long_analysis:super::transcription::AnalysisJob,
     pub(crate) separation: super::transcription::stems::Separation,
     pub(crate) plugins: Vec<super::engine::Vst3Plugin>,
     pub(crate) plugin_parameters: Option<Value>,
@@ -665,7 +679,8 @@ impl StudioSession {
             workbench,
             desktop_patterns: Default::default(),
             script:None,
-            collection:None,
+            long_analysis:Default::default(),
+            collection:None, package_check:None,probe:Default::default(),loopback:None,
             blind_review: None,
             conversations,
             export_job: None,
@@ -792,15 +807,18 @@ impl StudioSession {
             self.workbench.sync_error=Some(error.to_string());
         }
         self.advance_script();
+        self.probe.poll();
+        self.long_analysis.poll(&self.workbench);
         if self.blind_review.as_ref().is_some_and(|r| r.expired(&self.workbench, self.conversations.active_id())) {
             self.cancel_blind_review();
         }
         if self.workbench.recording.is_some() {
             let state = self.workbench.transport();
-            if (state.playing == 0 || state.recording == 0 || state.device_ready == 0 || state.tick >= f64::from(self.workbench.punch_end.unwrap_or_else(|| self.workbench.project.timing().end_tick())))
-                && let Err(error) = self.workbench.stop_recording()
-            {
-                self.workbench.sync_error = Some(error.to_string());
+            let warning=self.workbench.capture_warning();
+            if warning.is_some() || state.playing==0 || state.recording==0 || state.device_ready==0
+                || state.tick>=f64::from(self.workbench.punch_end.unwrap_or_else(||self.workbench.project.timing().end_tick())) {
+                if let Err(error)=self.workbench.stop_recording(){self.workbench.sync_error=Some(error.to_string());}
+                else if let Some(reason)=warning {self.workbench.sync_error=Some(format!("已提前停止录音。{reason}"));}
             }
         }
         if let Err(error) = self.workbench.poll_humming() {
@@ -1136,7 +1154,7 @@ impl StudioSession {
 
     pub fn checked_dispatch(&mut self, action: Action, expected: Option<&str>) -> Result<Option<u32>> {
         if matches!(&action,
-            Action::EditCandidateNotes { .. } | Action::Accept | Action::Discard | Action::RegenerateCandidate | Action::ToggleCandidateGroup {..}
+            Action::EditCandidateNotes { .. } | Action::Accept | Action::DeliverGoal{..} | Action::Discard | Action::RegenerateCandidate | Action::ToggleCandidateGroup {..}
             | Action::ToggleCandidateSection {..} | Action::SelectVariant {..}
             | Action::RedoCandidateArrangement {..} | Action::EditHummingCandidate {..}
             | Action::Audition {..} | Action::AuditionDifference {..} | Action::AuditionHumming {..} | Action::InspectTranscriptionNote {..}
@@ -1166,6 +1184,8 @@ impl StudioSession {
         }
         match &action {
             Action::CancelRecording => return self.workbench.cancel_recording().map(|()| None),
+            Action::CancelLong=>{self.long_analysis.cancel();return Ok(None);}
+            Action::CancelProbe=>{ self.probe.cancel();return Ok(None); }
             Action::CancelSeparation => { self.separation.cancel(); return Ok(None); }
             Action::CancelStretch => { self.workbench.cancel_stretch(); return Ok(None); }
             Action::CancelHumming => { self.workbench.cancel_humming(); return Ok(None); }
@@ -1193,6 +1213,9 @@ impl StudioSession {
                 | Action::ProposeDrumFill { .. } | Action::ProposeBassTransition { .. }
                 | Action::ProposeVoiceLeading { .. } | Action::RestoreCandidate
             ), "请先暂停制作或结束当前 Goal 审查")?;
+        }
+        if let Action::DeliverGoal{directory,spec,revision,review_id}=action {
+            return self.deliver_goal(directory,spec,revision,review_id).map(|_|None);
         }
         if let Action::RetryPluginStartup=action {
             ensure(self.workbench.engine.interrupted_load,"没有待核对的启动标记")?;
@@ -1294,7 +1317,13 @@ impl StudioSession {
             Action::AddBus => Command::Edit(Change::AddBus),
             Action::AddAudioTrack => Command::Edit(Change::AddAudioTrack),
             Action::ImportMidi { .. } | Action::SetParamAutomation { .. } => unreachable!(),
+            Action::AnalyzeLong {clip,redo}=>{
+                ensure(!self.separation.running() && !self.export_job.as_ref().is_some_and(|j|j.running),"请先结束分离或导出")?;
+                self.long_analysis.start(workbench,clip,redo)?;
+                return Ok(None)
+            }
             Action::SeparateAudio { clip } => {
+                ensure(!self.long_analysis.running(),"请先结束长曲分析")?;
                 ensure(!self.conversations.busy() && !self.conversations.goal_busy() && workbench.candidate.is_none()
                     && !workbench.recording_pending() && !workbench.humming_processing()
                     && !self.export_job.as_ref().is_some_and(|job| job.running), "请先结束制作、录音、导出和候选审查")?;
@@ -1359,11 +1388,35 @@ impl StudioSession {
             Action::AuditionHumming { group } => return workbench.audition_humming(group).map(|()| None),
             Action::InspectTranscriptionNote { group, note, listen } => return workbench.inspect_transcription_note(group,note,listen).map(|()| None),
             Action::ImportUserSfz { track, path } => return workbench.import_user_sfz(track, &path).map(|()| Some(track)),
-            Action::CleanProjectAssets | Action::CollectProject { .. } => {
-                ensure(!self.separation.running(), "请先完成或取消音源分离")?;
+            Action::RetryCapture=>{
+                workbench.retry_capture()?;
+                return Ok(None)
+            }
+            Action::ProbePlayback{start}=>{
+                ensure(!self.export_job.as_ref().is_some_and(|j|j.running) && !workbench.recording_pending(),"请先结束导出和录音")?;
+                self.probe.start(workbench,start)?;
+                return Ok(None);
+            }
+            Action::MeasureLoopback{clips,tick,threshold}=>{
+                self.loopback=None;
+                self.loopback=Some(workbench.measure_loopback(&clips,tick,threshold.unwrap_or(0.25))?);
+                return Ok(None)
+            }
+            Action::VerifyPackage{directory}=>{
+                self.package_check=None;
+                self.package_check=Some(super::delivery::verify(&directory)?);
+                return Ok(None)
+            }
+            Action::CleanProjectAssets | Action::RestoreFolder{..} | Action::CollectProject { .. } => {
+                ensure(!self.long_analysis.running() && !self.separation.running(), "请先完成或取消音频分析")?;
                 ensure(!self.export_job.as_ref().is_some_and(|job| job.running) && !workbench.recording_pending()
                     && !workbench.humming_processing() && !self.conversations.busy(), "请先结束录音、导出或制作任务")?;
                 return match action {
+                    Action::RestoreFolder{directory}=>{
+                        self.package_check=None;
+                        self.package_check=Some(workbench.restore_folder(&directory)?);
+                        Ok(None)
+                    }
                     Action::CollectProject { directory,include_session } => {
                         self.collection=None;
                         let (count,report)=workbench.collect_project(&directory,include_session)?;
@@ -1374,6 +1427,7 @@ impl StudioSession {
                 };
             }
             Action::CleanStretchCache => {
+                ensure(!self.long_analysis.running(),"请先结束长曲分析")?;
                 ensure(!self.export_job.as_ref().is_some_and(|job| job.running), "请等待导出完成后清理拉伸缓存")?;
                 return workbench.clean_stretch_cache().map(|()| None);
             }
@@ -1388,7 +1442,26 @@ impl StudioSession {
                 return workbench.finish_automation(cancel).map(|()|None);
             }
             Action::Arrange { edit } => return workbench.arrange(edit),
-            Action::CompTakes { segments, track, linked } => return workbench.comp_takes(segments,track,linked).map(Some),
+            Action::SwitchTake{group,output,stamp,index,clip}=>{
+                let layout=&workbench.project.layout;
+                let row=layout.comps.iter().find(|c|c.group==group && c.track==output && c.stamp==stamp)
+                    .ok_or("选段计划已更新，请重新选择")?;
+                let mut segments=row.segments.clone();
+                let old=segments.get_mut(index).ok_or("未找到目标选段")?;
+                let source=layout.takes.iter().find(|l|l.clip==old.clip).ok_or("目标没有录音归属")?;
+                ensure(clip!=old.clip && layout.takes.iter().any(|l|l.clip==clip && l.batch==source.batch && l.source==source.source),
+                    "请从同批同输入选择另一遍")?;
+                old.clip=clip;
+                let linked=layout.comps.iter().filter(|c|c.group==group).count()>1;
+                return workbench.comp_takes(segments,Some(group),linked).map(Some)
+            }
+            Action::CompTakes { segments, track, linked, stamp } => {
+                if let Some(id)=track {
+                    ensure(workbench.project.layout.comps.iter().any(|c|c.track==id && c.group==id && Some(&c.stamp)==stamp.as_ref()),
+                        "合成版本已变化，请重新加载当前选段")?;
+                }
+                return workbench.comp_takes(segments,track,linked).map(Some)
+            }
             Action::PreviewTake {clip,start,end} => return workbench.preview_take(clip,start,end).map(|()|None),
             Action::RemapCc { clip, from, to } => return workbench.remap_cc(clip, from, to).map(|()|None),
             Action::PerformNotes { clip, ids, style } => return workbench.perform_notes(clip, ids, style),
@@ -1791,8 +1864,25 @@ impl StudioSession {
             Action::StartStems { directory, spec } => self.begin_render(directory, spec, true, false, false),
             Action::RelinkPlugin { track, slot, path, class_uid } => {
                 let mut pending = workbench.project.clone();
+                let isolated=workbench.engine.safe_mode();
+                if isolated {
+                    ensure(workbench.portable && !super::engine::Engine::safe_plugins() && !workbench.engine.interrupted_load
+                        && !self.conversations.busy() && !self.conversations.goal_busy() && workbench.candidate.is_none()
+                        && workbench.engine.skipped_plugins(&pending).any(|(t,s,_)|(t,s)==(track,slot)),
+                        "仅允许为已隔离的归集槽显式选择本机插件")?;
+                }
                 super::vst3::relink(&workbench.engine, &mut pending, track, slot, path, class_uid)?;
-                workbench.commit(pending, super::workbench::History::New("重定位插件".into()), true)?;
+                if isolated && pending == workbench.project {
+                    return self.dispatch(Action::RestorePlugin { track, slot }).map(|_| ());
+                }
+                if isolated {
+                    let (_,_,file,uid)=pending.vst3_slots().find(|(t,s,_,_)|(*t,*s)==(track,slot)).ok_or("未找到重定位的插件")?;
+                    workbench.engine.restored_plugins.insert((track,slot),(file.into(),uid.ok_or("插件无类标识")?.into()));
+                }
+                if let Err(e)=workbench.commit(pending, super::workbench::History::New("重定位插件".into()), true){
+                    if isolated{workbench.engine.restored_plugins.remove(&(track,slot));let _=workbench.sync_committed();}
+                    return Err(e)
+                }
                 self.plugin_parameters = None;
                 Ok(())
             }
@@ -1998,7 +2088,7 @@ impl StudioSession {
             Action::Accept => {
                 let owner = self.conversations.candidate_owner_mut(workbench);
                 if owner.goal_review_open() {
-                    return owner.accept_goal(workbench);
+                    return owner.accept_goal(workbench, None);
                 }
                 let old_len = workbench.project.memory.len();
                 let sources: Vec<_> = workbench.candidate.iter().flat_map(|c| &c.groups)

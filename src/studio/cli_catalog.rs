@@ -81,7 +81,7 @@ fn access(command: &str) -> &'static str {
         "authorize_music_script" | "run_music_script" | "cancel_music_script" => "workbench",
         "dispatch.replay_music_script" | "dispatch.cancel_script_replay" => "workbench",
         "propose_studio_pass" | "propose_music_script" | "dispatch.stage_script_replay" => "candidate",
-        "review_personal_preset" | "dispatch.accept" => "user_confirmation",
+        "review_personal_preset" | "dispatch.deliver_goal" | "dispatch.accept" => "user_confirmation",
         "propose_personal_preset" => "candidate",
         "prepare_blind_review" => "output",
         "submit_blind_review" | "cancel_blind_review" => "workbench",
@@ -116,8 +116,9 @@ fn access(command: &str) -> &'static str {
         | "dispatch.start_export"
         | "dispatch.start_stems"
         | "dispatch.collect_project" => "output",
-        "dispatch.get_plugin_parameters" | "dispatch.audio_devices" => "read",
-        "dispatch.set_memory_enabled"
+        "dispatch.verify_package" | "dispatch.measure_loopback" | "dispatch.get_plugin_parameters" | "dispatch.audio_devices" => "read",
+        "dispatch.probe_playback" | "dispatch.cancel_probe" | "dispatch.cancel_long" | "dispatch.analyze_long" | "dispatch.retry_capture"
+        | "dispatch.set_memory_enabled"
         | "dispatch.set_group_limits"
         | "dispatch.preview_take"
         | "dispatch.calibrate_input"
@@ -164,7 +165,8 @@ fn access(command: &str) -> &'static str {
 
 fn blocked(command: &str, state: &Value) -> Option<&'static str> {
     match command {
-        "dispatch.scan_plugins" | "dispatch.relink_plugin" if state["safe_plugins"] == true => Some("safe_plugins"),
+        "dispatch.relink_plugin" if state["safe_plugins"]==true && state["portable_plugins"]!=true=>Some("safe_plugins"),
+        "dispatch.scan_plugins" if state["safe_plugins"] == true => Some("safe_plugins"),
         "dispatch.restore_plugin" if state["safe_plugins"] != true || state["skipped_plugins"] == json!([]) => Some("no_skipped_plugins"),
         "dispatch.bounce_track" if state["export"]["running"] == true || state["processing"] == true => Some("audio_processing"),
         "dispatch.separate_audio" if state["processing"]==true=>Some("audio_processing"),
@@ -177,7 +179,7 @@ fn blocked(command: &str, state: &Value) -> Option<&'static str> {
         | "compare_render"
         | "inspect_candidate"
         | "dispatch.inspect_transcription_note"
-        | "dispatch.accept"
+        | "dispatch.accept" | "dispatch.deliver_goal"
         | "dispatch.regenerate_candidate"
         | "dispatch.discard"
         | "dispatch.audition_difference"
@@ -187,7 +189,7 @@ fn blocked(command: &str, state: &Value) -> Option<&'static str> {
         }
         "prepare_blind_review"
         | "compare_render"
-        | "dispatch.accept"
+        | "dispatch.accept" | "dispatch.deliver_goal"
         | "dispatch.audition_difference"
             if state["enabled_groups"] == json!([]) =>
         {
@@ -230,7 +232,7 @@ fn contract(name: &str, access: &str) -> Value {
             ("pair", 2, Some("inspect_candidate"))
         }
         "analyze_mix" | "render_excerpt" => ("selected_source", 1, Some("inspect_song")),
-        "dispatch.audition" | "inspect_candidate" | "dispatch.accept" => ("candidate", 0, None),
+        "dispatch.audition" | "inspect_candidate" | "dispatch.deliver_goal" | "dispatch.accept" => ("candidate", 0, None),
         _ if access == "candidate" => ("candidate", 0, None),
         _ => ("project", 0, None),
     };
@@ -242,6 +244,7 @@ fn contract(name: &str, access: &str) -> Value {
         "propose_studio_pass" => vec!["context_id","pass"],
         "run_music_script" | "poll_music_script" | "cancel_music_script" => vec!["token"],
         "propose_music_script" => vec!["token","preview_id"],
+        "dispatch.deliver_goal"=>vec!["revision","candidate_review_id","enabled_groups"],
         "dispatch.accept"
         | "compare_render"
         | "dispatch.audition_difference"
@@ -271,7 +274,7 @@ fn contract(name: &str, access: &str) -> Value {
         "search_audio" => vec!["matches","cuts","cache_hits","total","next_offset","algorithm","context_id"],
         "match_timbre" => vec!["phrase","render_budget","coverage","matches","personal","optimization","cache_hits","skipped","context_id"],
         "compare_transcription" => vec!["summary","voices","bars","repair_windows","local_recheck","retest","context_id"],
-        "analyze_transcription" => vec!["source","algorithm","models","assist","task","context_id"],
+        "analyze_transcription" => vec!["source","algorithm","models","assist","task","complete","blocks","computed","reused","context_id"],
         "submit_blind_review" => vec!["judgment", "judgment_status", "mapping", "source"],
         "propose_studio_pass" => vec!["variants","before","candidate_version","renders","preview_only"],
         "inspect_arrangement" => vec!["source","revision","findings","segments","scores","context_id"],
@@ -348,7 +351,7 @@ pub fn describe(mut state: Value, command: Option<&str>) -> Result<Value> {
     let limits: GroupLimits =
         serde_json::from_value(state["group_limits"].clone()).unwrap_or_default();
     state["limits"] = json!({"music_script":crate::studio::session::script::limits(),"audio_format":"wav", "seconds_including_preroll":30,
-        "transcription":{"seconds":180,"stem":"HTDemucs 6s","backend":["dsp","basic_pitch"],"models_query":"analyze_transcription","page_limit":256,"timbre_seconds":12,"verify_any_midi":"compare_transcription"},
+        "transcription":{"seconds":180,"stem":"HTDemucs 6s","backend":["dsp","basic_pitch","dsp_long"],"long_seconds":1800,"blocks_per_call":6,"models_query":"analyze_transcription","page_limit":256,"timbre_seconds":12,"verify_any_midi":"compare_transcription"},
         "audio_attachments_per_turn":2, "compare_render":{"ab":2,"with_repeats":4},
         "batch_groups":limits.batch, "candidate_groups":limits.candidate,"jsonl_bytes":MAX_LINE,"batch_bytes":MAX_BATCH_BYTES,"batch_items":MAX_BATCH_ITEMS,
         "inspect_assets":{"limit":128},"inspect_song":{"track_limit":16,"clip_limit_per_track":32},

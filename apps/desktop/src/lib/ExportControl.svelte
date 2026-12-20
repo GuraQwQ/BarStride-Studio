@@ -4,13 +4,16 @@
   import Icon from './ui/Icon.svelte';
   import { hint } from './ui/hint.svelte';
 
-  let { bounceTrack, exportJob, exportPath = $bindable(), projectName, timeline, projectEnd = 0, loopRange = null, busy, canExport, canExportMidi, onAct, error }: {
+  let { review, revision, bounceTrack, exportJob, exportPath = $bindable(), projectName, timeline, projectEnd = 0, loopRange = null, busy, canExport, canExportMidi, onAct, error }: {
+    review?:string|null;revision:number;
     bounceTrack?: number; exportJob: Snapshot['exportJob']; exportPath: string; projectName: string; timeline: Timeline;
     projectEnd?: number; loopRange?: { start: number; end: number } | null;
     busy: boolean; canExport: boolean; canExportMidi: boolean; error: string;
     onAct: (action: StudioAction) => Promise<boolean>;
   } = $props();
   let dialog: HTMLDialogElement;
+  let openedReview=$state<string|null>();
+  let openedRevision=$state(0);
   let overwrite = $state(false);
 
   let format = $state<'wav' | 'midi' | 'stems'>('wav');
@@ -60,6 +63,8 @@
   }
 
   function show() {
+    openedReview=review;
+    openedRevision=revision;
     format = 'wav';
     codec = /\.flac$/i.test(exportPath) ? 'flac' : 'wav';
     if (codec === 'flac' && depth === 32) depth = 24;
@@ -101,7 +106,7 @@
     }
   }
 
-  async function start() {
+  async function start(deliver=false) {
     const target = path.trim().replace(/^"(.*)"$/, '$1');
     if (!target || invalidRange) return;
     if (format === 'midi') {
@@ -113,13 +118,18 @@
         tail_ms: tail === 'auto' ? 'auto' : tail === 'fixed' ? duration : 0,
         ...(selection && { start_tick: startTick, end_tick: endTick }),
       };
+      if(deliver) {
+        if(!exportingStems || !openedReview || openedReview!==review || openedRevision!==revision)return;
+        await onAct({kind:'deliver_goal',directory:target,review_id:openedReview,revision:openedRevision,spec:{...spec,include_master:true,stems:taps}});
+        return;
+      }
       if (exportingStems) void onAct({ kind: 'start_stems', directory: target, spec: { ...spec, stems: taps } });
       else void onAct({ kind: 'start_export', path: target, overwrite, spec });
     }
   }
 </script>
 
-<button type="button" class="icon-btn export-trigger" class:compact-icon={!exportJob?.running} disabled={!canExport && !exportJob}
+<button type="button" class="icon-btn export-trigger" class:compact-icon={!exportJob?.running} disabled={!canExport && !exportJob && !review}
   aria-label={exportJob?.running ? '正在导出' : '导出'}
   use:hint={{ title: exportJob?.running ? '正在导出工程' : '导出文件', detail: '导出 WAV、FLAC、标准 MIDI 或分轨' }}
   onclick={show}>
@@ -246,6 +256,11 @@
             }})}>轨道 #{bounceTrack} 渲染回轨</button>
           <small>按当前范围和尾音生成静音新轨。含轨道效果与推子，绕过发送及主链，保留原轨。</small>
         </div>
+      {/if}
+      {#if exportingStems && openedReview}
+        <p>采纳后会保存正式工程并导出带主链的总混及分轨。若导出失败，已采纳的修订仍保留。</p>
+        <button type="button" disabled={busy || choosing || invalidRange || !path.trim() || !taps.length || review!==openedReview || revision!==openedRevision}
+          onclick={()=>void start(true)}>确认采纳当前 Goal 并交付</button>
       {/if}
       <button class="primary" type="submit" disabled={busy || choosing || !(exportingMidi ? canExportMidi : canExport) || invalidRange || !path.trim() || (exportingStems && !taps.length)}>开始导出</button>
     {/if}

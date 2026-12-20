@@ -1,5 +1,11 @@
 # VST3 and signal routing
 
+## Moving a project
+
+Verify the collected folder before editing. A successful check covers the files listed in the manifest. Install required sound packs and external plug-ins separately. A collected project carrying external plug-ins opens with slots skipped each time. Check the vendor and file before authorizing a slot. For a changed installation path, choose the local copy of the same plug-in class. Explicit safe mode and interrupted startup restrict path selection.
+
+The development build can run a two-second diagnostic at 48 kHz with 256-frame blocks in a child process. It reports levels, callback overruns, sampled latency changes and fallback instruments. Physical device latency and live plug-in stability require separate checks.
+
 Use trusted Windows x64 plugins. Add an instrument on a MIDI track or insert an effect on a track, bus or master channel. Scan before selecting a class. A single bundle can expose multiple classes.
 
 1. Query the catalog after scanning. Keep both the path and the class UID.

@@ -951,7 +951,7 @@
         <label>值 <input type="number" aria-label="控制点值" min="0" max={config.max} step="1" required bind:value={editValue} disabled={!canEditControls} /></label>
         <button type="submit" title={controlPoints.some(point => point.tick === editTick && point.tick !== controlTick) ? '此位置已有控制点，请选择现有点或改用其它位置' : undefined}
           disabled={!canEditControls || !editablePoint}>{selectedPoint ? '更新控制点' : '添加控制点'}</button>
-        {#if trackId != null && controller !== 'pitch_bend' && controlPoints.length && canEditControls}
+        {#if trackId != null && controller?.startsWith('cc') && controlPoints.length && canEditControls}
           <label>映射至 CC <input type="number" min="0" max="119" bind:value={destination} /></label>
           <button type="button" disabled={!(destination >= 0 && destination < 120) || controller === 'cc'+destination}
             onclick={() => onEdit({kind:'remap_cc', clip:clip!.id, from:controller!, to:`cc${destination}`})}>迁移整条曲线</button>

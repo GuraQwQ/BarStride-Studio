@@ -33,6 +33,7 @@
   let source = $state<number>();
   let linked = $state(false);
   let replacing = $state<number>();
+  let loadedStamp=$state<string>();
   const layout = $derived(snapshot.project.layout);
   const groups = $derived(layout.comps.filter(c=>c.track===c.group));
   const layers = $derived.by(()=>{
@@ -53,6 +54,7 @@
   function loadComp(id?:number) {
     replacing=id;
     const saved=groups.find(g=>g.track===id);
+    loadedStamp=saved?.stamp;
     sections=saved?.segments.map(s=>({...s}))??[];
     linked=!!saved && layout.comps.filter(c=>c.group===id).length>1;
   }
@@ -153,7 +155,10 @@
         <button onclick={()=>sections.splice(i,1)}>移除</button>
       </div>
     {/each}
-    <button disabled={sections.length<2} onclick={async()=>{if(await onAct({kind:'comp_takes',segments:sections,track:replacing,linked})) loadComp();}}>{replacing?'更新选段':'合成为新轨'}</button>
+    {#if replacing && !groups.some(g=>g.track===replacing && g.stamp===loadedStamp)}
+      <small role="alert">原计划已变化，请重新加载选段</small>
+    {/if}
+    <button disabled={sections.length<2 || (!!replacing && !groups.some(g=>g.track===replacing && g.stamp===loadedStamp))} onclick={async()=>{if(await onAct({kind:'comp_takes',segments:sections,track:replacing,stamp:loadedStamp,linked})) loadComp();}}>{replacing?'更新选段':'合成为新轨'}</button>
   </fieldset>
 </details>
 

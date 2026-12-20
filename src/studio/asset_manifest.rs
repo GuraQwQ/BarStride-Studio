@@ -154,6 +154,17 @@ impl AssetRef {
         Ok(())
     }
 
+    pub(crate) fn restore_from(&self,engine:&Engine,folder:&Path,directory:&Path)->Result<()> {
+        ensure(self.sha256.is_some(),"旧素材无摘要，请逐件确认")?;
+        let mut source=directory.join(&self.path);
+        if let Some(entry)=&self.entry {
+            ensure(fs::symlink_metadata(&source)?.is_dir(),"缺少原始 SFZ 素材包")?;
+            source.push(entry);
+        }
+        ensure(fs::symlink_metadata(&source)?.is_file() && fs::canonicalize(&source)?.starts_with(fs::canonicalize(directory)?),"备份素材越出所选目录")?;
+        self.restore(engine,folder,&source)
+    }
+
     pub(crate) fn restore(&self, engine: &Engine, folder: &Path, source: &Path) -> Result<()> {
         let target = folder.join(&self.path);
         let mut verified = self.clone();
@@ -325,6 +336,10 @@ impl<'a> AssetScan<'a> {
         }
         self.entries.insert(asset.path.clone(), asset.clone());
         asset
+    }
+
+    pub(crate) fn missing(&self)->impl Iterator<Item=&AssetRef>{
+        self.entries.values().filter(|a|!a.ready())
     }
 
     pub(crate) fn include_history(&mut self, song: &Song) {
@@ -550,7 +565,7 @@ mod tests {
         old["schema"] = serde_json::json!(7);
         old.as_object_mut().unwrap().remove("assets");
         migrate_song(&mut old)?;
-        assert_eq!(old["schema"], 10);
+        assert_eq!(old["schema"], 11);
         assert_eq!(old["assets"], serde_json::json!([]));
         old["assets"] = serde_json::json!([AssetRef::new("sample.wav", Kind::Audio)]);
         let saved = old.clone();

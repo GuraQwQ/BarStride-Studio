@@ -1,4 +1,5 @@
 <script lang="ts">
+  import MediaPool from './MediaPool.svelte';
   import ArrangementTools from './ArrangementTools.svelte';
   import { tick as rendered } from 'svelte';
   import ClipWaveform from './ClipWaveform.svelte';
@@ -14,10 +15,13 @@
   import { hint } from '../ui/hint.svelte';
 
   let {
-    project, tracks, end, timelineLimit, tick, trackId, clipId, busy, onSelect, onAct, onMixPreview, timeline = defaultTimeline,
+    project, playing, loopback, assets, tracks, end, timelineLimit, tick, trackId, clipId, busy, onSelect, onAct, onMixPreview, timeline = defaultTimeline,
     loopRange = null, onLoopRange, sections, sectionId, onSection, onImport, canHum, canTranscribe, pluginParameters,
   }: {
     project: Snapshot['project'];
+    playing:boolean;
+    loopback:Snapshot['loopback'];
+    assets: Snapshot['assets'];
     tracks: (Track & { peak?: number })[];
     end: number;
     timelineLimit: number;
@@ -26,7 +30,7 @@
     clipId: number | null;
     busy: boolean;
     onSelect: (track: number, clip: number | null) => void;
-    onAct: (action: StudioAction) => void;
+    onAct: (action: StudioAction) => Promise<boolean>;
     onImport: (format: 'midi' | 'audio', start: number, track?: number) => void;
     canHum: boolean;
     canTranscribe: boolean;
@@ -51,6 +55,21 @@
   type Menu = { x: number; y: number; track: Track; clip?: Clip };
   const palette = [0x327ab6, 0x24806a, 0xb65a31, 0x7456a1, 0x926f26, 0x526e87];
   let addTrackOpen = $state(false);
+  let poolClip = $state<number>();
+  let picked = $state<number[]>([]);
+  let layers = $state<number>();
+  const byClip = $derived(new Map(tracks.flatMap(t=>t.clips.map(c=>[c.id,c] as const))));
+  const projectPath = $derived(project.path);
+  $effect(()=>{ void projectPath; picked=[]; layers=undefined; poolClip=undefined; });
+  function dropMedia(event:DragEvent, track:Track) {
+    if (!poolClip || track.kind!=='audio'||track.frozen||busy || event.dataTransfer?.getData('text/x-barstride-clip')!==String(poolClip)) return;
+    event.preventDefault();
+    const x=event.clientX-(event.currentTarget as HTMLElement).getBoundingClientRect().left;
+    const pos=clamp(x/tickWidth,0,timelineLimit-1), step=effectiveSnap(event.altKey);
+    const start=step===1 ? Math.round(pos) : gridTick(Math.round(gridPosition(pos,step,timeline)),step,timeline);
+    onAct({kind:'arrange',edit:{op:'place_media',clip:poolClip,track:track.id,start}});
+    poolClip=undefined;
+  }
   let mediaOpen = $state(false);
   let templateOpen = $state(false);
   let popoverPos = $state<{ left: number; top: number }>({ left: 12, top: 84 });
@@ -325,6 +344,10 @@
   function startDrag(event: PointerEvent, track: Track, clip: Clip, edge?: FadeEdge) {
     if (event.button !== 0 || busy || drag) return;
     menu = null;
+    if (!edge && (event.ctrlKey || event.metaKey)) {
+      picked=picked.includes(clip.id) ? picked.filter(id=>id!==clip.id) : [...picked,clip.id];
+      return;
+    }
     const target = event.currentTarget as HTMLElement;
     const kind = edge ? 'move' : clipEdge(event, target, clip.audio !== undefined);
     onSelect(track.id, clip.id);
@@ -606,7 +629,8 @@
 <section class="arrangement" aria-label="编排">
   <header class="arrangement-tools">
     <h2>编排</h2>
-    {#key project.path}<ArrangementTools {project} {tick} {trackId} {clipId} loop={loopRange} {busy} {onAct}/>{/key}
+    {#key project.path}<MediaPool {project} {assets} {trackId} {tick} {busy} {onAct} bind:dragging={poolClip}/>
+    <ArrangementTools {loopback} bind:picked {project} {tick} {trackId} {clipId} loop={loopRange} {busy} {onAct}/>{/key}
     <div class="add-clip-anchor add-track-anchor">
       <button type="button" class="tool-icon-btn accent-add" disabled={busy} aria-label="添加轨道" aria-expanded={addTrackOpen}
         use:hint={{ title: '添加轨道', detail: '新建 MIDI 乐器轨、音频录音轨或 Bus 编组总线' }}
@@ -825,6 +849,10 @@
                   }}
                   oncontextmenu={event => openMenu(event, track)} title={trackName(track, index) + ' · F2 重命名'}>{trackName(track, index)}</button>
               {/if}
+              {#if project.layout.takes.some(l=>l.source===track.id)}
+                <button class="track-toggle" aria-label="展开录音分层" aria-expanded={layers===track.id}
+                  onclick={()=>layers=layers===track.id?undefined:track.id}>T</button>
+              {/if}
               <button type="button" class="track-toggle automation-toggle" aria-label={trackName(track, index) + ' 自动化'}
                 use:hint={{ title: '轨道自动化', detail: '显示或隐藏该轨道音量、声像与效果参数自动化曲线' }}
                 aria-expanded={automationTrack === track.id} onclick={() => void toggleAutomation(track.id)}>
@@ -852,7 +880,9 @@
               {/if}
             </div>
           </div>
-          <div class="lane" class:dim data-track={track.id} data-midi={track.kind === 'midi' ? '' : undefined} data-track-color={index % 6} style:--track-tint={tint}>
+          <div class="lane" role="group" aria-label={trackName(track,index)}
+            ondragover={e=>{if(poolClip && track.kind==='audio' && !track.frozen)e.preventDefault()}} ondrop={e=>dropMedia(e,track)}
+            class:dim data-track={track.id} data-midi={track.kind === 'midi' ? '' : undefined} data-track-color={index % 6} style:--track-tint={tint}>
             <button type="button" class="lane-target" aria-label={trackName(track, index) + ' 编排空白'}
               title={track.kind === 'midi' ? '双击新建四小节片段' : undefined} onclick={() => onSelect(track.id, null)} ondblclick={event => addAt(event, track)}></button>
             {#if tick >= 0 && tick <= ticks}
@@ -865,11 +895,11 @@
               {@const trimming = moving && moving.kind !== 'move'}
               {@const width = length * tickWidth}
               {@const fades = clip.audio && fadeGeometry(clip.audio, trimming ? clip.start : start, start, length, moving?.fade)}
-              <button type="button" class="clip" class:chosen={clip.id === clipId}
+              <button type="button" class="clip" class:chosen={clip.id === clipId || picked.includes(clip.id)}
                 class:drag-out={!!moving && moving.target !== track.id}
                 class:conflict={overlaps(track, clip, start, length)}
                 aria-label={trackName(track, index) + ' · ' + beatPosition(start, timeline) + (clip.agentLocked ? ' · 已锁定 Agent 编辑' : '')}
-                aria-pressed={clip.id === clipId} data-audio={clip.audio ? '' : undefined}
+                aria-pressed={clip.id === clipId || picked.includes(clip.id)} data-audio={clip.audio ? '' : undefined}
                 class:looping={clip.audio?.loopEnd != null || moving?.kind === 'loop'}
                 title={clip.audio ? '拖动移动。边缘上半部剪裁，右缘下半部循环。Ctrl+Shift+方向键调整循环长度。' : '拖动移动，拖右缘裁切，右键查看片段操作'}
                 style:left={start / ticks * 100 + '%'} style:width={length / ticks * 100 + '%'}
@@ -879,7 +909,7 @@
                 onpointerup={finishDrag} onpointercancel={cancelDrag} onlostpointercapture={cancelDrag}>
                 <span>{clip.audio ? '音频' : 'MIDI'}{clip.sharedPattern ? ' · 共享' : ''}{clip.agentLocked ? ' · 已锁定' : ''}{clip.audio?.gainDb ? ` · ${clip.audio.gainDb > 0 ? '+' : ''}${clip.audio.gainDb} dB` : ''}</span>
                 {#if clip.audio}
-                  {#key `${clip.audio.file}:${clip.audio.offset}:${clip.audio.frames}:${clip.audio.stretchBeats}:${clip.audio.semitones}:${clip.audio.loopEnd}:${JSON.stringify(clip.audio.warp)}:${clip.audio.stretchBeats == null ? '' : clip.start+':'+tempoKey+':'+clip.audio.sourceOffset+':'+clip.audio.sourceLength}`}
+                  {#key `${clip.audio.file}:${clip.audio.offset}:${clip.audio.frames}:${clip.audio.stretchBeats}:${clip.audio.semitones}:${clip.audio.loopEnd}:${clip.audio.warpPhase}:${JSON.stringify(clip.audio.warp)}:${clip.audio.stretchBeats == null ? '' : clip.start+':'+tempoKey+':'+clip.audio.sourceOffset+':'+clip.audio.sourceLength}`}
                     <ClipWaveform clipId={clip.id} audio={clip.audio} {timeline} width={width - 2}
                       sourceStart={trimming ? clip.start : start} {start} {length} />
                   {/key}
@@ -922,12 +952,40 @@
                 style:left={drag.start / ticks * 100 + '%'} style:width={drag.length / ticks * 100 + '%'}><span>MIDI</span></div>
             {/if}
           </div>
+          {#if layers===track.id}
+            {#each project.layout.takes.filter(l=>l.source===track.id) as layer (layer.clip)}
+              {@const c=byClip.get(layer.clip)}
+              {#if c?.audio}
+                <div class="track-head">
+                  <span>Take {layer.pass} · #{c.id}</span>
+                  {#each project.layout.comps as comp (comp.track)}
+                    {#each comp.segments as s,i}
+                      {#if tick>=s.start && tick<s.end && s.clip!==c.id && project.layout.takes.some(l=>l.clip===s.clip && l.batch===layer.batch && l.source===layer.source)}
+                        <button disabled={busy || c.start>s.start || c.start+c.length<s.end}
+                          onclick={()=>onAct({kind:'switch_take',group:comp.group,output:comp.track,stamp:comp.stamp,index:i,clip:c.id})}
+                          title="替换播放头所在选段，联动轨道一起换遍">替换 #{comp.track} · {i+1}</button>
+                      {/if}
+                    {/each}
+                  {/each}
+                </div>
+                <div class="take-row">
+                  <button class="clip" aria-label={'试听录音 #'+c.id} disabled={busy}
+                    style:left={c.start/ticks*100+'%'} style:width={c.length/ticks*100+'%'}
+                    onclick={()=>onAct({kind:'preview_take',clip:c.id,start:c.start,end:c.start+c.length})}>
+                    {#key JSON.stringify([c.start,c.audio,tempoKey])}
+                      <ClipWaveform clipId={c.id} audio={c.audio} {timeline} width={c.length*tickWidth} sourceStart={c.start} start={c.start} length={c.length}/>
+                    {/key}
+                  </button>
+                </div>
+              {/if}
+            {/each}
+          {/if}
           {#if automationTrack === track.id}
-            <AutomationLane {track} {tracks} clips={project.automationClips} name={trackName(track, index)} parameters={pluginParameters} {timeline} {ticks} {tick} {snap} {busy} {onAct} />
+            <AutomationLane {playing} projectPath={project.path} {track} {tracks} clips={project.automationClips} name={trackName(track, index)} parameters={pluginParameters} {timeline} {ticks} {tick} {snap} {busy} {onAct} />
           {/if}
         {/each}
         {#if automationTrack === 0}
-          <AutomationLane track={master} {tracks} clips={project.automationClips} name="主输出" parameters={pluginParameters} {timeline} {ticks} {tick} {snap} {busy} {onAct} />
+          <AutomationLane {playing} projectPath={project.path} track={master} {tracks} clips={project.automationClips} name="主输出" parameters={pluginParameters} {timeline} {ticks} {tick} {snap} {busy} {onAct} />
         {/if}
       </div>
     </div>
@@ -963,6 +1021,7 @@
 </section>
 
 <style>
+  .take-row {position:relative;min-height:42px;background:var(--panel)}
   .ruler button.named-mark { z-index: 3; max-width: 160px; overflow:hidden; white-space: nowrap; color:var(--brand-text); background:var(--panel); }
   .arrangement { display: flex; flex-direction: column; height: 100%; min-width: 0; min-height: 0; overflow: hidden; }
   .arrangement-tools, .add-clip-popover, label { display: flex; align-items: center; gap: 6px; }

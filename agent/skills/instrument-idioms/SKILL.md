@@ -5,7 +5,7 @@ description: 选择 BarStride 内置合成器、出厂 SFZ 或 VST3 音色，并
 
 # 乐器法与表现力编写
 
-工程可保存 cc0–cc119 和 pitch_bend。写入候选前以目标乐器实际映射为准。未经核实的键位切换可能发出普通音符。遇到 RPN / NRPN 顺序消息时保留原始顺序，避免用单条曲线改写。
+工程可保存 cc0–cc119、program 和 pitch_bend。核对轨道的 midi_channel 和 articulations。同刻的 CC0、CC32 和 Program 有先后语义，多次消息不可当单条曲线改写。写入候选前以目标乐器实际映射为准。未经核实的键位切换可能发出普通音符。遇到 RPN / NRPN 顺序消息时保留原始顺序，避免用单条曲线改写。
 
 1. 选音色或写表现力前，先调用 `list_instruments` 核实当前工程实际可用的内置音色 ID、音域、宏和 `supportsCc`，以及已扫描的 VST3 类标识。换音色调用 `propose_track_instrument`；随后写音符或控制点时用 `depends_on` 引用该音色改动组。
    - 先决定主奏的起音和尾音、应答声部出现的位置，再按 `sourceBank` 和 `timbreTags` 选出两种不同发声方式。用同一短句比较候选，检查重叠时主奏是否仍清楚。已有作品先读 `inspect_arrangement.active_builtin_tracks` 核对音色复用，保留有意的统一音色。

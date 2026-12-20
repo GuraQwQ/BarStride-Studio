@@ -142,7 +142,7 @@ impl StudioSession {
             "humming_processing":wb.humming_processing(), "humming_error":wb.humming_error,
             "difference_job":wb.difference.status(),
             "separation":self.separation.status(),
-            "processing":wb.stretch_processing() || wb.humming_processing() || self.separation.running(),
+            "processing":self.long_analysis.running() || wb.stretch_processing() || wb.humming_processing() || self.separation.running(),
             "export":self.export_job, "can_undo":wb.can_undo(), "can_redo":wb.can_redo()
         });
         if active == id {
@@ -151,6 +151,9 @@ impl StudioSession {
             state["task"] = json!({"running":thread.is_running(), "active":thread.active_task(),
                 "pending":thread.pending_task(), "error":thread.error});
         }
+        state["portable_plugins"]=json!(wb.portable && !super::engine::Engine::safe_plugins() && !wb.engine.interrupted_load);
+        state["probe"]=self.probe.status.clone();
+        state["long_analysis"]=self.long_analysis.status(wb);
         if let Some(candidate) = &wb.candidate {
             let [items,bytes]=super::tool_contract::usage(&candidate.groups);
             state["batch_used"]=json!({"groups":candidate.groups.len(),"bytes":bytes,"items":items});
@@ -172,6 +175,9 @@ impl StudioSession {
         match target["kind"].as_str() {
             Some("configure_audio" | "audio_devices") => state["audioDevices"] = json!(self.workbench.engine.devices.status()),
             Some("relink_asset" | "refresh_assets") => state["assets"] = json!(self.workbench.project.assets),
+            Some("measure_loopback")=>state["loopback"]=json!(self.loopback),
+            Some("collect_project")=>state["collection"]=json!(self.collection),
+            Some("verify_package"|"restore_folder")=>state["package_check"]=json!(self.package_check),
             Some("get_plugin_parameters") => state["plugin_parameters"] = json!(self.plugin_parameters),
             Some("scan_plugins") => {
                 state["plugins"] = json!(self.plugins);
@@ -340,6 +346,11 @@ impl StudioSession {
         });
         snapshot["project"]["layout"] = serde_json::to_value(&song.layout).expect("编排数据可序列化");
         snapshot["trackInputs"] = json!(workbench.inputs);
+        snapshot["longAnalysis"]=self.long_analysis.status(workbench);
+        snapshot["probe"]=self.probe.status.clone();
+        snapshot["loopback"]=json!(self.loopback);
+        snapshot["portablePlugins"]=json!(workbench.portable && !super::engine::Engine::safe_plugins() && !workbench.engine.interrupted_load);
+        snapshot["packageCheck"]=json!(self.package_check);
         snapshot["automationWrite"] = json!(workbench.gesture);
         snapshot["bankActive"] = json!(workbench.bank_active);
         snapshot["punchEnd"] = json!(workbench.punch_end);
@@ -374,7 +385,7 @@ fn track_views(song: &Song, peaks: &[TrackPeak], mut table: Option<&mut DesktopP
             "id": clip.id, "start": clip.start, "length": clip.length(&timing), "notes": [], "midiControls": [],
             "sharedPattern": false, "agentLocked": song.clip_agent_locked(clip.id),
             "audio": { "file": clip.file, "sampleRate": clip.sample_rate, "offset": if clip.stretch_ticks.is_some() || clip.semitones != 0 || clip.loop_ticks.is_some() { 0 } else { clip.offset },
-                "sourceOffset":clip.offset, "sourceLength":clip.frames, "warp":clip.warp,
+                "sourceOffset":clip.offset, "sourceLength":clip.frames, "warp":clip.warp,"warpPhase":clip.warp_phase.unwrap_or_default(),
                 "frames": clip.output_frames(&timing), "stretchBeats": clip.stretch_ticks.map(|ticks| f64::from(ticks) / 960.0),
                 "semitones": clip.semitones, "sourceBpm": clip.source_bpm_milli.map(|bpm| f64::from(bpm) / 1000.0),
                 "clockStart": clip.clock_start(&timing).to_string(), "clockEnd": clip.clock_end(&timing).to_string(),
@@ -393,7 +404,7 @@ fn track_views(song: &Song, peaks: &[TrackPeak], mut table: Option<&mut DesktopP
         let first = effects.first();
         let mut view = json!({ "id": track.id, "name": track.name, "color": track.color, "role": track.role,
             "routed": routing.outputs.contains(&track.id) || track.sends.iter().any(|s| routing.sends.contains(&(track.id,s.bus))),
-            "kind": track.kind, "outputBus": track.output_bus, "sends": track.sends, "frozen": track.frozen.is_some(),
+            "kind": track.kind, "midiChannel":track.midi_channel,"articulations":track.articulations,"outputBus": track.output_bus, "sends": track.sends, "frozen": track.frozen.is_some(),
             "mix": track.mix, "builtinInstrument": track.builtin_instrument, "builtinPreset": track.builtin_preset,
             "userSfz": track.user_sfz.as_ref().map(|source| &source.entry), "drumPads": track.drum_pads, "resourcePack": super::instrument::resource_pack(track), "instrumentProfile": super::instrument::track_profile(track), "instrumentMacros": super::instrument::macro_values(track), "instrument": track.instrument, "instrumentUid": track.instrument_uid, "effects": effects, "effect": first.and_then(|effect| effect.get("path")), "builtinEffect": first.and_then(|effect| effect.get("effect")), "clips": null,
             "detachedAutomation": track.detached_automation,

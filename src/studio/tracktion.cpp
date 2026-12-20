@@ -179,7 +179,7 @@ struct AudioClipView
 
 struct TrackView
 {
-    std::uint32_t id;
+    std::uint32_t id, midiChannel;
     std::int32_t gain, pan;
     std::uint32_t outputEnabled, triggerEnabled;
     BuiltinInstrument builtinInstrument;
@@ -319,7 +319,7 @@ struct RuntimeClip
             const auto beat = beatAt(control).inBeats();
             controlBeats.push_back(beat);
             constexpr auto pitchBend = te::MidiControllerEvent::pitchWheelType;
-            static_assert(pitchBend == 0x1005);
+            static_assert(pitchBend == 0x1005 && te::MidiControllerEvent::programChangeType == 0x1001);
             const auto value = control.controller == pitchBend ? control.value : control.value << 7;
             sequence.addControllerEvent(tracktion::BeatPosition::fromBeats(beat), control.controller, value, nullptr);
         }
@@ -547,6 +547,8 @@ struct RuntimeTrack
     std::unordered_map<std::uint32_t, RuntimeClip> clips;
     std::unordered_map<std::uint32_t, te::WaveAudioClip::Ptr> audioClips;
     LevelReader level;
+    int midiChannel = 0;
+    int outputChannel() const { return std::max(1, midiChannel); }
     std::unordered_set<int> previewPitches;
     std::vector<AutomationLane> automation;
     struct AppliedParameter { std::uint32_t value; float baseline; };
@@ -578,7 +580,7 @@ struct RuntimeTrack
     void stopPreview()
     {
         for (int pitch : previewPitches)
-            track->injectLiveMidiMessage(juce::MidiMessage::noteOff(1, pitch), {});
+            track->injectLiveMidiMessage(juce::MidiMessage::noteOff(outputChannel(), pitch), {});
         previewPitches.clear();
     }
 };
@@ -1506,6 +1508,11 @@ struct ProjectEdit
                 if (auto* meter = runtime.track->getLevelMeterPlugin())
                     runtime.level.connect(&meter->measurer);
             }
+            if (runtime.midiChannel != static_cast<int>(value.midiChannel))
+            {
+                runtime.stopPreview();
+                runtime.midiChannel = static_cast<int>(value.midiChannel);
+            }
             if (value.bus == 0 && value.audio == 0)
                 pluginsReady &= updatePlugin(runtime, runtime.track->pluginList, runtime.instrument, 0, juce::String(value.instrument),
                                              juce::String(value.instrumentState), value.builtinInstrument, BuiltinEffect::none, 0, juce::String(value.instrumentUid));
@@ -1615,6 +1622,10 @@ struct ProjectEdit
                     throw std::runtime_error("无法创建 MIDI 片段");
                 if (target.clip->getPosition().time != range)
                     target.clip->setPosition({range, {}});
+                if (target.clip->getMidiChannel().getChannelNumber() != runtime.outputChannel())
+                    target.clip->setMidiChannel(te::MidiChannel(runtime.outputChannel()));
+                if (target.clip->isSendingBankChanges())
+                    target.clip->setSendingBankChanges(false);
                 target.replaceNotes(clipValue.notes, clipValue.noteCount, clipValue.start, clock);
                 target.replaceControls({clipValue.controls, clipValue.controlCount}, clipValue.start, clock);
             }
@@ -2469,7 +2480,9 @@ struct Recording : te::TransportControl::Listener, te::InputDeviceInstance::Cons
 
     void handleIncomingMidiMessage(const juce::MidiMessage& message, te::MPESourceID) override
     {
-        if (!message.isNoteOnOrOff() && !message.isController() && !message.isPitchWheel())
+        if (midiChannel != 0 && message.getChannel() != midiChannel)
+            return;
+        if (!message.isNoteOnOrOff() && !message.isController() && !message.isPitchWheel() && !message.isProgramChange())
             return;
         auto* context = transport.getCurrentPlaybackContext();
         if (!context || !transport.isPlaying())
@@ -2484,6 +2497,18 @@ struct Recording : te::TransportControl::Listener, te::InputDeviceInstance::Cons
 
     bool checkWriters(te::Edit& edit, bool starting)
     {
+        auto* device = edit.engine.getDeviceManager().deviceManager.getCurrentAudioDevice();
+        if (starting && device)
+        {
+            inputDevice = device->getName();
+            inputMask = device->getActiveInputChannels();
+            inputRate = device->getCurrentSampleRate();
+            inputBuffer = device->getCurrentBufferSizeSamples();
+        }
+        else if (!starting && inputRate > 0 && (!device || inputDevice != device->getName()
+                 || inputMask != device->getActiveInputChannels() || inputRate != device->getCurrentSampleRate()
+                 || inputBuffer != device->getCurrentBufferSizeSamples()))
+            return false;
         const auto inputs = edit.getAllInputDevices();
         auto active = [&](Recording& take) {
             for (auto* input : inputs)
@@ -2501,10 +2526,15 @@ struct Recording : te::TransportControl::Listener, te::InputDeviceInstance::Cons
         return true;
     }
 
+    juce::String inputDevice;
+    juce::BigInteger inputMask;
+    double inputRate = 0.0;
+    int inputBuffer = 0;
     std::vector<std::unique_ptr<Recording>> others;
     std::uint32_t owner = 0, loopEnd = 0, testFrames = 0;
     te::TransportControl& transport;
     te::EditItemID track;
+    int midiChannel = 0;
     juce::CriticalSection midiMutex;
     std::vector<juce::MidiMessage> midiEvents;
     te::WaveAudioClip::Ptr clip;
@@ -2579,7 +2609,7 @@ struct Session
     {
         if (take && take->midiDevice)
             for (const auto pitch : computerRecordingPitches)
-                take->midiDevice->handleIncomingMidiMessage(nullptr, juce::MidiMessage::noteOff(1, pitch));
+                take->midiDevice->handleIncomingMidiMessage(nullptr, juce::MidiMessage::noteOff(std::max(1, take->midiChannel), pitch));
         computerRecordingPitches.clear();
     }
 
@@ -2846,11 +2876,11 @@ static std::uint32_t setPlaybackProject(
                 [](const auto& effect) { return effect.builtin == BuiltinEffect::none; });
         };
         if (ready && count != 0 && session->deviceReady() && !transport.getCurrentPlaybackContext()
-            && (hasExternalEffect(clock) || std::any_of(values, values + count, [&](const TrackView& track) {
+            && (session->hosted || hasExternalEffect(clock) || std::any_of(values, values + count, [&](const TrackView& track) {
                 return (track.bus == 0 && track.audio == 0) || hasExternalEffect(track);
             })))
         {
-            // VST3 初始化播放图后才报告实际延迟，MIDI 轨也需要预先接通键盘试听。
+            // 虚拟设备须在泵送消息前初始化播放图。VST3 需要它报告延迟，MIDI 轨也要预先接通键盘。
             project.edit->dispatchPendingUpdatesSynchronously();
             transport.ensureContextAllocated();
         }
@@ -3232,6 +3262,7 @@ extern "C" __declspec(dllexport) std::uint32_t ma_record_start(
             input->setRecordingEnabled(id, true);
             session->recording = std::make_unique<Recording>(transport, id);
             session->startRecordingTransport(*session->recording, session->project->timeAt(tick), countIn);
+            session->recording->checkWriters(edit, true);
             session->recording->file = input->getRecordingFile(id);
             if (transport.isRecording() && (countIn > 0 || session->recording->file.existsAsFile()))
                 return 1;
@@ -3326,7 +3357,7 @@ extern "C" __declspec(dllexport) const char* ma_finish_recording(Session* sessio
         if (discard) return "null";
         if (clips.isEmpty()) return nullptr;
         session->response = juce::JSON::toString(recording->owner
-            ? juce::var(juce::Array<juce::var>{juce::var(clips), complete}) : clips[0], true);
+            ? juce::var(juce::Array<juce::var>{juce::var(clips), complete}) : juce::var(juce::Array<juce::var>{clips[0],complete}), true);
         return session->response.toRawUTF8();
     }
     catch (...) { return nullptr; }
@@ -3423,6 +3454,7 @@ extern "C" __declspec(dllexport) std::uint32_t ma_midi_record_start(Session* ses
         if (!(*route)->setTarget(id, true, nullptr, 0))
             return 0;
         (*route)->setRecordingEnabled(id, true);
+        take->midiChannel = target->midiChannel;
         take->midiEvents.reserve(4096);
         (*route)->addConsumer(take.get());
         edit.clickTrackEmphasiseBars = true;
@@ -3488,6 +3520,8 @@ extern "C" __declspec(dllexport) const char* ma_midi_record_stop(Session* sessio
                     if (message.isNoteOn())
                         playing.emplace(key, std::pair{position, static_cast<int>(message.getVelocity())});
                 }
+                else if (message.isProgramChange())
+                    ordered.emplace_back(position, te::MidiControllerEvent::programChangeType, message.getProgramChangeNumber());
                 else if (message.isPitchWheel())
                     ordered.emplace_back(position, te::MidiControllerEvent::pitchWheelType, message.getPitchWheelValue());
                 else
@@ -3498,9 +3532,9 @@ extern "C" __declspec(dllexport) const char* ma_midi_record_stop(Session* sessio
             appendNote(key.second, held, length);
         for (const auto& [position, type, raw] : ordered)
         {
-            if (type != te::MidiControllerEvent::pitchWheelType && (type < 0 || type >= 120)) continue;
+            if (type != te::MidiControllerEvent::pitchWheelType && type != te::MidiControllerEvent::programChangeType && (type < 0 || type >= 120)) continue;
             const juce::String controller = type == te::MidiControllerEvent::pitchWheelType
-                ? juce::String("pitch_bend") : "cc" + juce::String(type);
+                ? juce::String("pitch_bend") : type == te::MidiControllerEvent::programChangeType ? juce::String("program") : "cc" + juce::String(type);
             juce::DynamicObject::Ptr item = new juce::DynamicObject;
             item->setProperty("tick", static_cast<int>(position));
             item->setProperty("controller", controller);
@@ -3668,11 +3702,11 @@ extern "C" __declspec(dllexport) std::uint32_t ma_preview_note(
         transport.ensureContextAllocated();
         const auto key = static_cast<int>(pitch);
         if (runtime->previewPitches.erase(key) != 0)
-            runtime->track->injectLiveMidiMessage(juce::MidiMessage::noteOff(1, key), {});
+            runtime->track->injectLiveMidiMessage(juce::MidiMessage::noteOff(runtime->outputChannel(), key), {});
         if (on)
         {
             runtime->track->injectLiveMidiMessage(
-                juce::MidiMessage::noteOn(1, key, static_cast<juce::uint8>(velocity)), {});
+                juce::MidiMessage::noteOn(runtime->outputChannel(), key, static_cast<juce::uint8>(velocity)), {});
             runtime->previewPitches.insert(key);
         }
         return 1;
@@ -3700,11 +3734,11 @@ extern "C" __declspec(dllexport) std::uint32_t ma_computer_midi_note(
         if (velocity == 0)
         {
             if (session->computerRecordingPitches.erase(key))
-                input->handleIncomingMidiMessage(nullptr, juce::MidiMessage::noteOff(1, key));
+                input->handleIncomingMidiMessage(nullptr, juce::MidiMessage::noteOff(runtime->outputChannel(), key));
         }
         else if (session->computerRecordingPitches.insert(key).second)
         {
-            input->handleIncomingMidiMessage(nullptr, juce::MidiMessage::noteOn(1, key, static_cast<juce::uint8>(velocity)));
+            input->handleIncomingMidiMessage(nullptr, juce::MidiMessage::noteOn(runtime->outputChannel(), key, static_cast<juce::uint8>(velocity)));
         }
         return 1;
     }
@@ -4520,7 +4554,7 @@ extern "C" __declspec(dllexport) float ma_test_midi_block(Session* session, std:
     return audio.getRMSLevel(0, 0, testBlock);
 }
 
-extern "C" __declspec(dllexport) float ma_test_block(Session* session) noexcept
+extern "C" __declspec(dllexport) float ma_hosted_block(Session* session, std::uint64_t* elapsedNs, float* right) noexcept
 {
     if (!session->hosted)
         return 0.0f;
@@ -4535,7 +4569,10 @@ extern "C" __declspec(dllexport) float ma_test_block(Session* session) noexcept
             for (int frame = 0; frame < testBlock; ++frame)
                 audio.setSample(channel, frame, 0.35f * std::sin(6.28318530718 * (base + channel * 375.0) * frame / 48000.0));
     }
+    const auto begin = std::chrono::steady_clock::now();
     session->engine.getDeviceManager().getHostedAudioDeviceInterface().processBlock(audio, midi);
+    *elapsedNs = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begin).count());
+    *right = audio.getRMSLevel(1, 0, testBlock);
     return audio.getRMSLevel(0, 0, testBlock);
 }
 

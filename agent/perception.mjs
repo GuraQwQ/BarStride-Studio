@@ -92,7 +92,7 @@ export function perception(binding, request, isolated, report) {
       if (!sameListening) publish();
       try {
         const value = await call();
-        if (value.issue || !value.source || isolated || review) return value;
+        if (value.issue || value.complete === false || !value.source || isolated || review) return value;
         const from = value.source.clip_offset_s ?? args.start_s ?? 0;
         let points;
         if (name === "check_audio_hypotheses") {

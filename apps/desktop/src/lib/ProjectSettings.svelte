@@ -12,12 +12,20 @@
     { id: 'assets', label: '素材与缓存' },
   ];
 
-  let { assets, collection, project, history, busy, cacheBusy, onAct, onMemory, error, hideTrigger = false }: {
+  let { assets, collection, packageCheck, probe, project, history, busy, cacheBusy, onAct, onMemory, error, hideTrigger = false }: {
+    packageCheck:Snapshot['packageCheck']; probe:Snapshot['probe'];
     onMemory: () => void;
     collection: Snapshot['collection']; assets: Snapshot['assets']; project: Snapshot['project']; history: Snapshot['history'];
     busy: boolean; cacheBusy: boolean; onAct: (action: StudioAction) => Promise<boolean>; error: string;
     hideTrigger?: boolean;
   } = $props();
+  let checked=$state(false);
+  async function choosePackage(kind:'verify_package'|'restore_folder'){
+    try{
+      const directory=await studio.chooseStemsDirectory();
+      if(directory){checked=false;checked=await onAct({kind,directory});}
+    } catch(e){assetStatus=String(e);}
+  }
   let panel: HTMLDivElement;
   let dialog: HTMLDialogElement;
   let tab = $state<ProjectTab>('timing');
@@ -276,12 +284,42 @@
             <button type="submit" disabled={busy || cacheBusy || !collectDirectory.trim()}>归集并保存副本</button>
             {#if collected && collection}
               <p role="status">{collection.complete ? '工程素材归集完成' : '副本缺少素材，请修复后重新归集'} · 已校验 {collection.copied} 项 · {collection.session_included ? '含会话' : '不含会话'}</p>
+              <p>外部插件槽 {collection.plugins?.length??0} · 音色包 {collection.resource_packs?.join(', ')||'—'}</p>
+              {#each collection.plugins??[] as p}<small>#{p.track} / {p.slot} · {p.name}</small>{/each}
               {#each collection.skipped as item}
                 <p>{{missing:'缺失',mismatch:'内容不匹配',unreadable:'无法读取'}[item.status]} · {item.path}</p>
               {/each}
             {/if}
           </form>
 
+          <div class="card-block">
+            <h3>跨机交付与恢复</h3>
+            <div class="row-actions">
+              <button disabled={busy || cacheBusy} onclick={()=>choosePackage('verify_package')}>核验归集或分轨目录</button>
+              <button disabled={busy || cacheBusy} onclick={()=>choosePackage('restore_folder')}>从备份素材目录补齐</button>
+              <button disabled={busy || cacheBusy} onclick={()=>onAct({kind:'retry_capture'})}>重试采集恢复</button>
+            </div>
+            <small>只恢复原名和摘要一致的素材。核验文件完整性不代表本机已有插件或音色包。</small>
+            {#if checked && packageCheck}
+              <p>{packageCheck.directory}</p>
+              <p role="status">{packageCheck.complete?'核验通过':'仍有缺件或不一致'} · {packageCheck.checked ?? packageCheck.restored?.length ?? 0}</p>
+              {#each packageCheck.issues??[] as issue}<p>{issue.path} · {issue.status}</p>{/each}
+              {#each packageCheck.unresolved??[] as issue}<p>{issue.id} · {issue.reason}</p>{/each}
+              {#each packageCheck.plugins??[] as item}<p>VST3 #{item.track} · {item.name}</p>{/each}
+              {#if packageCheck.resource_packs?.length}<p>音色包 {packageCheck.resource_packs.join(', ')}</p>{/if}
+            {/if}
+            <h3>隔离播放诊断</h3>
+            <small>独立进程以虚拟声卡运行工程开头两秒，检查回调耗时和插件延迟。不会接管当前播放。</small>
+            {#if probe?.state==='running'}
+              <button onclick={()=>onAct({kind:'cancel_probe'})}>取消诊断</button>
+            {:else}
+              <button disabled={busy || cacheBusy || !project.end} onclick={()=>onAct({kind:'probe_playback',start:0})}>运行播放诊断</button>
+            {/if}
+            {#if probe?.state==='ready'}<p role="status">#{probe.revision} · 最慢 {probe.max_callback_us} μs · 超时 {probe.overruns} · 延迟变化 {probe.changes?.length}</p>
+            {#if probe.silent}<small>该窗口没有检测到输出</small>{/if}
+              {#if probe.fallback?.length}<small>部分音色不可用，已使用替代音色</small>{/if}
+            {:else if probe?.error}<p role="alert">{probe.error}</p>{/if}
+          </div>
           <div class="card-block">
             <h3>音频缓存维护</h3>
             <div class="row-actions">

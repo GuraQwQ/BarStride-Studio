@@ -27,7 +27,9 @@ flowchart LR
 
 ## Boundaries
 
-Format 10 keeps folders, time markers and editable comp plans in the Rust project. Folders organize the view independently of audio routing. Automation uses the engine clock and commits one gesture at a time. File exports involving external plugins render in a separate process, with validation and publication in the owning session.
+Collected project files carry their plug-in isolation flag across renames and saves. Authorization belongs to one session and one slot. The owning process verifies file digests and output layout before publishing a stems directory. A confirmed Goal edit remains saved if a later export fails. External plug-in freezes and virtual playback diagnostics share the offline worker. Interactive playback still runs in the host.
+
+Format 11 keeps folders, markers, comp plans, MIDI channels, articulation maps, per-project built-in templates and media tags in the Rust project. Relative loop phase and absolute source frames drive playback and rendering. Long-form DSP uses disposable per-block caches. Candidate approval rechecks the source and current edit permissions. Project conversations share usage counters independently of musical undo. Folders organize the view independently of audio routing. Automation uses the engine clock and commits one gesture at a time. File exports involving external plugins render in a separate process, with validation and publication in the owning session.
 
 Input assignments and software monitoring last for the current device session. Armed tracks share one recording transport. The recovery journal preserves track IDs, take numbers and audio references together. Comping creates clips that reference the original recordings. The editable plan retains the source clips and microphone assignments. Transcription checks use the candidate version and project time map, and corrections stay in the candidate until approval.
 

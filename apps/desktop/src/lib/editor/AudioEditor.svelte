@@ -1,9 +1,10 @@
 <script lang="ts">
-  import { beatPosition, millisecondsAt, tickAtMilliseconds, type AudioWaveform, type Clip, type StudioAction, type Timeline } from '../studio';
+  import { beatPosition, millisecondsAt, tickAtMilliseconds, type AudioWaveform, type Snapshot, type Clip, type StudioAction, type Timeline } from '../studio';
   import { untrack } from 'svelte';
   import ClipWaveform from './ClipWaveform.svelte';
 
-  let { clip, timeline, tick, busy, fadeInMs = $bindable(), fadeOutMs = $bindable(), onAct }: {
+  let { clip, analysis, timeline, tick, busy, fadeInMs = $bindable(), fadeOutMs = $bindable(), onAct }: {
+    analysis:Snapshot['longAnalysis'];
     clip: Clip;
     timeline: Timeline;
     tick: number;
@@ -18,13 +19,21 @@
   let wave = $state.raw<AudioWaveform>();
   let first = $state(0);
   let last = $state(0);
+  let gain = $state(0);
+  const analyzing=$derived(analysis?.state==='running'||analysis?.state==='cancelling');
+  function longAnalysis(local:boolean){
+    const frame=(atTick:number)=>Math.max(0, Math.min(audio.sourceLength,
+      Math.round((millisecondsAt(atTick,timeline)-origin)*audio.sampleRate/1000)));
+    void onAct({kind:'analyze_long',clip:clip.id,redo:local?[frame(start),frame(end)]:undefined});
+  }
   let markAttacks = $state(true);
   const audio = $derived(clip.audio!);
+  const raw=$derived(audio.stretchBeats==null && !audio.loopEnd && !audio.semitones);
   const duration = $derived(audio.frames * 1000 / audio.sampleRate);
   const limit = $derived(Math.floor(duration));
   const origin = $derived(millisecondsAt(Math.max(0, clip.start + audio.startShiftTicks), timeline));
   const key = $derived([clip.id, clip.start, clip.length, audio.file, audio.offset, audio.frames,
-    audio.stretchBeats, audio.semitones, audio.loopEnd, JSON.stringify(audio.warp), audio.sourceOffset, audio.sourceLength,
+    audio.stretchBeats, audio.semitones, audio.loopEnd, audio.warpPhase, JSON.stringify(audio.warp), audio.sourceOffset, audio.sourceLength,
     audio.stretchBeats == null ? '' : JSON.stringify([timeline.microsPerQuarter ?? timeline.bpmTenths, timeline.timingPoints])].join(':'));
   const leftFade = $derived(Math.min(duration, Math.max(0, fadeInMs ?? 0)));
   const rightFade = $derived(Math.min(duration, Math.max(0, fadeOutMs ?? 0)));
@@ -63,6 +72,18 @@
 
   let anchors = $state<[number,number][]>([]);
   let selected = $state(0);
+  const visibleMarkers = $derived.by(() => {
+    if (audio.loopEnd==null) return anchors;
+    const result:[number,number][]=[];
+    if (!anchors.length) return result;
+    for (let base=-audio.warpPhase; base<clip.length; base+=audio.loopTicks) {
+      for (const [frame,at] of anchors) {
+        if (base+at>=0 && base+at<clip.length) result.push([frame,base+at]);
+        if (result.length>=512) return result;
+      }
+    }
+    return result;
+  });
   const dirty = $derived(JSON.stringify(anchors) !== JSON.stringify(audio.warp));
   const cursor = $derived(Math.round(tick) - clip.start);
   const limitFrame = $derived(audio.sourceOffset + audio.sourceLength);
@@ -100,7 +121,14 @@
   <label><input type="checkbox" bind:checked={markAttacks}/>瞬态提示</label>
   <span class="mono">{beatPosition(start, timeline)} – {beatPosition(end, timeline)}</span>
   <button type="button" disabled={!changed || busy} onclick={reset}>全选</button>
-  <button type="button" disabled={!changed || busy || !!audio.warp.length} onclick={() => onAct({kind:'trim_audio_clip', clip:clip.id, start, end})}>保留选区</button>
+  <button type="button" disabled={!changed || busy || dirty} onclick={() => onAct({kind:'trim_audio_clip', clip:clip.id, start, end})}>保留选区</button>
+  <label>选区 dB<input type="number" min="-100" max="24" step="0.1" bind:value={gain}/></label>
+  <button disabled={busy || dirty || !Number.isFinite(gain)} onclick={() => onAct({kind:'arrange',edit:{op:'region_gain',clip:clip.id,start,end,gain_db:gain}})}>应用增益</button>
+  <button disabled={busy || dirty || !attacks.length} onclick={() => {
+    const offsets = attacks.map(x => Math.round(x * clip.length / 100)).filter(x => x > 0 && x < clip.length);
+    const cut = offsets.reduce((a,b) => Math.abs(b-cursor)<Math.abs(a-cursor) ? b : a, offsets[0]);
+    if (cut) void onAct({kind:'split_audio_clip',clip:clip.id,at:clip.start+cut});
+  }}>就近瞬态拆分</button>
 </div>
 <div class="wave" bind:clientWidth={width} bind:clientHeight={height}>
   <button type="button" class="surface" disabled={busy} aria-label="定位音频播放头" onclick={seek}>
@@ -108,7 +136,7 @@
       <ClipWaveform clipId={clip.id} {audio} {timeline} {width} displayHeight={height} sourceStart={clip.start}
         start={clip.start} length={clip.length} onLoaded={data => wave = data} />
     {/key}
-    {#each anchors as marker, i}<i class="marker" class:chosen={i===selected} style:left={pos(marker[1])+'%'}></i>{/each}
+    {#each visibleMarkers as marker, i}<i class="marker" class:chosen={i===selected} style:left={pos(marker[1])+'%'}></i>{/each}
     {#each attacks as x}<i class="attack" style:left={x + '%'}></i>{/each}
     <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
       <polyline points={`0,100 ${at(leftFade)},0 ${at(duration-rightFade)},0 100,100`} vector-effect="non-scaling-stroke" />
@@ -128,6 +156,33 @@
   <input class="handle trim" type="range" aria-label="裁切终点" min="0" max={clip.length} disabled={busy} value={last}
     oninput={e => { last = Math.max(first + 1, e.currentTarget.valueAsNumber); e.currentTarget.valueAsNumber = last; }} />
 </div>
+{#if raw}
+  <details>
+    <summary>长曲分析与疑点</summary>
+    <div class="summary">
+      <button disabled={busy || analyzing || duration>1800000} onclick={()=>longAnalysis(false)}>分析或续算整段</button>
+      <button disabled={busy || analyzing || !changed || duration>1800000} onclick={()=>longAnalysis(true)}>重算选区所在块</button>
+      {#if analyzing}
+        <span role="status">#{analysis?.clip} · {analysis?.done}/{analysis?.blocks}</span>
+        <button disabled={analysis?.state==='cancelling'} onclick={()=>onAct({kind:'cancel_long'})}>取消分析</button>
+      {/if}
+    </div>
+    {#if analysis?.clip===clip.id && !analyzing}
+      {#if analysis.state==='ready'}
+        <p>检测 {analysis.total} 音 · 复用 {analysis.reused}/{analysis.blocks} 块 · 疑点最多显示 64 个</p>
+        <div class="risks">
+          {#each analysis.risks??[] as r}
+            <button disabled={busy} title={r.reason} onclick={()=>onAct({kind:'preview_take',clip:clip.id,
+              start:Math.max(clip.start,Math.floor(tickAtMilliseconds(origin+1000*r.start_s-200,timeline))),
+              end:Math.min(clip.start+clip.length,Math.ceil(tickAtMilliseconds(origin+1000*r.end_s+200,timeline)))})}>
+              ▶ {r.start_s.toFixed(2)} s · MIDI {r.pitch} · {Math.round(100*r.confidence)}%
+            </button>
+          {/each}
+        </div>
+      {:else}<small>{analysis.error??(analysis.state==='stale'?'片段已修改，请重新分析':'已取消，保留完成的块')}</small>{/if}
+    {/if}
+  </details>
+{/if}
 <small>上方手柄调节淡入淡出，下方手柄选择保留范围。点击波形定位播放头。</small>
 
 {#if audio.loopEnd == null}
@@ -147,12 +202,13 @@
     {#if dirty || anchors.length}
       <button disabled={busy || !dirty} onclick={() => void onAct({kind:'set_audio_warp', clip:clip.id, markers:anchors})}>应用局部对拍</button>
       <button onclick={() => { anchors = []; selected = 0; }}>清空锚点</button>
-      <small>目标相对片段开头。应用后锁定拍长，剪裁、循环前请先清除锚点或渲染回轨。</small>
+      <small>目标相对片段开头。应用后锁定拍长，剪裁和拆分保留内部锚点，循环按单周期重复。</small>
     {/if}
   </div>
 {/if}
 
 <style>
+  .risks {max-height:96px;overflow:auto;display:flex;gap:4px;flex-wrap:wrap}
   .marker { position: absolute; inset-block: 0; border-left: 2px solid var(--brand); pointer-events: none; z-index: 2; }
   .marker.chosen { border-width: 3px; border-color: var(--text); }
   .summary input[type="number"] { width: 108px; }

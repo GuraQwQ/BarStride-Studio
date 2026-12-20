@@ -89,10 +89,14 @@ fn overview_track(
         .skip(offset.saturating_sub(midi_total))
         .take(limit - clips.len())
         .map(|(clip, length)| json!({"id":clip.id, "start":clip.start, "length":length, "duration_s":clip.frames as f64/clip.sample_rate as f64, "raw":clip.stretch_ticks.is_none() && clip.semitones==0 && clip.loop_ticks.is_none(),
+            "take":song.layout.takes.iter().find(|l|l.clip==clip.id),
+            "tags":song.layout.tags.get(&clip.file),
             "warp":clip.warp,"source_start_frame":clip.offset,"source_end_frame":clip.offset+clip.frames,"sample_rate":clip.sample_rate,
             "agent_locked":song.clip_agent_locked(clip.id),"semitones":clip.semitones,"gain_db":clip.gain_centidb as f64/100.}))
         .collect::<Vec<_>>();
     let mut result = json!({"id": track.id, "name": track.name, "role":track.role, "kind": track.kind,
+        "comp":song.layout.comps.iter().find(|c|c.track==track.id).map(|c|json!({"group":c.group,"segments":c.segments})),
+        "midi_channel":track.midi_channel,"articulations":track.articulations,
         "output_bus": track.output_bus, "sends":track.sends, "mix": track.mix,
         "builtin_instrument": track.builtin_instrument, "instrument_loaded": track.instrument.is_some(),
         "effect_loaded": !track.effects.is_empty(),

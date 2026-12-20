@@ -70,8 +70,7 @@ type StartExport =
     unsafe extern "C" fn(Handle, *const TrackView, usize, ProjectClock, *const u16, *mut RenderOptions, *mut u32) -> u32;
 type StepExport = unsafe extern "C" fn(Handle, *mut f32) -> u32;
 type PumpMessages = unsafe extern "C" fn();
-#[cfg(barstride_local_verify)]
-type TestBlock = unsafe extern "C" fn(Handle) -> f32;
+type HostedBlock = unsafe extern "C" fn(Handle,*mut u64,*mut f32) -> f32;
 #[cfg(barstride_local_verify)]
 type TestMidiBlock = unsafe extern "C" fn(Handle, u32, u32, u32) -> f32;
 
@@ -179,6 +178,7 @@ struct SendView {
 #[repr(C)]
 struct TrackView {
     id: u32,
+    midi_channel: u32,
     gain: i32,
     pan: i32,
     output_enabled: u32,
@@ -454,8 +454,7 @@ pub struct Engine {
     export_cancel: Destroy,
     render_window: unsafe extern "C" fn(Handle, *const TrackView, usize, ProjectClock, *const u16, *mut RenderOptions) -> u32,
     pump_messages: PumpMessages,
-    #[cfg(barstride_local_verify)]
-    test_block: TestBlock,
+    hosted_block: HostedBlock,
     #[cfg(barstride_local_verify)]
     test_midi_block: TestMidiBlock,
     _dll: std::sync::Arc<Library>,
@@ -516,6 +515,7 @@ pub(super) struct AudioWorker {
 }
 
 impl AudioWorker {
+    pub(super) fn cancel(&self) {self.cancelled.store(true,Ordering::Relaxed);}
     pub(super) fn start(name: &str, work: impl FnOnce(&AtomicBool) + Send + 'static) -> Result<Self> {
         let cancelled = Arc::new(AtomicBool::new(false));
         let flag = cancelled.clone();
@@ -616,8 +616,7 @@ impl Engine {
             let export_cancel = *library.get(b"ma_export_cancel")?;
             let render_window = *library.get(b"ma_render_window_spec")?;
             let pump_messages = *library.get(b"ma_pump_messages")?;
-            #[cfg(barstride_local_verify)]
-            let test_block = *library.get(b"ma_test_block")?;
+            let hosted_block = *library.get(b"ma_hosted_block")?;
             #[cfg(barstride_local_verify)]
             let test_midi_block = *library.get(b"ma_test_midi_block")?;
             let path = wide(folder);
@@ -698,8 +697,7 @@ impl Engine {
                 export_cancel,
                 render_window,
                 pump_messages,
-                #[cfg(barstride_local_verify)]
-                test_block,
+                hosted_block,
                 #[cfg(barstride_local_verify)]
                 test_midi_block,
                 _dll: std::sync::Arc::new(library),
@@ -770,8 +768,11 @@ impl Engine {
         // 冻结文件会代替原轨参与正式导出，必须检查实际离线实例并保护源文件。
         let inputs = self.render_inputs(song)?;
         let mut options = super::render::RenderSpec::window(range.start, range.end, true);
-        self.start_render(song, path, &mut options)?;
-        while self.step_wav_export()?.is_some() {}
+        if let Some(mut worker)=super::render::offline::Worker::start(self,song,path.to_owned(),&mut options,1)? {
+            while worker.step(&mut options)?.is_some(){self.pump_messages();}
+        } else {
+            while self.step_wav_export()?.is_some() {}
+        }
         drop(inputs);
         self.render_inputs(song)?;
         Ok(())
@@ -851,11 +852,12 @@ impl Engine {
         let output_frames = clip.output_frames(timing);
         let cycle = clip.loop_ticks.map_or(0, |_| clip.frames);
         clip.validate_warp()?;
-        let map_source = |elapsed, length| {
-            let i = clip.warp.partition_point(|&(_, tick)| tick <= elapsed);
-            let (frame, tick) = if i == 0 { (clip.offset, 0) } else { clip.warp[i-1] };
-            let (next, end) = clip.warp.get(i).copied().unwrap_or((clip.offset + clip.frames, length));
-            frame - clip.offset + super::song::frames_for_ticks(elapsed - tick, next - frame, end - tick)
+        let phase = clip.warp_phase.unwrap_or_default();
+        let map_source = |elapsed: u32, length: u32| -> u64 {
+            let pos = u64::from(phase) + u64::from(elapsed);
+            let length64 = u64::from(length);
+            (pos / length64) * clip.frames + clip.mapped_frame((pos % length64) as u32, length)
+                - clip.mapped_frame(phase, length)
         };
         let frames = if let Some(length) = clip.stretch_ticks {
             let end = clip.start.checked_add(clip.loop_ticks.unwrap_or(length)).ok_or("拉伸超出时间轴")?;
@@ -869,10 +871,19 @@ impl Engine {
                 points.push(StretchPoint { source_end, output_end });
             }
             if !clip.warp.is_empty() {
-                points.extend(clip.warp.iter().map(|&(frame, tick)| StretchPoint {
-                    source_end: frame - clip.offset,
-                    output_end: timing.frame(clip.start + tick, clip.sample_rate) - start_frame,
-                }));
+                let first = i64::from(clip.start) - i64::from(phase);
+                for base in (first..i64::from(end)).step_by(length as usize) {
+                    ensure(points.len() < 65536, "循环对拍分段过多，请缩短循环范围")?;
+                    for tick in clip.warp.iter().map(|&(_, tick)| tick).chain([length]) {
+                        let at = base + i64::from(tick);
+                        if at <= i64::from(clip.start) || at >= i64::from(end) { continue; }
+                        let at = at as u32;
+                        points.push(StretchPoint {
+                            source_end: map_source(at - clip.start, length),
+                            output_end: timing.frame(at, clip.sample_rate) - start_frame,
+                        });
+                    }
+                }
                 points.sort_unstable_by_key(|p| p.output_end);
                 points.dedup_by_key(|p| (p.source_end, p.output_end));
             }
@@ -918,7 +929,8 @@ impl Engine {
             let file = file?;
             let name = file.file_name();
             let Some(name) = name.to_str() else { continue; };
-            if file.file_type()?.is_file() && name.strip_suffix(".wav").is_some_and(|stem| stem.len() == 16 && stem.bytes().all(|byte| byte.is_ascii_hexdigit())) {
+            if file.file_type()?.is_file() && (name.strip_suffix(".wav").is_some_and(|stem| stem.len() == 16 && stem.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                || name.strip_suffix(".notes").is_some_and(|stem| stem.len()==64 && stem.bytes().all(|byte|byte.is_ascii_hexdigit()))) {
                 paths.push(file.path());
             }
         }
@@ -1121,6 +1133,7 @@ impl Engine {
             .map(
                 |((track, data), audio)| TrackView {
                     id: track.id,
+                    midi_channel: track.midi_channel.unwrap_or_default().into(),
                     gain: track.mix.db,
                     pan: track.mix.pan,
                     output_enabled: u32::from(routing.outputs.contains(&track.id)),
@@ -1207,7 +1220,7 @@ impl Engine {
     pub(super) fn finish_bank(&self) -> Result<(Vec<(u32, u32, AudioClip)>, bool)> {
         let raw = unsafe { (self.record_stop)(self.handle.as_ptr(), 0) };
         let text = native_response(raw, "录音未生成可用片段，请核对工程素材目录")?;
-        Ok(serde_json::from_str::<Option<_>>(&text)?.unwrap_or_default())
+        Ok(serde_json::from_str::<Option<_>>(&text)?.unwrap_or((Vec::new(),true)))
     }
 
     pub fn start_recording(&self, track: u32, tick: u32) -> Result<()> {
@@ -1267,11 +1280,11 @@ impl Engine {
         )
     }
 
-    pub fn finish_recording(&self) -> Result<Option<AudioClip>> {
+    pub fn finish_recording(&self) -> Result<Option<(AudioClip,bool)>> {
         self.finish_audio(false)
     }
 
-    pub(super) fn finish_audio(&self, discard: bool) -> Result<Option<AudioClip>> {
+    pub(super) fn finish_audio(&self, discard: bool) -> Result<Option<(AudioClip,bool)>> {
         let raw = unsafe { (self.record_stop)(self.handle.as_ptr(), u32::from(discard)) };
         let response = native_response(raw, "录音没有生成可用片段")?;
         Ok(serde_json::from_str(&response)?)
@@ -1497,7 +1510,8 @@ impl Engine {
     }
 
     pub fn choose_vst3(&self) -> Result<Option<String>> {
-        ensure(!self.safe_mode(), "安全模式下关闭 VST3 载入")?;
+        // 只选择文件路径，载入权限由恢复或重定位命令逐槽检查。
+        ensure(!Self::safe_plugins() && !self.interrupted_load, "安全模式下关闭 VST3 选择")?;
         let response = unsafe { (self.choose_vst3)(self.handle.as_ptr()) };
         let path = native_response(response, "无法打开 VST3 文件选择器")?;
         Ok((!path.is_empty()).then_some(path))
@@ -1640,10 +1654,14 @@ impl Engine {
         unsafe { (self.export_cancel)(self.handle.as_ptr()) }
     }
 
-    #[cfg(barstride_local_verify)]
-    pub fn test_block(&self) -> f32 {
-        unsafe { (self.test_block)(self.handle.as_ptr()) }
+    pub(super) fn hosted_block(&self)->(f32,f32,u64){
+        let (mut ns,mut right)=(0,0.);
+        let left=unsafe{(self.hosted_block)(self.handle.as_ptr(),&mut ns,&mut right)};
+        (left,right,ns)
     }
+
+    #[cfg(barstride_local_verify)]
+    pub fn test_block(&self)->f32 {self.hosted_block().0}
 
     #[cfg(barstride_local_verify)]
     pub fn test_midi_block(&self, pitch: u32, velocity: u32, on: bool) -> f32 {
@@ -1670,6 +1688,7 @@ fn continuous_audio(clips: &[AudioClip], timing: &super::song::TimeMap) -> Vec<A
                     && prior.start + prior.length(timing) as u32 == clip.start
                     && prior.file == clip.file && prior.offset == clip.offset
                     && prior.frames == clip.frames && prior.sample_rate == clip.sample_rate
+                    && prior.warp.is_empty() && clip.warp.is_empty()
                     && prior.stretch_ticks == clip.stretch_ticks && prior.semitones == clip.semitones
                     && prior.gain_centidb == clip.gain_centidb
                     && prior.fade_out_ms.0 == 0 && clip.fade_in_ms.0 == 0

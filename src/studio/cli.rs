@@ -52,6 +52,7 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
       search_audio(clips?,from_frame?,to_frame?,target_pitch?,target_seconds?,max_semitones?,nominal_pitch?,voiced?,feature?,offset?,limit?)
       检索工程素材的起音区间。音高为 MIDI 值，帧区间仅限单片段，最多 180 秒，返回绝对源帧和 sha256。
       propose_batch 的 propose_audio_plan 参数为 lanes，每组 title、可选 track 或 new_track 及 operations。
+      comp 以 segments:[{clip,start,end}] 在独立分组暂存 2–63 个连续原音选段，重叠自动淡化。curve 为已有音频轨设置 target 与 points。
       place 从 clip 按源帧 [from_frame,to_frame) 放到 start，可用 cuts 或 slices 切片，interval、length 单位 tick。
       edit 编辑位置、时长、semitones、gain_db 与淡化，split 的 at 为递增 tick 数组，crossfade 用 left、right。
       对已建索引的片段，用 read 权限执行 {"op":"audio_select","query":{"clips":[2],"target_pitch":64}}。
@@ -77,11 +78,16 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
       directory、outputs、loudness_match、render_budget，A/B 至少 2 次，差分复测默认 4 次）
 差分：audition_difference.mode 和 compare_render.difference_mode 可选 enhanced（默认）或 raw（Float32 原电平）。
 归集：collect_project 默认不含会话，include_session:true 可携带。检查 collection.complete 和 skipped。
+      verify_package（directory）校验归集或分轨目录。restore_folder（directory）从指定素材目录按原名和 SHA-256 修复。
+      归集工程默认隔离外部插件，逐槽 restore_plugin 或 relink_plugin。probe_playback（start?）和 cancel_probe 仅诊断虚拟播放图。
+      analyze_long（clip、redo? 相对起止帧对）、cancel_long 从 longAnalysis 查看进度与风险。
+      arrange 的 edit 支持 load_template（name、template?）及 import_articulations（track、entries）。
 素材：inspect_assets 返回素材清单，可用 offset、limit 分页，每页最多 128 项。dispatch 支持 refresh_assets 和 relink_asset（asset_id、path）。
 设备：dispatch audio_devices（可选 probe）列出设备及实际延迟，configure_audio（config）应用通道、采样率和缓冲。
-恢复：dispatch retry_projection、cancel_recording、cancel_humming、cancel_stretch、cancel_export。
+恢复：dispatch retry_capture、measure_loopback（clips、tick、threshold?）、retry_projection、cancel_recording、cancel_humming、cancel_stretch、cancel_export。
       recordingPending 为真时用 stop_recording 逐条重试，未落盘的目标轨会按原 ID 和类型重建。
       插件关窗写盘失败后用 save 重试，退出前检查 project.dirty。
+交付：deliver_goal（directory、spec、revision、review_id）仅限用户明确确认最终存档，采纳后启动总混与分轨。失败可用 start_stems 重试。
 导出：export_wav、export_flac、start_export、start_stems 可带 spec（format 为 wav/flac，FLAC 支持 16/24 位，sample_rate、bits、dither、start_tick、end_tick、
       tail_ms、include_master、stems），从 exportJob 读取进度、错误与 manifest。时间轴最长 48 小时。WAV 按双声道、含尾音、每文件预留 4 KiB 校验 RIFF 上限。
       冻结与导出检查实际插件和素材。tail_ms 为正数或 auto 时从原轨重算冻结轨尾音，需要原始素材、音色和插件。
@@ -105,6 +111,7 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
       compare_transcription（clip 原音频、first_bar、last_bar、可选 track/source/measure_tracks/expected_candidate。逐段比较任意 MIDI，默认优先重扒疑点小节，recheck=false 可关闭。看 bars[].accent_gaps、impact_gaps 与 voices[].octave_layers，按 local_recheck 修订后传 retest 复测）
       match_timbre（clip、start_s/end_s、可选 stem、family、profiles、surge_search、optimize。family=piano 只试原声钢琴，或选 list_instruments 的 category。family 与 profiles/surge_search 互斥。核对 coverage，省略 clip 标定音色。实际 MIDI 试奏用 track、first_bar、last_bar 和 family、profiles 或 sample_key 替代秒数。optimize 支持内置宏、采样包络和 Surge XT，optimization.groups 需完整暂存并原样传入每组 tone_evidence，可选 source、expected_candidate。实际乐句有效交集 0.4–12 秒。render_budget 为 1–54，coverage.comparison 与 near_tie 提示对照不足及近似并列）
       扒谱先独听原音，先写旋律走向、节奏、乐器假设，再按起音、泛音、左右声道和重复句核验。默认 dsp 无需模型。先用单音色重放实际乐句，检查 voices[].unison_layers 后再叠层。
+      backend=dsp_long 时选 focus=notes，完整原片段最多 1800 秒，每次新算至多 6 个 30 秒块。重复到 complete=true，再用 source.source_id 作 expected_source 提案。
       render_source、analyze_transcription 和 propose_audio_transcription 可选 stem=drums/bass/other/vocals/guitar/piano（需 HTDemucs 6s）。
       后两项另可选 backend=basic_pitch（需 Basic Pitch，鼓组用默认 dsp）。乐器标签仅为假设。核对声部、音头、延音和逐轨响度后再扩展整曲。
       verify_transcription（group、可选 expected_candidate、reference_clip。无 MIDI 参考时仅计检测一致性）
@@ -129,16 +136,22 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
   键区 chromatic=true 时 low_key/high_key 0–127，力度层 low_velocity/high_velocity 1–127。
   slice_sample（track、key、count 2–16、transient 默认 false 等分，true 按瞬态至多 count 片；从原键占用相邻空垫）
     可传 boundaries 完整绝对帧边界且 transient=false，midi_start 同步生成原节奏 MIDI。preview_slice（track、key、from、to）试听源帧。
-  set_audio_warp（clip、markers 为 [源绝对帧,片段内 tick] 对的数组，[] 清空）。非循环片段，最多 128 点。音频计划 edit.warp 同义。
+  set_audio_warp（clip、markers 为 [源绝对帧,片段内 tick] 对的数组，[] 清空）。在单周期设置最多 128 点，可随后循环、拆分和裁剪。音频计划 edit.warp 同义。
   bounce_track（track、spec）推子后 WAV 选区与尾音到静音新轨，跳过主链及发送。轮询 exportJob.bounce_clip 或 error，可 cancel_export。
   set_audio_stretch（clip、beats、semitones）、clean_stretch_cache、start_stems（directory）
   retry_plugin_startup 允许下次重开再尝试全部插件，本次会话仍逐槽授权。
   arrange（edit.op=folder / fold / reorder / rename / shift / marker / remove_marker），快照 project.layout
-  write_automation（track、target.kind=volume|pan、mode=touch|latch、value 为 dB 或声像整数、release?）
+  arrange 还支持 region_gain(clip,start,end,gain_db)、tag_media(clip,tags)、place_media(clip,track,start)
+  save_template(track,name)、load_template(name)、delete_template(name)、midi_channel(track,channel 1..16 或 null)
+  articulation(clip,tick 片段内位置,name,bank:[MSB,LSB,Program])，三值均 0..127
+  write_automation（track、target.kind=volume|pan|send|plugin、mode=touch|latch、value 为 dB 或声像整数、release?）
+  send 填 bus，plugin 填 parameter 和可选 effect_id，插件 value 为 0..1000000
+  agent_control.operation.op=project_quota(tasks?,tokens?,reset?)，工程对话共用，在任务启动前检查。留空为不限，reset 清零已用计数
   finish_automation（cancel? 取消），非循环正式播放时写入；calibrate_input（config、residual_frames，偏晚为正）
   set_track_inputs（inputs 全量替换，每轨 track、channel 从 0 起按已启用通道计、stereo、armed、monitor=off|auto|in，空数组断开）
   record_armed（start、end?、looping?，循环需 end 且至少两秒），stop_recording 同组提交
-  comp_takes（segments 为 2–128 个 {clip,start,end}，绝对 tick，交叠淡化。linked? 多麦联动，track? 重选原合成组）
+  comp_takes（segments 为 2–128 个 {clip,start,end}，绝对 tick，交叠淡化。linked? 多麦联动，track? 重选原合成组时必传 stamp）
+  switch_take（group、output、index、stamp、clip，原合成组内替换一段）
   preview_take（clip、start、end，试听原声）
   start_humming、transcribe_humming、audition_humming（group?）、edit_humming_candidate
   inspect_transcription_note（group、note、listen?，使用预览音符 ID，候选快照 noteReview 返回源帧、频谱峰和前两秒单音估计）
@@ -159,7 +172,7 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
   duplicate_clip、resize_clip、delete_clip、insert_note、edit_note、delete_note、edit_notes
   edit_candidate_notes（clip、group、operations，只调整候选并保留依赖，需最新 if_review）
   set_midi_controls（clip、controller、points：{tick,value}；tick 小于片段长度，空数组清除该泳道）
-    controller 可用 cc0–cc119、pitch_bend。CC 取 0–127，弯音取 0–16383，8192 居中。
+    controller 可用 cc0–cc119、program、pitch_bend。CC 和 Program 取 0–127，弯音取 0–16383，8192 居中。
   remap_cc（clip、from、to，目标 CC 须为空），perform_notes（clip、ids、style）
     style.kind 可用 legato、staccato、swing（ticks 为 1–240）、keyswitch（pitch 为 0–127）
   set_clip_agent_lock（clip、locked；保护该片段免于候选编辑，可撤销）
@@ -205,7 +218,7 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
   review_candidate（独立模型复核，可选 focus、connection、model、thinking、listen、level_mode，默认 raw，音色可选 loudness_matched，已授权时默认盲听 A/B）
   agent_control（operation.op：set_perception_assist、compact、answer、plan_revise、plan_approve、plan_execute、
     goal_start、goal_pause、goal_resume、goal_redo_part、goal_steer、goal_review、goal_cancel、connection、auth_open、auth_reply、connection_cancel）
-    全工程计划可提交 audio_plan 里程碑，参数同 propose_audio_plan。冲突查看 resume_milestone。
+    全工程或限定小节计划可提交 audio_plan 里程碑，参数同 propose_audio_plan。冲突查看 resume_milestone。
     goal_start 和 goal_resume 可传累计 render_budget；goal_steer 可传 guidance 或 protect_clip。
     goal_resume 可传 checkpoint 和 arrangement_style（sustained、syncopated 或 arpeggiated），从存档继续另一版编曲。
     goal_redo_part 传已完成的 checkpoint、section、part 和 arrangement_style，只重做该段落的声部。

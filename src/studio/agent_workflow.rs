@@ -51,6 +51,7 @@ pub enum PerceptionAssist {
 #[derive(schemars::JsonSchema, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Control {
+    ProjectQuota { tasks: Option<u64>, tokens: Option<u64>, #[serde(default)] reset: bool },
     SetPerceptionAssist { thread_id: String, value: PerceptionAssist },
     ThreadCreate { title: Option<String> },
     ThreadSelect { id: String },
@@ -342,6 +343,8 @@ pub(super) struct Plan {
     pub status: PlanStatus,
     pub source_task: usize,
     pub model: ModelSelection,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    audio_range: Option<std::ops::Range<u32>>,
     sections: Vec<Section>,
     meter: (u32, u32),
     #[serde(default, skip_serializing_if = "<[TimingPoint]>::is_empty")]
@@ -357,6 +360,7 @@ impl Plan {
         model: ModelSelection,
         range: Option<(u32, u32)>,
         selected_clip: Option<u32>,
+        selected_section: Option<u32>,
     ) -> Result<Self> {
         let song = &workbench.project;
         ensure(valid_text(&spec.title, 120), "计划标题最多 120 字")?;
@@ -370,6 +374,7 @@ impl Plan {
             "请精简制作约束",
         )?;
         let mut sections = Vec::new();
+        if let Some(id)=selected_section {sections.push(song.section(id)?.clone());}
         for milestone in &mut spec.milestones {
             milestone.normalize();
             ensure(
@@ -379,7 +384,7 @@ impl Plan {
             let targets = milestone.targets()?;
             match milestone.action {
                 MilestoneAction::AudioPlan => {
-                    ensure(range.is_none() && selected_clip.is_none(), "音频编排须从整个工程拟定计划")?;
+                    ensure(selected_clip.is_none(), "请从整个工程或小节范围拟定音频编排")?;
                     let plan = milestone.audio_plan.as_ref().ok_or("音频步骤需要 audio_plan")?;
                     milestone.audio_sources = Some(plan.sources(song)?);
                 }
@@ -421,6 +426,7 @@ impl Plan {
             status: PlanStatus::Draft,
             source_task,
             model,
+            audio_range:range.map(|(a,b)|song.timing().bars(a,b)),
             sections,
             meter: (song.time_sig_num, song.time_sig_den),
             timing_points: song.timing_points.clone(),
@@ -465,6 +471,10 @@ impl Plan {
             .unwrap_or(0);
         let style = style.or(milestone.arrangement_style).unwrap_or_default();
         for mut group in milestone.groups(workbench, &projected, style)?.groups {
+            if matches!(milestone.action,MilestoneAction::AudioPlan) && let Some(range)=&self.audio_range {
+                group.write_scope=Some(super::candidate::WriteScope{track:None,clip:None,range:Some(range.clone()),notes:vec![]});
+                group.check_initial_scope(&projected)?;
+            }
             group.mark_staged_references(&workbench.project);
             group.id += offset;
             for id in &mut group.depends_on {
@@ -582,6 +592,8 @@ pub(super) struct Goal {
     pub accept_label: Option<String>,
     pub accepted_saved: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_arrangement_style: Option<ArrangementStyle>,
     #[serde(skip)]
     pub review_checkpoints: Vec<u32>,
@@ -613,6 +625,7 @@ impl Goal {
             error: None,
             accept_label: None,
             accepted_saved: false,
+            delivery: None,
             next_arrangement_style: None,
             review_checkpoints: Vec::new(),
             retry_from: None,
@@ -749,7 +762,8 @@ impl Goal {
         let mut excluded = Vec::new();
         let mut excluded_ids = Vec::new();
         for group in candidate.groups {
-            if group.depends_on.iter().any(|id| excluded_ids.contains(id)) {
+            if group.depends_on.iter().any(|id| excluded_ids.contains(id))
+                || group.reads_protected_audio(&guarded) {
                 excluded_ids.push(group.id);
                 excluded.push(group.title);
                 continue;

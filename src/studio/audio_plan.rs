@@ -26,6 +26,13 @@ pub struct Lane {
 #[derive(Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Operation {
+    Comp {
+        segments: Vec<super::session::TakeSegment>,
+    },
+    Curve {
+        target: super::song::ParamTarget,
+        points: Vec<super::song::AutomationPoint>,
+    },
     Place {
         clip: u32,
         start: u32,
@@ -79,25 +86,114 @@ pub(super) fn hash<'a>(song: &'a Song, file: &str) -> Result<&'a str> {
         .ok_or_else(|| "音频素材缺失或已变化，请重新校验素材".into())
 }
 
+impl Song {
+    pub(super) fn comp_clips(
+        &self,
+        segments: &[super::session::TakeSegment],
+        mut push: impl FnMut(Change) -> Result<u32>,
+        track: u32,
+    ) -> Result<()> {
+        ensure((2..=128).contains(&segments.len()), "合成录音需要 2–128 段")?;
+        let mut prior = None;
+        let timing = self.timing();
+        for (i, section) in segments.iter().enumerate() {
+            let (owner, source) = self.audio_clip(section.clip).ok_or("未找到录音来源")?;
+            ensure(
+                owner.frozen.is_none()
+                    && source.loop_ticks.is_none()
+                    && source.stretch_ticks.is_none()
+                    && source.semitones == 0,
+                "请选择未冻结、未变速移调或循环的原始录音",
+            )?;
+            ensure(
+                section.start >= source.start
+                    && section.start < section.end
+                    && section.end <= source.start + source.length(&timing) as u32,
+                "选段超出录音范围",
+            )?;
+            if i > 0 {
+                let prev = &segments[i - 1];
+                ensure(
+                    section.start > prev.start
+                        && section.end > prev.end
+                        && section.start <= prev.end
+                        && (i < 2 || section.start >= segments[i - 2].end),
+                    "选段须依序相连，最多两段交叠",
+                )?;
+            }
+            let mut clip = source.clone();
+            clip.trim(section.start, section.end, &timing)?;
+            let right = push(Change::AddAudioClip { track, clip })?;
+            if let Some(left) = prior
+                && segments[i - 1].end > section.start
+            {
+                push(Change::CrossfadeAudioClips { left, right })?;
+            }
+            prior = Some(right);
+        }
+        Ok(())
+    }
+}
+
 impl AudioPlan {
+    pub(super) fn writes_curve(&self) -> bool {
+        self.lanes
+            .iter()
+            .flat_map(|l| &l.operations)
+            .any(|op| matches!(op, Operation::Curve { .. }))
+    }
     // 只绑定计划实际读取的源片段和时间图，保留其他轨道上的手动编辑。
     pub(super) fn sources(&self, song: &Song) -> Result<String> {
         for id in self.lanes.iter().filter_map(|lane| lane.track) {
-            ensure(song.tracks.iter().any(|t| t.id == id && t.kind == TrackKind::Audio),
-                "请使用正式工程已有的音频轨 ID，不可预猜新轨编号")?;
+            ensure(
+                song.tracks
+                    .iter()
+                    .any(|t| t.id == id && t.kind == TrackKind::Audio),
+                "请使用正式工程已有的音频轨 ID，不可预猜新轨编号",
+            )?;
         }
         let mut ids = std::collections::BTreeSet::new();
         for op in self.lanes.iter().flat_map(|l| &l.operations) {
             match op {
-                Operation::Place { clip, .. } | Operation::Split { clip, .. } | Operation::Edit { clip, .. } => { ids.insert(*clip); }
-                Operation::Crossfade { left, right } => { ids.extend([*left, *right]); }
+                Operation::Place { clip, .. }
+                | Operation::Split { clip, .. }
+                | Operation::Edit { clip, .. } => {
+                    ids.insert(*clip);
+                }
+                Operation::Comp { segments } => ids.extend(segments.iter().map(|s| s.clip)),
+                Operation::Curve { .. } => {}
+                Operation::Crossfade { left, right } => {
+                    ids.extend([*left, *right]);
+                }
             }
         }
-        let inputs = ids.into_iter().map(|id| {
-            let (track, clip) = song.audio_clip(id).ok_or("计划引用的音频片段已删除")?;
-            Ok((track.id, clip, hash(song, &clip.file)?))
-        }).collect::<Result<Vec<_>>>()?;
-        Ok(super::analysis::content_id("audio", &serde_json::to_vec(&(song.timing().micros_per_quarter, inputs))?))
+        let inputs = ids
+            .into_iter()
+            .map(|id| {
+                let (track, clip) = song.audio_clip(id).ok_or("计划引用的音频片段已删除")?;
+                Ok((track.id, clip, hash(song, &clip.file)?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if self.writes_curve() {
+            let lanes = self
+                .lanes
+                .iter()
+                .filter(|l| {
+                    l.operations
+                        .iter()
+                        .any(|o| matches!(o, Operation::Curve { .. }))
+                })
+                .filter_map(|l| song.tracks.iter().find(|t| Some(t.id) == l.track))
+                .collect::<Vec<_>>();
+            return Ok(super::analysis::content_id(
+                "audio",
+                &serde_json::to_vec(&(song.timing().micros_per_quarter, inputs, lanes))?,
+            ));
+        }
+        Ok(super::analysis::content_id(
+            "audio",
+            &serde_json::to_vec(&(song.timing().micros_per_quarter, inputs))?,
+        ))
     }
 
     pub(super) fn compile(&self, song: &Song, max_groups: usize) -> Result<Vec<PlannedGroup>> {
@@ -106,6 +202,7 @@ impl AudioPlan {
         let mut draft = song.clone();
         let timing = song.timing();
         let mut groups = Vec::new();
+        let mut written = Vec::new();
         for lane in &self.lanes {
             ensure(
                 !lane.operations.is_empty() && !(lane.track.is_some() && lane.new_track.is_some()),
@@ -113,10 +210,14 @@ impl AudioPlan {
             )?;
             ensure(
                 lane.new_track.is_none()
-                    || lane
-                        .operations
-                        .iter()
-                        .any(|op| matches!(op, Operation::Place { .. } | Operation::Edit { .. })),
+                    || lane.operations.iter().any(|op| {
+                        matches!(
+                            op,
+                            Operation::Comp { .. }
+                                | Operation::Place { .. }
+                                | Operation::Edit { .. }
+                        )
+                    }),
                 "新轨须有放置或移动操作",
             )?;
             let mut commands = Vec::new();
@@ -165,6 +266,66 @@ impl AudioPlan {
                     Ok((owner.id, c))
                 };
                 match op {
+                    Operation::Comp { segments } => {
+                        ensure(
+                            lane.operations.len() == 1 && segments.len() <= 63,
+                            "选段请独占一个分组，每组最多 63 段",
+                        )?;
+                        for s in segments {
+                            source(s.clip)?;
+                        }
+                        song.comp_clips(
+                            segments,
+                            |change| {
+                                if matches!(change, Change::CrossfadeAudioClips { .. }) {
+                                    fades.push(change);
+                                    Ok(0)
+                                } else {
+                                    push(change)?.ok_or_else(|| "未能放置选段".into())
+                                }
+                            },
+                            target.ok_or("选段请指定目标音频轨或新轨")?,
+                        )?;
+                    }
+                    Operation::Curve {
+                        target: parameter,
+                        points,
+                    } => {
+                        use super::song::{ParamRef, ParamTarget};
+                        let track = target.ok_or("曲线须指定已有音频轨")?;
+                        let t = song
+                            .tracks
+                            .iter()
+                            .find(|t| t.id == track)
+                            .ok_or("曲线须指定已有音频轨")?;
+                        let reference = ParamRef {
+                            track,
+                            target: *parameter,
+                        };
+                        ensure(
+                            matches!(
+                                parameter,
+                                ParamTarget::Volume | ParamTarget::Pan | ParamTarget::Send { .. }
+                            ) && !written.contains(&reference)
+                                && !song.automation_clips.iter().any(|l| l.linked_to(reference))
+                                && !t.audio_clips.iter().any(|c| song.clip_agent_locked(c.id)),
+                            "参数重复、受保护或已联动",
+                        )?;
+                        ensure(
+                            (2..=128).contains(&points.len())
+                                && super::song::valid_automation_points(points),
+                            "请给出 2–128 个递增的自动化点",
+                        )?;
+                        let old = t
+                            .mix_automation
+                            .iter()
+                            .find(|l| l.target == *parameter)
+                            .map_or(&[][..], |l| l.points.as_slice());
+                        let base = super::automation_write::mix_base(t, *parameter)?;
+                        let next = super::automation_write::splice(&timing, old, base, points)?;
+                        push(reference.change(next))?;
+                        written.push(reference);
+                    }
                     Operation::Place {
                         clip,
                         start,
@@ -344,7 +505,10 @@ impl AudioPlan {
                             })?;
                         }
                         if let Some(markers) = warp {
-                            push(Change::SetAudioWarp { clip: id, markers: markers.clone() })?;
+                            push(Change::SetAudioWarp {
+                                clip: id,
+                                markers: markers.clone(),
+                            })?;
                         }
                         if let Some(db) = gain_db {
                             push(Change::SetAudioClipGain {

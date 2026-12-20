@@ -16,7 +16,7 @@ pub const BAR: u32 = 4 * TICKS_PER_BEAT;
 pub(super) use super::time_map::TimeMap;
 pub use super::time_map::TIMELINE_END;
 pub const PARAMETER_SCALE: u32 = 1_000_000;
-const SCHEMA: u32 = 10;
+const SCHEMA: u32 = 11;
 
 #[repr(C)]
 #[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +51,10 @@ impl Default for Mix {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Track {
     pub id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_channel: Option<u8>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub articulations: std::collections::BTreeMap<String,[u8;3]>,
     #[serde(default, skip_serializing_if = "TrackKind::is_midi")]
     pub kind: TrackKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -455,6 +459,8 @@ pub struct AudioClip {
     pub loop_ticks: Option<u32>,
     #[serde(default, skip_serializing_if = "is_zero_frames")]
     pub loop_phase_frames: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warp_phase: Option<u32>,
     #[serde(default)]
     pub fade_in_ms: FadeDuration,
     #[serde(default)]
@@ -499,14 +505,31 @@ impl AudioClip {
     pub(super) fn validate_warp(&self) -> Result<()> {
         if self.warp.is_empty() { return Ok(()); }
         let length = self.stretch_ticks.ok_or("锚点缺少节拍长度")?;
-        ensure(self.loop_ticks.is_none() && self.warp.len() <= 128, "局部对拍限非循环片段，最多 128 个锚点")?;
+        ensure(length > 0 && self.warp.len() <= 128, "局部对拍最多 128 个锚点")?;
+        let phase = self.warp_phase.unwrap_or_default();
+        ensure(phase < length, "无效的对拍相位")?;
         let mut prior = (self.offset, 0);
         for &(frame, tick) in &self.warp {
             ensure(frame > prior.0 && frame - self.offset < self.frames && tick > prior.1 && tick < length,
                 "锚点须在片段内部，源帧和目标 tick 均须递增")?;
             prior = (frame, tick);
         }
-        Ok(())
+        ensure(self.loop_phase_frames == self.mapped_frame(phase, length), "对拍相位与循环源帧不匹配")
+    }
+
+    pub(super) fn mapped_frame(&self, elapsed: u32, length: u32) -> u64 {
+        let i = self.warp.partition_point(|&(_, tick)| tick <= elapsed);
+        let (frame, tick) = if i == 0 { (self.offset, 0) } else { self.warp[i - 1] };
+        let (next, end) = self.warp.get(i).copied().unwrap_or((self.offset + self.frames, length));
+        frame - self.offset + frames_for_ticks(elapsed - tick, next - frame, end - tick)
+    }
+
+    fn crop_warp(&mut self, start: u32, end: u32) {
+        self.warp.retain_mut(|(_, tick)| {
+            let keep = *tick > start && *tick < end;
+            if keep { *tick -= start; }
+            keep
+        });
     }
 
     fn max_fade_ns(&self) -> u64 {
@@ -578,15 +601,58 @@ impl AudioClip {
 
     pub(super) fn frames_at(&self, tick: u32, timing: &TimeMap) -> u64 {
         if let Some(length) = self.stretch_ticks {
-            return frames_for_ticks(tick.saturating_sub(self.start).min(length), self.frames, length);
+            return self.mapped_frame(tick.saturating_sub(self.start).min(length), length);
         }
         let unit = timing.frame_units();
         ((self.units_until(tick, timing) + unit / 2) / unit) as u64
     }
 
+    pub(super) fn trim(&mut self,start:u32,end:u32,timing:&TimeMap)->Result<()> {
+        let finish = self.start + self.length(timing) as u32;
+        ensure(
+            self.start <= start && start < end && end <= finish,
+            "剪裁范围超出音频片段",
+        )?;
+        if start == self.start && end == finish { return Ok(()); }
+        if self.loop_ticks.is_some() && start != self.start {
+            self.trim_loop(start, end, timing);
+            return Ok(());
+        }
+        if self.loop_ticks.is_some() {
+            self.loop_ticks = Some(end - start);
+            self.fit_fades(self.max_output_fade_ns(timing));
+            return Ok(());
+        }
+        self.loop_ticks = None;
+        let first = if start == self.start {
+            0
+        } else {
+            self.frames_at(start, timing)
+        };
+        let last = if end == finish {
+            self.frames
+        } else {
+            self.frames_at(end, timing)
+        };
+        ensure(first < last && last <= self.frames, "剪裁范围内没有采样")?;
+        self.crop_warp(start - self.start, end - self.start);
+        if start != self.start {
+            self.advance_start(start, first, timing);
+        }
+        self.frames = last - first;
+        if self.stretch_ticks.is_some() { self.stretch_ticks = Some(end - start); }
+        self.fit_fades(self.max_output_fade_ns(timing));
+        Ok(())
+    }
+
     fn trim_loop(&mut self, start: u32, end: u32, timing: &TimeMap) {
         if start != self.start {
-            let advanced = if let Some(cycle) = self.stretch_ticks {
+            let advanced = if let Some(cycle) = self.stretch_ticks && !self.warp.is_empty() {
+                let phase = ((u64::from(self.warp_phase.unwrap_or_default()) + u64::from(start - self.start)) % u64::from(cycle)) as u32;
+                self.warp_phase = (phase != 0).then_some(phase);
+                self.loop_phase_frames = self.mapped_frame(phase, cycle);
+                0
+            } else if let Some(cycle) = self.stretch_ticks {
                 self.start_remainder = 0;
                 frames_for_ticks((start - self.start) % cycle, self.frames, cycle)
             } else {
@@ -635,28 +701,30 @@ impl AudioClip {
 #[serde(try_from = "String", into = "String")]
 pub enum MidiController {
     Cc(u8),
+    Program,
     PitchBend,
 }
 
 impl TryFrom<String> for MidiController {
     type Error = &'static str;
     fn try_from(name: String) -> std::result::Result<Self, Self::Error> {
+        if name == "program" { return Ok(Self::Program); }
         if name == "pitch_bend" { return Ok(Self::PitchBend); }
         if let Some(id) = name.strip_prefix("cc").and_then(|n| n.parse::<u8>().ok())
             && id < 120 && name == format!("cc{id}") { return Ok(Self::Cc(id)); }
-        Err("控制器仅支持 cc0–cc119 或 pitch_bend")
+        Err("控制器仅支持 cc0–cc119、program 或 pitch_bend")
     }
 }
 
 impl From<MidiController> for String {
     fn from(value: MidiController) -> String {
-        match value { MidiController::Cc(n) => format!("cc{n}"), MidiController::PitchBend => "pitch_bend".into() }
+        match value { MidiController::Cc(n) => format!("cc{n}"), MidiController::Program => "program".into(), MidiController::PitchBend => "pitch_bend".into() }
     }
 }
 
 impl MidiController {
     pub(super) fn number(self) -> u32 {
-        match self { Self::Cc(n) => n.into(), Self::PitchBend => 0x1005 }
+        match self { Self::Cc(n) => n.into(), Self::Program => 0x1001, Self::PitchBend => 0x1005 }
     }
 
     pub(super) fn label(self) -> String {
@@ -666,6 +734,7 @@ impl MidiController {
             Self::Cc(64) => "CC64 延音踏板".into(),
             Self::Cc(67) => "CC67 弱音踏板".into(),
             Self::Cc(n) => format!("CC{n}"),
+            Self::Program => "音色切换".into(),
             Self::PitchBend => "弯音".into(),
         }
     }
@@ -692,6 +761,10 @@ pub struct MidiControlEvent {
 }
 
 impl MidiController {
+    fn ordered(self) -> bool {
+        matches!(self, Self::Cc(0 | 32) | Self::Program) || self.parameter_message()
+    }
+
     fn parameter_message(self) -> bool {
         matches!(self, Self::Cc(6 | 38 | 96..=101))
     }
@@ -811,6 +884,7 @@ pub struct Song {
 
 #[derive(Default)]
 pub(super) struct ProjectHistory {
+    pub portable:bool,
     pub undo: Vec<(Song, String)>,
     pub redo: Vec<(Song, String)>,
 }
@@ -912,7 +986,7 @@ impl ProjectHistory {
         let data: Stacks = from_value(history)?;
         // 限制不可信文件用极少的 ID 重复展开巨型插件状态。
         let mut remaining = Self::REFERENCE_BYTES;
-        Ok(Self { undo: stack(data.undo, &mut remaining)?, redo: stack(data.redo, &mut remaining)? })
+        Ok(Self { portable:false, undo: stack(data.undo, &mut remaining)?, redo: stack(data.redo, &mut remaining)? })
     }
 }
 
@@ -1267,10 +1341,13 @@ impl Song {
                 let mut data: serde_json::Value =
                     serde_json::from_reader(std::io::BufReader::new(file))?;
                 super::plugin_states::unpack(&mut data)?;
-                let history = match data.as_object_mut().and_then(|p| p.remove("history")) {
+                let mut history = match data.as_object_mut().and_then(|p| p.remove("history")) {
                     Some(history) => ProjectHistory::decode(history)?,
                     None => ProjectHistory::default(),
                 };
+                if let Some(flag)=data.as_object_mut().and_then(|o|o.remove("portable_plugins")) {
+                    history.portable=flag.as_bool().ok_or("工程的插件隔离标识无效")?;
+                }
                 migrate_song(&mut data)?;
                 let song: Self = serde_json::from_value(data)?;
                 song.validate()?;
@@ -1352,7 +1429,7 @@ impl Song {
     pub(super) fn check_candidate_protection(&self, draft: &Self) -> Result<()> {
         for id in &self.agent_locked_clips {
             if let Some((track, original)) = self.audio_clip(*id) {
-                ensure(draft.audio_clip(*id).is_some_and(|(t, c)| t.id == track.id && c == original),
+                ensure(draft.audio_clip(*id).is_some_and(|(t, c)| t.id == track.id && c == original && t.mix_automation == track.mix_automation),
                     &format!("音频片段 #{id} 已锁定 Agent 编辑"))?;
                 continue;
             }
@@ -1420,6 +1497,7 @@ impl Song {
                 }
                 (timing_changed
                     || end > frozen.through
+                    || track.midi_channel != prior.midi_channel
                     || track.clips != prior.clips
                     || track.audio_clips != prior.audio_clips
                     || track.instrument != prior.instrument || track.instrument_uid != prior.instrument_uid
@@ -1507,6 +1585,8 @@ impl Song {
         self.tracks.push(Track {
             id,
             kind: TrackKind::Midi,
+            midi_channel: None,
+            articulations: Default::default(),
             audio_clips: Vec::new(),
             frozen: None,
             output_bus: None,
@@ -1533,7 +1613,7 @@ impl Song {
         Ok(id)
     }
 
-    fn editable_pattern(&mut self, clip: u32) -> Result<&mut Pattern> {
+    pub(super) fn editable_pattern(&mut self, clip: u32) -> Result<&mut Pattern> {
         let (_, c) = self.clip(clip).ok_or("未找到目标片段")?;
         let pattern = c.pattern;
         let index = self
@@ -1657,11 +1737,11 @@ impl Song {
         for note in &mut notes {
             note.id = self.allocate()?;
         }
-        // RPN / NRPN 依靠同刻的选择、数据和复位顺序，普通曲线只保留末值。
+        // Bank / Program 和 RPN / NRPN 依靠同刻的选择、数据和复位顺序，普通曲线只保留末值。
         controls.sort_by_key(|event| event.tick);
         controls.reverse();
         let mut seen = std::collections::HashSet::new();
-        controls.retain(|e| e.controller.parameter_message() || seen.insert((e.tick, e.controller)));
+        controls.retain(|e| e.controller.ordered() || seen.insert((e.tick, e.controller)));
         controls.reverse();
         self.patterns.push(Rc::new(Pattern { id: pattern, length, notes, midi_controls: controls }));
         self.track_mut(track)?.clips.push(Clip { id: clip, start, pattern });
@@ -1715,40 +1795,7 @@ impl Song {
             }
             Change::TrimAudioClip { clip, start, end } => {
                 let timing = self.timing();
-                let target = self.audio_clip_mut(clip).ok_or("未找到音频片段")?;
-                ensure(target.warp.is_empty(), "剪裁前请先清除局部对拍锚点或渲染回轨")?;
-                let finish = target.start + target.length(&timing) as u32;
-                ensure(
-                    target.start <= start && start < end && end <= finish,
-                    "剪裁范围超出音频片段",
-                )?;
-                if target.loop_ticks.is_some() && start != target.start {
-                    target.trim_loop(start, end, &timing);
-                    return Ok(None);
-                }
-                if target.loop_ticks.is_some() && (u64::from(end - start) >= target.cycle_length(&timing) || target.loop_phase_frames != 0) {
-                    target.loop_ticks = Some(end - start);
-                    target.fit_fades(target.max_output_fade_ns(&timing));
-                    return Ok(None);
-                }
-                target.loop_ticks = None;
-                let first = if start == target.start {
-                    0
-                } else {
-                    target.frames_at(start, &timing)
-                };
-                let last = if end == finish {
-                    target.frames
-                } else {
-                    target.frames_at(end, &timing)
-                };
-                ensure(first < last && last <= target.frames, "剪裁范围内没有采样")?;
-                if start != target.start {
-                    target.advance_start(start, first, &timing);
-                }
-                target.frames = last - first;
-                if target.stretch_ticks.is_some() { target.stretch_ticks = Some(end - start); }
-                target.fit_fades(target.max_output_fade_ns(&timing));
+                self.audio_clip_mut(clip).ok_or("未找到音频片段")?.trim(start,end,&timing)?;
                 Ok(None)
             }
             Change::SplitAudioClip { clip, at } => {
@@ -1759,7 +1806,6 @@ impl Song {
                         && u64::from(at) < u64::from(original.start) + original.length(&timing),
                     "拆分位置须在音频片段内部",
                 )?;
-                ensure(original.warp.is_empty(), "拆分前请先清除局部对拍锚点或渲染回轨")?;
                 if original.loop_ticks.is_some() {
                     let track = track.id;
                     let mut right = original.clone();
@@ -1784,10 +1830,12 @@ impl Song {
                 let track = track.id;
                 let mut right = original.clone();
                 right.id = self.allocate()?;
+                right.crop_warp(at - right.start, u32::MAX);
                 right.advance_start(at, left_frames, &timing);
                 right.fade_in_ms = FadeDuration::default();
                 right.fit_fades(right.max_output_fade_ns(&timing));
                 let left = self.audio_clip_mut(clip).expect("音频片段已存在");
+                left.crop_warp(0, at - left.start);
                 left.frames = left_frames;
                 if left.stretch_ticks.is_some() { left.stretch_ticks = Some(at - left.start); }
                 left.fade_out_ms = FadeDuration::default();
@@ -1814,15 +1862,14 @@ impl Song {
             Change::SetAudioClipLoop { clip, end } => {
                 let timing = self.timing();
                 let target = self.audio_clip_mut(clip).ok_or("未找到音频片段")?;
-                ensure(target.warp.is_empty(), "循环前请先清除局部对拍锚点或渲染回轨")?;
                 let cycle = target.cycle_length(&timing) as u32;
                 ensure(end > target.start && end <= timing.end_tick(), "循环范围超出时间轴")?;
                 let length = end - target.start;
-                if target.loop_phase_frames == 0 && length < cycle {
+                if target.loop_ticks.is_none() && length < cycle {
                     let start = target.start;
                     return self.apply(Change::TrimAudioClip { clip, start, end });
                 }
-                target.loop_ticks = (length > cycle || target.loop_phase_frames != 0).then_some(length);
+                target.loop_ticks = (length != cycle || target.loop_phase_frames != 0).then_some(length);
                 target.fit_fades(target.max_output_fade_ns(&timing));
                 Ok(None)
             }
@@ -1831,6 +1878,7 @@ impl Song {
                 let (track, _) = self.audio_clip(clip).ok_or("未找到音频片段")?;
                 ensure(track.frozen.is_none(), "请先解冻轨道")?;
                 let target = self.audio_clip_mut(clip).ok_or("未找到音频片段")?;
+                ensure(target.loop_ticks.is_none(), "先在单周期上设置锚点，再扩展循环")?;
                 if !markers.is_empty() && target.stretch_ticks.is_none() {
                     target.stretch_ticks = Some(target.length(&timing) as u32);
                     target.start_remainder = 0;
@@ -2269,13 +2317,30 @@ impl Song {
                     .map(|e| (e.tick,e.value)).eq(points.iter().map(|p|(p.tick,p.value))) {
                     return Ok(None);
                 }
-                let mut controls: Vec<_> = pattern.midi_controls.iter().copied()
-                    .filter(|event| event.controller != controller)
-                    .chain(points.into_iter().map(|point| MidiControlEvent {
-                        tick: point.tick, controller, value: point.value,
-                    }))
-                    .collect();
-                controls.sort_by_key(|event| event.tick);
+                let mut updates: std::collections::BTreeMap<_,_> = points.into_iter().map(|p|(p.tick,p.value)).collect();
+                let mut controls = pattern.midi_controls.clone();
+                let mut last = None;
+                for e in controls.iter().filter(|e|e.controller==controller) {
+                    ensure(last != Some(e.tick), "同刻有多条有序消息，请通过演奏法组编辑")?;
+                    last=Some(e.tick);
+                }
+                controls.retain_mut(|e| {
+                    if e.controller!=controller {return true;}
+                    if let Some(value)=updates.remove(&e.tick) {e.value=value;true} else {false}
+                });
+                // 新增 Bank 必须先于该时刻已有的 Program，旧事件保持原顺序。
+                let mut pending = updates;
+                let mut next = Vec::with_capacity(controls.len() + pending.len());
+                for event in controls {
+                    if matches!(controller, MidiController::Cc(0 | 32)) && event.controller==MidiController::Program
+                        && let Some(value)=pending.remove(&event.tick) {
+                        next.push(MidiControlEvent{tick:event.tick,controller,value});
+                    }
+                    next.push(event);
+                }
+                next.extend(pending.into_iter().map(|(tick,value)|MidiControlEvent{tick,controller,value}));
+                next.sort_by_key(|event|event.tick);
+                let controls=next;
                 if controls != pattern.midi_controls {
                     self.editable_pattern(clip)?.midi_controls = controls;
                 }
@@ -2541,7 +2606,7 @@ impl Song {
             ensure(
                 pattern.midi_controls.iter().all(|event| {
                     event.tick < pattern.length && event.value <= event.controller.max()
-                        && (event.controller.parameter_message() || control_keys.insert((event.tick,event.controller)))
+                        && (event.controller.ordered() || control_keys.insert((event.tick,event.controller)))
                 }) && pattern.midi_controls.windows(2).all(|pair| pair[0].tick <= pair[1].tick),
                 "无效的 MIDI 控制点",
             )?;
@@ -2610,6 +2675,7 @@ impl Song {
                         && i64::from(clip.start_remainder).abs() < 3000 * i64::from(TICKS_PER_BEAT)
                         && clip.frames > 0
                         && clip.loop_ticks.is_none_or(|ticks| ticks > 0 && clip.output_frames(&self.timing()) > 0)
+                        && (clip.warp_phase.is_none() || (clip.loop_ticks.is_some() && !clip.warp.is_empty()))
                         && clip.loop_phase_frames < clip.frames
                         && (clip.loop_ticks.is_some() || clip.loop_phase_frames == 0)
                         && (-10_000..=2_400).contains(&clip.gain_centidb)
@@ -2635,6 +2701,10 @@ impl Song {
                 id(track.id)
                     && (-60..=6).contains(&track.mix.db)
                     && (-100..=100).contains(&track.mix.pan)
+                    && track.midi_channel.is_none_or(|c| (1..=16).contains(&c) && track.kind == TrackKind::Midi)
+                    && track.articulations.len() <= 128
+                    && track.articulations.iter().all(|(name,bank)| track.kind == TrackKind::Midi && !name.trim().is_empty()
+                        && name.chars().count()<=64 && bank.iter().all(|v|*v<128))
                     && track.name.chars().count() <= 64
                     && track.color <= 0xff_ffff,
                 "无效的轨道或增益",
@@ -2715,7 +2785,7 @@ impl TimingChange {
 
 pub(super) fn migrate_song(data: &mut serde_json::Value) -> Result<()> {
     migrate_snapshot_fields(data)?;
-    if matches!(data["schema"].as_u64(), Some(8 | 9)) {
+    if matches!(data["schema"].as_u64(), Some(8..=10)) {
         // 新字段默认空，不根据旧轨名推断录音归属。
         data["schema"] = serde_json::json!(SCHEMA);
     }

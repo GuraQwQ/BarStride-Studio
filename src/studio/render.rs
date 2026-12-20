@@ -1,6 +1,6 @@
 //! 离线导出使用开始时的工程快照。所有分轨共用总混解析出的尾音和时间窗口。
 #[path="offline.rs"]
-mod offline;
+pub(super) mod offline;
 pub use offline::run_export_worker;
 use super::{
     analysis::content_id,
@@ -210,6 +210,8 @@ struct FileEntry {
     tap: Option<Stem>,
     include_master: bool,
     frames: u64,
+    bytes:u64,
+    sha256:String,
 }
 
 struct Pending {
@@ -234,6 +236,8 @@ pub(crate) struct ExportJob {
     revision: u32,
     spec: RenderSpec,
     files: Vec<FileEntry>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    delivery:Option<serde_json::Value>,
     #[serde(skip)]
     pending: Option<Pending>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -331,7 +335,7 @@ pub(super) fn wav_bytes(frames: u64, bits: u32, files: u64) -> Result<u64> {
 }
 
 #[cfg(windows)]
-fn free_bytes(parent: &Path) -> Result<u64> {
+pub(super) fn free_bytes(parent: &Path) -> Result<u64> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -361,6 +365,30 @@ fn free_bytes(parent: &Path) -> Result<u64> {
         return Err(std::io::Error::last_os_error().into());
     }
     Ok(free)
+}
+
+pub(super) fn verify_layout(doc:&serde_json::Value)->Result<()> {
+    let files=doc["files"].as_array().ok_or("缺少分轨列表")?;
+    let spec:RenderSpec=serde_json::from_value(doc["spec"].clone())?;
+    let start=doc["start_frame"].as_u64().ok_or("缺少导出起点")?;
+    let end=doc["end_frame_exclusive"].as_u64().ok_or("缺少导出终点")?;
+    let tail=u32::try_from(doc["resolved_tail_ms"].as_u64().ok_or("缺少实际尾音")?)?;
+    ensure(start<end && tail<=60000 && matches!(spec.sample_rate,44100|48000|88200|96000|176400|192000)
+        && doc["spec_id"]==content_id("render",&serde_json::to_vec(&spec)?) && doc["channels"]==2
+        && files.len()>1 && doc["file_count"]==files.len() && files[0]["track"].is_null()
+        && files[0]["include_master"]==spec.include_master,"分轨清单不完整或导出规格已变更")?;
+    let expected=export_frames(start,end,spec.sample_rate,tail)?;
+    let mut taps=HashSet::new();
+    for (i,file) in files.iter().enumerate(){
+        let frames=file["frames"].as_u64().ok_or("缺少音频帧数")?;
+        ensure(frames.abs_diff(expected)<=1 && file["frames"]==files[0]["frames"],"总混与分轨范围不一致")?;
+        if i>0 {
+            let tap:Stem=serde_json::from_value(file["tap"].clone())?;
+            let track=file["track"].as_u64().ok_or("缺少分轨轨道")?;
+            ensure(spec.stems.contains(&tap) && taps.insert((track,tap)) && file["include_master"]==false,"分轨重复或路由不符")?;
+        }
+    }
+    Ok(())
 }
 
 fn manifest_path(path: &Path, stems: bool) -> PathBuf {
@@ -503,7 +531,7 @@ impl ExportJob {
             track: None,
             tap: None,
             include_master: spec.include_master,
-            frames: 0,
+            frames: 0, bytes:0, sha256:String::new(),
         }];
         let mut seen = HashSet::new();
         spec.stems.retain(|tap| seen.insert(*tap));
@@ -537,7 +565,7 @@ impl ExportJob {
                     track: Some(track.id),
                     tap: Some(tap),
                     include_master: false,
-                    frames: 0,
+                    frames: 0, bytes:0, sha256:String::new(),
                 });
             }
             if count == files.len() {
@@ -610,7 +638,7 @@ impl ExportJob {
             revision: pending.source.revision,
             spec,
             files,
-            pending: Some(pending), bounce_track, bounce_clip: None,
+            delivery:None, pending: Some(pending), bounce_track, bounce_clip: None,
         })
     }
 
@@ -639,6 +667,9 @@ impl ExportJob {
             engine.render_inputs(&pending.source)?;
         }
         current.frames = inspect(&folder.join(&current.file), &self.spec)?;
+        if self.bounce_track.is_none() {
+            (current.sha256,current.bytes)=super::project_assets::file_digest(&folder.join(&current.file))?;
+        }
         pending.index += 1;
         if let Some(next) = self.files.get(pending.index) {
             self.progress = pending.index as f32 / self.files.len() as f32;
@@ -663,14 +694,15 @@ impl ExportJob {
             self.progress = 1.0;
             return Ok(());
         }
-        let report = json!({
-            "version":1,"revision":self.revision,"spec":self.spec,"channels":2,"normalization":"none",
+        let mut report = json!({
+            "version":1,"revision":self.revision,"delivery":self.delivery,"file_count":self.files.len(),"spec":self.spec,"channels":2,"normalization":"none",
             "encoding":if self.spec.format == Some(AudioFormat::Flac) {"flac"} else if self.spec.bits == 32 {"float"} else {"pcm"},
             "projection_id":content_id("project",&serde_json::to_vec(&pending.source)?),
             "spec_id":content_id("render",&serde_json::to_vec(&self.spec)?),
             "start_frame":start,"end_frame_exclusive":end,"resolved_tail_ms":pending.options.tail_ms,
             "routing":pending.source.routing_view()["edges"], "files":self.files,"warnings":self.warnings
         });
+        super::delivery::seal(&mut report)?;
         let staged = folder.join("manifest.json");
         let mut output = fs::File::create_new(&staged)?;
         serde_json::to_writer_pretty(&mut output, &report)?;
@@ -679,7 +711,9 @@ impl ExportJob {
         let manifest = manifest_path(&self.path, pending.stems);
         if pending.stems {
             ensure(!self.path.try_exists()?, "分轨目录已存在，请选择新目录")?;
-            fs::rename(folder, &self.path)?;
+            let check=super::delivery::verify(folder)?;
+            ensure(check["complete"]==true,"分轨文件在发布前发生变化，已取消交付")?;
+            super::project_assets::publish_collection(folder,&self.path)?;
         } else {
             ensure(
                 pending.overwrite || (!self.path.try_exists()? && !manifest.try_exists()?),
@@ -755,6 +789,33 @@ impl StudioSession {
         Ok(())
     }
 
+    pub(super) fn deliver_goal(&mut self,directory:PathBuf,spec:RenderSpec,revision:u32,review_id:String)->Result<()> {
+        self.persist_windows()?;
+        let wb=&self.workbench;
+        wb.check_review(Some(&review_id))?;
+        ensure(wb.project.revision==revision && wb.autosave && !wb.recording_pending()
+            && !self.export_job.as_ref().is_some_and(|j|j.running) && !self.conversations.busy(),
+            "请在自动保存开启、工程修订一致且无录音或导出任务时确认")?;
+        let owner=self.conversations.candidate_owner_mut(wb);
+        ensure(owner.goal_review_open(),"请先打开 Goal 存档审查")?;
+        let receipt=owner.delivery_receipt(wb.variant,&review_id)?;
+        ensure(directory.is_absolute() && directory.parent().is_some_and(Path::is_dir) && !directory.try_exists()?,"交付需要新的绝对目录")?;
+        let preview=wb.candidate_preview(wb.candidate.as_ref().ok_or("请先恢复候选")?)?;
+        let options=spec.options(&preview)?;
+        ensure(spec.include_master && !spec.stems.is_empty() && spec.stems.iter().any(|tap|preview.tracks.iter().any(|t|
+            if *tap==Stem::Bus {t.kind==TrackKind::Bus} else {!t.clips.is_empty() || !t.audio_clips.is_empty()})),"请选择总混及可用分轨")?;
+        let mut inputs=preview.clone();
+        if options.tail_ms!=0 {for t in &mut inputs.tracks {t.frozen=None;}}
+        offline::check_plugins(&wb.engine,&inputs,&options)?;
+        wb.engine.render_inputs(&preview)?;
+        owner.accept_goal(&mut self.workbench, Some(receipt))?;
+        if let Err(e)=self.begin_render(directory,spec,true,false,false){
+            self.export_job=None;
+            return Err(format!("已采纳到修订 {}，交付未启动，请用 start_stems 重试。{e}",self.workbench.project.revision).into());
+        }
+        Ok(())
+    }
+
     pub(super) fn begin_render(
         &mut self,
         path: PathBuf,
@@ -767,7 +828,11 @@ impl StudioSession {
             !self.export_job.as_ref().is_some_and(|j| j.running),
             "已有导出任务",
         )?;
-        let job = ExportJob::start(&self.workbench, path, spec, stems, overwrite, None)?;
+        let include_receipt = stems && spec.include_master;
+        let mut job = ExportJob::start(&self.workbench, path, spec, stems, overwrite, None)?;
+        if include_receipt {
+            job.delivery = self.conversations.approved_delivery(&self.workbench);
+        }
         self.export_job = Some(job);
         if wait {
             while self.export_job.as_ref().is_some_and(|j| j.running) {

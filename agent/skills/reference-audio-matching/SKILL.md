@@ -5,6 +5,8 @@ description: 分析工程内参考音频或录音片段的速度、起音与频�
 
 # 参考音频分析与协同制作
 
+工作台返回的长曲疑点只用于选择回听位置。片段或源文件变化后先更新证据。声部歧义、鼓声重叠和低置信需分别核对，不把疑点数量当成错音总数。使用实际可用的分析工具，修改只进候选。
+
 1. 先用 `inspect_song_overview` 找到目标音频轨及音频片段的稳定 ID，区分用户是要“拿参考曲对标混音”“让导入音频对齐工程速度/调性”还是“把哼唱或单声部录音转成可编辑 MIDI”。遇到采样、切片或批量移动时，先用 `search_audio` 查源帧、哈希和实测音高。单片段返回的 `cuts` 是起音候选，逐段核对后交给 `propose_audio_plan` 的 `place`，按用途分组。`start`、`length` 和 `interval` 用 tick，`from_frame` 和 `to_frame` 用绝对源帧。禁止把单音估计当成复音、歌词或音节真值。在按需工具模式下，先调用 `discover_music_tools` 按需启用 `analyze_audio_clip`、`compare_reference`、`propose_audio_stretch`、`propose_audio_transcription`。
 2. **解析音频素材事实**：调用 `analyze_audio_clip` 读取目标音频片段的裁剪范围、来源速度标签（ACID/元数据 BPM）、BPM 估算、分段能量、起音位置与三频段统计。对无来源标签或节拍模糊的素材，不要盲猜速度，先核对估算 BPM 与起音分布，拿不准时用 `ask_user` 向用户确认。
 3. **参考曲混音对标**：调用 `compare_reference`（传入参考片段 `clip` 及全曲对照小节 `first_bar`/`last_bar`，可选 `source`）比较参考音频与当前混音（自动排除参考轨）的 `integrated_lufs`、真峰值以及 `[250, 2500] Hz` 三频段差值。
@@ -18,6 +20,8 @@ description: 分析工程内参考音频或录音片段的速度、起音与频�
 
 ## 局部校时与续做
 
-非循环片段只需校正局部拍位时，读取现有 warp、源帧范围和时间图，再用 `propose_audio_plan` 的 `edit.warp` 提交全部内部锚点。每点按 [绝对源帧, 片段内相对 tick] 排列，两列严格递增。保留无需改动的锚点。已设锚点的片段不可直接裁剪、拆分或循环，未经授权不得清空锚点。
+非循环片段只需校正局部拍位时，读取现有 warp、源帧范围和时间图，再用 `propose_audio_plan` 的 `edit.warp` 提交全部内部锚点。每点按 [绝对源帧, 片段内相对 tick] 排列，两列严格递增。保留无需改动的锚点。带锚点的片段可按时间轴拆分，按源帧截取部分素材的 place 仍需先回轨。未经授权不得清空锚点。
 
-全工程计划的 `audio_plan` 里程碑沿用相同 lanes。仅引用正式工程已有 ID。对拍和增益分步给出验收标准。出现手改或材料过期时保留人工结果，重新读受影响范围。已暂停的目标由用户明确续做，测量与试听分别说明来源。
+完整片段长曲取证可用 `analyze_transcription` 的 backend=dsp_long、focus=notes，最长 30 分钟。每次新算至多 6 块，complete 为 false 时按相同参数续做。完成后用返回的 source.source_id 传 expected_source，按原时间核对跨窗延音和同音重奏。短窗局部复听后用 corrections 修订，不自动覆盖人工 MIDI。
+
+全工程和限定小节的 `audio_plan` 里程碑沿用相同 lanes。comp 显式列出已有素材、选段和重叠区。curve 需用户授权，核对边界与联动，脚本还要 ramp 权限。仅引用正式工程已有 ID。对拍和增益分步给出验收标准。出现手改或材料过期时保留人工结果，重新读受影响范围。已暂停的目标由用户明确续做，测量与试听分别说明来源。

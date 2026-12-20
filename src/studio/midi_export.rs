@@ -25,10 +25,7 @@ pub(super) fn export(song: &Song, path: &Path, overwrite: bool) -> Result<()> {
         .filter(|track| track.kind == TrackKind::Midi)
         .collect();
     ensure(!tracks.is_empty(), "工程没有可导出的 MIDI 轨道")?;
-    ensure(
-        tracks.iter().filter(|track| !is_percussion(track)).count() <= 15,
-        "标准 MIDI 导出最多支持 15 条旋律轨，另保留第 10 通道给鼓轨",
-    )?;
+    let mut channels = (0u8..16).filter(|&c| c!=9 && !tracks.iter().any(|t| t.midi_channel==Some(c+1))).collect::<Vec<_>>().into_iter();
     let track_count = u16::try_from(tracks.len() + 1)?;
     let end = tracks
         .iter()
@@ -42,13 +39,10 @@ pub(super) fn export(song: &Song, path: &Path, overwrite: bool) -> Result<()> {
     file.write_all(&track_count.to_be_bytes())?;
     file.write_all(&(TICKS_PER_BEAT as u16).to_be_bytes())?;
     write_track(file, &conductor(song, end))?;
-    let mut channels = (0..16).filter(|&channel| channel != 9);
     for track in tracks {
-        let channel = if is_percussion(track) {
-            9
-        } else {
-            channels.next().expect("已核对旋律通道数")
-        };
+        let channel = if let Some(c) = track.midi_channel { c - 1 }
+            else if is_percussion(track) { 9 }
+            else { channels.next().ok_or("可自动分配的 MIDI 通道不足，请明确分配共享通道")? };
         write_track(file, &instrument_track(song, track, channel))?;
     }
     file.sync_all()?;
@@ -104,6 +98,8 @@ fn instrument_track(song: &Song, track: &Track, channel: u8) -> Vec<u8> {
     if !track.name.is_empty() {
         meta(&mut data, 0, 0x03, track.name.as_bytes());
     }
+    let auto_program = track.midi_channel.is_none() && channel != 9 && !track.clips.iter()
+        .any(|c|c.start==0 && song.pattern(c).midi_controls.iter().any(|e|e.tick==0 && e.controller==MidiController::Program));
     let mut events = Vec::new();
     let mut end = 0;
     for clip in &track.clips {
@@ -128,9 +124,10 @@ fn instrument_track(song: &Song, track: &Track, channel: u8) -> Vec<u8> {
                 MidiController::PitchBend => {
                     [0xe0 | channel, (value & 0x7f) as u8, (value >> 7) as u8]
                 }
+                MidiController::Program => [0xc0 | channel, value as u8, 0],
                 MidiController::Cc(id) => [0xb0 | channel, id, value as u8],
             };
-            if clip.start == 0 && event.tick == 0 && matches!(event.controller,MidiController::Cc(0 | 32)) {
+            if auto_program && clip.start == 0 && event.tick == 0 && matches!(event.controller,MidiController::Cc(0 | 32)) {
                 data.push(0);
                 data.extend_from_slice(&message);
             } else {
@@ -138,7 +135,7 @@ fn instrument_track(song: &Song, track: &Track, channel: u8) -> Vec<u8> {
             }
         }
     }
-    if channel != 9 {
+    if auto_program {
         data.extend_from_slice(&[0, 0xc0 | channel, program(track)]);
     }
     // 同一位置先释放音符，再设置控制器，最后触发新音符。
@@ -146,7 +143,8 @@ fn instrument_track(song: &Song, track: &Track, channel: u8) -> Vec<u8> {
     let mut last = 0;
     for (tick, _, message) in events {
         write_delta(&mut data, tick - last);
-        data.extend_from_slice(&message);
+        let len = if message[0] & 0xf0 == 0xc0 { 2 } else { 3 };
+        data.extend_from_slice(&message[..len]);
         last = tick;
     }
     meta(&mut data, end - last, 0x2f, &[]);

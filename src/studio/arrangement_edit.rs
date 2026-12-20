@@ -1,15 +1,37 @@
 use super::{
     analysis::content_id,
     session::TakeSegment,
-    song::{Change, Song},
+    song::{
+        BuiltinEffect, BuiltinInstrument, BuiltinPreset, Change, EffectSource, InstrumentMacro,
+        Mix, Song, TrackKind, TrackRole,
+    },
     workbench::{History, Workbench},
 };
 use crate::project::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Template {
+    kind: TrackKind,
+    color: u32,
+    role: Option<TrackRole>,
+    mix: Mix,
+    instrument: BuiltinInstrument,
+    preset: Option<BuiltinPreset>,
+    macros: BTreeMap<InstrumentMacro, u8>,
+    channel: Option<u8>,
+    articulations: BTreeMap<String, [u8; 3]>,
+    effects: Vec<(BuiltinEffect, Vec<(u32, u32)>)>,
+}
 
 #[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Layout {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    templates: BTreeMap<String, Template>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tags: BTreeMap<String, Vec<String>>,
     pub folders: Vec<Folder>,
     pub markers: Vec<Marker>,
     pub takes: Vec<Layer>,
@@ -62,6 +84,46 @@ pub enum Edit {
         tracks: Vec<u32>,
         prefix: String,
     },
+    TagMedia {
+        clip: u32,
+        tags: Vec<String>,
+    },
+    PlaceMedia {
+        clip: u32,
+        track: u32,
+        start: u32,
+    },
+    SaveTemplate {
+        track: u32,
+        name: String,
+    },
+    LoadTemplate {
+        name: String,
+        template: Option<serde_json::Value>,
+    },
+    ImportArticulations {
+        track:u32,
+        entries:BTreeMap<String,[u8;3]>,
+    },
+    DeleteTemplate {
+        name: String,
+    },
+    MidiChannel {
+        track: u32,
+        channel: Option<u8>,
+    },
+    Articulation {
+        clip: u32,
+        tick: u32,
+        name: String,
+        bank: [u8; 3],
+    },
+    RegionGain {
+        clip: u32,
+        start: u32,
+        end: u32,
+        gain_db: f64,
+    },
     Shift {
         clips: Vec<u32>,
         ticks: i32,
@@ -82,7 +144,9 @@ fn label(s: &str) -> bool {
 
 impl Layout {
     pub fn is_empty(&self) -> bool {
-        self.folders.is_empty()
+        self.tags.is_empty()
+            && self.templates.is_empty()
+            && self.folders.is_empty()
             && self.markers.is_empty()
             && self.takes.is_empty()
             && self.comps.is_empty()
@@ -112,6 +176,16 @@ impl Layout {
         }
     }
     pub fn validate(&self, song: &Song, id: &mut impl FnMut(u32) -> bool) -> Result<()> {
+        ensure(
+            self.templates.len() <= 128
+                && self.templates.keys().all(|name| label(name))
+                && self.tags.iter().all(|(file, tags)| {
+                    super::project_assets::managed_audio_entry(file)
+                        && tags.len() <= 16
+                        && tags.iter().all(|s| label(s))
+                }),
+            "无效的轨道模板或素材标签",
+        )?;
         let mut members = HashSet::new();
         for f in &self.folders {
             ensure(
@@ -186,7 +260,7 @@ impl Workbench {
                 "请先选择有效且不重复的轨道",
             )?;
         }
-        let moving = matches!(edit, Shift { .. });
+        let moving = matches!(edit, Shift { .. } | RegionGain { .. } | PlaceMedia { .. });
         let action = match edit {
             Folder { tracks, name } => {
                 for f in &mut draft.layout.folders {
@@ -253,6 +327,251 @@ impl Workbench {
                     ensure(label(&t.name), "轨名过长")?;
                 }
                 "批量命名"
+            }
+            TagMedia { clip, tags } => {
+                let file = draft
+                    .audio_clip(clip)
+                    .ok_or("未找到音频片段")?
+                    .1
+                    .file
+                    .clone();
+                let mut tags: Vec<_> = tags
+                    .into_iter()
+                    .map(|x| x.trim().to_owned())
+                    .filter(|x| !x.is_empty())
+                    .collect();
+                tags.sort();
+                tags.dedup();
+                if tags.is_empty() {
+                    draft.layout.tags.remove(&file);
+                } else {
+                    draft.layout.tags.insert(file, tags);
+                }
+                "设置素材标签"
+            }
+            PlaceMedia { clip, track, start } => {
+                ensure(draft.track_mut(track)?.frozen.is_none(), "请先解冻目标轨道")?;
+                let mut source = draft.audio_clip(clip).ok_or("未找到音频片段")?.1.clone();
+                super::audio_plan::hash(&draft, &source.file)?;
+                source.start = start;
+                source.start_remainder = 0;
+                created = draft.apply(Change::AddAudioClip {
+                    track,
+                    clip: source,
+                })?;
+                "放置媒体池片段"
+            }
+            SaveTemplate { track, name } => {
+                let t = draft.track_mut(track)?;
+                ensure(
+                    t.instrument.is_none()
+                        && t.user_sfz.is_none()
+                        && t.drum_pads.is_empty()
+                        && t.builtin_instrument != BuiltinInstrument::CustomDrums,
+                    "模板只支持内置音源",
+                )?;
+                let effects = t
+                    .effects
+                    .iter()
+                    .map(|e| {
+                        let EffectSource::Builtin { effect } = e.source else {
+                            return Err("模板只支持内置效果器".into());
+                        };
+                        ensure(
+                            e.sidechain.is_none() && e.state.is_none(),
+                            "模板不支持侧链或独立插件状态",
+                        )?;
+                        let params = t
+                            .plugin_parameters
+                            .iter()
+                            .filter(|p| p.effect_id == Some(e.id))
+                            .map(|p| (p.parameter, p.value))
+                            .collect();
+                        Ok((effect, params))
+                    })
+                    .collect::<Result<_>>()?;
+                let template = Template {
+                    kind: t.kind,
+                    color: t.color,
+                    role: t.role,
+                    mix: Mix {
+                        solo: false,
+                        muted: false,
+                        ..t.mix
+                    },
+                    instrument: t.builtin_instrument,
+                    preset: t.builtin_preset,
+                    macros: t.instrument_macros.clone(),
+                    channel: t.midi_channel,
+                    articulations: t.articulations.clone(),
+                    effects,
+                };
+                ensure(
+                    draft
+                        .layout
+                        .templates
+                        .insert(name.trim().into(), template)
+                        .is_none(),
+                    "模板同名，请先改名或移除旧模板",
+                )?;
+                "保存工程轨道模板"
+            }
+            ImportArticulations {track,entries}=>{
+                let t=draft.track_mut(track)?;
+                ensure(t.kind==TrackKind::Midi && t.frozen.is_none() && !entries.is_empty(),"请选择可编辑的 MIDI 轨和有效演奏法")?;
+                for (name,bank) in entries {
+                    ensure(t.articulations.get(&name).is_none_or(|old|*old==bank),"同名演奏法音色不同，请重命名后导入")?;
+                    t.articulations.insert(name,bank);
+                }
+                "合并演奏法表"
+            }
+            LoadTemplate { name,template } => {
+                if let Some(data)=template {
+                    let p:Template=serde_json::from_value(data)?;
+                    ensure(label(&name) && p.instrument!=BuiltinInstrument::CustomDrums && !p.mix.solo && !p.mix.muted,
+                        "模板仅允许内置音源和非独奏、非静音的初始状态")?;
+                    ensure(draft.layout.templates.get(&name).is_none_or(|old|old==&p),"同名模板内容不同，请换名")?;
+                    draft.layout.templates.insert(name.clone(),p);
+                }
+                let p = draft
+                    .layout
+                    .templates
+                    .get(&name)
+                    .ok_or("模板已移除")?
+                    .clone();
+                let track = draft.add_track(p.instrument)?;
+                let t = draft.track_mut(track)?;
+                t.kind = p.kind;
+                t.color = p.color;
+                t.name = name;
+                t.role = p.role;
+                t.mix = p.mix;
+                t.builtin_preset = p.preset;
+                t.instrument_macros = p.macros;
+                t.midi_channel = p.channel;
+                t.articulations = p.articulations;
+                for (effect, params) in p.effects {
+                    let effect_id = draft.apply(Change::AddEffect {
+                        track,
+                        source: EffectSource::Builtin { effect },
+                    })?;
+                    for (parameter, value) in params {
+                        draft.apply(Change::PluginParameter {
+                            track,
+                            value: super::song::PluginParameterValue {
+                                instrument: false,
+                                effect_id,
+                                parameter,
+                                value,
+                            },
+                        })?;
+                    }
+                }
+                created = Some(track);
+                "按模板新建轨道"
+            }
+            DeleteTemplate { name } => {
+                ensure(
+                    draft.layout.templates.remove(&name).is_some(),
+                    "未找到轨道模板",
+                )?;
+                "移除轨道模板"
+            }
+            MidiChannel { track, channel } => {
+                let t = draft.track_mut(track)?;
+                ensure(
+                    t.kind == super::song::TrackKind::Midi && t.frozen.is_none(),
+                    "请选择未冻结的 MIDI 轨",
+                )?;
+                t.midi_channel = channel;
+                "设置 MIDI 通道"
+            }
+            Articulation {
+                clip,
+                tick,
+                name,
+                bank,
+            } => {
+                use super::song::{
+                    MidiControlEvent,
+                    MidiController::{Cc, Program},
+                };
+                let (track, c) = draft.clip(clip).ok_or("未找到 MIDI 片段")?;
+                ensure(
+                    track.frozen.is_none()
+                        && tick < draft.pattern(c).length
+                        && label(&name)
+                        && bank.iter().all(|v| *v < 128),
+                    "请检查演奏法名称、音色值与片段内位置",
+                )?;
+                let id = track.id;
+                draft
+                    .track_mut(id)?
+                    .articulations
+                    .insert(name.trim().into(), bank);
+                let events = &mut draft.editable_pattern(clip)?.midi_controls;
+                events.retain(|e| e.tick != tick || !matches!(e.controller, Cc(0 | 32) | Program));
+                events.extend([Cc(0), Cc(32), Program].into_iter().zip(bank).map(
+                    |(controller, v)| MidiControlEvent {
+                        tick,
+                        controller,
+                        value: v.into(),
+                    },
+                ));
+                events.sort_by_key(|e| e.tick);
+                "插入 MIDI 演奏法"
+            }
+            RegionGain {
+                clip,
+                start,
+                end,
+                gain_db,
+            } => {
+                let (track, source) = draft.audio_clip(clip).ok_or("未找到音频片段")?;
+                let first = source.start;
+                let last = first + source.length(&draft.timing()) as u32;
+                ensure(
+                    track.frozen.is_none()
+                        && first <= start
+                        && start < end
+                        && end <= last
+                        && (-100.0..=24.0).contains(&gain_db),
+                    "请检查冻结状态、增益和选区",
+                )?;
+                let gain_centidb = (gain_db * 100.0).round() as i32;
+                if source.gain_centidb == gain_centidb {
+                    return Ok(Some(clip));
+                }
+                let timing = draft.timing();
+                for at in [start, end].into_iter().filter(|&t| first < t && t < last) {
+                    let mut part = source.clone();
+                    part.fade_out_ms = Default::default();
+                    part.trim(first, at, &timing)?;
+                    let mut tail = source.clone();
+                    tail.fade_in_ms = Default::default();
+                    tail.trim(at, last, &timing)?;
+                    ensure(
+                        part.fade_in_ms == source.fade_in_ms
+                            && tail.fade_out_ms == source.fade_out_ms,
+                        "请把增益选区边缘移出淡入或淡出段",
+                    )?;
+                }
+                if end < last {
+                    draft.apply(Change::SplitAudioClip { clip, at: end })?;
+                }
+                let region = if first < start {
+                    draft
+                        .apply(Change::SplitAudioClip { clip, at: start })?
+                        .ok_or("无法分离选区")?
+                } else {
+                    clip
+                };
+                draft.apply(Change::SetAudioClipGain {
+                    clip: region,
+                    gain_centidb,
+                })?;
+                created = Some(region);
+                "设置选区增益"
             }
             Shift { clips, ticks } => {
                 let mut unique = HashSet::new();

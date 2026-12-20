@@ -37,11 +37,21 @@ pub(super) struct ConversationStore {
     #[serde(default)]
     pub(super) memory_disabled: bool,
     #[serde(default)]
+    pub(super) quota: Quota,
+    #[serde(default)]
     memory_sources: std::collections::BTreeMap<String, String>,
     active_id: String,
     threads: Vec<ConversationThread>,
     #[serde(default)]
     next_id: u64,
+}
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+pub(super) struct Quota {
+    pub tasks: Option<u64>,
+    pub tokens: Option<u64>,
+    pub tasks_used: u64,
+    pub tokens_used: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -94,6 +104,7 @@ impl ConversationStore {
         Self {
             version: 2,
             memory_disabled: false,
+            quota:Quota::default(),
             memory_sources: Default::default(),
             active_id: thread.id.clone(),
             threads: vec![thread],
@@ -329,7 +340,7 @@ impl Conversations {
         let active = self.active_id();
         ensure(
             self.sessions.iter().all(|thread| {
-                thread.id == active || !(thread.is_running() || thread.goal_running())
+                thread.stopping.is_none() && (thread.id == active || !(thread.is_running() || thread.goal_running()))
             }),
             "另一个制作对话正在运行，请等待或切回该对话",
         )
@@ -372,6 +383,17 @@ impl Conversations {
                 thread.detach_candidate();
             }
         }
+    }
+
+    pub fn approved_delivery(&self, wb: &Workbench) -> Option<Value> {
+        let label = wb.undo_label()?;
+        self.sessions.iter().find_map(|thread| {
+            let goal = thread.transcript.goal.as_ref()?;
+            let receipt = goal.delivery.as_ref()?;
+            (goal.status == GoalStatus::Accepted && goal.accepted_saved
+                && goal.accept_label.as_deref() == Some(label)
+                && receipt["revision"] == wb.project.revision).then(|| receipt.clone())
+        })
     }
 
     pub fn candidate_owner_mut(&mut self, workbench: &Workbench) -> &mut Conversation {
@@ -426,11 +448,23 @@ impl Conversations {
     pub fn workflow_view(&self) -> Value {
         let mut view = self.active().workflow_view();
         view["settings"] = self.settings.view();
+        view["project_quota"] = json!(self.store.borrow().quota);
         view
     }
 
     pub fn control(&mut self, workbench: &mut Workbench, operation: Control) -> Result<()> {
         match operation {
+            Control::ProjectQuota{tasks,tokens,reset}=>{
+                ensure(!self.load_failed && !self.busy() && self.sessions.iter().all(|t| t.stopping.is_none()),"请等当前任务结束并确认会话可保存")?;
+                ensure(tasks != Some(0) && tokens != Some(0),"请输入正整数配额或留空")?;
+                let mut next = self.store.borrow().clone();
+                if reset { next.quota=Quota::default(); }
+                next.quota.tasks=tasks;
+                next.quota.tokens=tokens;
+                next.write(&self.file)?;
+                *self.store.borrow_mut()=next;
+                Ok(())
+            }
             Control::SetPerceptionAssist { thread_id, value } => {
                 let index = self.store.borrow().position(&thread_id)?;
                 let thread = &mut self.sessions[index];
@@ -513,7 +547,7 @@ impl Conversations {
                 let index = next.position(&id)?;
                 let thread = &self.sessions[index];
                 ensure(
-                    !thread.is_running() && !thread.goal_running(),
+                    !thread.is_running() && !thread.goal_running() && thread.stopping.is_none(),
                     "请先停止这个对话中的制作任务",
                 )?;
                 if next.active_id == id {

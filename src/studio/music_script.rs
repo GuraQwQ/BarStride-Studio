@@ -225,7 +225,10 @@ impl Policy {
                 }
                 (Access::Read,None,None)
             }
-            Step::AudioPlan { .. } => (Access::Audio,None,None),
+            Step::AudioPlan { plan } => {
+                allowed(!plan.writes_curve() || self.allow.contains(&Access::Ramp))?;
+                (Access::Audio,None,None)
+            }
             Step::Asset { id } => {
                 allowed(self.assets.contains(id))?;
                 (Access::Asset, None, None)
@@ -967,7 +970,7 @@ impl Job {
             seen: 0,
             edits: 0,
         };
-        let mut touched = BTreeSet::new();
+        let mut touched = std::collections::HashSet::new();
         let mut writes = Vec::new();
         let mut controls = Vec::new();
         for (i, step) in program.steps.iter().enumerate() {
@@ -1010,18 +1013,10 @@ impl Job {
                         writes.push((clip, note, phrase));
                     }
                     let key = match change {
-                        Change::EditNote(edit) => Some((edit.clip, edit.before.id, 0)),
-                        Change::DeleteNote { clip, note } => Some((*clip, note.id, 0)),
-                        Change::Mix { track, .. } => Some((0, *track, 0)),
-                        Change::SetMixAutomation { track, lane } => Some((
-                            0,
-                            *track,
-                            if lane.target == ParamTarget::Volume {
-                                1
-                            } else {
-                                2
-                            },
-                        )),
+                        Change::EditNote(edit) => Some((edit.clip, edit.before.id, None)),
+                        Change::DeleteNote { clip, note } => Some((*clip, note.id, None)),
+                        Change::Mix { track, .. } => Some((0, *track, None)),
+                        Change::SetMixAutomation { track, lane } => Some((0,*track,Some(lane.target))),
                         _ => None,
                     };
                     if let Some(key) = key {

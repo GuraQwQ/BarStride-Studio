@@ -8,6 +8,7 @@ export const midiControllers: Record<MidiController, { label: string; max: numbe
   cc67: { label: '弱音踏板 · CC67', max: 127, initial: 0, pedal: true },
   cc1: { label: '调制 · CC1', max: 127, initial: 0, pedal: false },
   cc11: { label: '表情 · CC11', max: 127, initial: 127, pedal: false },
+  program: {label:'音色切换 · Program',max:127,initial:0,pedal:false},
   pitch_bend: { label: '弯音', max: 16383, initial: 8192, pedal: false },
 };
 

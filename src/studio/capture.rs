@@ -85,7 +85,117 @@ struct Capture {
 }
 
 impl Workbench {
-    pub(super) fn capture_path(&self) -> PathBuf {
+    fn check_recording_space(&self, count: usize) -> Result<()> {
+        let rate = self
+            .engine
+            .devices
+            .status()
+            .and_then(|s| s.active)
+            .map_or(48000, |c| c.sample_rate.max(48000));
+        // 预留两秒双通道 24 位录音和写入恢复标识所需空间。
+        let reserve = 2 * 6 * u64::from(rate) * count.max(1) as u64 + 1024 * 1024;
+        let free = crate::studio::render::free_bytes(self.path.parent().ok_or("工程目录不可用")?)?;
+        ensure(
+            free >= reserve,
+            &format!("录音空间不足，至少保留 {reserve} 字节，请释放空间后重试"),
+        )
+    }
+
+    pub(in crate::studio) fn capture_warning(&mut self) -> Option<String> {
+        if self.recording_kind != Some(RecordingKind::Audio)
+            || self.space_check.elapsed().as_millis() < 500
+        {
+            return None;
+        }
+        self.space_check = std::time::Instant::now();
+        let inputs = self.inputs.iter().filter(|i| i.armed).count();
+        self.check_recording_space(inputs)
+            .err()
+            .map(|e| e.to_string())
+    }
+
+    pub(in crate::studio) fn measure_loopback(
+        &self,
+        clips: &[u32],
+        tick: u32,
+        threshold: f32,
+    ) -> Result<serde_json::Value> {
+        use serde_json::json;
+        let timing = self.project.timing();
+        ensure(
+            (1..=32).contains(&clips.len())
+                && threshold > 0.
+                && threshold <= 1.
+                && tick < timing.end_tick(),
+            "请指定 1–32 个脉冲片段和有效门限",
+        )?;
+        let mut rows = vec![];
+        let mut offsets = vec![];
+        let mut rate = None;
+        let mut seen = HashSet::new();
+        for id in clips {
+            let (track, c) = self.project.audio_clip(*id).ok_or("未找到回环片段")?;
+            ensure(
+                seen.insert(*id)
+                    && c.stretch_ticks.is_none()
+                    && c.loop_ticks.is_none()
+                    && c.semitones == 0
+                    && *rate.get_or_insert(c.sample_rate) == c.sample_rate,
+                "请选择同采样率且未跟速、循环或移调的独立原音",
+            )?;
+            let sr = u64::from(c.sample_rate);
+            let origin = (c.clock_start(&timing) + timing.frame_units() / 2) / timing.frame_units();
+            let expected = i128::from(timing.frame(tick, c.sample_rate)) - origin;
+            ensure(
+                expected >= 0 && expected < i128::from(c.frames),
+                "预期脉冲位置超出录音片段",
+            )?;
+            let expected = expected as u64;
+            let left = expected.saturating_sub(sr / 2);
+            let right = c.frames.min(expected + sr / 2 + 1);
+            let mut first = [None; 2];
+            let mut width = 0;
+            let mut pos = left;
+            crate::studio::reference_audio::read_audio_frames(
+                &self.path.with_extension("barstride-audio").join(&c.file),
+                c.offset + left,
+                right - left,
+                |block, hz, channels| {
+                    ensure(
+                        hz == c.sample_rate && (width == 0 || width == channels),
+                        "素材格式已变化",
+                    )?;
+                    width = channels;
+                    for frame in block.chunks_exact(channels) {
+                        for (at, x) in first.iter_mut().zip(frame) {
+                            if at.is_none() && x.abs() >= threshold {
+                                *at = Some(pos);
+                            }
+                        }
+                        pos += 1;
+                    }
+                    Ok(())
+                },
+            )?;
+            for (channel, at) in first.into_iter().take(width).enumerate() {
+                let delta = at.map(|f| f as i64 - expected as i64);
+                if let Some(offset) = delta {
+                    offsets.push(offset);
+                }
+                rows.push(json!({"track":track.id,"clip":id,"channel":channel,"source_frame":at.map(|f|c.offset+f),"delta_frames":delta}));
+            }
+        }
+        let spread = if offsets.len() == rows.len() && !rows.is_empty() {
+            Some(offsets.iter().max().unwrap() - offsets.iter().min().unwrap())
+        } else {
+            None
+        };
+        Ok(
+            json!({"tick":tick,"sample_rate":rate,"threshold":threshold,"spread_frames":spread,"inputs":rows}),
+        )
+    }
+
+    pub(in crate::studio) fn capture_path(&self) -> PathBuf {
         self.path.with_extension("barstride-capture.json")
     }
 
@@ -98,6 +208,7 @@ impl Workbench {
     ) -> Result<()> {
         let path = self.capture_path();
         ensure(!path.try_exists()?, "尚有未收尾的采集记录，请重开工程恢复")?;
+        self.check_recording_space(tracks.len())?;
         let timing = self.project.timing();
         let duration_ns = end
             .filter(|_| !looping)
@@ -153,7 +264,7 @@ impl Workbench {
             .try_exists()?)
     }
 
-    pub(super) fn recover_capture(&mut self) -> Result<()> {
+    pub(in crate::studio) fn recover_capture(&mut self) -> Result<()> {
         let path = self.capture_path();
         if !path.try_exists()? {
             return Ok(());

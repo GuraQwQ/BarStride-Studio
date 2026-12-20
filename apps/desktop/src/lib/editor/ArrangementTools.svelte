@@ -1,28 +1,47 @@
 <script lang="ts">
   import type {Snapshot, StudioAction} from '../studio';
-  let {project, tick, trackId, clipId, loop, busy, onAct}: {
+  let {project, loopback, tick, trackId, clipId, loop, busy, onAct, picked=$bindable([])}: {
+    loopback:Snapshot['loopback'];picked?:number[];
     project:Snapshot['project']; tick:number; trackId:number|null; clipId:number|null;
     loop:{start:number;end:number}|null; busy:boolean; onAct:(action:StudioAction)=>void
   }=$props();
   let dialog:HTMLDialogElement;
+  let transferPanel:HTMLDetailsElement;
+  let transferText:HTMLTextAreaElement;
   let tracks=$state<number[]>([]);
   let clips=$state<number[]>([]);
+  let transfer=$state('');
+  let invalid=$state(false);
+  function pasteTemplate() {
+    try {
+      const data=JSON.parse(transfer);
+      if(data.version!==1) throw new Error();
+      if(data.template && typeof data.name==='string')apply({op:'load_template',name:data.name,template:data.template});
+      else if(data.entries && active?.kind==='midi')apply({op:'import_articulations',track:active.id,entries:data.entries});
+      else throw new Error();
+    } catch {invalid=true;}
+  }
   let name=$state('');
   let ticks=$state(960);
   let before=$state<number|null>(null);
+  let msb=$state(0), lsb=$state(0), program=$state(0);
+  const active=$derived(project.tracks.find(t=>t.id===trackId));
+  const current=$derived(active?.clips.find(c=>c.id===clipId));
+  const at=$derived(current ? Math.round(tick)-current.start : -1);
   function apply(edit:Extract<StudioAction,{kind:'arrange'}>['edit']) {
     onAct({kind:'arrange',edit});
     dialog.close();
   }
   function open() {
     tracks=trackId==null?[]:[trackId];
-    clips=clipId==null?[]:[clipId];
+    clips=picked.length?[...picked]:clipId==null?[]:[clipId];
     before=null;
     dialog.showModal();
   }
 </script>
 
-<button type="button" class="plain" onclick={open}>整理</button>
+<button type="button" class="plain" onclick={open}>整理{picked.length ? ` · ${picked.length}` : ''}</button>
+{#if picked.length}<button class="plain" onclick={()=>picked=[]}>清除多选</button>{/if}
 {#each project.layout.folders as f (f.id)}
   <button type="button" class="plain folder" disabled={busy} aria-expanded={!f.collapsed}
     onclick={()=>onAct({kind:'arrange',edit:{op:'fold',id:f.id,collapsed:!f.collapsed}})}>
@@ -65,6 +84,53 @@
       <label>偏移 tick <input type="number" step="1" bind:value={ticks}/></label>
       <button disabled={!clips.length || !ticks || !Number.isInteger(ticks)} onclick={()=>apply({op:'shift',clips,ticks})}>移动所选片段</button>
     </div>
+    <details>
+      <summary>回环脉冲测量</summary>
+      <p>勾选同采样率的原始录音，将播放头放在预期脉冲处。检测前后半秒内首次超过 0.25 的采样，正值表示偏晚。</p>
+      <button disabled={!clips.length} onclick={()=>onAct({kind:'measure_loopback',clips,tick:Math.round(tick)})}>测量所选录音</button>
+      {#if loopback}
+        <p>{loopback.tick} tick · 通道差 {loopback.spread_frames??'—'} 帧</p>
+        {#each loopback.inputs as i}<div>#{i.track} · Ch {i.channel+1} · {i.delta_frames??'未检出'} 帧</div>{/each}
+      {/if}
+    </details>
+    <div class="row">
+      <strong>工程轨道模板</strong>
+      <button disabled={!active || !name.trim()} title="保留内置音源、效果、通道、演奏法和推子。忽略片段、自动化、路由与独奏静音"
+        onclick={()=>active && apply({op:'save_template',track:active.id,name})}>保存当前轨</button>
+      {#each Object.keys(project.layout.templates ?? {}) as key}
+        <button onclick={()=>apply({op:'load_template',name:key})}>＋ {key}</button>
+        <button class="plain" onclick={()=>{transfer=JSON.stringify({version:1,name:key,template:project.layout.templates?.[key]});transferPanel.open=true;invalid=false;requestAnimationFrame(()=>transferText.select());}}>导出文本</button>
+        <button class="plain" aria-label={'移除模板 '+key} onclick={()=>apply({op:'delete_template',name:key})}>×</button>
+      {/each}
+    </div>
+    <details bind:this={transferPanel}>
+      <summary>跨工程模板与演奏法</summary>
+      <textarea bind:this={transferText} rows="3" aria-label="模板或演奏法 JSON" bind:value={transfer} onfocus={e=>e.currentTarget.select()} oninput={()=>invalid=false}></textarea>
+      <button disabled={!transfer.trim()} onclick={pasteTemplate}>导入并应用</button>
+      {#if active?.kind==='midi'}
+        <button disabled={!Object.keys(active.articulations).length} onclick={()=>transfer=JSON.stringify({version:1,entries:active?.articulations})}>导出演奏法文本</button>
+      {/if}
+      {#if invalid}<small role="alert">请检查文本版本，导入演奏法前选中 MIDI 轨</small>{/if}
+    </details>
+    {#if active?.kind==='midi'}
+      <div class="row">
+        <label>MIDI 通道<select value={active.midiChannel ?? 0} disabled={active.frozen}
+          onchange={e=>active && apply({op:'midi_channel',track:active.id,channel:Number(e.currentTarget.value)||null})}>
+          <option value={0}>自动</option>{#each Array(16) as _,i}<option value={i+1}>{i+1}</option>{/each}
+        </select></label>
+        {#if current}
+          <label>Bank MSB<input type="number" min="0" max="127" bind:value={msb}/></label>
+          <label>LSB<input type="number" min="0" max="127" bind:value={lsb}/></label>
+          <label>Program<input type="number" min="0" max="127" bind:value={program}/></label>
+          <button disabled={!name.trim() || at<0 || at>=current.length || active.frozen}
+            onclick={()=>current && apply({op:'articulation',clip:current.id,tick:at,name,bank:[msb,lsb,program]})}>保存并插入演奏法</button>
+          {#each Object.entries(active.articulations) as [key,bank]}
+            <button disabled={at<0 || at>=current.length || active.frozen}
+              onclick={()=>current && apply({op:'articulation',clip:current.id,tick:at,name:key,bank})}>{key} · {bank.join('/')}</button>
+          {/each}
+        {/if}
+      </div>
+    {/if}
     <div class="row">
       <strong>标记</strong>
       <button disabled={!name.trim()} onclick={()=>apply({op:'marker',name,start:Math.round(tick),end:null})}>标记播放头</button>
@@ -77,6 +143,7 @@
 </dialog>
 
 <style>
+  textarea { width:100%;resize:vertical; }
   dialog { width: min(680px,92vw); padding: 18px; border: 1px solid var(--line); border-radius: 12px; color: var(--ink); background:var(--paper); }
   header,.row,label {display:flex;flex-wrap:wrap;align-items:center;gap:8px}
   header {justify-content:space-between;margin-bottom:10px}

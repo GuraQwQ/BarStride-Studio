@@ -13,6 +13,8 @@ mod rhythm;
 mod separate;
 mod tracking;
 mod windows;
+mod background;
+pub(crate) use background::AnalysisJob;
 use super::{
     reference_audio,
     session::StudioSession,
@@ -113,9 +115,23 @@ struct Input<'a> {
     id: String,
 }
 const ALGORITHM: &str = "polyphonic-v8";
-pub(crate) fn tone_source(wb: &Workbench, clip: u32, start: f64, end: f64, stem: bool) -> Result<String> {
-    let input = Window { clip, start_s: Some(start), end_s: Some(end) }.load(wb, &wb.project, stem)?;
-    Ok(crate::studio::analysis::content_id("reference", &serde_json::to_vec(&(input.clip, input.id))?))
+pub(crate) fn tone_source(
+    wb: &Workbench,
+    clip: u32,
+    start: f64,
+    end: f64,
+    stem: bool,
+) -> Result<String> {
+    let input = Window {
+        clip,
+        start_s: Some(start),
+        end_s: Some(end),
+    }
+    .load(wb, &wb.project, stem)?;
+    Ok(crate::studio::analysis::content_id(
+        "reference",
+        &serde_json::to_vec(&(input.clip, input.id))?,
+    ))
 }
 
 pub(crate) fn stem_audio(
@@ -197,7 +213,12 @@ impl Window {
         self.load_clip(wb, clip, context)
     }
 
-    fn load_clip<'a>(&self, wb: &Workbench, clip: &'a AudioClip, context: bool) -> Result<Input<'a>> {
+    fn load_clip<'a>(
+        &self,
+        wb: &Workbench,
+        clip: &'a AudioClip,
+        context: bool,
+    ) -> Result<Input<'a>> {
         let rate = clip.sample_rate as f64;
         let start_s = self.start_s.unwrap_or(0.);
         let end_s = self
@@ -224,6 +245,16 @@ impl Window {
         } else {
             0
         };
+        Self::read(wb, clip, start, end, pad)
+    }
+
+    fn read<'a>(
+        wb: &Workbench,
+        clip: &'a AudioClip,
+        start: u64,
+        end: u64,
+        pad: u64,
+    ) -> Result<Input<'a>> {
         let left = start.saturating_sub(pad);
         let right = (end + pad).min(clip.frames);
         let core = (start - left) as usize..(end - left) as usize;
@@ -416,6 +447,9 @@ impl Query {
         requested: &str,
         auto: bool,
     ) -> Result<Value> {
+        if self.backend.as_deref() == Some("dsp_long") {
+            return self.analyze_long(wb, song);
+        }
         let mut x = self.window.load(wb, song, true)?;
         let stem = self.stem.as_deref();
         let algorithm = neural::algorithm(self.backend.as_deref(), stem, self.follow_at_s)?;
@@ -819,6 +853,13 @@ pub(crate) fn check_source(wb: &Workbench, group: &CandidateGroup) -> Result<()>
             start_s: Some(seconds(e.start_frame)),
             end_s: Some(seconds(e.end_frame)),
         };
+        if e.algorithm == LONG {
+            let current = wb.project.audio_clip(clip.id).ok_or("转录来源已移除")?.1;
+            return ensure(
+                window.long(wb, current, None)?.id == e.source_id,
+                "长曲源音频已变化，请重新分析",
+            );
+        }
         ensure(
             neural::fingerprint(
                 &window.load(wb, &wb.project, e.algorithm != "yin-v1")?.id,
@@ -829,28 +870,54 @@ pub(crate) fn check_source(wb: &Workbench, group: &CandidateGroup) -> Result<()>
     }
     Ok(())
 }
-pub(super) fn inspect_note(wb: &Workbench, clip: &AudioClip, range: std::ops::Range<u32>) -> Result<Value> {
+pub(super) fn inspect_note(
+    wb: &Workbench,
+    clip: &AudioClip,
+    range: std::ops::Range<u32>,
+) -> Result<Value> {
     let timing = wb.project.timing();
     let rate = clip.sample_rate;
     let first = clip.frames_at(range.start, &timing);
-    let last = clip.frames_at(range.end, &timing).min(clip.frames).min(first + 2 * rate as u64);
+    let last = clip
+        .frames_at(range.end, &timing)
+        .min(clip.frames)
+        .min(first + 2 * rate as u64);
     ensure(first < last, "所选音符没有对应的源音频")?;
     let input = Window {
-        clip: clip.id, start_s: Some(first as f64 / rate as f64), end_s: Some(last as f64 / rate as f64),
-    }.load_clip(wb, clip, false)?;
+        clip: clip.id,
+        start_s: Some(first as f64 / rate as f64),
+        end_s: Some(last as f64 / rate as f64),
+    }
+    .load_clip(wb, clip, false)?;
     let peaks = spectrum(&input.samples, &input.side, rate);
     let pitch = super::humming::dominant_pitch(&input.samples, rate)?;
-    Ok(json!({"startFrame":clip.offset+first,"endFrame":clip.offset+last,"peaks":peaks,"pitch":pitch}))
+    Ok(
+        json!({"startFrame":clip.offset+first,"endFrame":clip.offset+last,"peaks":peaks,"pitch":pitch}),
+    )
 }
 
 pub(super) fn doubtful_notes(song: &Song, group: &CandidateGroup) -> Value {
-    let Some(h) = &group.humming else { return Value::Null };
-    let (Some(audio),Some(e)) = (&h.audio_source,&h.transcription) else { return Value::Null };
+    let Some(h) = &group.humming else {
+        return Value::Null;
+    };
+    let (Some(audio), Some(e)) = (&h.audio_source, &h.transcription) else {
+        return Value::Null;
+    };
     let timing = song.timing();
-    let origin = timing.seconds(audio.start) + e.start_frame.saturating_sub(audio.offset) as f64 / audio.sample_rate as f64;
-    json!(e.notes.iter().filter(|n| e.algorithm != "yin-v1" && n.confidence < 0.6).map(|n| (
-        timing.tick_at_seconds(origin + n.start_s).saturating_sub(group.clip_start), n.pitch
-    )).collect::<Vec<_>>())
+    let origin = timing.seconds(audio.start)
+        + e.start_frame.saturating_sub(audio.offset) as f64 / audio.sample_rate as f64;
+    json!(
+        e.notes
+            .iter()
+            .filter(|n| e.algorithm != "yin-v1" && n.confidence < 0.6)
+            .map(|n| (
+                timing
+                    .tick_at_seconds(origin + n.start_s)
+                    .saturating_sub(group.clip_start),
+                n.pitch
+            ))
+            .collect::<Vec<_>>()
+    )
 }
 
 pub(crate) fn summary(group: &CandidateGroup) -> Value {
@@ -976,75 +1043,104 @@ impl Proposal {
             }),
             "按声部转录需有效 voice_id 和 expected_source，使用检测原始时间",
         )?;
-        let mut x = self.window.load(wb, song, mode == "polyphonic")?;
-        let stem = self.stem.as_deref();
-        let algorithm = if mode == "mono" {
-            ensure(
-                stem.is_none() && self.backend.is_none(),
-                "单音模式仅使用原始声音",
-            )?;
-            "yin-v1".to_string()
-        } else {
-            neural::algorithm(self.backend.as_deref(), stem, self.follow_at_s)?
-        };
-        prepare(&mut x, stem, &algorithm)?;
-        ensure(
-            x.clip.stretch_ticks.is_none() && x.clip.loop_ticks.is_none() && x.clip.semitones == 0,
-            "转录落位需要未跟速、移调或循环的原始片段",
-        )?;
-        ensure(
-            self.window.end_s.is_some() || x.start + x.core.len() as u64 == x.clip.frames,
-            "长片段请明确指定 start_s 和 end_s",
-        )?;
         let corrections = self.corrections.unwrap_or_default();
         ensure(
             corrections.is_empty() || self.expected_source.is_some(),
             "修订时请传入分析返回的 expected_source",
         )?;
+        let timing = song.timing();
+        let (clip, first, count, source_id, algorithm, found) =
+            if self.backend.as_deref() == Some("dsp_long") {
+                let clip = song.audio_clip(self.window.clip).ok_or("音频片段已删除")?.1;
+                ensure(
+                    mode == "polyphonic"
+                        && self.stem.is_none()
+                        && self.follow_at_s.is_none()
+                        && self.align_to_beats != Some(true)
+                        && self.expected_source.is_some()
+                        && clip.stretch_ticks.is_none()
+                        && clip.loop_ticks.is_none()
+                        && clip.semitones == 0,
+                    "长曲需要原始片段、原始时间和已完成分析的 expected_source",
+                )?;
+                let run = self.window.long(wb, clip, Some(0))?;
+                ensure(
+                    !run.id.is_empty(),
+                    "长曲缓存不完整，请先用 analyze_transcription 续算",
+                )?;
+                (clip, 0, clip.frames, run.id, LONG.to_string(), run.notes)
+            } else {
+                let mut x = self.window.load(wb, song, mode == "polyphonic")?;
+                let stem = self.stem.as_deref();
+                let algorithm = if mode == "mono" {
+                    ensure(
+                        stem.is_none() && self.backend.is_none(),
+                        "单音模式仅使用原始声音",
+                    )?;
+                    "yin-v1".to_string()
+                } else {
+                    neural::algorithm(self.backend.as_deref(), stem, self.follow_at_s)?
+                };
+                prepare(&mut x, stem, &algorithm)?;
+                ensure(
+                    x.clip.stretch_ticks.is_none()
+                        && x.clip.loop_ticks.is_none()
+                        && x.clip.semitones == 0,
+                    "转录落位需要未跟速、移调或循环的原始片段",
+                )?;
+                ensure(
+                    self.window.end_s.is_some() || x.start + x.core.len() as u64 == x.clip.frames,
+                    "长片段请明确指定 start_s 和 end_s",
+                )?;
+                let found = match mode {
+                    "polyphonic" => detect(
+                        &x,
+                        self.backend.as_deref(),
+                        stem,
+                        self.align_to_beats.unwrap_or(
+                            self.voice_id.is_none() && !matches!(stem, Some("piano" | "guitar")),
+                        ) && matches!(self.role.as_deref(), None | Some("lead")),
+                        self.follow_at_s,
+                    )?,
+                    "mono" => {
+                        ensure(
+                            self.role.is_none() || self.role.as_deref() == Some("lead"),
+                            "单声部模式只提取主旋律",
+                        )?;
+                        super::humming::transcribe(
+                            &wb.path.with_extension("barstride-audio").join(&x.clip.file),
+                            x.clip.offset + x.start,
+                            x.core.len() as u64,
+                        )?
+                        .into_iter()
+                        .map(|n| DetectedNote {
+                            start_s: n.start_seconds,
+                            end_s: n.end_seconds,
+                            pitch: n.pitch,
+                            velocity: n.velocity,
+                            role: "lead".into(),
+                            instrument: "unknown".into(),
+                            alternatives: vec![],
+                            confidence: 0.,
+                            evidence: json!({"confidence_known":false}),
+                        })
+                        .collect()
+                    }
+                    _ => return Err("mode 请选择 mono 或 polyphonic".into()),
+                };
+                (x.clip, x.start, x.core.len() as u64, x.id, algorithm, found)
+            };
         ensure(
-            self.expected_source.as_ref().is_none_or(|h| *h == x.id),
+            self.expected_source
+                .as_ref()
+                .is_none_or(|h| *h == source_id),
             "源窗口已变化，请重新分析",
         )?;
-        let rate = x.clip.sample_rate;
-        let timing = song.timing();
-        let span = x.span(song);
+        let rate = clip.sample_rate;
+        let start = timing.seconds(clip.start) + first as f64 / rate as f64;
+        let duration = count as f64 / rate as f64;
+        let span = timing.tick_at_seconds(start)..timing.tick_at_seconds(start + duration);
         ensure(!span.is_empty(), "片段短于一个 tick")?;
-        let found = match mode {
-            "polyphonic" => detect(
-                &x,
-                self.backend.as_deref(),
-                stem,
-                self.align_to_beats.unwrap_or(
-                    self.voice_id.is_none() && !matches!(stem, Some("piano" | "guitar")),
-                ) && matches!(self.role.as_deref(), None | Some("lead")),
-                self.follow_at_s,
-            )?,
-            "mono" => {
-                ensure(
-                    self.role.is_none() || self.role.as_deref() == Some("lead"),
-                    "单声部模式只提取主旋律",
-                )?;
-                super::humming::transcribe(
-                    &wb.path.with_extension("barstride-audio").join(&x.clip.file),
-                    x.clip.offset + x.start,
-                    x.core.len() as u64,
-                )?
-                .into_iter()
-                .map(|n| DetectedNote {
-                    start_s: n.start_seconds,
-                    end_s: n.end_seconds,
-                    pitch: n.pitch,
-                    velocity: n.velocity,
-                    role: "lead".into(),
-                    instrument: "unknown".into(),
-                    alternatives: vec![],
-                    confidence: 0.,
-                    evidence: json!({"confidence_known":false}),
-                })
-                .collect()
-            }
-            _ => return Err("mode 请选择 mono 或 polyphonic".into()),
-        };
         let threshold = self.min_confidence.unwrap_or(0.);
         ensure(
             (0.0..=1.).contains(&threshold) && corrections.len() <= 128,
@@ -1106,13 +1202,12 @@ impl Proposal {
             !keep.is_empty(),
             "当前声部没有符合条件的音符，请调整窗口或置信度",
         )?;
-        let start = timing.seconds(x.clip.start) + x.start as f64 / rate as f64;
         let mut notes = Vec::new();
         for n in keep.values() {
             ensure(
                 n.start_s >= 0.
                     && n.end_s > n.start_s
-                    && n.end_s <= x.duration() + 1e-6
+                    && n.end_s <= duration + 1e-6
                     && n.pitch <= 127
                     && (1..=127).contains(&n.velocity),
                 "音符时间、音高或力度超出窗口",
@@ -1143,13 +1238,13 @@ impl Proposal {
         g.rationale = self.rationale.unwrap_or_default();
         g.depends_on = self.depends_on.unwrap_or_default();
         let h = g.humming.as_mut().unwrap();
-        h.audio_source = Some(x.clip.clone());
+        h.audio_source = Some(clip.clone());
         h.transcription = Some(std::sync::Arc::new(Evidence {
             bpm_tenths: song.bpm_tenths,
-            source_id: x.id,
+            source_id,
             algorithm,
-            start_frame: x.clip.offset + x.start,
-            end_frame: x.clip.offset + x.start + x.core.len() as u64,
+            start_frame: clip.offset + first,
+            end_frame: clip.offset + first + count,
             sample_rate: rate,
             notes: found.into_iter().filter(selected).collect(),
             role: self.role,
@@ -1157,5 +1252,210 @@ impl Proposal {
             new_track_sound,
         }));
         Ok(g)
+    }
+}
+
+// 长曲复用短窗检测。签名只看算法、原始帧和 PCM，翻页、筛选、人工修正均不污染检测缓存。
+const LONG: &str = "long-v1";
+
+struct LongRun {
+    id: String,
+    notes: Vec<DetectedNote>,
+    total: usize,
+    reused: usize,
+    computed: usize,
+}
+
+impl Window {
+    fn long(&self, wb: &Workbench, clip: &AudioClip, budget: Option<usize>) -> Result<LongRun> {
+        self.run_blocks(&wb.path,clip,budget,None)
+    }
+    fn run_blocks(&self, project:&Path,clip:&AudioClip,budget:Option<usize>,job:Option<&background::Progress>)->Result<LongRun>{
+        let rate = u64::from(clip.sample_rate);
+        ensure(
+            self.start_s.unwrap_or_default() == 0.0
+                && self
+                    .end_s
+                    .is_none_or(|s| (s * rate as f64).round() as u64 == clip.frames)
+                && clip.frames <= rate * 1800,
+            "dsp_long 处理完整原片段，最长 30 分钟",
+        )?;
+        let step = 30 * rate;
+        let cache = project.with_extension("barstride-stretch-cache");
+        let mut hash = Sha256::new();
+        let mut run = LongRun {
+            id: String::new(),
+            notes: Vec::new(),
+            total: clip.frames.div_ceil(step) as usize,
+            reused: 0,
+            computed: 0,
+        };
+        let file = project.with_extension("barstride-audio").join(&clip.file);
+        let mut start = 0u64;
+        let mut left = 0u64;
+        let mut pending = Vec::new();
+        let mut paused = false;
+        // 每次续做顺序读一遍，保留相邻块各一秒上下文，避免逐块从文件头解码。
+        reference_audio::read_audio_frames(
+            &file,
+            clip.offset,
+            clip.frames,
+            |chunk, sr, channels| {
+                if let Some(job)=job { job.check()?; }
+                ensure(
+                    sr == clip.sample_rate && chunk.iter().all(|v| v.is_finite()),
+                    "素材采样率变化或含无效采样",
+                )?;
+                if paused {
+                    return Ok(());
+                }
+                pending.extend_from_slice(chunk);
+                while start < clip.frames {
+                    let right = (start + step + rate).min(clip.frames);
+                    let len = (right - left) as usize * channels;
+                    let Some(pcm) = pending.get(..len) else { break };
+                    let mut identity = Sha256::new();
+                    identity.update(format!(
+                        "{ALGORITHM}/{LONG}/{sr}/{channels}/{}/{}/{}",
+                        clip.offset + left,
+                        right - left,
+                        start - left
+                    ));
+                    for value in pcm {
+                        identity.update(value.to_le_bytes());
+                    }
+                    let key = super::project_assets::hex(&identity.finalize());
+                    hash.update(key.as_bytes());
+                    if let Some(limit) = budget {
+                        let path = cache.join(format!("{key}.notes"));
+                        let checksum = |body: &[u8]| {
+                            Sha256::new()
+                                .chain_update(key.as_bytes())
+                                .chain_update(body)
+                                .finalize()
+                        };
+                        let refresh=job.is_some_and(|j|j.redo.as_ref().is_some_and(|r|r.start<right && left<r.end));
+                        let cached = if refresh {None} else {std::fs::read(&path).ok()}.and_then(|data| {
+                            let (sum, body) = data.split_at_checked(32)?;
+                            if checksum(body)[..] != *sum {
+                                return None;
+                            }
+                            serde_json::from_slice::<Vec<DetectedNote>>(body).ok()
+                        });
+                        let block = if let Some(hit) = cached {
+                            run.reused += 1;
+                            hit
+                        } else {
+                            if run.computed >= limit {
+                                paused = true;
+                                break;
+                            }
+                            let notes = if pcm.iter().all(|&s| s == 0.) {
+                                vec![]
+                            } else if channels == 1 {
+                                pitch::analyze(pcm, &[], sr)
+                            } else {
+                                let (mid, side): (Vec<_>, Vec<_>) = pcm
+                                    .chunks_exact(2)
+                                    .map(|f| (f[0] * 0.5 + f[1] * 0.5, f[1] * 0.5 - f[0] * 0.5))
+                                    .unzip();
+                                pitch::analyze(&mid, &side, sr)
+                            };
+                            if let Some(job)=job {job.check()?;}
+                            std::fs::create_dir_all(&cache)?;
+                            let bytes = serde_json::to_vec(&notes)?;
+                            write_file(&path, |out| {
+                                out.write_all(&checksum(&bytes))?;
+                                out.write_all(&bytes)?;
+                                Ok(())
+                            })?;
+                            run.computed += 1;
+                            serde_json::from_slice(&bytes)?
+                        };
+                        windows::stitch(
+                            &mut run.notes,
+                            block,
+                            left as f64 / rate as f64,
+                            start as f64 / rate as f64,
+                        );
+                    }
+                    if let Some(job)=job {job.done.store(run.computed+run.reused,std::sync::atomic::Ordering::Relaxed);}
+                    start += step;
+                    if start >= clip.frames {
+                        break;
+                    }
+                    let next = start - rate;
+                    pending.drain(..(next - left) as usize * channels);
+                    left = next;
+                }
+                Ok(())
+            },
+        )?;
+        if paused {
+            return Ok(run);
+        }
+        ensure(start >= clip.frames, "转录未读到完整素材")?;
+        run.id = super::project_assets::hex(&hash.finalize());
+        run.notes
+            .sort_by(|a, b| a.start_s.total_cmp(&b.start_s).then(a.pitch.cmp(&b.pitch)));
+        pitch::connect_voices(&mut run.notes);
+        Ok(run)
+    }
+}
+impl Query {
+    fn analyze_long(&self, wb: &Workbench, song: &Song) -> Result<Value> {
+        let (_, clip) = song.audio_clip(self.window.clip).ok_or("未找到音频片段")?;
+        let limit = self.limit.unwrap_or(64);
+        let offset = self.offset.unwrap_or(0);
+        let cutoff = self.below_confidence.unwrap_or(1.);
+        check_role(self.role.as_deref())?;
+        ensure(
+            self.stem.is_none()
+                && self.follow_at_s.is_none()
+                && self.voice_id != Some(0)
+                && (1..=256).contains(&limit)
+                && (0.0..=1.).contains(&cutoff)
+                && matches!(self.focus, None | Some(Focus::Notes)),
+            "长曲使用原始音频和 notes，每页 1–256 个事件",
+        )?;
+        let run = self.window.long(wb, clip, Some(6))?;
+        let complete = !run.id.is_empty();
+        let mut result = json!({"algorithm":LONG,"complete":complete,"blocks":run.total,
+            "reused":run.reused,"computed":run.computed,"source":{"clip":clip.id,"start_frame":clip.offset,
+            "end_frame":clip.offset+clip.frames,"sample_rate":clip.sample_rate,"clip_offset_s":0.0,
+            "duration_s":clip.frames as f64 / f64::from(clip.sample_rate)}});
+        if !complete {
+            result["next_action"] = json!("用相同参数再次调用 analyze_transcription 续算");
+            return Ok(result);
+        }
+        result["source"]["source_id"] = json!(run.id);
+        let filtered: Vec<_> = run
+            .notes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| {
+                n.confidence <= cutoff
+                    && self.role.as_ref().is_none_or(|r| n.role == *r)
+                    && self.voice_id.is_none_or(|v| n.evidence["voice"] == v)
+            })
+            .collect();
+        result["total"] = json!(filtered.len());
+        result["notes"] = json!(
+            filtered
+                .iter()
+                .skip(offset)
+                .take(limit)
+                .map(|(id, n)| {
+                    let mut row = json!(n);
+                    row["index"] = json!(id);
+                    row["voice_id"] = n.evidence["voice"].clone();
+                    let frame = |t: f64| clip.offset + (t * clip.sample_rate as f64).round() as u64;
+                    row["source_frames"] = json!([frame(n.start_s), frame(n.end_s)]);
+                    row
+                })
+                .collect::<Vec<_>>()
+        );
+        result["next_offset"] = json!(offset.checked_add(limit).filter(|&i| i < filtered.len()));
+        Ok(result)
     }
 }

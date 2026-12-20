@@ -642,6 +642,10 @@ impl Conversation {
         let prompt = prompt.trim();
         ensure(!prompt.is_empty(), "请输入制作指令")?;
         self.poll_stopping();
+        ensure(self.stopping.is_none(), "上一任务正在结算，请稍后重试")?;
+        let quota=self.store.borrow().quota;
+        ensure(quota.tasks.is_none_or(|n|quota.tasks_used<n) && quota.tokens.is_none_or(|n|quota.tokens_used<n),
+            "工程共享任务或 Token 配额已用完，请在用量与上下文中调整")?;
         let is_goal = goal_candidate.is_some();
         let isolated = is_goal || options.mode == Mode::Review;
         let memory_enabled = !self.store.borrow().memory_disabled;
@@ -772,6 +776,7 @@ impl Conversation {
             review_evidence: (0..options.review_windows.len().max(1)).map(|_|candidate_review::ReviewEvidence::new(&options.review_groups)).collect(),
             sandbox,
             anchor,
+            section,
             options: options.clone(),
             goal_candidate,
             goal_exclusions: Vec::new(),
@@ -833,7 +838,9 @@ impl Conversation {
             tool_calls: Vec::new(),
             candidate_groups: Vec::new(),
         });
+        self.store.borrow_mut().quota.tasks_used=quota.tasks_used.saturating_add(1);
         if let Err(error) = self.save() {
+            self.store.borrow_mut().quota.tasks_used=quota.tasks_used;
             self.transcript.entries.pop();
             self.transcript.trace.pop();
             if is_goal && let Some(goal) = self.transcript.goal.as_mut() {
@@ -1795,6 +1802,7 @@ struct Run {
     review_evidence: Vec<candidate_review::ReviewEvidence>,
     sandbox: Option<Sandbox>,
     anchor: Option<(u32, u32)>,
+    section: Option<u32>,
     options: RunOptions,
     goal_candidate: Option<Candidate>,
     goal_exclusions: Vec<String>,

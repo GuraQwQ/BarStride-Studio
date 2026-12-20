@@ -31,6 +31,7 @@ mod drum_pads;
 pub mod devices;
 pub mod engine;
 pub mod render;
+mod delivery;
 mod music;
 mod mix_recipe;
 pub mod arrangement_edit;

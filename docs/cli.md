@@ -1,5 +1,19 @@
 # JSONL CLI
 
+## 迁移、复核与确认交付
+
+下列操作均为工作台 `dispatch` 动作。路径使用绝对路径。先读取最新快照中的 ID 和版本。受限 Agent 不得替用户采纳。
+
+- `collect_project` 写入新目录，`collection.json` 列出工程、可选会话、受管音频与 SFZ 包、跳过项、插件槽和音色包。外部插件需在目标机安装，归集工程每次重开都要逐槽恢复。可用 `relink_plugin` 指定 track、slot 和同类插件的本机 path。启动中断或显式安全模式先处理其安全限制。
+- `verify_package` 传 directory，核对归集目录或含 `manifest.json` 的总混分轨目录。快照看 `packageCheck`，紧凑回执看 `package_check`。检查 complete、checked、issues 和外部依赖。SHA-256 用于检查完整性，不证明来源可信。旧清单缺少摘要需重新生成。原包编辑后摘要会改变。
+- `restore_folder` 的 directory 指向备份中同名工程的 `.barstride-audio` 目录。仅恢复同名同摘要素材，逐项检查 restored、unresolved，再核验。若归集时已 skipped，补件后重新归集。
+- `measure_loopback` 传原始录音 clips、预期 tick 以及可选 threshold（默认 0.25）。读取 loopback.inputs 各声道的 delta_frames 与 spread_frames，漏检为 null。正数为迟到。只测量，不改校正值。`retry_capture` 在释放空间或修复恢复队列后重试采集日志。
+- `probe_playback` 可指定起点 start（tick）。轮询 probe，`cancel_probe` 取消。独立虚拟设备运行 375 个 256 帧回调，检查两声道最大块 RMS、替代音色、回调超时、插件延迟快照和变化。实际播放仍在宿主进程内。
+- `analyze_long` 传原始音频 clip，选传 redo 如 `[48000,96000]`，按相对片段的起止帧重算涉及的分析窗。`cancel_long` 协作取消。轮询 longAnalysis，紧凑回执为 long_analysis。完成时返回 computed、reused 与最多 64 个 risks。stale 要按最新片段重算。
+- `switch_take` 从 project.layout.comps 取 group、output（该行 track）、stamp，传零基 index 与同批同输入的替换 clip。重选后刷新快照。联动组整体更新，原录音保留。
+- `arrange` 的 edit 用 `load_template`，传 name 和 template，template 为源工程快照中的内置模板对象。只迁移演奏法可用 `{"op":"import_articulations","track":3,"entries":{"短奏":[0,1,3]}}`。同名不同值会拒绝。
+- `deliver_goal` 仅在用户已明确确认当前最终存档及输出后调用。传当前 revision、review_id（candidate.reviewId）、新 directory 和含总混与至少一种可用分轨的 spec。要求自动保存。先检查候选和资源，再整体采纳，最后异步导出。轮询 exportJob。采纳成功后即使导出失败也保留修订，可对当前修订用 `start_stems` 重试。清单 delivery 记录任务、存档、审查版本、预算实耗和费用未知标志，未知金额为 null。普通采纳不会自动交付。
+
 ## 逐轨录音、演奏法和逐音审查 · 开发版
 
 以下均为用户工作台的 `dispatch` 动作。录音使用同一设备时钟。设备设置最多启用 32 路输入、2 路输出。先用 `add_audio_track` 建轨，再用实际轨道 ID 替换示例。
@@ -13,11 +27,42 @@
 - `inputs` 全量替换，空数组断开。channel 是已启用输入的零基序号，桌面显示从 1 开始。stereo 默认 false，立体声对从偶数序号起，不可重复使用同一通道。armed 默认 false。monitor 可选 off（默认）、auto（待命时）、in（常开）。开启软件监听前先检查耳返与硬件直通。切换设备或重开工程需重绑。单轨 `start_recording` 录音和麦克风哼唱前先断开逐轨输入。
 - `start` 和可选 `end` 使用工程 tick，区间左闭右开。不传 end 就手动停止。指定 end 时轮询快照触发收尾并按时间图裁到边界。looping 默认 false，循环多遍要求指定至少两秒的范围，用 stop_recording 收尾。第二遍起保留在独立静音轨，整组一次撤销。设备或部分文件异常时检查 recordingPending 和 syncError，核对后用 stop_recording 重试或明确 cancel_recording 放弃。完整快照看 trackInputs、bankActive 和 punchEnd。
 - `comp_takes` 的 segments 为 2–128 段，每项给出 clip 和绝对 start、end。按时间递增且相接或交叠，最多两段重叠，交叠处交叉淡化。仅使用未冻结、未循环、未伸缩移调的原始音频。created 返回新静音轨，源轨仍保留。
-- `remap_cc` 的 clip、from、to 把整条曲线迁到空 CC。普通 CC 支持 cc0–cc119，值 0–127，通道模式消息不在其中。pitch_bend 是独立的 14 位弯音。RPN / NRPN 组合消息按顺序保留，不用单条曲线改写。标准 MIDI 文件按轨道和通道拆分导入，导出分配通道和音色，未保留原始 Program 序列。
+- `remap_cc` 的 clip、from、to 把整条曲线迁到空 CC。普通 CC 支持 cc0–cc119，值 0–127，通道模式消息不在其中。pitch_bend 是独立的 14 位弯音。RPN / NRPN 组合消息按顺序保留，不用单条曲线改写。标准 MIDI 文件按轨道和通道拆分导入，导出保留显式通道和 Program 序列，自动通道按余量分配。
 - `perform_notes` 传 clip、音符 ID 数组 ids 及 style。style.kind 取 legato（到下个选中起音）、staccato（时值减半）、swing（另传 ticks 1–240，延后正八分反拍并保留结束位置）、keyswitch（另传 pitch 0–127，在首个选中音之前插入不超过 60 tick 的切换音）。切换键功能取决于目标乐器。
 - 转录候选从完整快照 candidate.groups 定位 group，从 previewTracks 取音符 ID。带顶层 if_review 调用 `inspect_transcription_note`，传 group、note 和可选 listen。listen 为 true 时播放原声对应区间。完整快照 candidate.noteReview 给出绝对起止帧、频谱峰 peaks 和单声部 pitch 估计，重算最多取前两秒。使用 `edit_humming_candidate` 明确修正后刷新快照，正式写入仍需用户确认。doubtfulNotes 为低置信起音的 [片段内 tick, 音高]。整组试听用 `audition_humming` 的可选 group。
 
-## 多轨制作 · 格式 10
+## 多轨制作 · 格式 11
+
+### 连续编辑、录音素材和控制
+
+以下示例的 ID 取自当前快照。编辑命令适用于用户工作台。Agent 通过候选提案，不直接改正式工程。
+
+```json
+{"op":"dispatch","action":{"kind":"arrange","edit":{"op":"region_gain","clip":4,"start":960,"end":2880,"gain_db":-3}}}
+{"op":"dispatch","action":{"kind":"arrange","edit":{"op":"tag_media","clip":4,"tags":["鼓","主歌"]}}}
+{"op":"dispatch","action":{"kind":"arrange","edit":{"op":"place_media","clip":4,"track":3,"start":7680}}}
+{"op":"dispatch","action":{"kind":"arrange","edit":{"op":"midi_channel","track":1,"channel":13}}}
+{"op":"dispatch","action":{"kind":"arrange","edit":{"op":"articulation","clip":2,"tick":0,"name":"拨奏","bank":[1,32,97]}}}
+{"op":"dispatch","action":{"kind":"arrange","edit":{"op":"save_template","track":1,"name":"拨弦"}}}
+{"op":"dispatch","action":{"kind":"arrange","edit":{"op":"load_template","name":"拨弦"}}}
+```
+
+- 区域增益为绝对 dB，按工程 tick 拆出选区，一次撤销。边界落入淡化时拒绝。桌面可就近按波形峰值提示拆分。循环前设置锚点，移动、剪裁和拆分保留映射。选区、片段与播放头都应按新快照 ID 重新定位。
+- 媒体池显示当前使用中的音频片段。用 `preview_take` 预听，按原片段区间和处理参数放置到音频轨，多个片段共用同一文件的标签。空标签清除。模板可跨工程导入，限内置音源与内置效果，保留推子、声像、通道与演奏法。片段、路由、自动化、静音和独奏不复制。用 `delete_template` 传 name 移除。非空标签与模板见 `project.layout.tags` 和 `templates`。
+- 通道 1–16，null 恢复自动。演奏法的 tick 相对片段，三值均为 0–127，依次写 CC0、CC32、Program。音色切换控制器名为 `program`。轨道快照含 midiChannel 和 articulations。SMF 导入保留通道和程序顺序。自动分配跳过显式通道，自动鼓轨使用通道 10。显式共享通道会共享音色与控制状态。内置音源不保证响应任意换音。
+- 自动化曲线面板支持发送与插件。发送目标 `{"kind":"send","bus":5}` 接收 −60 至 6 dB 的整数。插件目标 `{"kind":"plugin","effect_id":8,"parameter":0}` 接收 0–1000000，乐器省略 effect_id。先查询可写且支持自动化的参数。Latch 下的 MIDI Learn 需要 Web MIDI 设备权限，首次 CC 绑定设备、通道和控制号，后续在播放中写入，切换目标或关闭面板即断开。本机按工程和参数保存映射，手动重连或忘记。可选择输出端口回传当前值。
+
+### 长曲与制作候选
+
+```json
+{"op":"analyze_transcription","clip":4,"backend":"dsp_long","focus":"notes","limit":32}
+{"op":"dispatch","action":{"kind":"agent_control","operation":{"op":"project_quota","tasks":8,"tokens":75000,"reset":false}}}
+```
+
+- 处理完整原始音频片段，最长 1800 秒。每次最多新算 6 个 30 秒块。按相同参数续算至 complete 为 true，blocks、computed、reused 分别为总块数、本次新算与复用数。完成后用 offset 翻页，notes 的 index 为未筛选序号。传 `backend=dsp_long` 和完整 `source.source_id` 作为 expected_source 给 `propose_audio_transcription`，沿用 corrections 与 voice_id。保留原时间，不能叠加分离、跟随或节拍校正。缓存损坏先重新分析，`clean_stretch_cache` 也清理长曲检测缓存。
+- `inspect_song` 和 Agent 的 `inspect_song_overview` 提供音频 take、tags 与轨道 comp 来源。音频计划每个 comp 独占一个 lane，指定已有音频 track 或 new_track。segments 含 2–63 个 {clip,start,end}，用工程绝对 tick 连续排列，最多两段重叠，交叠生成淡化审查组。曲线操作 curve 只用于已有音频轨，target 选 volume、pan、send，points 提供 2–128 个严格递增的全曲 tick 和归一化整数 value。两侧补回读点，遇到无法保留的贝塞尔边界会拒绝。受限脚本写曲线还需 ramp 授权。
+- `project_quota` 在各对话与重开间累计启动的任务和提供方已报 Token。省略或 null 取消对应限制，reset 明确置 true 才清零。见 conversation.project_quota。启动时检查，单个在途任务可能超出阈值。Goal 自己的时间、花费和渲染限制仍生效。未报告费用保持未知。
+
 
 在桌面编排顶部打开“整理”，可选择多轨和多个片段。录音分层及重选在音频轨的“录音输入与选段”中。自动化录制模式在调音台通道条上。下列动作使用用户工作台 `dispatch`，不向受限 Agent 开放直接写入权限。
 
@@ -32,13 +77,13 @@
 
 - 用实际稳定 ID 替换示例。folder 以名称创建或加入同名文件夹，空名称移出，轨道不改路由。fold 传文件夹 id 和 collapsed。reorder 保留选中轨相对顺序，before 为空时移至末尾。rename 传 tracks 和 prefix，按工程顺序编号。shift 在一次事务里平移所选片段，涉及拉伸时轮询 stretchProcessing、stretchError。
 - marker 的 end 可省略。remove_marker 传 id。完整快照 `project.layout` 与精简回执 `layout` 包含 folders、markers、takes、comps。文件夹和标记创建时返回 created。文件夹只控制编排可见性，音频 Bus 单独配置。
-- 新版按格式 10 保存当前工程和历史。格式 8、9 的编排元数据初始为空，保留原有片段和历史。旧候选内嵌的只读工程保留原始版本。需用旧版本回退时先备份工程、会话及素材目录。
+- 新版按格式 11 保存当前工程和历史，读入格式 10 时保留原编排和录音归属。格式 8、9 的编排元数据初始为空，保留原有片段和历史。旧候选内嵌的只读工程保留原始版本。需用旧版本回退时先备份工程、会话及素材目录。
 
 ### 采集与可重选合成
 
 - 录音先写入同名 `.barstride-capture.json`。进程异常退出后，重开检查批次、源轨和遍次，读取可用 WAV。未回填长度的 24 位 PCM 尝试复制并修复，原件由保护标记保留。停止前未完成分遍的循环可能恢复为连续原声。遇文件占用或空间不足，解除障碍后再重开。恢复沿用 recordingPending 和 stop_recording。不要在恢复前移除侧车文件。
 - `audio_devices` 的 audioDevices 返回 xruns、last_xruns、last_overloads、residual_frames、calibration_error。计数为负表示无可用读数。硬件与设备管理器计数可能包含相同事件，不能相加。用同一脉冲物理回送测出录制相对源的残差，偏晚为正。首次校准前使残差为零。用 `calibrate_input` 传刚回读的 active 作为 config 和有符号 residual_frames（总校正值，最多半秒），按本机设备、通道、采样率和缓冲保存，后续录制生效。
-- `preview_take` 传 clip、start、end 独听源区间。comp_takes 增加可选 linked 和 track。先用同一输入的各遍指定 segments，linked=true 自动查找同批其他输入对应遍次。错位、缺遍及越界时拒绝整组。默认新建静音轨，created 是合成组首轨。传这个 ID 为 track 可更新同一组。已有手改、源片段改变或联动批次不符时需另建。旧录音仍可手工选段，不能仅凭轨名推断联动关系。
+- `preview_take` 传 clip、start、end 独听源区间。comp_takes 增加可选 linked 和 track。先用同一输入的各遍指定 segments，linked=true 自动查找同批其他输入对应遍次。错位、缺遍及越界时拒绝整组。默认新建静音轨，created 是合成组首轨。传这个 ID 为 track 时须带上首轨最新 stamp 才能更新同一组。已有手改、源片段改变或联动批次不符时需另建。旧录音仍可手工选段，不能仅凭轨名推断联动关系。
 
 ### 播放写入与交付
 
@@ -48,19 +93,19 @@
 ```
 
 - 先在正式工程关闭循环并播放。音量值为 −60 至 6 dB 整数，pan 为 −100 至 100。引擎提供 tick，同一时刻后值覆盖。touch 松手结束，latch 松手保持，直到停止或 `finish_automation`。cancel=true 可取消，带 track、target 能核验归属。快照 automationWrite 指示当前写入。一轮只写一个参数、一次撤销。联动包络须先解除联动。写入不能跨越需要改变选区外形状的贝塞尔边界。
-- 上次 VST3 初始化中断后会提示按槽恢复。命令 `retry_plugin_startup` 只允许下次打开再尝试正常加载，本会话仍按槽授权。涉及外部插件的离线文件导出、分轨和回轨使用子进程。播放、手动恢复及冻结仍可能在宿主内运行。可取消任务用 start_export 或 start_stems 并轮询 exportJob，取消用 cancel_export。同步命令会等待完成。插件进程连续 120 秒无响应时中止。导出前后复核素材，自动尾音在预热后解析，监测延迟和尾音变化。单文件发布中断后再次导出到相同路径时核对清单与音频摘要。
+- 上次 VST3 初始化中断后会提示按槽恢复。命令 `retry_plugin_startup` 只允许下次打开再尝试正常加载，本会话仍按槽授权。涉及外部插件的离线文件导出、分轨、回轨及冻结渲染使用子进程。播放和手动恢复仍在宿主内运行。可取消任务用 start_export 或 start_stems 并轮询 exportJob，取消用 cancel_export。同步命令会等待完成。插件进程连续 120 秒无响应时中止。导出前后复核素材，自动尾音在预热后解析，监测延迟和尾音变化。单文件发布中断后再次导出到相同路径时核对清单与音频摘要。
 
 ## 音频制作与恢复 · 开发版
 
-工程格式 9 引入局部对拍。当前保存格式为 10。
+工程格式 9 引入局部对拍。当前保存格式为 11。
 
 以下操作使用工作台的 `dispatch`，由用户执行。受限外部 Agent 只能通过已授权的候选工具提案。涉及异步任务时轮询快照，开始成功只代表已受理。
 
 - `slice_sample` 可选 `boundaries`，按原 WAV 的绝对帧填写首尾在内的 count + 1 个边界。首尾与已应用采样区间一致，每片至少两帧，不能同时设 transient 为 true。可选 `midi_start` 指定工程起始 tick，按时间图映射各切点并生成 MIDI，鼓垫和 MIDI 一起撤销。`preview_slice` 传 track、key、from、to 试听原声半开区间，不套用鼓垫音色参数。
-- `set_audio_warp` 传 clip 和 markers。每个锚点是 [原文件绝对帧, 片段内目标 tick]，两列都须严格递增，首尾隐含，最多 128 个，限非循环音频。首次设置沿用当前拍长。空数组删除局部锚点，保留整体拍长。剪裁、拆分和循环前先清除锚点。轮询 stretchProcessing 与 stretchError。快照 audio 含 sourceOffset、sourceLength 和 warp。Agent 用 `propose_audio_plan` 的 edit.warp 提交候选。
+- `set_audio_warp` 传 clip 和 markers。每个锚点是 [原文件绝对帧, 片段内目标 tick]，两列都须严格递增，首尾隐含，最多 128 个，限非循环音频。首次设置沿用当前拍长。空数组删除局部锚点，保留整体拍长。裁剪和拆分保留内部锚点。循环重复单周期，快照 warpPhase 表示循环内起始 tick。轮询 stretchProcessing 与 stretchError。快照 audio 含 sourceOffset、sourceLength 和 warp。Agent 用 `propose_audio_plan` 的 edit.warp 提交候选。
 - `bounce_track` 传 track 和可选 spec，使用 WAV 导出规格，取推子后信号，保留上游及侧链，截断目标输出总线、发送和主链。保留原轨并创建默认静音的新音频轨。轮询 exportJob 的 running、error、bounce_track 和成功时的 bounce_clip，可用 `cancel_export`。渲染期间修订变更则取消提交。
 - `barstride --project <工程.bar> --safe-plugins` 以独占安全模式打开。桌面可用 `--safe-plugins <工程.bar>` 启动。快照 safePlugins、skippedPlugins 标出跳过的槽，精简上下文用 safe_plugins、skipped_plugins。保存前后保留原状态。用户显式 `restore_plugin` 传 track 和 slot 逐个实际加载，主输出 track=0，乐器 slot=0。恢复只作用于本次会话。未恢复的 VST3 不用于正式渲染。安全模式暂不做旧插件类迁移和暂存参数探测。加载故障插件仍可能导致宿主退出。
-- 全工程计划 `submit_plan` 新增 `action:"audio_plan"`，同名参数复用音频编排 lanes。按正式工程原片段、时间和素材摘要复核，当前步骤不能引用计划先前新建的片段 ID。Goal 可在预算内使用 analyze_mix 复核当步投影，source=original 指本步工作副本。遇到检查点冲突，先看 resume_milestone 与原因，再决定继续或重新拟定计划。不得自动采纳。
+- 全工程及限定小节的计划 `submit_plan` 支持 `action:"audio_plan"`，同名参数复用音频编排 lanes。按正式工程原片段、时间和素材摘要复核，当前步骤不能引用计划先前新建的片段 ID。Goal 可在预算内使用 analyze_mix 复核当步投影，source=original 指本步工作副本。遇到检查点冲突，先看 resume_milestone 与原因，再决定继续或重新拟定计划。不得自动采纳。
 
 ```json
 {"id":1,"op":"dispatch","action":{"kind":"slice_sample","track":1,"key":36,"count":3,"boundaries":[0,12000,36000,48000],"midi_start":0}}

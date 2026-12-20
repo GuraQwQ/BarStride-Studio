@@ -81,6 +81,15 @@ impl Impact {
             .find(|(t, _)| *t == target)
             .map_or(&[][..], |(_, p)| p.as_slice());
         // 插值会改变相邻控制点之间的整段，首末点以外仍保持端点值。
+        // 空泳道的首尾若回到静态值，外推区间没有参数变化。
+        if prior.is_empty() && let (Some(first),Some(last))=(points.first(),points.last())
+            && let Some(t)=song.tracks.iter().find(|t|t.id==track)
+            && let Ok(base)=crate::studio::automation_write::mix_base(t,target)
+            && first.value==base && last.value==base {
+            let left=if first.curve==crate::studio::song::AutomationCurve::Step {points.get(1).unwrap_or(first).tick} else {first.tick};
+            self.span(left,last.tick);
+            return;
+        }
         let left = prior
             .iter()
             .zip(points)

@@ -30,7 +30,7 @@ pub(super) fn analyze(samples: &[f32], side: &[f32], rate: u32) -> Vec<DetectedN
     notes
 }
 
-fn stitch(notes: &mut Vec<DetectedNote>, block: Vec<DetectedNote>, offset: f64, seam: f64) {
+pub(super) fn stitch(notes: &mut Vec<DetectedNote>, block: Vec<DetectedNote>, offset: f64, seam: f64) {
     // 由起音所在主窗负责发音。只在相邻窗之间一对一匹配，保留同音叠奏和重新起音。
     let mut crossing: Vec<_> = notes
         .iter()

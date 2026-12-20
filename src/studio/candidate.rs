@@ -570,6 +570,10 @@ impl CandidateGroup {
         }
     }
 
+    pub(super) fn reads_protected_audio(&self, song:&Song) -> bool {
+        self.changes.iter().flat_map(audio_sources).flatten().any(|id|song.clip_agent_locked(id))
+    }
+
     fn project(&self, song: &Song) -> Result<(Song, Option<(u32, u32)>)> {
         self.check_scope(song)?;
         let mut pending = song.clone();
@@ -1659,8 +1663,10 @@ fn project_dependency(before: &Song, current: &Song, change: &Change) -> bool {
         | Change::RemoveEffect { track: id, .. }
         | Change::PluginState { track: id, .. }
         | Change::PluginParameter { track: id, .. }
-        | Change::SetAutomation { track: id, .. }
-        | Change::SetMixAutomation { track: id, .. } => track(*id),
+        | Change::SetAutomation { track: id, .. } => track(*id),
+        Change::SetMixAutomation {track:id,lane} => track(*id) && before.timing()==current.timing()
+            && !current.automation_clips.iter().any(|c|c.linked_to(super::song::ParamRef{track:*id,target:lane.target}))
+            && current.tracks.iter().find(|t|t.id==*id).is_none_or(|t|t.audio_clips.iter().all(|c|!current.clip_agent_locked(c.id))),
         Change::MoveClip { clip: id, .. }
         | Change::ResizeClip { clip: id, .. }
         | Change::DeleteClip { clip: id }

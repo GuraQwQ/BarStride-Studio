@@ -6,12 +6,13 @@
   import { clamp, gridPosition, gridTick } from './editor-grid';
   import type { GridUnit } from './editor-grid';
 
-  let { track, name, tracks, clips, parameters, timeline, ticks, tick, snap, busy, onAct }: {
+  let { projectPath, playing, track, name, tracks, clips, parameters, timeline, ticks, tick, snap, busy, onAct }: {
+    projectPath:string;playing:boolean;
     clips: Snapshot['project']['automationClips'];
     track: Pick<Track, 'id' | 'effects' | 'sends' | 'mix' | 'automation' | 'mixAutomation' | 'detachedAutomation'>
-      & Partial<Pick<Track, 'frozen' | 'kind' | 'instrument' | 'instrumentProfile' | 'instrumentMacros'>>;
+      & Partial<Pick<Track, 'frozen' | 'kind' | 'instrument' | 'instrumentUid' | 'instrumentProfile' | 'instrumentMacros'>>;
     name: string; tracks: Track[]; parameters: Snapshot['pluginParameters']; timeline: Timeline;
-    ticks: number; tick: number; snap: GridUnit | 'off'; busy: boolean; onAct: (action: StudioAction) => void;
+    ticks: number; tick: number; snap: GridUnit | 'off'; busy: boolean; onAct: (action: StudioAction) => Promise<boolean>;
   } = $props();
 
   const scale = 1_000_000;
@@ -23,6 +24,99 @@
   let selection = $state<number[]>([]);
   let drag = $state<{ pointer: number; from: AutomationPoint; startX: number; startY: number; next?: AutomationPoint[] }>();
   let box = $state<{ pointer: number; start: number; end: number; top: number; bottom: number }>();
+  let mode = $state<'read'|'touch'|'latch'>('read');
+  const sourceTrack = $derived(track.id);
+  type Binding = {device:string;status:number;cc:number};
+  let access = $state.raw<MIDIAccess>();
+  let inputs = $state.raw<MIDIInput[]>([]);
+  let outputs = $state.raw<MIDIOutput[]>([]);
+  let binding = $state<Binding>();
+  let outputId = $state('');
+  let saved = $state<Binding>();
+  let online = $state(false);
+  let mapping = $state('');
+  let midiError = $state('');
+  let pending = 0;
+  let sampleId=0;
+  let sampling=$state(false);
+  let applied=$state<number>();
+  $effect(()=>{ if(!playing){sampleId++;sampling=false;applied=undefined;} });
+  function disconnect() {
+    pending++;
+    sampleId++;sampling=false;applied=undefined;
+    for (const input of inputs) input.onmidimessage = null;
+    access?.removeEventListener?.('statechange',refreshPorts);
+    access=undefined;
+    binding=undefined;
+    outputId='';
+    inputs = [];
+    outputs=[];
+    mapping = '';
+  }
+  $effect(() => {
+    void source; void parameterIndex; void mode;
+    const id=bindingKey;
+    midiError='';
+    saved=undefined;
+    try {
+      const v=JSON.parse(localStorage.getItem(id)??'null');
+      if(v && typeof v.device==='string' && Number.isInteger(v.status) && v.status>=176 && v.status<=191 && Number.isInteger(v.cc) && v.cc>=0 && v.cc<120) saved=v;
+    } catch { midiError='无法读取本机控制器映射'; }
+    return disconnect;
+  });
+  function write(value:number, release:boolean) {
+    if (!target || mode==='read' || locked) return;
+    const raw = target.kind==='pan' ? value*200/scale-100 : target.kind==='volume'||target.kind==='send'
+      ? 6+20*Math.log(gainFloor+(1-gainFloor)*value/scale) : value;
+    const serial=++sampleId;
+    sampling=true;
+    const v=Math.round(raw);
+    const normalized=target.kind==='pan'?(v+100)*scale/200:target.kind==='plugin'?v:gainValue(v);
+    void onAct({kind:'write_automation',track:track.id,target,mode,value:v,release}).then(ok=>{
+      if(serial===sampleId){sampling=false;applied=ok?normalized:undefined;}
+    });
+  }
+  function refreshPorts(){
+    if(!access)return;
+    for(const input of inputs)input.onmidimessage=null;
+    inputs=Array.from(access.inputs.values()).filter(p=>p.state!=='disconnected');
+    outputs=Array.from(access.outputs?.values()??[]).filter(p=>p.state!=='disconnected');
+    online=inputs.some(p=>p.id===binding?.device);
+    for(const input of inputs)input.onmidimessage=e=>{
+      if (!e.data || e.data.length!==3 || (e.data[0]&240)!==176 || e.data[1]>=120) return;
+      const [status,cc,value]=e.data;
+      if(!binding){
+        binding={device:input.id,status,cc};
+        saved=binding;
+        online=true;
+        mapping='CC'+cc+' · Ch'+((status&15)+1);
+        try {localStorage.setItem(bindingKey,JSON.stringify(binding));}
+        catch {midiError='映射只在本次连接有效';}
+      }else if(binding.device===input.id && binding.status===status && binding.cc===cc){
+        if(playing)write(value*scale/127,false);
+      }
+    };
+  }
+  async function learn(reconnect=false) {
+    midiError='';
+    if(access)return disconnect();
+    const request=++pending;
+    try {
+      const ports=await navigator.requestMIDIAccess();
+      if(request!==pending)return;
+      access=ports;
+      binding=reconnect?saved:undefined;
+      if(binding)mapping='CC'+binding.cc+' · Ch'+((binding.status&15)+1);
+      ports.addEventListener?.('statechange',refreshPorts);
+      refreshPorts();
+    }catch {if(request===pending)midiError='未找到可用的 Web MIDI 输入，请检查设备与授权';}
+  }
+  function feedback(){
+    const output=outputs.find(o=>o.id===outputId);
+    if(!binding || !output || sampling)return;
+    try{output.send([binding.status,binding.cc,Math.round(clamp((applied??playedValue)/scale,0,1)*127)]);}
+    catch{midiError='反馈发送失败，请检查 MIDI 输出';}
+  }
   const master = $derived(track.id === 0);
 
   const sends = $derived(track.sends.map(send => ({ ...send, name: tracks.find(bus => bus.id === send.bus)?.name || `Bus ${send.bus}` })));
@@ -42,6 +136,8 @@
     && parameters.effectId === (pluginEffect?.id ?? null) ? parameters.items.filter(item => item.automatable) : []);
   const item = $derived(parameterOptions.find(value => value.index === parameterIndex) ?? parameterOptions[0]);
   const target = $derived(mixTarget ?? (item ? { kind: 'plugin' as const, effect_id: pluginEffect?.id, parameter: item.index } : null));
+  const bindingKey = $derived('barstride.midi.v1.'+JSON.stringify([projectPath,sourceTrack,target,
+    pluginEffect ? (pluginEffect.type==='vst3' ? [pluginEffect.id,pluginEffect.path,pluginEffect.class_uid] : [pluginEffect.id,pluginEffect.effect]) : plugin ? [track.instrument,track.instrumentUid] : null, item?.name]));
   const available = $derived(Boolean(target));
   const switched = $derived(mixTarget?.kind === 'mute' || mixTarget?.kind === 'bypass');
   const locked = $derived(busy || ((plugin || switched || mixTarget?.kind === 'macro') && track.frozen));
@@ -301,6 +397,40 @@
     {:else}<button type="button" onclick={() => changeSource(source)}>读取可自动化参数</button>{/if}
   {/if}
   {#if target}
+    {#if !master && ['volume','pan','send','plugin'].includes(target.kind)}
+      <div class="automation-tools">
+        <select aria-label="曲线写入模式" bind:value={mode} disabled={locked}>
+          <option value="read">Read</option><option value="touch">Touch</option><option value="latch">Latch</option>
+        </select>
+        {#if mode!=='read'}
+          <input aria-label="录制当前参数" type="range" min="0" max={scale} value={playedValue} disabled={locked}
+            oninput={e=>write(e.currentTarget.valueAsNumber,false)} onchange={e=>write(e.currentTarget.valueAsNumber,true)}
+            onpointercancel={()=>target && onAct({kind:'finish_automation',cancel:true,track:track.id,target})}/>
+          <button onclick={()=>onAct({kind:'finish_automation',cancel:false,track:track.id,target:target!})}>结束</button>
+        {/if}
+      </div>
+      {#if mode==='latch'}
+        <button type="button" aria-pressed={inputs.length>0} disabled={locked && !access} onclick={()=>learn()}
+          title="首个 CC 绑定当前参数，后续消息在播放时写入。再次点击解除绑定">{access ? (mapping || '等待 CC')+' · 解绑' : 'MIDI Learn'}</button>
+        {#if !access && saved}
+          <div class="automation-tools">
+            <button onclick={()=>learn(true)}>重连 CC{saved.cc}</button>
+            <button onclick={()=>{try{localStorage.removeItem(bindingKey); saved=undefined;}catch{midiError='无法清除映射';}}}>忘记映射</button>
+          </div>
+        {:else if access && binding}
+          {#if !online}<small>等待原设备重新连接</small>{/if}
+          {#if outputs.length}
+            <div class="automation-tools">
+              <select aria-label="MIDI 反馈端口" bind:value={outputId}><option value="">选择输出</option>
+                {#each outputs as o}<option value={o.id}>{o.name || o.id}</option>{/each}
+              </select>
+              <button disabled={!outputId || locked || sampling} onclick={feedback}>回传当前值</button>
+            </div>
+          {/if}
+        {:else if access && !inputs.length}<small>等待 MIDI 输入设备</small>{/if}
+        {#if midiError}<small role="status">{midiError}</small>{/if}
+      {/if}
+    {/if}
     <AutomationClips {clips} reference={{ track: track.id, target }} points={selectedPoints.length ? selectedPoints : points}
       {tracks} {timeline} start={position(tick)} {describe} {onAct} disabled={Boolean(locked)} />
     <div class="automation-tools">

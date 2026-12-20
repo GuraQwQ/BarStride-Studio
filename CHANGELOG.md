@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Verify collected projects and stems with SHA-256 manifests. Restore matching media from backups and authorize external plug-ins per slot when opening a collected project.
+- Measure loopback offsets per channel, retry interrupted captures and run a two-second playback diagnostic on a virtual device. Plug-in freezes use a separate process.
+- Cancel background DSP transcription, recompute selected blocks, audition flagged notes and change linked takes on the timeline. Updating an existing comp requires its current stamp.
+- Reconnect local Web MIDI mappings, send a CC value on request and transfer built-in templates or articulation maps between projects.
+- Explicitly accept a final Goal checkpoint and start a master and stems export. Retry export separately if publication fails.
+
+- Resume DSP note detection for clips up to 30 minutes. Reuse verified blocks and review corrections as a candidate.
+- Trim, split and loop warped audio. Apply gain to a region and split at a nearby transient.
+- Preserve MIDI channels and bank/program sequences. Write send and plugin automation and learn a controller in Latch mode where Web MIDI is available.
+- Tag and audition project clips, save built-in track templates, select multiple clips and expand take lanes.
+- Stage comp and automation proposals and set shared task and token thresholds across project conversations.
+
 - Recover interrupted recordings from a capture journal, retain originals and set a device-specific loopback correction in frames.
 - Organize tracks in folders, move clips as a batch, add time markers and revise linked microphone takes. Write volume and pan in Touch or Latch mode.
 - Reopen interrupted plugin loads with slots skipped. Render file exports with external plugins in a separate process. Playback still hosts plugins in-process.
@@ -9,7 +21,7 @@
 - Assign mono inputs or stereo pairs, monitor armed tracks and record synchronized takes. Punch in once or loop for at least two seconds. Comp source ranges with automatic crossfades to a muted track.
 - Move CC curves, shape selected notes and insert keyswitches. Check individual transcription notes against the source, inspect spectral peaks and preview a local pitch estimate.
 
-- Edit sample boundaries, create a MIDI rhythm and adjust local timing on non-looping clips. Saving upgrades projects and history to format 10. Keep a copy for older builds.
+- Edit sample boundaries, create a MIDI rhythm and adjust local timing before looping clips. Saving upgrades projects and history to format 11. Keep a copy for older builds.
 - Render a track range with tails to a new muted audio track. Use `--safe-plugins` to reopen a project with VST3 slots skipped.
 - Include audio operations in approved plans and resume interrupted checks with a cumulative render budget.
 

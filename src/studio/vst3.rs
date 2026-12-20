@@ -126,7 +126,6 @@ pub(super) fn relink(engine: &Engine, song: &mut Song, track: u32, slot: u32, pa
     if track != 0 { ensure(song.track_mut(track)?.frozen.is_none(), "请先解冻轨道")?; }
     let (_, _, _, current) = song.vst3_slots().find(|(owner, id, _, _)| (*owner, *id) == (track, slot))
         .ok_or("未找到 VST3 槽")?;
-    ensure(!engine.safe_mode(),"安全模式下关闭 VST3 重定位")?;
     let entries = Engine::probe_vst3(Path::new(&path))?;
     let selected = select(&entries, slot == 0, current.or(uid.as_deref()))?;
     ensure(uid.is_none_or(|id| id.eq_ignore_ascii_case(&selected)), "重定位须使用原有插件类")?;

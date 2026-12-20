@@ -7,6 +7,12 @@
     onAct: (action: StudioAction) => Promise<boolean>;
   } = $props();
   let dialog: HTMLDialogElement;
+  let tasks=$state<number>(), tokens=$state<number>();
+  const quota=$derived(conversation.project_quota);
+  $effect(()=>{ tasks=quota?.tasks ?? undefined; tokens=quota?.tokens ?? undefined; });
+  function setQuota(reset:boolean) {
+    void onAct({kind:'agent_control',operation:{op:'project_quota',tasks:tasks??null,tokens:tokens??null,reset}});
+  }
   const numbers = new Intl.NumberFormat('zh-CN');
   const dollars = new Intl.NumberFormat('zh-CN', { style: 'currency', currency: 'USD', maximumFractionDigits: 6 });
   const records = $derived(conversation.usage ?? []);
@@ -88,6 +94,14 @@
     <button type="button" disabled={busy || conversation.running || conversation.goal?.status === 'running' || !hasContext}
       onclick={() => onAct({ kind: 'agent_control', operation: { op: 'compact' } })}>压缩会话上下文</button>
     {#if conversation.error && hasContext}<p class="error-text" role="alert">{conversation.error}</p>{/if}
+  </section>
+  <section>
+    <h3>工程共享配额</h3>
+    <p class="subtle">本工程各对话共用。启动前检查，已启动任务可超出 Token 阈值。留空不限。</p>
+    <label>任务 · 已用 {format(quota?.tasks_used)} <input type="number" min="1" bind:value={tasks}/></label>
+    <label>Token · 已报 {format(quota?.tokens_used)} <input type="number" min="1" bind:value={tokens}/></label>
+    <button disabled={busy} onclick={()=>setQuota(false)}>更新配额</button>
+    <button disabled={busy} onclick={()=>setQuota(true)}>重置计数并应用</button>
   </section>
   <section>
     <h3>会话用量</h3>
