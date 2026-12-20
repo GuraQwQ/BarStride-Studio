@@ -10,3 +10,7 @@ Use trusted Windows x64 plugins. Add an instrument on a MIDI track or insert an 
 Scan isolation does not provide runtime isolation. A crashing or unresponsive plugin can affect the entire session. Save backups and test updates on a copy. For a timing report include sample rate, buffer size, routing, plugin version, relevant parameter changes and a short synthetic impulse example.
 
 The [audio host](../src/studio/tracktion.cpp) and [build patches](../cmake) implement the bridge to Tracktion and JUCE. The VST3 SDK license applies to the SDK. Individual plugin licenses remain separate.
+
+## Recovery in development builds
+
+Launch the desktop application with `--safe-plugins <project.bar>` or the CLI with `--project <project.bar> --safe-plugins`. Start with the project closed in other instances. VST3 slots are skipped for this session. Save a backup before restoring a slot. Restoration loads code in the host process and can crash it. Resolve skipped dependencies before rendering.

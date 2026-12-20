@@ -1,5 +1,6 @@
 <script lang="ts">
-  import type { Track, StudioAction, SampleSettings } from '../studio';
+  import { studio, type Track, type StudioAction, type SampleSettings } from '../studio';
+  import { onDestroy } from 'svelte';
 
   let { track, pitch, pad, disabled, onAct }: {
     track: number; pitch: number; pad: Track['drumPads'][string]; disabled: boolean;
@@ -12,6 +13,43 @@
   let end = $derived(draft.end_frame ?? (pad.frames || undefined));
   let count = $state(2);
   let transient = $state(true);
+  let cuts = $state<number[]>([]);
+  let segment = $state(0);
+  let waveform = $state('');
+  let message = $state('');
+  let loading = $state(false);
+  let disposed = false;
+  let midi = $state(false);
+  let start = $state(0);
+  let min = $derived(cuts[segment] + 2);
+  let max = $derived(cuts[segment + 2] - 2);
+  let span = $derived(cuts[cuts.length - 1] - cuts[0]);
+  onDestroy(() => { disposed = true; });
+
+  async function detect() {
+    loading = true;
+    cuts = [];
+    message = '';
+    try {
+      for (let i = 0; !disposed && i < 40; i++) {
+        const result = await studio.sampleSlices(track, pitch, count, transient);
+        if (!result) { await new Promise(resolve => setTimeout(resolve, 180)); continue; }
+        cuts = result.cuts;
+        segment = 0;
+        const {peaks, framesPerPeak} = result.wave;
+        waveform = Array.from({length: 300}, (_, x) => {
+          const first = Math.floor((cuts[0] + span * x / 300) / framesPerPeak);
+          const last = Math.ceil((cuts[0] + span * (x + 1) / 300) / framesPerPeak);
+          const height = Math.max(0.01, ...peaks.slice(first * 2, last * 2).map(Math.abs)) * 23;
+          return 'M' + x + ' ' + (24 - height) + 'v' + 2 * height;
+        }).join(' ');
+        return;
+      }
+      message = '波形读取超时，请重试';
+    } catch (error) { message = String(error); }
+    finally { loading = false; }
+  }
+
   const fields = [
     ['low_velocity', '最低力度', 1, 127], ['high_velocity', '最高力度', 1, 127],
     ['tune_cents', '移调 · 音分', -3600, 3600], ['pan', '声像', -100, 100],
@@ -59,13 +97,47 @@
   </fieldset>
 </form>
 {#if pitch < 51}
-  <fieldset disabled={disabled}>
+  <fieldset disabled={disabled || loading}>
     <legend>按已应用区间切片</legend>
-    <label>最多片数<input type="number" min="2" max={52 - pitch} bind:value={count} /></label>
-    <label><input type="checkbox" bind:checked={transient} />瞬态切片，关闭则等分</label>
-    <button class="primary" disabled={!Number.isInteger(count) || count < 2 || count > 52 - pitch}
-      onclick={() => void onAct({kind:'slice_sample', track, key:pitch, count, transient})}>分配到连续鼓垫</button>
-    <small>从 MIDI {pitch} 开始，保留原文件，不覆盖相邻采样。</small>
+    <label>最多片数<input type="number" min="2" max={52 - pitch} bind:value={count} oninput={() => { cuts = []; message = ''; }} /></label>
+    <label><input type="checkbox" bind:checked={transient} onchange={() => { cuts = []; message = ''; }}/>瞬态切片，关闭则等分</label>
+    <button disabled={!Number.isInteger(count) || count < 2 || count > 52 - pitch}
+      onclick={detect}>{cuts.length ? '重算切点' : '预览切点'}</button>
+    {#if message}<small role="alert">{message}</small>{/if}
+    {#if cuts.length}
+      <div class="wave">
+        <svg viewBox="0 0 300 48" preserveAspectRatio="none" aria-hidden="true">
+          <rect x={300 * (cuts[segment] - cuts[0]) / span} width={300 * (cuts[segment+1] - cuts[segment]) / span} height="48" fill="currentColor" opacity=".18"/>
+          <path d={waveform} stroke="currentColor"/>
+          {#each cuts.slice(1,-1) as cut}
+            {@const x = 300 * (cut - cuts[0]) / span}
+            <line x1={x} x2={x} y2="48" stroke="var(--text, currentColor)" stroke-width="2"/>
+          {/each}
+        </svg>
+        {#if segment < cuts.length - 2}
+          <input type="range" aria-label="拖动右切点" {min} {max} bind:value={cuts[segment+1]} />
+        {/if}
+      </div>
+      <label>切片<select bind:value={segment}>
+        {#each cuts.slice(1) as _, i}<option value={i}>MIDI {pitch+i}</option>{/each}
+      </select></label>
+      <button onclick={() => void onAct({kind:'preview_slice',track,key:pitch,from:cuts[segment],to:cuts[segment+1]})}>试听原声</button>
+      {#if segment < cuts.length - 2}
+        <label>右切点 · 帧<input type="number" {min} {max} value={cuts[segment+1]} onchange={e => {
+          if (Number.isInteger(e.currentTarget.valueAsNumber) && e.currentTarget.validity.valid) cuts[segment+1] = e.currentTarget.valueAsNumber;
+          else e.currentTarget.value = String(cuts[segment+1]);
+        }}/></label>
+        <button disabled={cuts.length <= 3} onclick={() => cuts.splice(segment+1,1)}>删除右切点</button>
+      {/if}
+      <button disabled={cuts.length > 52-pitch || cuts[segment+1]-cuts[segment] < 4}
+        onclick={() => cuts.splice(segment+1,0,Math.floor((cuts[segment]+cuts[segment+1])/2))}>对半切开</button>
+    {/if}
+    <label><input type="checkbox" bind:checked={midi}/>生成 MIDI</label>
+    {#if midi}<label>起点 · tick<input type="number" min="0" bind:value={start}/></label>{/if}
+    <button class="primary" disabled={(!cuts.length && (!Number.isInteger(count) || count < 2 || count > 52-pitch)) || (midi && (!Number.isInteger(start) || start < 0))}
+      onclick={() => void onAct({kind:'slice_sample', track, key:pitch, count:cuts.length ? cuts.length-1 : count,
+        transient:!cuts.length && transient, boundaries:cuts.length ? cuts : undefined, midi_start:midi ? start : undefined})}>分配到连续鼓垫</button>
+    <small>从 MIDI {pitch} 开始，保留原文件，不覆盖相邻采样。跨键音色可能叠加，重算会替换手动切点。</small>
   </fieldset>
 {/if}
 
@@ -74,6 +146,9 @@
   legend { font-weight: 600; font-size: 12px; }
   label { display: grid; gap: 3px; font-size: 12px; min-width: 0; color: var(--subtle); }
   input[type="number"], select { width: 100%; min-width: 0; box-sizing: border-box; font-variant-numeric: tabular-nums; }
+  .wave { grid-column: 1/-1; color: var(--accent); }
+  svg { width: 100%; height: 56px; }
+  input[type="range"] { width: 100%; margin: 0; }
   div { display: grid; align-content: end; }
   div label { display: flex; align-items: center; }
   button { min-width: 0; padding-inline: 3px; }

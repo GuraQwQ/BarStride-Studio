@@ -550,10 +550,12 @@ mod tests {
         old["schema"] = serde_json::json!(7);
         old.as_object_mut().unwrap().remove("assets");
         migrate_song(&mut old)?;
-        assert_eq!(old["schema"], 8);
+        assert_eq!(old["schema"], 9);
         assert_eq!(old["assets"], serde_json::json!([]));
         old["assets"] = serde_json::json!([AssetRef::new("sample.wav", Kind::Audio)]);
         let saved = old.clone();
+        old["schema"] = serde_json::json!(8);
+        migrate_song(&mut old)?;
         migrate_song(&mut old)?;
         assert_eq!(old, saved);
         Ok(())

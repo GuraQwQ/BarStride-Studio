@@ -1235,7 +1235,7 @@
         {#if snapshot?.project.dirty}<i class="dirty-dot" transition:scale={{ duration: motionDuration(150), start: 0.35 }} aria-hidden="true"></i>{/if}
       </button>
       {#if snapshot}
-        <ExportControl exportJob={snapshot.exportJob} projectName={snapshot.project.name} {timeline}
+        <ExportControl bounceTrack={activeTrack?.id} exportJob={snapshot.exportJob} projectName={snapshot.project.name} {timeline}
           projectEnd={snapshot.project.end} {loopRange}
           bind:exportPath busy={busy || recording} canExport={snapshot.project.end > 0}
           canExportMidi={snapshot.project.tracks.some(track => track.kind === 'midi' && track.clips.length > 0)} onAct={act} {error} />
@@ -1317,7 +1317,7 @@
         <main class="agent-main panel">
           {#key activeThread?.id}
             <AgentChat language={preferences.language} predictInput={preferences.predictInput} paletteShortcut={keys.palette}
-                recoverable={Boolean(discarded || snapshot.recoverableCandidate) && !candidate} conversation={snapshot.conversation} clip={midiClip} {trackNumber} tracks={snapshot.project.tracks} canCreate={snapshot.project.end === 0}
+                recoverable={Boolean(discarded || snapshot.recoverableCandidate) && !candidate} conversation={snapshot.conversation} clip={midiClip} protectedTarget={activeClip?.id} {trackNumber} tracks={snapshot.project.tracks} canCreate={snapshot.project.end === 0}
               section={activeSection} {sections} {activeThread} {threadCommands} {otherRunning} {foreignCandidate}
               pending={candidate !== null && !foreignCandidate} busy={busy || recording} bind:draft bind:useSelection review={pendingReview} {timeline}
               selectedIds={selection.notes} {knownClips} {agentSelection} {agentConnections} onSettings={() => agentSettings?.show()} onUsage={() => agentUsage?.show()}
@@ -1513,7 +1513,7 @@
               <div class="docked-chat">
                 {#key activeThread?.id}
                   <AgentChat language={preferences.language} predictInput={preferences.predictInput} paletteShortcut={keys.palette}
-                recoverable={Boolean(discarded || snapshot.recoverableCandidate) && !candidate} conversation={snapshot.conversation} clip={midiClip} {trackNumber} tracks={snapshot.project.tracks} canCreate={snapshot.project.end === 0}
+                recoverable={Boolean(discarded || snapshot.recoverableCandidate) && !candidate} conversation={snapshot.conversation} clip={midiClip} protectedTarget={activeClip?.id} {trackNumber} tracks={snapshot.project.tracks} canCreate={snapshot.project.end === 0}
                     section={activeSection} {sections} {activeThread} {threadCommands} {otherRunning} {foreignCandidate}
                     pending={candidate !== null && !foreignCandidate} busy={busy || recording} docked bind:draft bind:useSelection {timeline}
                     selectedIds={selection.notes} {knownClips} {agentSelection} {agentConnections} onSettings={() => agentSettings?.show()} onUsage={() => agentUsage?.show()}
@@ -1554,8 +1554,20 @@
     </main>
   {/if}
 
+  <dialog id="safe-plugins" class="studio-dialog" aria-label="恢复插件">
+    <form method="dialog"><button>关闭</button></form>
+    <h2>安全模式 · 已跳过的 VST3</h2>
+    <p>请先保存。恢复会在当前进程实际加载插件，故障插件可能导致程序退出。</p>
+    {#each snapshot?.skippedPlugins ?? [] as plugin}
+      <p><button disabled={busy || recording} onclick={() => void act({kind:'restore_plugin', track:plugin.track, slot:plugin.slot})}>恢复轨道 #{plugin.track} · 槽 #{plugin.slot}</button> {plugin.path}</p>
+    {:else}<p>本工程没有跳过的插件。</p>{/each}
+    {#if error}<p role="alert">{error}</p>{/if}
+  </dialog>
   <footer class="statusbar" role="status" title={error || snapshot?.hummingError || status || snapshot?.syncError || undefined}>
     {#if snapshot}
+      {#if snapshot.safePlugins}
+        <button onclick={() => document.querySelector<HTMLDialogElement>('#safe-plugins')?.showModal()}>安全模式 · 跳过 {snapshot.skippedPlugins.length}</button>
+      {/if}
       <button class="plain follow-switch" aria-pressed={preferences.followAgent}
         onclick={() => updatePreferences({ ...preferences, followAgent: !preferences.followAgent })}>跟随智能体</button>
       {#if follow.paused && !follow.current && preferences.followAgent}

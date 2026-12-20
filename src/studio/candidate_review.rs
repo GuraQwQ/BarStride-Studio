@@ -46,7 +46,11 @@ pub(super) fn inspect(workbench: &Workbench) -> Result<(ReviewTarget, Value)> {
         let deletions = group.edits.iter().filter(|edit| edit.deleted).count();
         let edits = group.edits.iter().filter(|edit| edit.before.is_some() && !edit.deleted).count();
         let mixes = group.mixes();
-        json!({
+        let mut details = group.details();
+        if group.calibration_windows.is_empty() {
+            details.truncate(8);
+        }
+        let mut row = json!({
             "id":group.id, "title":group.title, "impact":group.impact(project, status.as_ref().ok().copied().flatten().filter(|_| preview.is_ok())), "enabled":group.enabled, "fresh":status.is_ok(),
             "issue":status.err(), "depends_on":group.depends_on, "clip":group.clip, "track":group.track,
             "start_tick":span.start, "end_tick":span.end, "clip_start_tick":group.clip_start,
@@ -55,9 +59,13 @@ pub(super) fn inspect(workbench: &Workbench) -> Result<(ReviewTarget, Value)> {
             "note_counts": {"insertions":insertions, "deletions":deletions, "edits":edits},
             "edits":group.edits.iter().take(16).collect::<Vec<_>>(),
             "edits_truncated":group.edits.len() > 16,
-            "details":group.details().into_iter().take(8).collect::<Vec<_>>(),
+            "details":details,
             "mix_before":mixes.map(|pair| pair.0), "mix_after":mixes.map(|pair| pair.1),
-        })
+        });
+        if !group.calibration_windows.is_empty() {
+            row["calibration_windows"] = json!(group.calibration_windows);
+        }
+        row
     }).collect::<Vec<_>>();
     let report = json!({"target":target,"variant":workbench.variant,"projectable":preview.is_ok(),
         "review_windows":windows(workbench, true),"rules":project.creative_rules,"key_signature":project.key_signature,"bar_ticks":project.bar_ticks(), "timing_points": project.timing_points,
@@ -297,12 +305,15 @@ pub(super) fn windows(wb: &Workbench, listen: bool) -> Vec<ReviewWindow> {
     };
     let timing = wb.project.timing();
     let mut spans = vec![];
+    let mut calibrated = Vec::new();
     for group in candidate
         .groups
         .iter()
         .filter(|g| g.enabled && !g.is_memory_suggestion())
     {
-        if group.edits.is_empty() {
+        if !group.calibration_windows.is_empty() {
+            calibrated.extend(group.calibration_windows.iter().cloned());
+        } else if group.edits.is_empty() {
             spans.push(group.range());
         } else {
             for note in group
@@ -315,6 +326,15 @@ pub(super) fn windows(wb: &Workbench, listen: bool) -> Vec<ReviewWindow> {
             }
         }
     }
+    if spans.is_empty() && calibrated.len() <= 3 {
+        return calibrated.iter().map(|r| ReviewWindow {
+            first_bar: timing.bar_at(r.start),
+            last_bar: timing.bar_at(r.end.saturating_sub(1)),
+            listen,
+            level_mode: Default::default(),
+        }).collect();
+    }
+    spans.extend(calibrated);
     let Some(start) = spans.iter().map(|r| r.start).min() else {
         return vec![];
     };

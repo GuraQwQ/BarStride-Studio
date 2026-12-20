@@ -173,6 +173,7 @@ impl Impact {
             | DeleteClip { clip }
             | SetMidiControls { clip, .. }
             | SetAudioStretch { clip, .. }
+            | SetAudioWarp { clip, .. }
             | SetAudioClipGain { clip, .. }
             | SetAudioClipFades { clip, .. }
             | TrimAudioClip { clip, .. }
@@ -229,6 +230,14 @@ impl Impact {
                 self.whole = true;
                 self.tracks.insert(*track);
                 match change {
+                    DeleteTrack { .. } => {
+                        for (source, _, _, lane) in super::bus_inputs(song, *track) {
+                            self.tracks.insert(source);
+                            self.automation |= lane.is_some();
+                        }
+                        self.tracks.extend(song.trigger_routes()
+                            .filter(|(source, ..)| source == track).map(|(_, target, ..)| target));
+                    }
                     SetTrackSend { bus, .. } => {
                         self.routes.insert(*bus);
                     }

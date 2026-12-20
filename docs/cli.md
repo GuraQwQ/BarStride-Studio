@@ -1,5 +1,25 @@
 # JSONL CLI
 
+## 音频制作与恢复 · 开发版
+
+工程格式升至 9。格式 8 的素材和历史保留，旧片段默认无锚点。下次保存时迁移，旧版不能打开格式 9。需与旧版协作时先保留副本。
+
+以下操作使用工作台的 `dispatch`，由用户执行。受限外部 Agent 只能通过已授权的候选工具提案。涉及异步任务时轮询快照，开始成功只代表已受理。
+
+- `slice_sample` 可选 `boundaries`，按原 WAV 的绝对帧填写首尾在内的 count + 1 个边界。首尾与已应用采样区间一致，每片至少两帧，不能同时设 transient 为 true。可选 `midi_start` 指定工程起始 tick，按时间图映射各切点并生成 MIDI，鼓垫和 MIDI 一起撤销。`preview_slice` 传 track、key、from、to 试听原声半开区间，不套用鼓垫音色参数。
+- `set_audio_warp` 传 clip 和 markers。每个锚点是 [原文件绝对帧, 片段内目标 tick]，两列都须严格递增，首尾隐含，最多 128 个，限非循环音频。首次设置沿用当前拍长。空数组删除局部锚点，保留整体拍长。剪裁、拆分和循环前先清除锚点。轮询 stretchProcessing 与 stretchError。快照 audio 含 sourceOffset、sourceLength 和 warp。Agent 用 `propose_audio_plan` 的 edit.warp 提交候选。
+- `bounce_track` 传 track 和可选 spec，使用 WAV 导出规格，取推子后信号，保留上游及侧链，截断目标输出总线、发送和主链。保留原轨并创建默认静音的新音频轨。轮询 exportJob 的 running、error、bounce_track 和成功时的 bounce_clip，可用 `cancel_export`。渲染期间修订变更则取消提交。
+- `barstride --project <工程.bar> --safe-plugins` 以独占安全模式打开。桌面可用 `--safe-plugins <工程.bar>` 启动。快照 safePlugins、skippedPlugins 标出跳过的槽，精简上下文用 safe_plugins、skipped_plugins。保存前后保留原状态。用户显式 `restore_plugin` 传 track 和 slot 逐个实际加载，主输出 track=0，乐器 slot=0。恢复只作用于本次会话。未恢复的 VST3 不用于正式渲染。安全模式暂不做旧插件类迁移和暂存参数探测。加载故障插件仍可能导致宿主退出。
+- 全工程计划 `submit_plan` 新增 `action:"audio_plan"`，同名参数复用音频编排 lanes。按正式工程原片段、时间和素材摘要复核，当前步骤不能引用计划先前新建的片段 ID。Goal 可在预算内使用 analyze_mix 复核当步投影，source=original 指本步工作副本。遇到检查点冲突，先看 resume_milestone 与原因，再决定继续或重新拟定计划。不得自动采纳。
+
+```json
+{"id":1,"op":"dispatch","action":{"kind":"slice_sample","track":1,"key":36,"count":3,"boundaries":[0,12000,36000,48000],"midi_start":0}}
+{"id":2,"op":"dispatch","action":{"kind":"set_audio_warp","clip":2,"markers":[[12000,600],[24000,960]]}}
+{"id":3,"op":"dispatch","action":{"kind":"bounce_track","track":1,"spec":{"start_tick":0,"end_tick":3840,"tail_ms":800,"bits":32}}}
+```
+
+以上为三个独立示例，ID、源帧范围和 tick 取自实际工程。
+
 Build with `.\studio.ps1 -BuildCli`. An open desktop project and CLI clients share one session. Keep the DLL beside the executable. Read and write UTF-8 with one JSON object per line. An input line is limited to 4 MiB.
 
 ~~~powershell
@@ -23,7 +43,17 @@ Replies have `version`, echoed `id`, `ok` and `data` or `error`. Check `error_in
 
 The [score example](../examples/cli/score.py) takes the CLI path, an empty project, a score JSON file and an optional revision. Supply arrays named `drums`, `bass`, `chords` and `lead`. Each note is `[start, duration, pitch, velocity]` in quarter notes from beat zero and MIDI units. The example creates eight bars and replaces only lead onsets in bar seven. The default 12-group budget fits 128 notes per part. The example sets Reese bass brightness to 8 and release to 35 to leave room for the lead. These macros apply only to the new bass track. New tracks created with `propose_track_and_clip` accept an initial integer `db` from −60 to +6.
 
-With whole-track permission, call `agent_tool` with `name` set to `propose_mix_calibration` and arguments such as `{"tracks":[1,3],"first_bar":1,"last_bar":8}`. It measures the pending candidate or current project in a separate process. Allow one render per source track (1–8) plus two master renders and at most 30 seconds including pre-roll. Inspect `result.tracks`, `after_lufs` and `true_peak_dbtp`. A change adds one pending fader group. Refresh on `STALE_CONTEXT`.
+With whole-track permission, call `agent_tool` with `name` set to `propose_mix_calibration`. Choose 1–8 sources and a main window where all of them play. Optionally add up to two distinct windows to check sparser passages or transitions. Each window needs 400 ms of music and may span up to 30 seconds including pre-roll. Pass `read_set` to bind additional project reads.
+
+```json
+{"tracks":[1,985,1165,1685],"first_bar":65,"last_bar":72,"check_windows":[{"first_bar":1,"last_bar":8},{"first_bar":57,"last_bar":64}]}
+```
+
+The tool measures the pending candidate or current project in a separate process. Main-window loudness sets the initial faders. With extra windows, the tool limits selected chords, pad and bass tracks individually to an estimated 8 dB below the selected lead in the 250–2500 Hz band during active lead frames. Inspect `windows[].masking` for measured `before_db` and estimated `projected_db`. An empty list means there was no comparison. Check nonlinear processing and pre-fader sends separately.
+
+If the user also authorizes volume automation, add `"restore_backing":true` to the example. Choose two or three non-overlapping windows, a lead and at least one chords, pad or bass track. The static balance remains the baseline. Within measured windows the accompaniment can rise by up to 3 dB while the lead plays and up to 6 dB in longer gaps, bounded by the main-window loudness target. Adjacent windows share a transition. `projected_db` estimates the active-lead plateau. Check `tracks[].automation_points` for the number of added points. Volume automation takes control of the fader, so edit the curve for later level changes. Existing volume and mute automation are protected.
+
+`after_lufs` and `true_peak_dbtp` refer to the main window. `max_true_peak_dbtp` covers all measured windows. The tool rejects the whole proposal if any resulting master exceeds −1 dBTP. All faders and curves form one pending group. The main window costs one render per track plus one master render, with a second master render only when a fader or curve changes. Extra windows render the compared stems and the resulting master. Backing restoration rejects plans that could exceed 14 renders. Check `renders` and `render_ms` for the total. Refresh on `STALE_CONTEXT`.
 
 ## Sample search and batch editing
 
@@ -103,7 +133,11 @@ Bind approval, discard, group toggles and variant changes to the `candidate_revi
 
 If manual edits are unsaved, plain `quit` leaves the session open. Use `{"op":"quit","save_changes":true}` to save or choose `false` only after explicitly deciding to discard changes. Pending recordings must be resolved first. Restricted clients cannot make this decision.
 
-Offline exports check the actual plugin instances and the content of referenced assets. Restore missing inputs and retry. A frozen pre- or post-fader stem retains effect tails within the requested render window.
+After a native VST3 editor closes, a failed write leaves captured parameters in the unsaved revision. Retry `dispatch.save` and check `project.dirty`. To recover recordings after reopening, call `stop_recording` while `recordingPending` is true. A missing recording target is recreated with its original ID and track type. Unsaved names, sounds and routing are outside the recording journal.
+
+An asynchronous replacement or regeneration can replace only the review it started with. Changes to a proposal, variant or group selection invalidate that replacement. Deleting a bus also checks sends, automation, output routes and sidechains on the other affected channels.
+
+Freezing and offline exports check plugin instances, factory sounds and referenced assets. Restore missing inputs and retry. With positive or automatic `tail_ms`, the offline copy renders frozen tracks from their original sources and effects so later notes stay out of the tail. The original assets and plugins must be available. A zero tail uses the frozen audio. If a track was frozen with missing inputs in an earlier version, restore the inputs, unfreeze and freeze again.
 
 Use a half-open tick range `[start_tick, end_tick)`. Each stereo WAV must fit the 32-bit RIFF limit, including the resolved tail and a 4 KiB header allowance. Shorten the range or lower the sample rate if it exceeds that limit. FLAC accepts 16- or 24-bit integer PCM only.
 

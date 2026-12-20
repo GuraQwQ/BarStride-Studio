@@ -8,13 +8,13 @@ use crate::project::{Result, ensure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-#[derive(Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AudioPlan {
     pub lanes: Vec<Lane>,
 }
 
-#[derive(Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Lane {
     title: String,
@@ -23,7 +23,7 @@ pub struct Lane {
     operations: Vec<Operation>,
 }
 
-#[derive(Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Operation {
     Place {
@@ -50,6 +50,7 @@ enum Operation {
     },
     Edit {
         clip: u32,
+        warp: Option<Vec<(u64, u32)>>,
         start: Option<u32>,
         length: Option<u32>,
         semitones: Option<i32>,
@@ -79,6 +80,26 @@ pub(super) fn hash<'a>(song: &'a Song, file: &str) -> Result<&'a str> {
 }
 
 impl AudioPlan {
+    // 只绑定计划实际读取的源片段和时间图，保留其他轨道上的手动编辑。
+    pub(super) fn sources(&self, song: &Song) -> Result<String> {
+        for id in self.lanes.iter().filter_map(|lane| lane.track) {
+            ensure(song.tracks.iter().any(|t| t.id == id && t.kind == TrackKind::Audio),
+                "请使用正式工程已有的音频轨 ID，不可预猜新轨编号")?;
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for op in self.lanes.iter().flat_map(|l| &l.operations) {
+            match op {
+                Operation::Place { clip, .. } | Operation::Split { clip, .. } | Operation::Edit { clip, .. } => { ids.insert(*clip); }
+                Operation::Crossfade { left, right } => { ids.extend([*left, *right]); }
+            }
+        }
+        let inputs = ids.into_iter().map(|id| {
+            let (track, clip) = song.audio_clip(id).ok_or("计划引用的音频片段已删除")?;
+            Ok((track.id, clip, hash(song, &clip.file)?))
+        }).collect::<Result<Vec<_>>>()?;
+        Ok(super::analysis::content_id("audio", &serde_json::to_vec(&(song.timing().micros_per_quarter, inputs))?))
+    }
+
     pub(super) fn compile(&self, song: &Song, max_groups: usize) -> Result<Vec<PlannedGroup>> {
         ensure(!self.lanes.is_empty(), "请提供音频编排分组")?;
         budget("batch_groups", 0, self.lanes.len(), max_groups)?;
@@ -221,6 +242,7 @@ impl AudioPlan {
                             if pair != [src.offset, src.offset + src.frames] {
                                 c.offset = pair[0];
                                 c.frames = pair[1] - pair[0];
+                                ensure(c.warp.is_empty(), "有锚点的片段请先渲染回轨再按源帧裁剪")?;
                                 c.stretch_ticks = None;
                                 c.loop_ticks = None;
                                 c.loop_phase_frames = 0;
@@ -278,6 +300,7 @@ impl AudioPlan {
                     }
                     Operation::Edit {
                         clip,
+                        warp,
                         start,
                         length,
                         semitones,
@@ -290,6 +313,7 @@ impl AudioPlan {
                         let to = target.unwrap_or(owner);
                         ensure(
                             start.is_some()
+                                || warp.is_some()
                                 || to != owner
                                 || length.is_some()
                                 || semitones.is_some()
@@ -318,6 +342,9 @@ impl AudioPlan {
                                 ticks: length.unwrap_or(src.length(&timing) as u32),
                                 semitones: semitones.unwrap_or(src.semitones),
                             })?;
+                        }
+                        if let Some(markers) = warp {
+                            push(Change::SetAudioWarp { clip: id, markers: markers.clone() })?;
                         }
                         if let Some(db) = gain_db {
                             push(Change::SetAudioClipGain {

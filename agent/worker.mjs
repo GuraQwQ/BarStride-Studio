@@ -56,6 +56,7 @@ const sourceWindow = { stem, follow_at_s: seconds, start_s: seconds, end_s: seco
 const scoreRange = { type: "number", minimum: 0, maximum: 1 };
 const notePage = { ...barRange, offset: integer, limit: { ...optionalId, maximum: 128 } };
 const mixRange = { track: integer, first_bar: integer, last_bar: integer };
+const calibrationRange = { first_bar: { ...integer, minimum: 1 }, last_bar: { ...integer, minimum: 1 } };
 const group = { title: text, rationale: text, depends_on: list(integer, 12) };
 const source = choice("original", "candidate");
 const sendTap = choice("pre_fx", "pre_fader", "post_fader");
@@ -133,6 +134,11 @@ function toolsFor(task, mode, listening, project) {
   });
   const onDemand = (...args) => ({ ...tool(...args), onDemand: true });
   const audioTool = project?.tracks?.some(track => track.audio_clips?.length) ? tool : onDemand;
+  const audioPlan = object({
+      lanes:list(object({title:text,track:integer,new_track:text,operations:list(object({
+        kind:choice("place","edit","split","crossfade"),clip:integer,start:integer,length:integer,warp:list({...list(integer,2),minItems:2},128),from_frame:integer,to_frame:integer,cuts:list(integer,3072),slices:integer,repeat:integer,interval:integer,semitones:integer,gain_db:{type:"number"},fade_in_ms:{type:"number"},fade_out_ms:{type:"number"},crossfade_previous:{type:"boolean"},sha256:text,at:list(integer,3072),left:integer,right:integer
+      },["kind"]),3072)},["title","operations"]),24)
+    },["lanes"]);
   const tools = [
     onDemand("propose_studio_pass","比较多轨制作方案","仅在整工程开始时使用。expression 对比窗口内反拍律动和句尾呼吸，mix 需要 whole_track=true，按独听和主混实测比较全轨电平和空间，polish 允许按需加高通或压缩。1–6 轨，以上模式最多 8 小节且不超过 24 秒。dynamics 需要 whole_track=true，最多 128 小节。按 MIDI 密度、段落和底鼓生成明暗、空间及闪避曲线，或指定逐小节 energy（0–100），保留已有曲线。返回低高能小节测量。take_b 提供部分轨道 ID 可生成组合版。mix 的 target_lufs 为局部响度参考，可指定 rounds 1–4、target_peak_dbtp 和 render_budget（轨数加二到 13），复测并保留最佳安全版本，先读 optimization 后试听。所有版本只暂存。",object({ mode:choice("expression","mix","dynamics"), energy:list({ ...integer, minimum:0, maximum:100 },128), tracks:list(integer,6),first_bar:integer,last_bar:integer,take_b:list(integer,5),whole_track:{type:"boolean"},polish:{type:"boolean"},target_lufs:{type:"number"},rounds:integer,target_peak_dbtp:{type:"number"},render_budget:integer },["mode","tracks","first_bar","last_bar"])),
     onDemand("inspect_arrangement","分段诊断编曲","比较正式版和候选版的重叠、低频冲突、密度、重复、段落对比。MIDI 风险需试听和测量核实。一次最多 128 小节。", object({source,first_bar:integer,last_bar:integer},["source"])),
@@ -170,11 +176,7 @@ function toolsFor(task, mode, listening, project) {
     onDemand("analyze_audio_clip", "分析音频片段", "用工程音频片段 ID 读取原素材裁剪范围、来源速度标签、BPM 估算、分段能量、起音和分频段统计。", object({ clip: integer }, ["clip"])),
     onDemand("compare_reference", "比较参考曲与混音", "以音频片段 clip 为参考，与指定全曲小节的混音比较 LUFS、真峰值及频段差。混音排除参考轨，可选原版或单一候选。", object({ clip: integer, ...mixRange, source }, ["clip", "first_bar", "last_bar"])),
     onDemand("search_audio","检索音频片段","在工程内按源素材起音分段，按目标 MIDI 音高和秒数排序，查找可放置的源帧区间。单片段可传 from_frame、to_frame，nominal_pitch 用于核对移调。每次最多180秒。音高是单音估计，试听确认。",object({clips:list(integer,512),from_frame:integer,to_frame:integer,target_pitch:{type:"number"},target_seconds:{type:"number"},max_semitones:{type:"number"},nominal_pitch:integer,voiced:{type:"boolean"},feature:choice("sustained","pitched","unpitched","silence"),offset:integer,limit:integer})),
-    onDemand("propose_audio_plan","暂存音频编排","每组指定标题及已有音频轨 track 或按用途 new_track。place 从工程原片段 clip 复制源帧 [from_frame,to_frame)，可指定绝对切点 cuts 或等分 slices，repeat 重复，间距 interval。start、length、split 的 at 均为 tick。edit 可移轨和修改属性。crossfade 指定重叠片段 left、right，连续放置可用 crossfade_previous。先用 search_audio 查源帧和哈希。",object({
-      lanes:list(object({title:text,track:integer,new_track:text,operations:list(object({
-        kind:choice("place","edit","split","crossfade"),clip:integer,start:integer,length:integer,from_frame:integer,to_frame:integer,cuts:list(integer,3072),slices:integer,repeat:integer,interval:integer,semitones:integer,gain_db:{type:"number"},fade_in_ms:{type:"number"},fade_out_ms:{type:"number"},crossfade_previous:{type:"boolean"},sha256:text,at:list(integer,3072),left:integer,right:integer
-      },["kind"]),3072)},["title","operations"]),24)
-    },["lanes"])),
+    onDemand("propose_audio_plan","暂存音频编排","每组指定标题及已有音频轨 track 或按用途 new_track。place 从工程原片段 clip 复制源帧 [from_frame,to_frame)，可指定绝对切点 cuts 或等分 slices，repeat 重复，间距 interval。start、length、split 的 at 均为 tick。edit 可移轨和修改属性，warp 为递增的 [源绝对帧,片段内目标tick] 锚点对，限非循环片段。crossfade 指定重叠片段 left、right，连续放置可用 crossfade_previous。先用 search_audio 查源帧和哈希。",audioPlan),
     onDemand("propose_audio_stretch", "暂存音频跟速", "指定音频片段 ID，并提供原始四分音符拍数 beats 或经确认的 source_bpm（择一）。semitones 可选，范围 ±24。先读取素材与起音确认速度。", object({ clip: integer, beats: { type: "number" }, source_bpm: { type: "number" }, semitones: integer, rationale: text }, ["clip", "rationale"])),
     audioTool("check_audio_hypotheses", "核对听辨假设", "对音频 clip 内至多 30 秒的窗口分项核对。可选 stem。疑似八度错位传 octave_base 为较低音，repeat_of 引用同组较早的同一音对（从 0 开始），核对高低音能量与三次谐波。按需传 claims（音高与起音）或 chords（和弦），也可同时传，各 1–64 项。数组内秒数相对窗口起点。pitch 填 MIDI 音高，不确定可留空，confidence 填把握 0–1。chord 填和弦名，如 C、Em。复听时将 review_windows 加上外层 start_s。", object({
       clip: integer, start_s: seconds, end_s: seconds, stem,
@@ -193,9 +195,11 @@ function toolsFor(task, mode, listening, project) {
     audioTool("verify_transcription","核对转录候选","核对暂存组的音高、起音与持续时长。reference_clip 为已对齐的 MIDI 真值片段，省略只能检查检测器与候选的一致性。需修正时读取 candidate_clip，用 propose_note_batch 指定 depends_on 原转录组，修正后再次核对。",object({group:integer,reference_clip:optionalId},["group"])),
     tool("lint_candidate", "检查已暂存的候选", "检查已暂存改动的音域和低音区重叠。候选写入回执已包含 MIDI 检查。交付混音前用 measure_audio=true 渲染主输出，检查 −1 dBTP 余量与削波。多个方案时用从 1 开始的 variant 指定单个渲染方案。可用全曲小节 first_bar/last_bar 限定渲染。", object({ variant: optionalId, measure_audio: boolean, first_bar: optionalId, last_bar: optionalId })),
     tool("analyze_mix", "测量选区混音", "按全曲小节测量原版或候选的 RMS、响度、真峰值、满幅样本和频段能量。省略 track 测主混音，指定 MIDI 或音频来源轨测其独听和 Bus、Send 回路在主输出的合计信号。先用工程概览找轨道 ID。", object({ ...mixRange, source }, ["first_bar", "last_bar"])),
-    onDemand("propose_mix_calibration", "校准分轨响度", "仅在用户明确授权整轨混音平衡时使用。指定 1–8 条来源轨 ID 和全曲小节，含预卷最多 30 秒。优先测当前候选，无候选则测原版。分轨测量后统一调整整轨静态推子并复测主输出。changed 为真时暂存一组可撤销调整。", object({
+    onDemand("propose_mix_calibration", "校准分轨响度", "仅在用户明确授权整轨平衡时用。选 1–8 条来源轨，主窗取声部齐全的段落，长曲用 check_windows 补稀疏段和过渡段。每窗含预卷最多 30 秒。多窗按 lead 活跃时的中频限制 chords、pad、bass 推子，逐窗实测主输出。仅获准写伴奏音量自动化时用 restore_backing=true，在 2–3 个不重叠的测量窗内恢复伴奏，最多渲染 14 次。检查 windows、max_true_peak_dbtp 和 renders。优先测当前候选，changed 为真时暂存一组调整。", object({
       tracks: { ...list({ ...integer, minimum: 1 }, 8), minItems: 1, uniqueItems: true },
-      first_bar: { ...integer, minimum: 1 }, last_bar: { ...integer, minimum: 1 },
+      ...calibrationRange,
+      check_windows: list(object(calibrationRange, ["first_bar", "last_bar"]), 2),
+      restore_backing: boolean,
     }, ["tracks", "first_bar", "last_bar"])),
     tool("propose_mix_gain", "测量并暂存轨道增益", "按全曲小节比较原版和候选的主输出，从 -6 至 6 dB 暂存一次非零整数增益变化。参数 delta_db 是相对变化，增益应用于整条轨道，试听使用所选小节。先确认目标轨道和修改意图。", object({ ...mixRange, delta_db: { ...integer, minimum: -6, maximum: 6 } }, ["track", "first_bar", "last_bar", "delta_db"])),
     onDemand("refine_mix_gain", "试听并精修轨道增益", "测量指定全曲小节的主输出，以目标真峰值进行有限次本地渲染比较。保留最合适的增益候选供 A/B，推子变化应用于整条轨道。", object({ ...mixRange, target_peak_dbtp: { type: "number", minimum: -24, maximum: -1 } }, ["track", "first_bar", "last_bar", "target_peak_dbtp"])),
@@ -282,14 +286,15 @@ function toolsFor(task, mode, listening, project) {
       object({preview_id:text},["preview_id"])));
   }
   if (mode === "plan") {
-    tools.push(tool("submit_plan", "提交制作计划", "读取目标段落、轨道和片段的稳定 ID 后提交计划，等待用户批准。arrangement 使用 section，可指定 parts 和 arrangement_style，风格为长音铺底 sustained、切分 syncopated 或琶音 arpeggiated。衔接使用相邻的 sections。midi_expression 使用 section 和同名参数对象，仅调整目标片段段落内完整音符的力度。整个工程的计划可用 track_instrument 和 track_mix 调整现有整轨，分别填写同名参数对象，从 list_instruments 选择音色 ID 或路径，推子和声像填绝对值。criterion 说明可验收的音乐结果。", object({
+    tools.push(tool("submit_plan", "提交制作计划", "读取目标段落、轨道和片段的稳定 ID 后提交计划，等待用户批准。arrangement 使用 section，可指定 parts 和 arrangement_style，风格为长音铺底 sustained、切分 syncopated 或琶音 arpeggiated。衔接使用相邻的 sections。midi_expression 使用 section 和同名参数对象，仅调整目标片段段落内完整音符的力度。整个工程的计划可用 track_instrument 和 track_mix 调整现有整轨，分别填写同名参数对象，从 list_instruments 选择音色 ID 或路径，推子和声像填绝对值。audio_plan 仅用于整工程计划，按源片段 ID 编排，place 放置、split 拆分、edit 调整、crossfade 淡化。criterion 说明可验收的音乐结果。", object({
       title: text,
       milestones: { ...list(object({
-        title: { ...text, maxLength: 120 }, action: choice("arrangement", "drum_fill", "bass_transition", "voice_leading", "track_instrument", "track_mix", "midi_expression"),
+        title: { ...text, maxLength: 120 }, action: choice("arrangement", "drum_fill", "bass_transition", "voice_leading", "track_instrument", "track_mix", "midi_expression", "audio_plan"),
         section: integer, sections: { ...list(integer, 2), minItems: 2 },
         parts: list(choice("chords", "bass", "drums"), 3), arrangement_style: choice("sustained", "syncopated", "arpeggiated"),
         track_instrument: object({ track: { ...integer, minimum: 1 }, instrument: text }, ["track", "instrument"]),
         track_mix: object({ track: { ...integer, minimum: 1 }, db: { ...integer, minimum: -60, maximum: 6 }, pan: { ...integer, minimum: -100, maximum: 100 } }, ["track"]),
+        audio_plan: audioPlan,
         midi_expression: object({ clip: { ...integer, minimum: 1 }, velocity_delta: { ...integer, minimum: -24, maximum: 24 } }, ["clip", "velocity_delta"]),
         criterion: { ...text, maxLength: 400 },
       }, ["title", "action", "criterion"]), 4), minItems: 1 },
@@ -299,7 +304,7 @@ function toolsFor(task, mode, listening, project) {
     })));
   }
   if (mode === "goal") return tools.filter(item => ["time_map", "inspect_song_overview", "read_clip_notes", "analyze_section_harmony",
-    "analyze_harmony_and_scale"].includes(item.name));
+    "analyze_harmony_and_scale","analyze_mix"].includes(item.name));
   return mode === "edit" ? tools : tools.filter(item => !item.name.startsWith("propose_") &&
     !["generate_accompaniment", "refine_mix_gain"].includes(item.name));
 }

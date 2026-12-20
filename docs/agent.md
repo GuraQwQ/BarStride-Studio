@@ -26,3 +26,7 @@ Predictive input is off by default. When enabled, the current model can suggest 
 Use the [velocity example](../examples/music-scripts/humanize.json) with the demo's drum clip. Query the actual clip ID first. Supply a current context, selection and allowed actions to `authorize_music_script`. Pass the returned token and program to `run_music_script` in `dry_run` mode, poll to completion and inspect the preview. Only `propose_music_script` stages it. A new authorization is needed after expiry or a scope change.
 
 The script vocabulary is limited to supported musical operations. A fixed seed makes the transform reproducible. It does not grant filesystem or process execution. Inspect current limits through [capabilities](cli.md).
+
+## Audio milestones in development builds
+
+An approved whole-project plan can contain `audio_plan` steps. The studio checks each step against the preceding preview. Use existing clip and track IDs. Local timing edits use source frames and clip-relative ticks. A stopped measurement still consumes its reserved render. On resume, review the last valid checkpoint and any source conflicts. Final edits remain pending until you approve them.

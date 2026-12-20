@@ -125,11 +125,13 @@ impl StudioSession {
         let id = thread_id.unwrap_or(active);
         let thread = self.conversations.active();
         let mut state = json!({
+            "safe_plugins":super::engine::Engine::safe_plugins(),
+            "skipped_plugins":wb.engine.skipped_plugins(&wb.project).map(|(track,slot,path)|json!({"track":track,"slot":slot,"path":path})).collect::<Vec<_>>(),
             "memory_enabled": self.conversations.memory_enabled(),
             "creative_rules":wb.project.creative_rules, "group_limits":wb.group_limits, "project_path":wb.path.to_string_lossy(),
             "context_id":self.context_id()?,
             "revision":wb.project.revision, "saved_revision":wb.saved_revision,
-            "playback_revision":wb.playback_revision, "sync_error":wb.sync_error,
+            "playback_revision":wb.playback_revision, "sync_error":wb.save_error.as_ref().or(wb.sync_error.as_ref()),
             "candidate_review_id":wb.review_id()?, "candidate_version":wb.candidate_version_id()?, "candidate_thread":wb.candidate_thread,
             "thread_id":id, "active_thread":active, "perception":self.conversations.perception(id)?,
             "busy":self.conversations.busy() || self.conversations.goal_busy(),
@@ -294,6 +296,8 @@ impl StudioSession {
             }).as_object().expect("会话快照是对象").clone()
         );
         let mut snapshot = json!({
+            "safePlugins": super::engine::Engine::safe_plugins(),
+            "skippedPlugins":workbench.engine.skipped_plugins(song).map(|(track,slot,path)|json!({"track":track,"slot":slot,"path":path})).collect::<Vec<_>>(),
             "recoverableCandidate": thread.draft_view(workbench),
             "project": {
                 "routing": song.routing_view(),
@@ -310,7 +314,7 @@ impl StudioSession {
                 "memorySources": self.conversations.memory_sources(&song.memory),
                 "creativeRules": song.creative_rules, "memory": song.memory, "masterDb": song.master_db, "masterEffects": song.master_effects, "dirty": song.revision != workbench.saved_revision,
             },
-            "transport": transport, "syncError": workbench.sync_error, "playbackRevision": workbench.playback_revision,
+            "transport": transport, "syncError": workbench.save_error.as_ref().or(workbench.sync_error.as_ref()), "playbackRevision": workbench.playback_revision,
             "loop": workbench.loop_range.as_ref().map(|range| json!({ "enabled": true, "start": range.start, "end": range.end })),
             "pluginInfo": plugin_info, "scanFailures": workbench.engine.scan_failures(),
             "assets":song.assets, "audioDevices":workbench.engine.devices.status(),
@@ -360,6 +364,7 @@ fn track_views(song: &Song, peaks: &[TrackPeak], mut table: Option<&mut DesktopP
             "id": clip.id, "start": clip.start, "length": clip.length(&timing), "notes": [], "midiControls": [],
             "sharedPattern": false, "agentLocked": song.clip_agent_locked(clip.id),
             "audio": { "file": clip.file, "sampleRate": clip.sample_rate, "offset": if clip.stretch_ticks.is_some() || clip.semitones != 0 || clip.loop_ticks.is_some() { 0 } else { clip.offset },
+                "sourceOffset":clip.offset, "sourceLength":clip.frames, "warp":clip.warp,
                 "frames": clip.output_frames(&timing), "stretchBeats": clip.stretch_ticks.map(|ticks| f64::from(ticks) / 960.0),
                 "semitones": clip.semitones, "sourceBpm": clip.source_bpm_milli.map(|bpm| f64::from(bpm) / 1000.0),
                 "clockStart": clip.clock_start(&timing).to_string(), "clockEnd": clip.clock_end(&timing).to_string(),

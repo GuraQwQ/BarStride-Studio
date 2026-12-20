@@ -16,7 +16,7 @@ pub const BAR: u32 = 4 * TICKS_PER_BEAT;
 pub(super) use super::time_map::TimeMap;
 pub use super::time_map::TIMELINE_END;
 pub const PARAMETER_SCALE: u32 = 1_000_000;
-const SCHEMA: u32 = 8;
+const SCHEMA: u32 = 9;
 
 #[repr(C)]
 #[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -444,6 +444,9 @@ pub struct AudioClip {
     pub source_bpm_milli: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stretch_ticks: Option<u32>,
+    // 原文件绝对采样帧、片段内相对 tick。两端由片段范围隐含。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warp: Vec<(u64, u32)>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub semitones: i32,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -493,6 +496,19 @@ pub(super) fn frames_for_ticks(ticks: u32, frames: u64, length: u32) -> u64 {
 }
 
 impl AudioClip {
+    pub(super) fn validate_warp(&self) -> Result<()> {
+        if self.warp.is_empty() { return Ok(()); }
+        let length = self.stretch_ticks.ok_or("锚点缺少节拍长度")?;
+        ensure(self.loop_ticks.is_none() && self.warp.len() <= 128, "局部对拍限非循环片段，最多 128 个锚点")?;
+        let mut prior = (self.offset, 0);
+        for &(frame, tick) in &self.warp {
+            ensure(frame > prior.0 && frame - self.offset < self.frames && tick > prior.1 && tick < length,
+                "锚点须在片段内部，源帧和目标 tick 均须递增")?;
+            prior = (frame, tick);
+        }
+        Ok(())
+    }
+
     fn max_fade_ns(&self) -> u64 {
         self.frames.saturating_mul(1_000_000_000) / u64::from(self.sample_rate.max(1))
     }
@@ -946,6 +962,7 @@ pub enum Change {
     },
     SetAudioClipGain { clip: u32, gain_centidb: i32 },
     SetAudioStretch { clip: u32, ticks: u32, semitones: i32 },
+    SetAudioWarp { clip: u32, markers: Vec<(u64, u32)> },
     SetAudioClipLoop { clip: u32, end: u32 },
     SetAudioClipFades {
         clip: u32,
@@ -1674,6 +1691,7 @@ impl Song {
             Change::TrimAudioClip { clip, start, end } => {
                 let timing = self.timing();
                 let target = self.audio_clip_mut(clip).ok_or("未找到音频片段")?;
+                ensure(target.warp.is_empty(), "剪裁前请先清除局部对拍锚点或渲染回轨")?;
                 let finish = target.start + target.length(&timing) as u32;
                 ensure(
                     target.start <= start && start < end && end <= finish,
@@ -1716,6 +1734,7 @@ impl Song {
                         && u64::from(at) < u64::from(original.start) + original.length(&timing),
                     "拆分位置须在音频片段内部",
                 )?;
+                ensure(original.warp.is_empty(), "拆分前请先清除局部对拍锚点或渲染回轨")?;
                 if original.loop_ticks.is_some() {
                     let track = track.id;
                     let mut right = original.clone();
@@ -1770,6 +1789,7 @@ impl Song {
             Change::SetAudioClipLoop { clip, end } => {
                 let timing = self.timing();
                 let target = self.audio_clip_mut(clip).ok_or("未找到音频片段")?;
+                ensure(target.warp.is_empty(), "循环前请先清除局部对拍锚点或渲染回轨")?;
                 let cycle = target.cycle_length(&timing) as u32;
                 ensure(end > target.start && end <= timing.end_tick(), "循环范围超出时间轴")?;
                 let length = end - target.start;
@@ -1780,6 +1800,20 @@ impl Song {
                 target.loop_ticks = (length > cycle || target.loop_phase_frames != 0).then_some(length);
                 target.fit_fades(target.max_output_fade_ns(&timing));
                 Ok(None)
+            }
+            Change::SetAudioWarp { clip, markers } => {
+                let timing = self.timing();
+                let (track, _) = self.audio_clip(clip).ok_or("未找到音频片段")?;
+                ensure(track.frozen.is_none(), "请先解冻轨道")?;
+                let target = self.audio_clip_mut(clip).ok_or("未找到音频片段")?;
+                if !markers.is_empty() && target.stretch_ticks.is_none() {
+                    target.stretch_ticks = Some(target.length(&timing) as u32);
+                    target.start_remainder = 0;
+                }
+                target.warp = markers;
+                target.validate_warp()?;
+                super::engine::Engine::validate_stretch(target, &timing)?;
+                Ok(Some(clip))
             }
             Change::SetAudioStretch { clip, ticks, semitones } => {
                 self.set_audio_stretch(clip, Some(f64::from(ticks) / f64::from(TICKS_PER_BEAT)), semitones)?;
@@ -2551,6 +2585,10 @@ impl Song {
                             <= u64::from(timeline_end),
                     "无效的音频素材引用或片段范围",
                 )?;
+                if !clip.warp.is_empty() {
+                    clip.validate_warp()?;
+                    super::engine::Engine::validate_stretch(clip, &self.timing())?;
+                }
             }
             ensure(
                 id(track.id)
@@ -2635,6 +2673,16 @@ impl TimingChange {
 }
 
 pub(super) fn migrate_song(data: &mut serde_json::Value) -> Result<()> {
+    migrate_snapshot_fields(data)?;
+    if data["schema"] == 8 {
+        // 旧片段的锚点默认为空，保留素材标识。旧读者必须拒绝含局部对拍的工程。
+        data["schema"] = serde_json::json!(SCHEMA);
+    }
+    Ok(())
+}
+
+// 会话中的只读证据参与候选版本计算。只补缺失字段，不改写其原始格式标识。
+pub(super) fn migrate_snapshot_fields(data: &mut serde_json::Value) -> Result<()> {
     if data["schema"] == 1 { migrate_effects(data)?; }
     if matches!(data["schema"].as_u64(), Some(1..=6)) {
         migrate_timing_fields(data)?;
@@ -2643,7 +2691,7 @@ pub(super) fn migrate_song(data: &mut serde_json::Value) -> Result<()> {
     if data["schema"] == 7 {
         // 先迁移结构，实际文件在工作台打开时统一校验，随下一次原子保存落盘。
         data["assets"] = serde_json::json!([]);
-        data["schema"] = serde_json::json!(SCHEMA);
+        data["schema"] = serde_json::json!(8);
     }
     Ok(())
 }

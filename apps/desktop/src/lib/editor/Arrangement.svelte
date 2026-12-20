@@ -79,6 +79,7 @@
   let rulerCursor = $state('pointer');
   let scrollFrame = 0;
   let scrollLeft = $state(0);
+  const tempoKey = $derived(JSON.stringify([timeline.microsPerQuarter ?? timeline.bpmTenths, timeline.timingPoints]));
   const zoom = $derived(barWidth / timeline.barTicks);
   const minimumBars = $derived(Math.max(8, barNumber(Math.max(0, viewportTicksWidth / zoom - 1), timeline)));
   const maxBars = $derived(barNumber(timelineLimit - 1, timeline));
@@ -870,7 +871,7 @@
                 onpointerup={finishDrag} onpointercancel={cancelDrag} onlostpointercapture={cancelDrag}>
                 <span>{clip.audio ? '音频' : 'MIDI'}{clip.sharedPattern ? ' · 共享' : ''}{clip.agentLocked ? ' · 已锁定' : ''}{clip.audio?.gainDb ? ` · ${clip.audio.gainDb > 0 ? '+' : ''}${clip.audio.gainDb} dB` : ''}</span>
                 {#if clip.audio}
-                  {#key `${clip.audio.file}:${clip.audio.offset}:${clip.audio.frames}:${clip.audio.stretchBeats}:${clip.audio.semitones}:${clip.audio.loopEnd}`}
+                  {#key `${clip.audio.file}:${clip.audio.offset}:${clip.audio.frames}:${clip.audio.stretchBeats}:${clip.audio.semitones}:${clip.audio.loopEnd}:${JSON.stringify(clip.audio.warp)}:${clip.audio.stretchBeats == null ? '' : clip.start+':'+tempoKey+':'+clip.audio.sourceOffset+':'+clip.audio.sourceLength}`}
                     <ClipWaveform clipId={clip.id} audio={clip.audio} {timeline} width={width - 2}
                       sourceStart={trimming ? clip.start : start} {start} {length} />
                   {/key}

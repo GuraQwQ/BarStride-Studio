@@ -4,8 +4,8 @@
   import Icon from './ui/Icon.svelte';
   import { hint } from './ui/hint.svelte';
 
-  let { exportJob, exportPath = $bindable(), projectName, timeline, projectEnd = 0, loopRange = null, busy, canExport, canExportMidi, onAct, error }: {
-    exportJob: Snapshot['exportJob']; exportPath: string; projectName: string; timeline: Timeline;
+  let { bounceTrack, exportJob, exportPath = $bindable(), projectName, timeline, projectEnd = 0, loopRange = null, busy, canExport, canExportMidi, onAct, error }: {
+    bounceTrack?: number; exportJob: Snapshot['exportJob']; exportPath: string; projectName: string; timeline: Timeline;
     projectEnd?: number; loopRange?: { start: number; end: number } | null;
     busy: boolean; canExport: boolean; canExportMidi: boolean; error: string;
     onAct: (action: StudioAction) => Promise<boolean>;
@@ -232,9 +232,20 @@
         {#if midiExported}<p class="success-text" role="status">已导出 {midiExported}</p>{/if}
       {:else if exportJob?.error}<p class="error-text" role="alert">{exportJob.error}</p>
       {:else if exportJob && exportJob.progress >= 1}
-        <p class="success-text" role="status">已导出 {exportJob.path}</p>
+        <p class="success-text" role="status">{exportJob.bounce_clip ? '已生成静音回轨 · 片段 #' + exportJob.bounce_clip : '已导出 ' + exportJob.path}</p>
         {#if exportJob.manifest}<p>清单 {exportJob.manifest}</p>{/if}
         {#each exportJob.warnings ?? [] as warning}<p>{warning}</p>{/each}
+      {/if}
+      {#if format === 'wav' && codec === 'wav' && bounceTrack}
+        <div>
+          <button type="button" disabled={busy || !canExport || invalidRange || (tail === 'fixed' && (!Number.isInteger(duration) || duration < 1 || duration > 60000))}
+            onclick={() => bounceTrack && void onAct({kind:'bounce_track',track:bounceTrack,spec:{
+              format:'wav', bits:depth, sample_rate:rate, dither:depth < 32 && dither, include_master:false,
+              tail_ms:tail === 'auto' ? 'auto' : tail === 'fixed' ? duration : 0,
+              ...(selection && {start_tick:startTick,end_tick:endTick})
+            }})}>轨道 #{bounceTrack} 渲染回轨</button>
+          <small>按当前范围和尾音生成静音新轨。含轨道效果与推子，绕过发送及主链，保留原轨。</small>
+        </div>
       {/if}
       <button class="primary" type="submit" disabled={busy || choosing || !(exportingMidi ? canExportMidi : canExport) || invalidRange || !path.trim() || (exportingStems && !taps.length)}>开始导出</button>
     {/if}

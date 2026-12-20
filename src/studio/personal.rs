@@ -337,6 +337,7 @@ impl Sound {
         for change in self.changes(wb, track, false)? {
             song.apply(change)?;
         }
+        instrument::check_preview(&song)?;
         let clip = song
             .apply(Change::AddClip {
                 track,

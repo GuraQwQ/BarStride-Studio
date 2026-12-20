@@ -26,7 +26,7 @@ export interface Clip {
   midiControls?: MidiControlEvent[];
   sharedPattern: boolean;
   agentLocked: boolean;
-  audio?: { file: string; sampleRate: number; offset: number; frames: number; startShiftTicks: number; clockStart: string; clockEnd: string; clockHz: string; fadeInMs: number; fadeOutMs: number; gainDb: number; loopEnd: number | null; loopTicks: number; stretchBeats?: number | null; semitones?: number; sourceBpm?: number | null };
+  audio?: { sourceOffset: number; sourceLength: number; warp: [number,number][]; file: string; sampleRate: number; offset: number; frames: number; startShiftTicks: number; clockStart: string; clockEnd: string; clockHz: string; fadeInMs: number; fadeOutMs: number; gainDb: number; loopEnd: number | null; loopTicks: number; stretchBeats?: number | null; semitones?: number; sourceBpm?: number | null };
 }
 
 export interface AudioWaveform {
@@ -304,6 +304,8 @@ export type RenderSpec = {
 
 type PatternData = Pick<Clip, 'notes' | 'midiControls'>;
 export interface Snapshot {
+  safePlugins: boolean;
+  skippedPlugins: {track:number; slot:number; path:string}[];
   agentPreview?: { token: string; track: number; group: number; title: string; clip: Clip | null; edits: CandidateEdit[] };
   patternTable?: { token: number; base: number; items: Record<string, PatternData | null> };
   recoverableCandidate?: {version: string; revision: number; groups: number; variants: number} | null;
@@ -342,7 +344,7 @@ export interface Snapshot {
   conversation: Conversation;
   conversations?: Conversations;
   loop: { enabled: boolean; start: number; end: number } | null;
-  exportJob: { manifest?: string | null; warnings?: string[]; running: boolean; progress: number; error: string | null; path: string } | null;
+  exportJob: { bounce_track?: number; bounce_clip?: number; manifest?: string | null; warnings?: string[]; running: boolean; progress: number; error: string | null; path: string } | null;
   plugins: { path: string; name: string; instrument: boolean; class_uid: string; vendor: string; version: string }[];
   pluginInfo: PluginInfo[];
   scanFailures: string[];
@@ -420,7 +422,8 @@ export type StudioAction =
   | { kind: 'cancel_separation' }
   | { kind: 'import_audio'; path: string; track?: number; start: number }
   | { kind: 'set_drum_pad'; track: number; key: number; path: string | null }
-  | { kind: 'slice_sample'; track: number; key: number; count: number; transient: boolean }
+  | { kind: 'slice_sample'; track: number; key: number; count: number; transient: boolean; boundaries?: number[]; midi_start?: number }
+  | { kind: 'preview_slice'; track: number; key: number; from: number; to: number }
   | { kind: 'configure_sample'; track: number; key: number; settings: SampleSettings }
   | { kind: 'drop_drum_pad'; track: number; key: number; file: File }
   | { kind: 'start_stems'; directory: string; spec?: RenderSpec }
@@ -430,6 +433,9 @@ export type StudioAction =
   | { kind: 'configure_audio'; config: DeviceConfig }
   | { kind: 'clone_track'; track: number }
   | { kind: 'apply_template'; template: StudioTemplate }
+  | { kind: 'set_audio_warp'; clip: number; markers: [number,number][] }
+  | { kind: 'restore_plugin'; track:number; slot:number }
+  | { kind: 'bounce_track'; track: number; spec: RenderSpec }
   | { kind: 'set_audio_stretch'; clip: number; beats?: number; semitones: number }
   | { kind: 'clean_stretch_cache' | 'clean_project_assets' }
   | { kind: 'set_group_limits'; limits: Snapshot['groupLimits'] }
@@ -578,6 +584,8 @@ export const studio = {
   chooseProject: (create: boolean) => invoke<string | null>('studio_choose_project', { create }),
   switchProject: (path: string, create: boolean, saveChanges?: boolean) =>
     invoke<Snapshot>('studio_switch_project', { path, create, saveChanges: saveChanges ?? null }),
+  sampleSlices: (track: number, key: number, count: number, transient: boolean) =>
+    invoke<{wave: AudioWaveform; cuts: number[]} | null>('studio_sample_slices', {track, key, count, transient}),
   audioWaveform: (clip: number) => invoke<AudioWaveform | null>('studio_audio_waveform', { clip }),
   analyzeSectionHarmony: (section: number) => invoke<SectionHarmony>('studio_analyze_section_harmony', { section }),
   transport: () => invoke<Transport>('studio_transport'),

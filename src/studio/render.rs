@@ -232,6 +232,10 @@ pub(crate) struct ExportJob {
     files: Vec<FileEntry>,
     #[serde(skip)]
     pending: Option<Pending>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bounce_track: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bounce_clip: Option<u32>,
 }
 
 // 从已关闭的 WAV 校验实际规格，跳过 JUCE 添加的元数据块，不将长工程读入内存。
@@ -305,7 +309,7 @@ fn export_frames(start: u64, end: u64, rate: u32, tail_ms: u32) -> Result<u64> {
         .ok_or("导出帧数溢出")?)
 }
 
-fn wav_bytes(frames: u64, bits: u32, files: u64) -> Result<u64> {
+pub(super) fn wav_bytes(frames: u64, bits: u32, files: u64) -> Result<u64> {
     // 双声道每帧均为偶数字节。为 JUCE 头、填充和附加块保守预留 4 KiB。
     let bytes = frames
         .checked_mul(2 * u64::from(bits / 8))
@@ -362,7 +366,7 @@ fn manifest_path(path: &Path, stems: bool) -> PathBuf {
 impl ExportJob {
     pub(super) fn export_wav(wb: &Workbench, output: &Path) -> Result<()> {
         Workbench::validate_wav_output(output)?;
-        let mut job = Self::start(wb, output.to_owned(), RenderSpec::default(), false, true)?;
+        let mut job = Self::start(wb, output.to_owned(), RenderSpec::default(), false, true, None)?;
         while job.running {
             wb.engine.pump_messages();
             if let Err(error) = job.step(&wb.engine) {
@@ -379,6 +383,7 @@ impl ExportJob {
         mut spec: RenderSpec,
         stems: bool,
         overwrite: bool,
+        bounce_track: Option<u32>,
     ) -> Result<Self> {
         let path = std::path::absolute(path)?;
         let parent = path.parent().ok_or("请选择有效的输出目录")?;
@@ -493,9 +498,21 @@ impl ExportJob {
         let staged = tempfile::Builder::new()
             .prefix(".barstride-export-")
             .tempdir_in(parent)?;
+        let mut source = source.clone();
+        // 冻结音频混合了尾音和后续新音。仅在离线副本里还原原轨，让引擎截断输入后计算衰减。
+        if options.tail_ms != 0 && source.tracks.iter().any(|track| track.frozen.is_some()) {
+            for track in &mut source.tracks {
+                track.frozen = None;
+            }
+            warnings.push("带尾音导出已从冻结轨的原始素材和效果链重新渲染。".into());
+        }
+        if let Some(track) = bounce_track {
+            ensure(source.tracks.iter().any(|t| t.id == track), "未找到回轨来源")?;
+            source = stem_song(&source, track, Stem::PostFader);
+        }
         let mut pending = Pending {
-            inputs: wb.engine.render_inputs(source)?,
-            source: source.clone(),
+            inputs: wb.engine.render_inputs(&source)?,
+            source,
             staged,
             stems,
             overwrite,
@@ -503,7 +520,7 @@ impl ExportJob {
             options,
         };
         wb.engine.start_render(
-            source,
+            &pending.source,
             &pending.staged.path().join(&files[0].file),
             &mut pending.options,
         )?;
@@ -524,10 +541,10 @@ impl ExportJob {
             path,
             manifest: None,
             warnings,
-            revision: source.revision,
+            revision: pending.source.revision,
             spec,
             files,
-            pending: Some(pending),
+            pending: Some(pending), bounce_track, bounce_clip: None,
         })
     }
 
@@ -567,6 +584,11 @@ impl ExportJob {
             }),
             "实际导出帧数与选区和尾音不符",
         )?;
+        if self.bounce_track.is_some() {
+            self.running = false;
+            self.progress = 1.0;
+            return Ok(());
+        }
         let report = json!({
             "version":1,"revision":self.revision,"spec":self.spec,"channels":2,"normalization":"none",
             "encoding":if self.spec.format == Some(AudioFormat::Flac) {"flac"} else if self.spec.bits == 32 {"float"} else {"pcm"},
@@ -611,6 +633,43 @@ impl ExportJob {
         Ok(())
     }
 
+    fn finish_bounce(&mut self, wb: &mut Workbench) -> Result<()> {
+        let Some(track) = self.bounce_track.filter(|_| !self.running) else { return Ok(()); };
+        ensure(self.revision == wb.project.revision && !wb.recording_pending() && !wb.stretch_processing(),
+            "渲染期间工程已变更，请重新渲染回轨")?;
+        let pending = self.pending.take().ok_or("回轨文件不可用")?;
+        let file = pending.staged.path().join(&self.files[0].file);
+        let (rate, frames) = wb.engine.read_wav(&file)?;
+        ensure(rate == self.spec.sample_rate && frames == self.files[0].frames, "回轨文件格式或长度已变更")?;
+        let mut song = wb.project.clone();
+        let id = song.apply(super::song::Change::AddAudioTrack)?.ok_or("无法添加回轨")?;
+        let target = song.track_mut(id)?;
+        target.name = format!("回轨 · #{track}");
+        target.mix.muted = true;
+        target.mix.db = 0;
+        let audio = super::song::AudioClip {
+            file: self.files[0].file.clone(), start: self.spec.start_tick, source_frames: frames,
+            frames, sample_rate: rate, ..Default::default()
+        };
+        let clip = song.apply(super::song::Change::AddAudioClip { track: id, clip: audio })?;
+        let end = song.end();
+        if let Some(track) = song.tracks.iter().find(|t| t.frozen.as_ref().is_some_and(|f| f.through < end)) {
+            return Err(format!("回轨超出轨道 #{} 的冻结范围，请缩短范围或先解冻",track.id).into());
+        }
+        tempfile::TempPath::try_from_path(file)?.persist_noclobber(&self.path)?;
+        let result = (|| -> Result<()> {
+            super::project_assets::AssetScan::new(&wb.engine, &wb.path).update(&mut song, false);
+            super::audio_plan::hash(&song, &self.files[0].file)?;
+            wb.commit(song, super::workbench::History::New("选区渲染回轨".into()), false)
+        })();
+        if let Err(error) = result {
+            let _ = fs::remove_file(&self.path);
+            return Err(error);
+        }
+        self.bounce_clip = clip;
+        Ok(())
+    }
+
     fn abort(&mut self, engine: &Engine, message: String) {
         engine.cancel_wav_export();
         self.pending = None;
@@ -620,6 +679,21 @@ impl ExportJob {
 }
 
 impl StudioSession {
+    pub(super) fn begin_bounce(&mut self, track: u32, mut spec: RenderSpec) -> Result<()> {
+        ensure(!self.export_job.as_ref().is_some_and(|j| j.running) && !self.workbench.recording_pending()
+            && !self.workbench.stretch_processing() && !self.separation.running(), "请先结束当前音频任务")?;
+        ensure(spec.format != Some(AudioFormat::Flac), "渲染回轨仅支持 WAV")?;
+        spec.include_master = false;
+        spec.options(&self.workbench.project)?;
+        ensure(self.workbench.project.tracks.iter().any(|t|t.id == track), "未找到回轨来源")?;
+        self.persist_windows()?;
+        let folder = self.workbench.path.with_extension("barstride-audio");
+        fs::create_dir_all(&folder)?;
+        let name = tempfile::Builder::new().prefix("import-").suffix(".part").rand_bytes(12).tempfile_in(folder)?;
+        self.export_job = Some(ExportJob::start(&self.workbench, name.path().with_extension("wav"), spec, false, false, Some(track))?);
+        Ok(())
+    }
+
     pub(super) fn begin_render(
         &mut self,
         path: PathBuf,
@@ -632,7 +706,7 @@ impl StudioSession {
             !self.export_job.as_ref().is_some_and(|j| j.running),
             "已有导出任务",
         )?;
-        let job = ExportJob::start(&self.workbench, path, spec, stems, overwrite)?;
+        let job = ExportJob::start(&self.workbench, path, spec, stems, overwrite, None)?;
         self.export_job = Some(job);
         if wait {
             while self.export_job.as_ref().is_some_and(|j| j.running) {
@@ -647,7 +721,7 @@ impl StudioSession {
     }
     pub(super) fn poll_render(&mut self) {
         if let Some(job) = self.export_job.as_mut().filter(|j| j.running)
-            && let Err(error) = job.step(&self.workbench.engine)
+            && let Err(error) = job.step(&self.workbench.engine).and_then(|_| job.finish_bounce(&mut self.workbench))
         {
             job.abort(&self.workbench.engine, error.to_string());
         }

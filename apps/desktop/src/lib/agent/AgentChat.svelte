@@ -21,12 +21,13 @@
   type Anchor = NonNullable<Entry['target']>;
   type ScopeTarget = { kind: 'section'; sectionId: number } | { kind: 'clip'; trackId: number; clipId: number } | { kind: 'project' };
   let { language = 'zh-CN', predictInput = false, paletteShortcut = 'Ctrl+K', recoverable = false,
-    conversation, clip, trackNumber, tracks = [], section, sections, canCreate, pending, busy, timeline, selectedIds, docked = false,
+    conversation, clip, protectedTarget, trackNumber, tracks = [], section, sections, canCreate, pending, busy, timeline, selectedIds, docked = false,
     draft = $bindable(), useSelection = $bindable(), knownClips, agentSelection, agentConnections, review,
     activeThread, threadCommands = [], otherRunning, foreignCandidate, threadsOpen = false,
     onBindScope, onAct, onReview, onEditor, onAnchor, onSettings, onUsage, onPalette, onToggleThreads, onSelectThread }: {
     conversation: Conversation;
     clip: Clip | null;
+    protectedTarget?: number;
     section: Section | null;
     sections: Section[];
     language?: 'zh-CN' | 'en';
@@ -882,7 +883,7 @@
           </div>
         {/if}
         <AgentWorkflow plan={conversation.plan} goal={conversation.goal} pastGoals={conversation.past_goals} question={conversation.question}
-          selectedClip={clip?.id} pending={pending || Boolean(foreignCandidate)} {busy} running={running || Boolean(otherRunning)} onAct={onAct} onReview={onReview} />
+          selectedClip={protectedTarget ?? clip?.id} pending={pending || Boolean(foreignCandidate)} {busy} running={running || Boolean(otherRunning)} onAct={onAct} onReview={onReview} />
         {#if conversation.recovery}
           {@const recovery = conversation.recovery}
           <div class="interrupted" role="status">

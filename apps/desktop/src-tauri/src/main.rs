@@ -200,6 +200,11 @@ fn studio_analyze_section_harmony(section: u32) -> Result<Value, String> {
 }
 
 #[tauri::command]
+fn studio_sample_slices(track: u32, key: u8, count: u8, transient: bool) -> Result<Value, String> {
+    with_session(|session| session.sample_slices(track, key, count, transient).map_err(|error| error.to_string()))
+}
+
+#[tauri::command]
 fn studio_audio_waveform(clip: u32) -> Result<Value, String> {
     with_session(|session| {
         session
@@ -379,6 +384,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let data = std::path::absolute(installed_data_directory().unwrap_or_else(|| PathBuf::from(".barstride")))?;
     let recent = projects::RecentProjects::new(&data);
+    let first = if first.as_deref().is_some_and(|a| a == "--safe-plugins") { args.next() } else { first };
     let project = first.map(PathBuf::from).or_else(|| recent.available().into_iter().next())
         .unwrap_or_else(|| data.join("studio/project.bar"));
     let project = std::path::absolute(project)?;
@@ -410,6 +416,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             studio_transport,
             studio_analyze_section_harmony,
             studio_audio_waveform,
+            studio_sample_slices,
             studio_dispatch,
             studio_drop_drum_pad,
             studio_preview_note,

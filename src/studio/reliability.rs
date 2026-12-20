@@ -163,6 +163,58 @@ fn bs_02_retry_requires_persistence() -> Result<()> {
 
 #[test]
 #[ignore = "需要同版本引擎"]
+fn bs_02_recover_unsaved_recording_tracks() -> Result<()> {
+    let (_dir, mut wb) = project()?;
+    wb.save()?;
+    wb.set_autosave(false)?;
+    let path = wb.path.clone();
+    let midi = wb.dispatch(Command::Edit(Change::AddTrack))?.unwrap();
+    for _ in 0..3 {
+        wb.pending_midi = Some((midi, 120, MidiTake {
+            length: 480,
+            notes: vec![Note { id: 0, start: 0, length: 90, pitch: 68, velocity: 98 }],
+            controls: vec![],
+        }));
+        wb.stop_recording()?;
+    }
+    let audio = wb.dispatch(Command::Edit(Change::AddAudioTrack))?.unwrap();
+    let folder = path.with_extension("barstride-audio");
+    fs::create_dir_all(&folder)?;
+    fs::write(folder.join("take.wav"), analysis::wave(std::iter::repeat_n(0.1, 960), 480, None))?;
+    wb.pending_recording = Some((audio, AudioClip {
+        file: "take.wav".into(), sample_rate: 48000, frames: 480, source_frames: 480,
+        ..Default::default()
+    }));
+    wb.stop_recording()?;
+    drop(wb);
+
+    let mut wb = Workbench::open(path.clone(), true)?;
+    assert!(wb.project.tracks.is_empty());
+    let other = wb.dispatch(Command::Edit(Change::AddTrack))?.unwrap();
+    let first = wb.stop_recording()?.unwrap();
+    assert_ne!(other, midi);
+    assert_eq!(wb.project.clip(first).unwrap().0.id, midi);
+    wb.save()?;
+    drop(wb);
+    let mut wb = Workbench::open(path.clone(), true)?;
+    wb.stop_recording()?;
+    wb.stop_recording()?;
+    assert_eq!(wb.project.track_mut(midi)?.clips.len(), 3);
+    let second = wb.stop_recording()?.unwrap();
+    assert_eq!(wb.project.audio_clip(second).unwrap().0.id, audio);
+    wb.dispatch(Command::Undo)?;
+    assert!(wb.project.tracks.iter().all(|t| t.id != audio));
+    wb.dispatch(Command::Redo)?;
+    wb.save()?;
+    drop(wb);
+    let wb = Workbench::open(path, true)?;
+    assert!(!wb.recording_pending() && !wb.recovery_path().exists());
+    assert_eq!(wb.project.tracks.len(), 3);
+    Ok(())
+}
+
+#[test]
+#[ignore = "需要同版本引擎"]
 fn bs_05_only_deleted_send_depends_on_its_curve() -> Result<()> {
     let (_dir, mut wb) = project()?;
     let track = wb.dispatch(Command::Edit(Change::AddTrack))?.unwrap();
@@ -177,7 +229,6 @@ fn bs_05_only_deleted_send_depends_on_its_curve() -> Result<()> {
     for bus in [b, c] {
         wb.dispatch(Command::Edit(send(bus, Some(-6))))?;
     }
-    proposal(&mut wb, send(b, None))?;
     let curve = |bus| Change::SetMixAutomation {
         track,
         lane: crate::studio::song::MixAutomationLane {
@@ -188,8 +239,27 @@ fn bs_05_only_deleted_send_depends_on_its_curve() -> Result<()> {
             .unwrap(),
         },
     };
+    proposal(&mut wb, Change::DeleteTrack { track: b })?;
     wb.dispatch(Command::Edit(curve(c)))?;
     wb.candidate_preview(wb.candidate.as_ref().unwrap())?;
+    wb.dispatch(Command::Edit(curve(b)))?;
+    let prior = wb.project.clone();
+    assert!(wb.accept().is_err() && wb.project == prior, "删除 Bus 不应停用新画的发送曲线");
+    proposal(&mut wb, Change::DeleteTrack { track: b })?;
+    let mut group = wb.candidate.as_ref().unwrap().groups[0].clone();
+    assert!(group.details().iter().any(|s| s.contains("停用")));
+    assert_eq!(group.impact(&wb.project, None)["tracks"], serde_json::json!([track, b]));
+    group.write_scope = Some(crate::studio::candidate::WriteScope {
+        track: Some(b), clip: None, range: None, notes: vec![],
+    });
+    assert!(group.check_scope(&wb.project).is_err());
+    wb.accept()?;
+    assert_eq!(wb.project.tracks[0].mix_automation.len(), 1);
+    assert!(wb.project.tracks[0].mix_automation[0].target == ParamTarget::Send { bus: c });
+    wb.dispatch(Command::Undo)?;
+    assert_eq!(wb.project.tracks[0].mix_automation.len(), 2);
+    wb.dispatch(Command::Undo)?;
+    proposal(&mut wb, send(b, None))?;
     wb.dispatch(Command::Edit(curve(b)))?;
     let prior = wb.project.clone();
     assert!(
@@ -234,6 +304,9 @@ fn bs_06_missing_plugin_blocks_final_render() -> Result<()> {
     })?;
     let error = ExportJob::export_wav(&wb, &output).expect_err("缺失插件不应无提示导出");
     assert!(error.to_string().contains("VST3"), "{error}");
+    let before_freeze = wb.project.clone();
+    let error = wb.set_track_frozen(track, true).expect_err("缺失插件不应允许冻结");
+    assert!(error.to_string().contains("VST3") && wb.project == before_freeze);
     assert_eq!(fs::read(&output)?, before);
     Ok(())
 }
@@ -242,7 +315,7 @@ fn bs_06_missing_plugin_blocks_final_render() -> Result<()> {
 #[ignore = "需要同版本引擎"]
 fn bs_07_changed_asset_preserves_output() -> Result<()> {
     let (dir, mut wb) = project()?;
-    signal(&mut wb, 1, 2000)?;
+    let track = signal(&mut wb, 1, 2000)?;
     signal(&mut wb, 1, 8000)?;
     let output = dir.path().join("总混.wav");
     ExportJob::export_wav(&wb, &output)?;
@@ -253,6 +326,7 @@ fn bs_07_changed_asset_preserves_output() -> Result<()> {
     wb.engine
         .release_audio_file_paths(std::slice::from_ref(&source))?;
     fs::rename(&source, &offline)?;
+    assert!(wb.set_track_frozen(track, true).is_err());
     assert!(
         ExportJob::export_wav(&wb, &output).is_err(),
         "打开工程后丢失的文件被忽略"
@@ -262,6 +336,8 @@ fn bs_07_changed_asset_preserves_output() -> Result<()> {
     let last = modified.len() - 1;
     modified[last] ^= 1;
     fs::write(&source, &modified)?;
+    assert!(wb.set_track_frozen(track, true).is_err());
+    assert!(wb.project.tracks[0].frozen.is_none());
     assert!(ExportJob::export_wav(&wb, &output).is_err());
     fs::rename(&offline, &source)?;
     ExportJob::export_wav(&wb, &output)?;
@@ -289,6 +365,9 @@ fn bs_07_changed_asset_preserves_output() -> Result<()> {
 fn bs_08_frozen_stem_tail() -> Result<()> {
     let (dir, mut wb) = project()?;
     let track = signal(&mut wb, 2, 91200)?;
+    let next = wb.project.timing().tick_at_seconds(2.15);
+    fs::write(wb.path.with_file_name("输入.wav"), analysis::wave(std::iter::repeat_n(0.2, 1920), 960, None))?;
+    wb.import_audio(Some(track), next, &wb.path.with_file_name("输入.wav"))?;
     signal(&mut wb, 10, 480000)?;
     let fx = wb
         .dispatch(Command::Edit(Change::AddEffect {
@@ -313,9 +392,9 @@ fn bs_08_frozen_stem_tail() -> Result<()> {
     wb.save()?;
     drop(wb);
     let mut session = StudioSession::open(path)?;
-    let peak = |file: &Path| -> Result<f32> {
+    let peak = |file: &Path, start| -> Result<f32> {
         let mut high = 0f32;
-        crate::studio::reference_audio::read_mono_frames(file, 112800, 4800, |data, sr| {
+        crate::studio::reference_audio::read_mono_frames(file, start, 4800, |data, sr| {
             assert_eq!(sr, 48000);
             high = data.iter().map(|v| v.abs()).fold(high, f32::max);
             Ok(())
@@ -328,7 +407,7 @@ fn bs_08_frozen_stem_tail() -> Result<()> {
         if frozen {
             wb.set_track_frozen(track, true)?;
             let audio = &wb.project.tracks[0].frozen.as_ref().unwrap().audio;
-            assert!(peak(&wb.path.with_extension("barstride-audio").join(&audio.file))? > 0.01);
+            assert!(peak(&wb.path.with_extension("barstride-audio").join(&audio.file), 112800)? > 0.01);
         }
         let folder = dir.path().join(if frozen { "冻结" } else { "现场" });
         let spec = serde_json::from_str(
@@ -342,7 +421,7 @@ fn bs_08_frozen_stem_tail() -> Result<()> {
                 .flatten()
                 .find(|e| e.file_name().to_string_lossy().starts_with(&name))
                 .ok_or("缺少分轨")?;
-            levels.push(peak(&file.path())?);
+            levels.push(peak(&file.path(), 112800)?);
         }
         eprintln!("冻结 {frozen}，回声峰值 {levels:?}");
         assert!(levels[..3].iter().all(|p| *p > 0.01) && levels[3] < 0.0001);
@@ -352,6 +431,24 @@ fn bs_08_frozen_stem_tail() -> Result<()> {
             }
         }
         controls = levels;
+        let end = session.workbench.project.timing().tick_at_seconds(2.0);
+        for tail in [serde_json::json!(800), serde_json::json!("auto")] {
+            let folder = dir.path().join(format!("选区-{frozen}-{}", if tail.is_number() { "定长" } else { "自动" }));
+            let spec = serde_json::from_value(serde_json::json!({
+                "bits":32, "end_tick":end, "tail_ms":tail, "stems":["isolated","pre_fader","post_fader","dry"]
+            }))?;
+            session.begin_render(folder.clone(), spec, true, false, true)?;
+            let mut checked = 0;
+            for file in fs::read_dir(folder)?.flatten() {
+                let name = file.file_name().to_string_lossy().into_owned();
+                if name == "总混.wav" || name.starts_with(&format!("{track:03}-")) {
+                    checked += 1;
+                    assert_eq!(peak(&file.path(), 112800)? > 0.01, !name.contains("干声"), "{name} 冻结 {frozen} 尾音 {tail}");
+                    assert!(peak(&file.path(), 100800)? < 0.0001, "选区后有新音混入 {name}");
+                }
+            }
+            assert_eq!(checked, 5);
+        }
     }
     Ok(())
 }
@@ -410,6 +507,12 @@ fn bs_03_replacement_rejects_stale_review() -> Result<()> {
         },
     };
     proposal(wb, mix(-10))?;
+    wb.variants.push(wb.variants[0].clone());
+    let initial = wb.review_id()?;
+    wb.select_variant(1)?;
+    wb.toggle_group(1, false)?;
+    wb.select_variant(0)?;
+    assert!(wb.check_review(initial.as_deref()).is_err());
     let old = wb.review_id()?.unwrap();
     proposal(wb, mix(-12))?;
     let current = wb.review_id()?.unwrap();

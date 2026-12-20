@@ -151,6 +151,7 @@ pub struct Workbench {
     audition_window: Option<Range<u32>>,
     pub playback_revision: Option<u32>,
     pub sync_error: Option<String>,
+    pub(super) save_error: Option<String>,
     pub variants: Vec<(String, Candidate)>,
     pub variant: usize,
     pub loop_range: Option<Range<u32>>,
@@ -183,7 +184,9 @@ impl Workbench {
         let (mut project, mut history) = Song::open_project(&path, require_file)?;
         let saved_revision = project.revision;
         let engine = Engine::open(folder, path.with_extension("barstride-audio"), hosted)?;
-        super::vst3::migrate(&engine, &mut project, &mut history)?;
+        if !Engine::safe_plugins() {
+            super::vst3::migrate(&engine, &mut project, &mut history)?;
+        }
         let mut scan = AssetScan::new(&engine, &path);
         scan.update(&mut project, true);
         for (prior, _) in history.undo.iter_mut().chain(&mut history.redo) {
@@ -194,6 +197,7 @@ impl Workbench {
             group_limits: super::tool_contract::GroupLimits::load(),
             playback_revision: None,
             sync_error: None,
+            save_error: None,
             project,
             engine,
             recording: None,
@@ -245,6 +249,7 @@ impl Workbench {
     pub fn save(&mut self) -> Result<()> {
         self.save_project(&self.project, None)?;
         self.saved_revision = self.project.revision;
+        self.save_error = None;
         self.clear_saved_takes()?;
         Ok(())
     }
@@ -358,7 +363,7 @@ impl Workbench {
                 super::vst3::resolve_edit(&mut edit)?;
                 let check_plugin = needs_plugin_check(&edit);
                 let prepare_audio = matches!(edit, Change::SetTiming { .. } | Change::SetTimingChange(_) | Change::SetTimingPoints(_)
-                    | Change::MoveClip { .. } | Change::TrimAudioClip { .. } | Change::SplitAudioClip { .. } | Change::SetAudioClipLoop { .. });
+                    | Change::MoveClip { .. } | Change::SetAudioWarp { .. } | Change::TrimAudioClip { .. } | Change::SplitAudioClip { .. } | Change::SetAudioClipLoop { .. });
                 let label = change_label(&edit);
                 let mut pending = self.project.clone();
                 let result = pending.apply(edit)?;
@@ -472,6 +477,7 @@ impl Workbench {
         }
         if self.autosave {
             self.saved_revision = self.project.revision;
+            self.save_error = None;
         }
         match history {
             History::New(label) => {
@@ -855,6 +861,7 @@ impl Workbench {
     }
 
     fn refresh_candidate_audition(&mut self) -> Result<()> {
+        self.renew_review();
         self.difference.invalidate();
         if self.audition.as_ref().is_some_and(|item| item.difference || item.reference) {
             return self.stop(None);
@@ -1438,8 +1445,11 @@ impl Workbench {
             .rand_bytes(12)
             .tempfile_in(&folder)?
             .into_temp_path();
+        let expected = stem.timing().frame(end, 48000);
+        super::render::wav_bytes(expected, 32, 1)?;
         self.engine.render_stem(&stem, &temp, 0..end)?;
         let (sample_rate, frames) = self.engine.read_wav(&temp)?;
+        ensure(sample_rate == 48000 && frames.abs_diff(expected) <= 1, "冻结音频的采样率或长度与工程不符")?;
         let asset = temp.with_extension("wav");
         let file = asset
             .file_name()
@@ -1530,7 +1540,8 @@ impl Workbench {
         if include_pending {
             takes.push((self.project.next_id, &self.pending_recording, &self.pending_midi));
         }
-        takes.extend(self.recovery_queue.iter().map(|(id,a,m)| (*id,a,m)));
+        // 未尝试恢复的录音还没有对应片段，不能与本次写入的同内容录音去重。
+        takes.extend(self.recovery_queue.iter().map(|(_,a,m)| (u32::MAX,a,m)));
         write_file(&self.recovery_path(), |file| {
             serde_json::to_writer(file, &serde_json::json!({"takes":takes}))?;
             Ok(())
@@ -1561,8 +1572,14 @@ impl Workbench {
             TakeFile::Single(take) => vec![take],
             TakeFile::Multiple { takes } => takes,
         };
-        ensure(!takes.is_empty() && takes.iter().all(|(_,a,m)|a.is_some()!=m.is_some()),"待恢复录音格式错误")?;
+        ensure(!takes.is_empty(), "待恢复录音格式错误")?;
+        let mut queue = std::collections::VecDeque::new();
+        let mut reserved = self.project.next_id;
         for (next_id, audio, midi) in takes {
+            let track = match (&audio, &midi) {
+                (Some((id, _)), None) | (None, Some((id, _, _))) if (1..next_id).contains(id) => *id,
+                _ => return Err("待恢复录音格式错误".into()),
+            };
             // 同时检查撤销与重做历史，覆盖正式文件已替换、恢复文件尚未清理的中断。
             let recorded = |song: &Song| {
                 if let Some((_, take)) = &audio {
@@ -1577,10 +1594,14 @@ impl Workbench {
                 }))
             };
             if !recorded(&self.project) && !self.undo.iter().chain(&self.redo).any(|(song, _)| recorded(song)) {
-                self.recovery_queue.push_back((next_id,audio,midi));
+                // 先保留录音目标的 ID，避免重开后用户新增对象占用它。
+                reserved = reserved.max(track + 1);
+                queue.push_back((next_id,audio,midi));
             }
         }
-        if self.recovery_queue.is_empty() { return self.remove_recovery(); }
+        if queue.is_empty() { return self.remove_recovery(); }
+        self.project.next_id = reserved;
+        self.recovery_queue = queue;
         self.next_recovery();
         Ok(())
     }
@@ -1601,6 +1622,16 @@ impl Workbench {
         }
         self.next_recovery();
         result
+    }
+
+    fn take_project(&self, track: u32, create: Change) -> Result<Song> {
+        let mut pending = self.project.clone();
+        if !pending.tracks.iter().any(|t| t.id == track) {
+            // 手动保存前崩溃时，目标轨可能只在内存中。重建与录音一起提交、撤销。
+            let id = pending.apply(create)?.ok_or("无法恢复录音轨道")?;
+            pending.track_mut(id)?.id = track;
+        }
+        Ok(pending)
     }
 
     fn finish_take(&mut self) -> Result<Option<u32>> {
@@ -1631,11 +1662,11 @@ impl Workbench {
                 note
             }).collect::<Vec<_>>();
             let controls = take.controls.iter().copied().filter(|event| event.tick < length).collect::<Vec<_>>();
-            let mut pending = self.project.clone();
             let created = if notes.is_empty() && controls.is_empty() {
                 ensure(take.notes.is_empty() && take.controls.is_empty(), "录音超出了当前时间轴，请调整工程范围后重试")?;
                 None
             } else {
+                let mut pending = self.take_project(*track, Change::AddTrack)?;
                 let clip = pending.add_midi_take(*track, *start, length, notes, controls)?;
                 if !self.autosave || self.recovery_path().try_exists()? {
                     // 保存裁剪和控制器去重后的实际内容，便于重开识别已落盘的同一条录音。
@@ -1666,7 +1697,9 @@ impl Workbench {
             .open(path)?
             .sync_all()?;
         if !self.autosave { self.write_recovery(true)?; }
-        let result = self.dispatch(Command::Edit(Change::AddAudioClip { track, clip }))?;
+        let mut pending = self.take_project(track, Change::AddAudioTrack)?;
+        let result = pending.apply(Change::AddAudioClip { track, clip })?;
+        self.commit(pending, History::New("录制音频片段".into()), false)?;
         Ok(result)
     }
 
@@ -1721,7 +1754,22 @@ impl Workbench {
         Ok((rate, frames))
     }
 
-    pub(super) fn slice_sample(&mut self, track: u32, key: u8, count: u8, transient: bool) -> Result<()> {
+    pub(super) fn pad_audio(&self, track: u32, key: u8) -> Result<AudioClip> {
+        let pad = self.project.tracks.iter().find(|t| t.id == track).and_then(|t| t.drum_pads.get(&key)).ok_or("请先载入采样")?;
+        let (sample_rate, source_frames) = self.sample_info(pad)?;
+        pad.settings.validate(source_frames)?;
+        let offset = pad.settings.start_frame;
+        Ok(AudioClip { sample_rate, source_frames, offset, file: pad.file.clone(),
+            frames: pad.settings.end_frame.unwrap_or(source_frames) - offset, ..Default::default() })
+    }
+
+    pub(super) fn preview_slice(&mut self, audio: AudioClip) -> Result<()> {
+        let length = audio.length(&self.project.timing()) as u32;
+        self.stop(None)?;
+        self.audition_audio(audio, 0..length, None, false)
+    }
+
+    pub(super) fn slice_sample(&mut self, track: u32, key: u8, count: u8, transient: bool, boundaries: Option<Vec<u64>>, midi_start: Option<u32>) -> Result<Option<u32>> {
         use super::drum_pads::PAD_KEYS;
         ensure(PAD_KEYS.contains(&key) && count >= 2 && count <= 52 - key, "从当前鼓垫起需有 2–16 个连续位置")?;
         let mut pending = self.project.clone();
@@ -1732,7 +1780,15 @@ impl Workbench {
         let path = self.path.with_extension("barstride-audio").join(&pad.file);
         let (rate, frames) = self.sample_info(&pad)?;
         pad.frames = frames;
-        let cuts = super::drum_pads::cuts(&path, rate, &pad, count, transient)?;
+        pad.settings.validate(frames)?;
+        let cuts = if let Some(cuts) = boundaries {
+            ensure(!transient && cuts.len() == usize::from(count) + 1
+                && cuts[0] == pad.settings.start_frame && cuts.last() == Some(&pad.settings.end_frame.unwrap_or(frames))
+                && cuts.windows(2).all(|p| p[1].saturating_sub(p[0]) >= 2), "请按源帧递增填写完整切片边界，每片至少两帧")?;
+            cuts
+        } else {
+            super::drum_pads::cuts(&path, rate, &pad, count, transient)?
+        };
         for (i, range) in cuts.windows(2).enumerate() {
             let note = key + i as u8;
             ensure(note == key || !target.drum_pads.contains_key(&note), "目标鼓垫已使用，请预留相邻空位")?;
@@ -1743,7 +1799,26 @@ impl Workbench {
             slice.settings.root = None;
             target.drum_pads.insert(note, slice);
         }
-        self.commit(pending, History::New("采样切片到鼓垫".into()), true)
+        let mut created = None;
+        if let Some(start) = midi_start {
+            let timing = pending.timing();
+            ensure(start < timing.end_tick(), "切片起点超出工程")?;
+            let origin = timing.seconds(start);
+            let velocity = 100u32.clamp(pad.settings.low_velocity.into(), pad.settings.high_velocity.into());
+            let mut notes = Vec::new();
+            let mut elapsed = 0;
+            for (i, &frame) in cuts.iter().skip(1).enumerate() {
+                let end = origin + (frame - cuts[0]) as f64 / f64::from(rate);
+                ensure(end <= timing.seconds(timing.end_tick()), "切片超出时间轴")?;
+                let next = timing.tick_at_seconds(end).saturating_sub(start);
+                ensure(next > elapsed, "切片过短，无法按当前速度生成独立 MIDI 音符")?;
+                notes.push(Note { id: 0, pitch: u32::from(key) + i as u32, start: elapsed, length: next - elapsed, velocity });
+                elapsed = next;
+            }
+            created = Some(pending.add_midi_take(track, start, elapsed, notes, vec![])?);
+        }
+        self.commit(pending, History::New("采样切片到鼓垫".into()), true)?;
+        Ok(created)
     }
 
     pub(super) fn configure_sample(&mut self, track: u32, key: u8, settings: super::drum_pads::SampleSettings) -> Result<()> {
@@ -2001,6 +2076,13 @@ impl Workbench {
         )))
     }
 
+    pub(super) fn check_review(&self, expected: Option<&str>) -> Result<()> {
+        if self.review_id()?.as_deref() != expected {
+            return Err(super::tool_contract::fault("STALE_REVIEW","inspect_candidate","候选已变化，请刷新并重新审查"));
+        }
+        Ok(())
+    }
+
     pub fn candidate_version_id(&self) -> Result<Option<String>> {
         self.candidate
             .as_ref()
@@ -2197,6 +2279,7 @@ fn change_label(change: &Change) -> &'static str {
         Change::AddAudioClip { .. } => "添加音频片段",
         Change::TrimAudioClip { .. } => "剪裁录音",
         Change::SplitAudioClip { .. } => "拆分音频片段",
+        Change::SetAudioWarp { .. } => "编辑局部对拍锚点",
         Change::SetAudioStretch { .. } => "设置音频拉伸与移调",
         Change::SetAudioClipGain { .. } => "设置片段增益",
         Change::SetAudioClipLoop { .. } => "调整音频循环长度",

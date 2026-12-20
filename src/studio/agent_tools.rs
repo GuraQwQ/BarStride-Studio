@@ -89,7 +89,7 @@ fn overview_track(
         .skip(offset.saturating_sub(midi_total))
         .take(limit - clips.len())
         .map(|(clip, length)| json!({"id":clip.id, "start":clip.start, "length":length, "duration_s":clip.frames as f64/clip.sample_rate as f64, "raw":clip.stretch_ticks.is_none() && clip.semitones==0 && clip.loop_ticks.is_none(),
-            "source_start_frame":clip.offset,"source_end_frame":clip.offset+clip.frames,"sample_rate":clip.sample_rate,
+            "warp":clip.warp,"source_start_frame":clip.offset,"source_end_frame":clip.offset+clip.frames,"sample_rate":clip.sample_rate,
             "agent_locked":song.clip_agent_locked(clip.id),"semitones":clip.semitones,"gain_db":clip.gain_centidb as f64/100.}))
         .collect::<Vec<_>>();
     let mut result = json!({"id": track.id, "name": track.name, "role":track.role, "kind": track.kind,
@@ -456,16 +456,26 @@ impl Sandbox {
         Ok((song, request))
     }
 
-    pub(super) fn start_mix(&mut self, wb: &Workbench, name: &str, args: Value) -> Result<super::workbench::MixJob> {
+    pub(super) fn start_mix(&mut self, wb: &Workbench, name: &str, mut args: Value) -> Result<super::workbench::MixJob> {
         self.count_call()?;
         if name == "analyze_mix" {
             let (song, request) = self.mix_query(wb, args)?;
-            return super::workbench::MixJob::start(wb, song.clone(), request, None, None, vec![]);
+            return super::workbench::MixJob::start(wb, song.clone(), vec![request], None, None, Default::default());
         }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
-        struct Query { tracks: Vec<u32>, first_bar: u32, last_bar: u32 }
-        let Query { tracks, first_bar, last_bar } = read(args)?;
+        struct Window { first_bar: u32, last_bar: u32 }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Query {
+            tracks: Vec<u32>, first_bar: u32, last_bar: u32,
+            #[serde(default)]
+            check_windows: Vec<Window>,
+            #[serde(default)]
+            restore_backing: bool,
+        }
+        let reads = proposal_reads(wb, &mut args)?;
+        let Query { tracks, first_bar, last_bar, check_windows, restore_backing } = read(args)?;
         ensure(self.base.revision == wb.project.revision && self.alternatives.is_empty(),
             "请刷新后在单一候选上校准")?;
         ensure(self.write_scope.is_none() && self.section.is_none(), "OUT_OF_SCOPE：整轨校准需在整个工程中操作")?;
@@ -487,34 +497,57 @@ impl Sandbox {
             first_bar, last_bar, track: None, output: analysis::MixOutput::Measurement,
             source: if self.groups.is_empty() { ExcerptSource::Original } else { ExcerptSource::Candidate },
         };
-        super::workbench::MixJob::start(wb, self.song.clone(), request, None, None, tracks)
+        let mut windows = vec![request];
+        windows.extend(check_windows.into_iter().map(|Window { first_bar, last_bar }|
+            MixAnalysisRequest { first_bar, last_bar, ..request }));
+        let plan = analysis::Calibration { tracks, restore_backing };
+        let mut job = super::workbench::MixJob::start(wb, self.song.clone(), windows, None, None, plan)?;
+        job.reads = reads;
+        Ok(job)
     }
 
-    pub(super) fn finish_mix(&mut self, wb: &Workbench, job: &super::workbench::MixJob, data: Value) -> Result<Value> {
-        if job.tracks.is_empty() { return Ok(data); }
-        let rows = data["tracks"].as_array().ok_or("缺少分轨测量")?;
-        ensure(rows.len() == job.tracks.len(), "分轨数不一致")?;
+    pub(super) fn finish_mix(&mut self, wb: &Workbench, job: &super::workbench::MixJob, mut data: Value) -> Result<Value> {
+        if job.plan.tracks.is_empty() { return Ok(data); }
+        let rows = data["tracks"].as_array_mut().ok_or("缺少分轨测量")?;
+        let count = job.plan.tracks.len();
+        ensure(rows.len() == count, "分轨数不一致")?;
         let mut changes = Vec::new();
-        for (&track, row) in job.tracks.iter().zip(rows) {
-            let mut mix = self.song.tracks.iter().find(|t| t.id == track).ok_or("目标轨道已变化")?.mix;
+        let mut automated = 0;
+        for (&track, row) in job.plan.tracks.iter().zip(rows) {
+            let target = self.song.tracks.iter().find(|t| t.id == track).ok_or("目标轨道已变化")?;
+            let mut mix = target.mix;
             ensure(row["track"] == track && row["before_db"] == mix.db, "校准来源已变化")?;
             let db = serde_json::from_value::<i32>(row["db"].clone())?;
             if db != mix.db {
                 mix.db = db;
                 changes.push(Change::Mix { track, mix });
             }
+            if let Some(points) = row.as_object_mut().and_then(|v| v.remove("volume_points")) {
+                ensure(job.plan.restore_backing && analysis::is_backing(target.role), "未授权伴奏音量自动化")?;
+                let points: Vec<AutomationPoint> = read(points)?;
+                row["automation_points"] = json!(points.len());
+                changes.push(ParamRef { track, target: ParamTarget::Volume }.change(points));
+                automated += 1;
+            }
         }
         if changes.is_empty() { return Ok(data); }
-        let range = job.request.range(&self.song)?;
+        let range = job.windows[0].range(&self.song)?;
+        let spans = job.windows.iter().map(|w| w.range(&self.song).map(|r| self.song.bar_span(r)))
+            .collect::<Result<Vec<_>>>()?.join("、");
         let mut group = Workbench::build_group(&self.song, PlannedGroup {
-            title: "校准分轨响度".into(),
-            rationale: format!("{}，按 {} 条分轨独听响度调整整轨推子，主输出 {:.1} LUFS，真峰值 {:.1} dBTP。",
-                self.song.bar_span(range.clone()), rows.len(), data["after_lufs"].as_f64().ok_or("缺少响度")?,
-                data["true_peak_dbtp"].as_f64().ok_or("缺少真峰值")?),
+            title: if automated > 0 { "校准分轨响度与伴奏音量自动化" } else { "校准分轨响度" }.into(),
+            rationale: format!("测量{spans}，按 {count} 条分轨调整整轨推子。{}首窗主输出 {:.1} LUFS，所测窗口最高真峰值 {:.1} dBTP。",
+                if automated > 0 { format!("{automated} 条伴奏轨在测量窗内自动回升，窗外恢复基值。") } else { String::new() },
+                data["after_lufs"].as_f64().ok_or("缺少响度")?,
+                data["max_true_peak_dbtp"].as_f64().ok_or("缺少真峰值")?),
             depends_on: self.groups.iter().filter(|g| g.enabled).map(|g| g.id).collect(),
             changes,
         }, self.groups.len() as u32 + 1)?;
         group.set_calibration(range, &self.song);
+        if automated > 0 {
+            group.calibration_windows = job.windows.iter().map(|w| w.range(&self.song)).collect::<Result<_>>()?;
+        }
+        group.read_evidence.extend(job.reads.iter().cloned().map(ReadEvidence::Resource));
         wb.group_limits.check(&self.groups, 1, group.cost())?;
         Workbench::append_built_group(&mut self.song, &mut self.groups, group)?;
         Ok(data)
@@ -584,14 +617,11 @@ impl Sandbox {
         }
         let input=super::tool_contract::cost(name,&args,0);
         workbench.group_limits.check(&self.groups,1,input)?;
-        let reads: Vec<super::resource::EvidenceRef> = args.as_object_mut().and_then(|obj| obj.remove("read_set"))
-            .map(serde_json::from_value).transpose()?.unwrap_or_default();
+        let reads = proposal_reads(workbench, &mut args)?;
         let tone = if matches!(name, "propose_track_instrument" | "propose_plugin_parameter") && !args["tone_evidence"].is_null() {
             let token = args["tone_evidence"].as_str().ok_or("请原样传入 tone_evidence")?;
             Some(super::tone::Evidence::parse(workbench, &args, token)?)
         } else { None };
-        ensure(reads.len()<=32, "读取引用最多 32 个")?;
-        for reference in &reads {reference.check(&workbench.project)?;}
         let scope = self.write_scope.clone();
         // 同时覆盖直接提案、批量组、衍生变奏和多方案。失败仅撤销本次工具调用。
         let prior = self.song.clone();
@@ -1332,13 +1362,9 @@ impl Sandbox {
                     return self.note_group("调整主音量", args.rationale,
                         vec![Change::SetMaster { db: args.db.ok_or("请指定主音量")? }], args.depends_on);
                 }
-                let mix = self
-                    .song
-                    .tracks
-                    .iter()
-                    .find(|track| track.id == args.track)
-                    .ok_or("未找到目标轨道")?
-                    .mix;
+                let t = self.song.tracks.iter().find(|t| t.id == args.track).ok_or("未找到目标轨道")?;
+                if args.db.is_some_and(|db| db != t.mix.db) { check_static_gain(t)?; }
+                let mix = t.mix;
                 let mix = Mix {
                     db: args.db.unwrap_or(mix.db),
                     pan: args.pan.unwrap_or(mix.pan),
@@ -1814,13 +1840,9 @@ impl Sandbox {
                 "请选择当前段落内的全曲小节",
             )?;
         }
-        let mix = self
-            .song
-            .tracks
-            .iter()
-            .find(|track| track.id == scope.track)
-            .ok_or("未找到目标轨道")?
-            .mix;
+        let target = self.song.tracks.iter().find(|t| t.id == scope.track).ok_or("未找到目标轨道")?;
+        check_static_gain(target)?;
+        let mix = target.mix;
         let track = measure_mix(workbench, &self.song, request)?;
         ensure(track.audio.rms_dbfs.is_some(), "目标轨在选区内没有可测信号")?;
         let master = MixAnalysisRequest {
@@ -1917,6 +1939,19 @@ fn find_note(clip: &ClipContext, id: u32) -> Result<Note> {
         .copied()
         .find(|note| note.id == id)
         .ok_or_else(|| "未找到目标音符".into())
+}
+
+fn check_static_gain(track: &Track) -> Result<()> {
+    ensure(!track.mix_automation.iter().any(|lane| lane.target == ParamTarget::Volume),
+        "该轨由音量自动化控制，请编辑曲线或先移除自动化")
+}
+
+fn proposal_reads(wb: &Workbench, args: &mut Value) -> Result<Vec<super::resource::EvidenceRef>> {
+    let reads: Vec<super::resource::EvidenceRef> = args.as_object_mut().and_then(|obj| obj.remove("read_set"))
+        .map(serde_json::from_value).transpose()?.unwrap_or_default();
+    ensure(reads.len() <= 32, "读取引用最多 32 个")?;
+    for reference in &reads { reference.check(&wb.project)?; }
+    Ok(reads)
 }
 
 fn read<T: DeserializeOwned>(args: Value) -> Result<T> {

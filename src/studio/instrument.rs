@@ -543,10 +543,16 @@ pub(super) fn selection(engine: &Engine, track: u32, profile_id: Option<&str>, v
     }
 }
 
+pub(super) fn check_preview(song: &Song) -> Result<()> {
+    // 独立试奏工程从 ID 1 重新编号，不能复用正式工程同号槽的恢复许可。
+    ensure(!Engine::safe_plugins() || song.vst3_slots().next().is_none(), "安全模式下关闭 VST3 音色库试听")
+}
+
 fn preview_song(engine: &Engine, profile_id: Option<&str>, vst3_path: Option<&str>) -> Result<(Song, String)> {
     let mut song = Song::empty();
     let track = song.add_track(BuiltinInstrument::Synth)?;
     song.apply(selection(engine, track, profile_id, vst3_path)?)?;
+    check_preview(&song)?;
     let clip = song.apply(Change::AddClip { track, start: 0, length: BAR })?.ok_or("无法创建试听片段")?;
     let profile = track_profile(&song.tracks[0]);
     let [low, high] = profile.and_then(|item| item.comfort_range).unwrap_or([48, 84]);

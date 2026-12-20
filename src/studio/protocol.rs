@@ -206,7 +206,7 @@ fn dispatch(session: &mut StudioSession, mut input: Value, client: &mut Client) 
         let (song, version) = super::analysis::mix_source(wb, request, expected_candidate.as_deref())?;
         client.mix = Some(PendingMix {
             id: Value::Null, context: session.context_id()?, tool: false,
-            job: super::workbench::MixJob::start(wb, song.into_owned(), request, expected_projection, version, vec![])?,
+            job: super::workbench::MixJob::start(wb, song.into_owned(), vec![request], expected_projection, version, Default::default())?,
         });
         return Ok((Value::Null, false));
     }
@@ -513,14 +513,14 @@ impl Client {
 
     // 每条连接按顺序处理。桌面只在开始和收取结果时访问工程，等待期间释放主线程。
     pub fn poll_mix(&mut self, session: &mut StudioSession) -> Option<(Value, bool)> {
-        let mix = self.mix.as_ref()?;
+        let mix = self.mix.as_mut()?;
         let result = mix.job.poll(&session.workbench)?;
         let PendingMix { id, mut context, tool, job } = self.mix.take().unwrap();
         let result = result.and_then(|mut data| {
             if session.context_id()? != context {
                 return Err(super::tool_contract::fault("STALE_CONTEXT", "snapshot", "测量期间会话已变化，请刷新"));
             }
-            if !job.tracks.is_empty() {
+            if !job.plan.tracks.is_empty() {
                 session.check_proposal_ready()?;
                 let (key, sandbox) = self.tools.as_mut().ok_or("测量会话已关闭")?;
                 let count = sandbox.pending().0.len();

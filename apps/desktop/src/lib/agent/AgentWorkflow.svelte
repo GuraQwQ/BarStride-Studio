@@ -92,6 +92,11 @@
         <li><strong>{item.title}{item.arrangement_style ? ` · ${styleNames[item.arrangement_style]}` : ''}</strong>
           {#if item.track_instrument}<span>轨道 #{item.track_instrument.track} · 音色 {item.track_instrument.instrument}</span>{/if}
           {#if item.track_mix}<span>轨道 #{item.track_mix.track}{item.track_mix.db == null ? '' : ` · ${item.track_mix.db} dB`}{item.track_mix.pan == null ? '' : ` · 声像 ${item.track_mix.pan}`}</span>{/if}
+          {#each item.audio_plan?.lanes ?? [] as lane}
+            <details><summary>音频 · {lane.title} · {lane.new_track ?? (lane.track ? '#' + lane.track : '原轨')} · {lane.operations.length} 项</summary>
+              <code style="overflow-wrap:anywhere">{JSON.stringify(lane.operations)}</code>
+            </details>
+          {/each}
           {#if item.midi_expression}<span>段落 #{item.section} · 片段 #{item.midi_expression.clip} · 力度 {item.midi_expression.velocity_delta > 0 ? '+' : ''}{item.midi_expression.velocity_delta}</span>{/if}
           {#if item.criterion}<span>{item.criterion}</span>{/if}
         </li>
@@ -161,7 +166,7 @@
     {#if goal.status === 'running'}
       <div class="actions"><button type="button" disabled={busy} onclick={() => control({ op: 'goal_pause' })}>暂停目标</button></div>
     {:else if canResume}
-      {#if goal.status === 'conflict'}<p class="state">继续将从仍有效的存档重新生成后续里程碑。</p>{/if}
+      {#if goal.status === 'conflict'}<p class="state">{goal.resume_milestone ? '确认后从第 ' + goal.resume_milestone + ' 步重新校验。' : '继续将重新校验存档。'}</p>{/if}
       <form class="actions" onsubmit={event => {
         event.preventDefault();
         const from = goal?.checkpoints.find(item => String(item.id) === checkpoint);

@@ -11,10 +11,13 @@ use barstride_studio::{
 };
 
 const HELP: &str = r#"BarStride Studio CLI
-barstride --project <工程.bar> [--attach] [--candidate-only]
+barstride --project <工程.bar> [--attach] [--candidate-only] [--safe-plugins]
+安全启动跳过 VST3，独占打开。快照 skippedPlugins。restore_plugin（track、slot）仅在本次会话显式恢复单槽，有崩溃风险。
 桌面已打开同一工程时自动连接，--attach 要求桌面在线。在线或 --candidate-only 使用内置 Agent 的制作权限，quit 只断开在线连接。
 先用 snapshot(reply:compact) 取得 context_id，再调用 agent_tool(context_id,name,args,scope?)。后续使用最新回执，scope 仅在本轮开始指定。
-整轨授权后可用 propose_mix_calibration（tracks 为 1–8 条来源轨 ID、first_bar、last_bar）实测并暂存推子。propose_track_and_clip 新建轨道可设 db。
+整轨授权后可用 propose_mix_calibration（tracks 为 1–8 条来源轨 ID、first_bar、last_bar，可选 check_windows 为最多两个 {first_bar,last_bar}）实测并暂存推子。
+每窗含预卷最多 30 秒。多窗按主奏活跃时的中频估算限制伴奏推子。windows 返回各窗主输出实测和 masking 估算，max_true_peak_dbtp 为最高真峰值，renders 为实际渲染次数。propose_track_and_clip 新建轨道可设 db。
+仅获准写伴奏音量自动化时可传 restore_backing:true。选主奏与和声、铺底或贝斯，提供 2–3 个不重叠窗口。最多渲染 14 次，tracks[].automation_points 返回新增点数。
 示例 {"op":"agent_tool","context_id":"填写当前值","name":"inspect_song_overview","args":{}}
 listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio_input:true。仅生成本地临时文件，不自动上传。
 个人音色：list_personal_presets（search、instrument、style、pitch、favorite、clip 与 start_s/end_s、offset、limit）
@@ -31,6 +34,7 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
       capabilities 返回 registry_id、context_id，可按 access 和 available_only 过滤。
       dispatch.regenerate_candidate 沿用原制作任务、连接与选区。目标变化时请重新选择并发起新的编辑任务。
       审查动作可传顶层 if_review（最近的 candidate_review_id 或 candidate.reviewId），旧标识返回 STALE_REVIEW。
+      send 的 replace:true 和 regenerate_candidate 在任务完成时复查原候选，审查标识变化后保留当前候选。
       省略时绑定本连接上一次返回候选的快照或提案回执。transport 不更新审查标识。
       顶层 if_context 严格校验，if_reads 仅检查 inspect_resources(scopes) 返回的 read_set。
       propose_studio_pass(context_id,pass:{mode:"expression"|"mix"|"dynamics",energy?,tracks,first_bar,last_bar,take_b?,whole_track?,polish?,target_lufs?,rounds?,target_peak_dbtp?,render_budget?})
@@ -76,8 +80,11 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
 素材：inspect_assets 返回素材清单，可用 offset、limit 分页，每页最多 128 项。dispatch 支持 refresh_assets 和 relink_asset（asset_id、path）。
 设备：dispatch audio_devices（可选 probe）列出设备及实际延迟，configure_audio（config）应用通道、采样率和缓冲。
 恢复：dispatch retry_projection、cancel_recording、cancel_humming、cancel_stretch、cancel_export。
+      recordingPending 为真时用 stop_recording 逐条重试，未落盘的目标轨会按原 ID 和类型重建。
+      插件关窗写盘失败后用 save 重试，退出前检查 project.dirty。
 导出：export_wav、export_flac、start_export、start_stems 可带 spec（format 为 wav/flac，FLAC 支持 16/24 位，sample_rate、bits、dither、start_tick、end_tick、
       tail_ms、include_master、stems），从 exportJob 读取进度、错误与 manifest。时间轴最长 48 小时。WAV 按双声道、含尾音、每文件预留 4 KiB 校验 RIFF 上限。
+      冻结与导出检查实际插件和素材。tail_ms 为正数或 auto 时从原轨重算冻结轨尾音，需要原始素材、音色和插件。
 查询：snapshot、transport、history、inspect_song（page 可含 track、section、offset、limit、clip_offset、clip_limit）
       inspect_clip（clip、start、end，可选 offset、limit，最多 128 音符/页）
       inspect_plugin_parameters（track、instrument，可选 effect_id、parameter_id、name、offset、limit，最多 32 项/页）
@@ -121,6 +128,9 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
   configure_sample（track、key、settings 完整替换，原始帧区间左闭右开、根音、ADSR、循环、反向、复音与互斥组）
   键区 chromatic=true 时 low_key/high_key 0–127，力度层 low_velocity/high_velocity 1–127。
   slice_sample（track、key、count 2–16、transient 默认 false 等分，true 按瞬态至多 count 片；从原键占用相邻空垫）
+    可传 boundaries 完整绝对帧边界且 transient=false，midi_start 同步生成原节奏 MIDI。preview_slice（track、key、from、to）试听源帧。
+  set_audio_warp（clip、markers 为 [源绝对帧,片段内 tick] 对的数组，[] 清空）。非循环片段，最多 128 点。音频计划 edit.warp 同义。
+  bounce_track（track、spec）推子后 WAV 选区与尾音到静音新轨，跳过主链及发送。轮询 exportJob.bounce_clip 或 error，可 cancel_export。
   set_audio_stretch（clip、beats、semitones）、clean_stretch_cache、start_stems（directory）
   start_humming、transcribe_humming、audition_humming、edit_humming_candidate
   import_wav（track、start、path；将 WAV 复制到工程素材目录）
@@ -184,6 +194,7 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
   review_candidate（独立模型复核，可选 focus、connection、model、thinking、listen、level_mode，默认 raw，音色可选 loudness_matched，已授权时默认盲听 A/B）
   agent_control（operation.op：set_perception_assist、compact、answer、plan_revise、plan_approve、plan_execute、
     goal_start、goal_pause、goal_resume、goal_redo_part、goal_steer、goal_review、goal_cancel、connection、auth_open、auth_reply、connection_cancel）
+    全工程计划可提交 audio_plan 里程碑，参数同 propose_audio_plan。冲突查看 resume_milestone。
     goal_start 和 goal_resume 可传累计 render_budget；goal_steer 可传 guidance 或 protect_clip。
     goal_resume 可传 checkpoint 和 arrangement_style（sustained、syncopated 或 arpeggiated），从存档继续另一版编曲。
     goal_redo_part 传已完成的 checkpoint、section、part 和 arrangement_style，只重做该段落的声部。
@@ -323,14 +334,17 @@ fn run() -> Result<()> {
     for arg in args {
         if arg == "--candidate-only" { restricted = true; }
         else if arg == "--attach" { attach = true; }
-        else { return Err("请指定 --attach 或 --candidate-only".into()); }
+        else if arg != "--safe-plugins" { return Err("请指定 --attach、--safe-plugins 或 --candidate-only".into()); }
     }
     if let Ok(project) = std::fs::canonicalize(&path) {
         use std::os::windows::fs::OpenOptionsExt;
         // 匿名安全上下文，管道服务端不能模拟调用者权限。
         match std::fs::File::options().read(true).write(true).security_qos_flags(0)
             .open(protocol::pipe_name(&project)) {
-            Ok(pipe) => return relay(pipe),
+            Ok(pipe) => {
+                ensure(!std::env::args_os().any(|x| x=="--safe-plugins"), "安全模式请先关闭持有工程的桌面工作台")?;
+                return relay(pipe);
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(format!("无法连接桌面工作台：{error}").into()),
         }

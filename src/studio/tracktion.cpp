@@ -2338,7 +2338,8 @@ void prepareTail(ProjectEdit& project, RenderOptions& options, std::span<const T
 struct AudioRender
 {
     AudioRender(ProjectEdit& project, const juce::File& output, const RenderOptions& options)
-        : edit(*project.edit), rendering(edit, true), temporary(output)
+        // 渲染只使用一次性工程副本，结束时无需为它重建实时播放图。
+        : edit(*project.edit), rendering(edit, false), temporary(output)
     {
         te::Renderer::turnOffAllPlugins(edit);
         te::Renderer::Parameters params(edit);
@@ -2692,6 +2693,7 @@ struct Session
 
     juce::ScopedJuceInitialiser_GUI juce;
     te::Engine engine;
+    te::BandlimitedWaveLookupTables::Ptr renderWaves;
     std::unique_ptr<ProjectEdit> project;
     // 差分播放只占用一个独立 Edit。来回切换时保留原有插件、采样器和播放图。
     std::unique_ptr<ProjectEdit> otherEdit;
@@ -4173,6 +4175,10 @@ extern "C" __declspec(dllexport) std::uint32_t ma_render_window_spec(
             clock.bypassMaster();
         if (!copy.replaceProject(values, count, clock))
             return 2;
+        // Tracktion 只索引仍被引用的波表。让离线会话的连续渲染共用当前采样率的只读表。
+        if (session->hosted && (!session->renderWaves || session->renderWaves->sampleRate != options->sampleRate)
+            && std::ranges::any_of(copy.tracks, [](const auto& item) { return item.second.instrument.synthDefaults.has_value(); }))
+            session->renderWaves = te::BandlimitedWaveLookupTables::getLookupTables(options->sampleRate);
         return renderWav(copy, juce::File(juce::String(path)), *options) ? 1 : 0;
     }
     catch (...) { return 0; }
@@ -4217,8 +4223,16 @@ extern "C" __declspec(dllexport) std::uint32_t ma_export_start_checked(
             if (!value.outputEnabled && !value.triggerEnabled
                 && std::none_of(sends.begin(), sends.end(), [](const auto& s) { return s.enabled != 0; }))
                 continue;
-            if (auto it = copy->tracks.find(value.id); it != copy->tracks.end() && unavailable(it->second, value.id))
-                return 3;
+            if (auto it = copy->tracks.find(value.id); it != copy->tracks.end())
+            {
+                if (unavailable(it->second, value.id))
+                    return 3;
+                if (it->second.instrument.fallback)
+                {
+                    missing[0] = value.id;
+                    return 4;
+                }
+            }
         }
         if (!ready)
             return 2;

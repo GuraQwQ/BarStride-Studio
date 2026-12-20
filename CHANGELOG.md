@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Edit sample boundaries, create a MIDI rhythm and adjust local timing on non-looping clips. Saving upgrades projects to format 9. Keep a copy for older builds.
+- Render a track range with tails to a new muted audio track. Use `--safe-plugins` to reopen a project with VST3 slots skipped.
+- Include audio operations in approved plans and resume interrupted checks with a cumulative render budget.
+
 - Create a four-part score, revise a phrase and measure track balance with the [Python example](examples/cli/score.py). Review the proposed fader changes before applying them.
 - Reduce FourOsc playback overhead and skip idle pre-roll waits when the built-in drum kit has finished loading.
 

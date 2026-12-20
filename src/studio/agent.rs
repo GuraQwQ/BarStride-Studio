@@ -32,6 +32,8 @@ mod threads;
 pub(super) use threads::Conversations;
 use threads::{SharedStore, ThreadState};
 
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct RunOptions {
     pub mode: Mode,
@@ -50,6 +52,8 @@ pub struct RunOptions {
     pub language: Option<String>,
     #[serde(skip)]
     pub(super) review: Option<ReviewTarget>,
+    #[serde(skip)]
+    pub(super) replace_review: Option<String>,
     #[serde(skip)]
     pub(super) review_groups: (Vec<u32>,usize),
     #[serde(skip)]
@@ -490,18 +494,20 @@ impl Conversation {
         selected_section: Option<u32>,
     ) -> Result<()> {
         let (_, index) = self.recovery.ok_or("没有可继续的任务")?;
-        self.restart(song,index,selected,selected_section,false)
+        self.restart(song,index,selected,selected_section,None)
     }
 
-    pub(super) fn regenerate(&mut self,song:&Song)->Result<()> {
+    pub(super) fn regenerate(&mut self,workbench:&Workbench)->Result<()> {
         let index=self.pending_task.ok_or("没有可重新生成的原任务")?;
-        self.restart(song,index,None,None,true)
+        self.restart(&workbench.project,index,None,None,workbench.review_id()?)
     }
 
-    fn restart(&mut self,song:&Song,index:usize,selected:Option<u32>,selected_section:Option<u32>,replace:bool)->Result<()> {
+    fn restart(&mut self,song:&Song,index:usize,selected:Option<u32>,selected_section:Option<u32>,replace_review:Option<String>)->Result<()> {
         let prior=self.transcript.entries.get(index).ok_or("无法读取原始制作指令")?;
         ensure(prior.role==Role::User,"请选择原始用户任务")?;
-        let options=prior.options.clone().unwrap_or_default();
+        let mut options=prior.options.clone().unwrap_or_default();
+        let replace = replace_review.is_some();
+        options.replace_review = replace_review;
         ensure(!replace || options.mode==Mode::Edit,"只能重新生成编辑任务")?;
         let target=prior.target.as_ref().map(|t|t.resolve(song,selected,selected_section)).transpose()?.unwrap_or_default();
         let companions=target.clip.as_ref().map_or_else(Vec::new,|c|c.companions(song));
@@ -759,7 +765,7 @@ impl Conversation {
             task,
             replace,
             started,
-            deadline: started + Duration::from_secs(120),
+            deadline: started + REQUEST_TIMEOUT,
             scratch: None,
             excerpts: Vec::new(),
             listening: Vec::new(),
@@ -940,8 +946,7 @@ impl Conversation {
             }
             match message.event {
                 Event::Usage { data } => {
-                    self.record_usage(task, data);
-                    usage_updated = true;
+                    usage_updated |= self.record_usage(task, data);
                 }
                 Event::Cancelled | Event::Done | Event::Error { .. } => {
                     done = true;
@@ -1010,6 +1015,12 @@ impl Conversation {
         let mut cancel_worker = false;
         let mut changed = false;
         for _ in 0..128 {
+            if goal_run && run.sandbox.as_ref().is_some_and(|s| s.revision() != workbench.project.revision) {
+                self.error = Some("核对期间工程已改变，已暂停。继续时将重新校验当前步骤。".into());
+                stopped = Some(StopReason::Error);
+                cancel_worker = true;
+                break;
+            }
             if goal_run && let Some(goal) = self.transcript.goal.as_mut() {
                 if let Some(a) = goal.attempts.last_mut() {
                     let elapsed = milliseconds(run.started.elapsed());
@@ -1027,7 +1038,7 @@ impl Conversation {
             let mut completed=None;
             let mut mix_ms = None;
             let mut mix_renders = 0;
-            let event = if let Some((event, started, preview, job)) = run.mix.take() {
+            let event = if let Some((event, started, preview, mut job)) = run.mix.take() {
                 let pending = if run.sandbox.as_ref().is_some_and(|s| s.preview_id() == preview) {
                     job.poll(workbench)
                 } else {
@@ -1037,11 +1048,10 @@ impl Conversation {
                     run.mix = Some((event, started, preview, job));
                     break;
                 };
-                mix_renders = if job.tracks.is_empty() { 1 } else { job.tracks.len() as u64 + 2 };
+                mix_renders = job.render_stats.0;
+                mix_ms = Some(job.render_stats.1);
                 let result = result.and_then(|data| run.sandbox.as_mut().expect("已有测量工作副本")
                     .finish_mix(workbench, &job, data));
-                mix_ms = Some(result.as_ref().ok().and_then(|v| v["render_ms"].as_u64())
-                    .unwrap_or_else(|| milliseconds(started.elapsed())));
                 completed = Some((started, result));
                 event
             } else if let Some((event,started,mut job))=run.script.take(){
@@ -1101,7 +1111,14 @@ impl Conversation {
                         });
                     }
                 }
-                Event::Usage { data } => self.record_usage(run.task, data),
+                Event::Usage { data } => {
+                    // 每个请求只续期一次。Goal 和等待用户回答沿用各自的时限。
+                    let completed = self.record_usage(run.task, data);
+                    let now = Instant::now();
+                    if completed && !goal_run && self.question.is_none() && now < run.deadline {
+                        run.deadline = now + REQUEST_TIMEOUT;
+                    }
+                }
                 Event::LocalTool {
                     call_id,
                     name,
@@ -1137,6 +1154,8 @@ impl Conversation {
                     args,
                     request_id,
                 } => {
+                    // 工具前的过渡语不能充当里程碑验收结论。
+                    if goal_run && completed.is_none() { run.response.clear(); }
                     let started = completed.as_ref().map_or_else(Instant::now,|c|c.0);
                     let revision = workbench.project.revision;
                     if name == "ask_user" && run.options.review.is_none() {
@@ -1172,7 +1191,7 @@ impl Conversation {
                         continue;
                     }
                     let calibration = name == "propose_mix_calibration" && run.options.mode == Mode::Edit;
-                    let budget_exhausted = goal_run
+                    let budget_exhausted = completed.is_none() && goal_run
                         && (matches!(
                             name.as_str(),
                             "analyze_mix" | "analyze_rendered_audio" | "listen_excerpt" | "match_timbre" | "compare_transcription" | "propose_studio_pass"
@@ -1205,12 +1224,29 @@ impl Conversation {
                         Err("已达到 Goal 渲染预算，请提高预算后继续。".into())
                     } else if name == "analyze_mix" || calibration {
                         let sandbox = run.sandbox.as_mut().expect("已载入工作副本");
+                        // 后台任务可能在回执前中断，先持久化一次预占。启动失败不计费。
+                        if goal_run && let Err(e) = self.change_goal(|goal| {
+                            goal.renders_used = goal.renders_used.saturating_add(1);
+                            if let Some(a) = goal.attempts.last_mut() { a.renders = a.renders.saturating_add(1); }
+                            Ok(())
+                        }) {
+                            self.error = Some(format!("无法保存 Goal 渲染预算，已暂停。{e}"));
+                            stopped = Some(StopReason::Error);
+                            cancel_worker = true;
+                            break;
+                        }
                         match sandbox.start_mix(workbench, &name, args.clone()) {
                             Ok(job) => {
                                 run.mix = Some((Event::ToolCall { call_id, name, args, request_id }, started, sandbox.preview_id(), job));
                                 break;
                             }
-                            Err(e) => Err(e),
+                            Err(e) => {
+                                if goal_run && let Some(goal) = self.transcript.goal.as_mut() {
+                                    goal.renders_used = goal.renders_used.saturating_sub(1);
+                                    if let Some(a) = goal.attempts.last_mut() { a.renders = a.renders.saturating_sub(1); }
+                                }
+                                Err(e)
+                            }
                         }
                     } else if name=="inspect_music_script" && matches!(run.options.mode,Mode::Ask|Mode::Edit) {
                         let sandbox=run.sandbox.as_mut().expect("已有脚本工作副本");
@@ -1253,6 +1289,8 @@ impl Conversation {
                     let renders = render_count.saturating_sub(render_stats.0) + mix_renders;
                     let render_ms = mix_ms.unwrap_or_else(|| milliseconds(render_total.saturating_sub(render_stats.1)));
                     if goal_run && let Some(goal) = self.transcript.goal.as_mut() {
+                        // Goal 的单窗分析即使进程中断也占用一次预算，工具记录仅统计收到的实际渲染。
+                        let renders = renders.saturating_sub(u64::from(mix_ms.is_some()));
                         goal.renders_used = goal.renders_used.saturating_add(renders);
                         if let Some(a) = goal.attempts.last_mut() {
                             a.renders = a.renders.saturating_add(renders);
@@ -1398,7 +1436,9 @@ impl Conversation {
                         } else {
                             format!("{} 组改动", groups.len())
                         };
-                        match workbench.install_variants(variants, run.replace) {
+                        let installed = workbench.check_review(run.options.replace_review.as_deref())
+                            .and_then(|()| workbench.install_variants(variants, run.replace));
+                        match installed {
                             Ok(()) => {
                                 for script in scripts {self.record_script(script);}
                                 workbench.candidate_thread = Some(self.id.clone());
@@ -1502,7 +1542,13 @@ impl Conversation {
             }
         }
         if stopped.is_none() && Instant::now() >= run.deadline {
-            let error = "任务超过 120 秒，可以重新运行。".to_owned();
+            let error = if self.question.is_some() {
+                "等待回答超时，可以重新运行。"
+            } else if goal_run {
+                "任务超过 120 秒，可以重新运行。"
+            } else {
+                "本轮请求超过 120 秒，可以重新运行。"
+            }.to_owned();
             self.error = Some(error.clone());
             self.record(Role::Error, error, Some(run.task));
             stopped = Some(StopReason::Timeout);

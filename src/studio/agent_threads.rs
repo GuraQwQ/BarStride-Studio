@@ -104,7 +104,7 @@ impl ConversationStore {
     fn from_value(mut value: Value, timestamp: u64) -> Result<Self> {
         fn migrate(value: &mut Value) -> Result<()> {
             if value.get("schema").is_some() && value.get("tracks").is_some() && value.get("patterns").is_some() {
-                crate::studio::song::migrate_song(value)?;
+                crate::studio::song::migrate_snapshot_fields(value)?;
             } else {
                 crate::studio::song::migrate_timing_fields(value)?;
             }

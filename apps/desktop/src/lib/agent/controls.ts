@@ -75,6 +75,7 @@ export type AgentPlan = {
     arrangement_style?: ArrangementStyle; criterion: string;
     track_instrument?: { track: number; instrument: string };
     track_mix?: { track: number; db?: number | null; pan?: number | null };
+    audio_plan?: { lanes: { title:string; track?:number; new_track?:string; operations:unknown[] }[] };
     midi_expression?: { clip: number; velocity_delta: number } }[];
   constraints: string[]; status: 'draft' | 'approved' | 'running' | 'done'; base_revision: number;
 };
@@ -96,6 +97,7 @@ export type AgentGoal = {
     requests: number; cost_usd: number; cost_unknown: boolean; stop_reason: string | null}[];
   id: number; plan_version: number; title: string;
   status: 'running' | 'paused' | 'budget_limited' | 'await_review' | 'accepted' | 'cancelled' | 'conflict';
+  resume_milestone?: number | null;
   checkpoints: {id: number; task_id: number | null; redo: {section: number; part: ArrangementPart} | null; parent?: number | null; milestone: number; label: string; title: string; base_revision: number; groups: number; evidence?: string; can_branch: boolean; redo_targets: RedoTarget[]}[];
   active_checkpoint?: number | null;
   completed: number; total: number; token_budget?: number | null; tokens_used: number; error?: string | null; review_open?: boolean;

@@ -12,7 +12,7 @@ use super::{
     music::Part,
     song::{
         BuiltinInstrument, Change, MidiControlPoint, MidiController, Mix, Note, NoteEdit, Section, SectionClip, Song, TimeMap,
-        TimingPoint, Track, TrackRole,
+        MixAutomationLane, ParamTarget, TimingPoint, Track, TrackRole, TrackSend,
     },
     workbench::Workbench,
 };
@@ -74,6 +74,8 @@ pub struct CandidateGroup {
     pub(super) batch_cost: Option<[usize;2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) write_scope: Option<WriteScope>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) calibration_windows: Vec<Range<u32>>,
     pub id: u32,
     pub title: String,
     pub rationale: String,
@@ -295,7 +297,7 @@ impl CandidateGroup {
 
     pub(super) fn humming(song: &Song, target: Option<u32>, start: u32, length: u32, notes: Vec<Note>) -> Self {
         Self {
-            batch_cost: None, write_scope: None,
+            batch_cost: None, write_scope: None, calibration_windows: vec![],
             id: 1, title: "哼唱旋律".into(), rationale: "根据麦克风音高和原始节奏生成".into(), enabled: true,
             depends_on: Vec::new(), clip: 0, track: target.unwrap_or(0),
             edits: notes.into_iter().map(|after| CandidateEdit { before: None, after, deleted: false }).collect(),
@@ -320,7 +322,7 @@ impl CandidateGroup {
             _ => 0,
         };
         Self {
-            batch_cost: None, write_scope: None,
+            batch_cost: None, write_scope: None, calibration_windows: vec![],
             id: 0,
             title: String::new(),
             rationale: String::new(),
@@ -465,9 +467,20 @@ impl CandidateGroup {
                 Change::MoveEffect { track, effect_id, index } => Some(format!("轨道 #{track} 将效果器 #{effect_id} 移至第 {} 位", index + 1)),
                 Change::RemoveEffect { track, effect_id } => Some(format!("轨道 #{track} 移除效果器 #{effect_id}")),
                 Change::SetTrack { name, .. } => Some(format!("设置轨道名称 {name}")),
+                Change::SetAudioWarp { clip, markers } => Some(format!("音频 #{clip} · 局部对拍 · {} 个锚点", markers.len())),
                 Change::SetAudioStretch { clip, ticks, semitones } => Some(format!("音频片段 #{clip} · 跟速至 {ticks} tick · 移调 {semitones} 半音")),
                 Change::SetMemory { memory, .. } => memory.last().map(|text| format!("工程偏好 · {text}")),
-                Change::DeleteTrack { track } => Some(format!("移除轨道 #{track}")),
+                Change::DeleteTrack { track } => {
+                    let mut detail = format!("移除轨道 #{track}");
+                    if let Some(GroupDependency::Project(song)) = &self.dependency {
+                        for (source, _, _, lane) in bus_inputs(song, *track) {
+                            if lane.is_some() {
+                                detail.push_str(&format!("，停用轨道 #{source} 至该 Bus 的发送自动化"));
+                            }
+                        }
+                    }
+                    Some(detail)
+                }
                 Change::SetTrackOutput { track, bus } => Some(match bus {
                     Some(bus) => format!("轨道 #{track} → Bus #{bus}"),
                     None => format!("轨道 #{track} → 主输出"),
@@ -519,6 +532,12 @@ impl CandidateGroup {
                     "片段 #{clip} · {} · {} 个控制点", controller.label(), points.len()
                 )),
                 Change::SetAutomation { track, lane } => Some(automation_summary(*track, lane.target(), lane.points.len())),
+                Change::Mix { track, mix } => match &self.dependency {
+                    Some(GroupDependency::Calibrated(before)) => before.tracks.iter()
+                        .find(|t| t.id == *track)
+                        .map(|t| format!("轨道 #{track} 推子 {} → {} dB", t.mix.db, mix.db)),
+                    _ => None,
+                },
                 Change::SetMixAutomation { track, lane } => Some(automation_summary(*track, lane.target, lane.points.len())),
                 _ => None,
             })
@@ -756,7 +775,7 @@ impl ClipContext {
 
     pub(super) fn group(&self, scope: Range<u32>, edits: Vec<CandidateEdit>) -> CandidateGroup {
         CandidateGroup {
-            batch_cost: None, write_scope: None,
+            batch_cost: None, write_scope: None, calibration_windows: vec![],
             id: 0,
             title: "编辑 MIDI 音符".into(),
             rationale: String::new(),
@@ -941,7 +960,7 @@ impl Workbench {
             }
             pending.validate()?;
             CandidateGroup {
-                batch_cost: None, write_scope: None,
+                batch_cost: None, write_scope: None, calibration_windows: vec![],
                 id,
                 title: String::new(),
                 rationale: String::new(),
@@ -1188,7 +1207,9 @@ impl Workbench {
             Some(GroupDependency::Calibrated(before)) => mix_source_matches(before, song)
                 && before.tracks.iter().zip(&song.tracks).all(|(a, b)| a.role == b.role)
                 && group.changes.iter().all(|change| match change {
-                    Change::Mix { track, .. } => song.tracks.iter().find(|t| t.id == *track).is_some_and(|t|
+                    Change::Mix { track, .. }
+                    | Change::SetMixAutomation { track, lane: MixAutomationLane { target: ParamTarget::Volume, .. } }
+                    => song.tracks.iter().find(|t| t.id == *track).is_some_and(|t|
                         !t.clips.iter().any(|c| song.clip_agent_locked(c.id))
                         && !t.audio_clips.iter().any(|c| song.clip_agent_locked(c.id))),
                     _ => false,
@@ -1494,10 +1515,20 @@ fn audio_sources(change:&Change)->[Option<u32>;2] {
         Change::AddAudioClip{clip,..} => [Some(clip.id),None],
         Change::MoveClip{clip,..} | Change::MoveClipToTrack{clip,..} |
         Change::SplitAudioClip{clip,..} | Change::SetAudioClipGain{clip,..} |
-        Change::SetAudioClipFades{clip,..} | Change::SetAudioStretch{clip,..} => [Some(*clip),None],
+        Change::SetAudioClipFades{clip,..} | Change::SetAudioStretch{clip,..} | Change::SetAudioWarp{clip,..} => [Some(*clip),None],
         Change::CrossfadeAudioClips{left,right}=>[Some(*left),Some(*right)],
         _=>[None,None],
     }
+}
+
+// 删除轨道还会断开其他通道上的连接，只比较会随之移除的路由和曲线。
+fn bus_inputs(song: &Song, bus: u32) -> impl Iterator<Item = (u32, bool, Option<&TrackSend>, Option<&MixAutomationLane>)> {
+    song.tracks.iter().filter_map(move |track| {
+        let output = track.output_bus == Some(bus);
+        let send = track.sends.iter().find(|s| s.bus == bus);
+        let lane = track.mix_automation.iter().find(|l| l.target == ParamTarget::Send { bus });
+        (output || send.is_some() || lane.is_some()).then_some((track.id, output, send, lane))
+    })
 }
 
 fn project_dependency(before: &Song, current: &Song, change: &Change) -> bool {
@@ -1557,7 +1588,7 @@ fn project_dependency(before: &Song, current: &Song, change: &Change) -> bool {
             && before.audio_clip(c.id).is_some_and(|(_,s)|s.file==c.file && c.offset>=s.offset && c.offset.checked_add(c.frames).is_some_and(|end|end<=s.offset+s.frames))
             && current.tracks.iter().find(|t| t.id==*id).is_none_or(|t|t.kind==super::song::TrackKind::Audio && t.frozen.is_none()),
         Change::SplitAudioClip {clip,..} => before.next_id==current.next_id && audio(*clip),
-        Change::SetAudioStretch {clip,..} | Change::SetAudioClipGain {clip,..} |
+        Change::SetAudioWarp {clip,..} | Change::SetAudioStretch {clip,..} | Change::SetAudioClipGain {clip,..} |
         Change::SetAudioClipFades {clip,..} => audio(*clip),
         Change::CrossfadeAudioClips {left,right}=>audio(*left) && audio(*right),
         Change::MoveClip{clip,..} if before.audio_clip(*clip).is_some()=>audio(*clip),
@@ -1601,6 +1632,9 @@ fn project_dependency(before: &Song, current: &Song, change: &Change) -> bool {
         Change::AddClip { track: id, .. } => track(*id) && before.next_id == current.next_id,
         Change::DeleteTrack { track: id } => {
             track(*id)
+                && bus_inputs(before, *id).eq(bus_inputs(current, *id))
+                && before.trigger_routes().filter(|(source, ..)| source == id)
+                    .eq(current.trigger_routes().filter(|(source, ..)| source == id))
                 && before
                     .tracks
                     .iter()

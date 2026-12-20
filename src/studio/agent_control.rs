@@ -212,7 +212,7 @@ impl Conversation {
                 if let Some(sandbox) = run.sandbox.as_mut() {
                     sandbox.record_user_text(&answer);
                 }
-                run.deadline = Instant::now() + Duration::from_secs(120);
+                run.deadline = Instant::now() + REQUEST_TIMEOUT;
                 let task = run.task;
                 let call = question.call.clone();
                 let summary = format!("{} · {answer}", question.question);
@@ -409,6 +409,8 @@ impl Conversation {
             run.reference_notes.is_empty(),
             "请用段落或小节范围拟定制作计划",
         )?;
+        ensure(run.sandbox.as_ref().is_some_and(|sandbox| sandbox.revision() == song.revision),
+            "拟定计划时工程已改变，请重新读取工程")?;
         let spec = serde_json::from_value::<PlanSpec>(args)?;
         let version = self
             .transcript
@@ -478,7 +480,7 @@ impl Conversation {
         )
     }
 
-    pub fn record_usage(&mut self, task: usize, mut data: Value) {
+    pub fn record_usage(&mut self, task: usize, mut data: Value) -> bool {
         let request = &data["request_id"];
         if request.is_null()
             || self
@@ -488,7 +490,7 @@ impl Conversation {
                 .rev()
                 .any(|item| item["task_id"] == task && &item["request_id"] == request)
         {
-            return;
+            return false;
         }
         if let Some(goal_id) = self.trace_mut(task).and_then(|trace| trace.goal_id) {
             data["goal_id"] = json!(goal_id);
@@ -518,6 +520,7 @@ impl Conversation {
         }
         data["task_id"] = json!(task);
         self.transcript.usage.push(data);
+        true
     }
 
     pub(in crate::studio) fn goal_running(&self) -> bool {
@@ -542,7 +545,7 @@ impl Conversation {
         )
     }
 
-    fn change_goal(&mut self, update: impl FnOnce(&mut Goal) -> Result<()>) -> Result<()> {
+    pub(super) fn change_goal(&mut self, update: impl FnOnce(&mut Goal) -> Result<()>) -> Result<()> {
         let goal = self.transcript.goal.as_mut().ok_or("没有可操作的 Goal")?;
         let old = goal.clone();
         if let Err(error) = update(goal).and_then(|_| self.save()) {
@@ -600,9 +603,9 @@ impl Conversation {
             )?;
         }
         let prefix = goal.valid_prefix(workbench, selected);
+        ensure(selected == prefix || arrangement_style.is_none(), "所选分支存档已失效，请先不指定风格恢复有效步骤")?;
         let confirmed = goal.status == GoalStatus::Conflict
-            && goal.retry_from == Some(prefix)
-            && checkpoint.is_none();
+            && goal.retry_from == Some((selected, prefix, workbench.project.revision));
         let (candidate, excluded) = goal.restrict_candidate(
             workbench,
             prefix.and_then(|id| goal.checkpoint(id)).map_or_else(
@@ -614,9 +617,9 @@ impl Conversation {
             goal.error = None;
             if selected != prefix && !confirmed {
                 goal.status = GoalStatus::Conflict;
-                goal.retry_from = Some(prefix);
-                goal.error =
-                    Some("存档依赖已变更。再次继续将从最近有效存档重做受影响步骤。".into());
+                goal.retry_from = Some((selected, prefix, workbench.project.revision));
+                let valid = prefix.and_then(|id| goal.checkpoint(id)).map_or(0, |s| s.milestone);
+                goal.error = Some(format!("存档依赖已变更。保留前 {valid} 步，再次继续将从第 {} 步重新校验。", valid + 1));
                 return Ok(());
             }
             if let Some(budget) = token_budget {
@@ -669,8 +672,8 @@ impl Conversation {
         )?;
         if let Some(clip) = protect_clip {
             ensure(
-                workbench.project.clip(clip).is_some(),
-                "未找到目标 MIDI 片段",
+                workbench.project.clip(clip).is_some() || workbench.project.audio_clip(clip).is_some(),
+                "未找到目标片段",
             )?;
         }
         self.change_goal(|goal| {
@@ -713,7 +716,7 @@ impl Conversation {
                 Ok((_, excluded)) => goal.record_exclusions(excluded),
                 Err(_) => {
                     goal.status = GoalStatus::Conflict;
-                    goal.retry_from = Some(goal.valid_prefix(workbench, goal.active));
+                    goal.retry_from = Some((goal.active, goal.valid_prefix(workbench, goal.active), workbench.project.revision));
                     goal.error = Some("已保留制作调整，工程依赖已变化。请从有效存档继续。".into());
                 }
             }
@@ -748,7 +751,7 @@ impl Conversation {
                 "details":group.details(),"mix":group.mixes(),
             })).collect();
             let prompt = format!(
-                "核对 Goal《{}》的里程碑「{}」。已批准参数：{}。验收标准：{}。用户更新的审查目标：{}。本 Goal 保护的 MIDI 片段：{:?}。已排除的改动组：{:?}。工作副本已通过本地校验，未提交。累计改动组：{}。用中文简述新改动和仍需听审的内容，不要改动或声称已经听过。",
+                "核对 Goal《{}》的里程碑「{}」。已批准参数：{}。验收标准：{}。用户更新的审查目标：{}。本 Goal 保护的片段：{:?}。已排除的改动组：{:?}。工作副本已通过本地校验，未提交。累计改动组：{}。按验收标准需要可用 analyze_mix 测量工作副本（source=original），记录范围及实际读数。用中文简述新改动和仍需听审的内容，不要改动或声称已经听过。",
                 goal.plan.spec.title,
                 milestone.title,
                 serde_json::to_string(milestone)?,
@@ -783,14 +786,14 @@ impl Conversation {
         })();
         if let Err(error) = result {
             let message = error.to_string();
-            let invalid = self
-                .transcript
-                .goal
-                .as_ref()
-                .is_some_and(|goal| goal.valid_prefix(workbench, goal.active) != goal.active);
+            let retry = self.transcript.goal.as_ref().and_then(|goal| {
+                let prefix = goal.valid_prefix(workbench, goal.active);
+                (prefix != goal.active).then_some((goal.active, prefix, workbench.project.revision))
+            });
             if self
                 .change_goal(|goal| {
-                    goal.status = if invalid {
+                    goal.retry_from = retry;
+                    goal.status = if retry.is_some() {
                         GoalStatus::Conflict
                     } else {
                         GoalStatus::Paused
@@ -966,7 +969,7 @@ impl Conversation {
             let prefix = goal.valid_prefix(workbench, goal.active);
             return self.change_goal(|goal| {
                 goal.status = GoalStatus::Conflict;
-                goal.retry_from = Some(prefix);
+                goal.retry_from = Some((goal.active, prefix, workbench.project.revision));
                 goal.error = Some("相关工程变更使部分里程碑失效，请继续制作后重新审查。".into());
                 Ok(())
             });

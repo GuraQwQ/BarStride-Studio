@@ -138,6 +138,10 @@ pub(super) struct Milestone {
     track_mix: Option<MixStep>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     midi_expression: Option<ExpressionStep>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audio_plan: Option<super::audio_plan::AudioPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audio_sources: Option<String>,
     pub criterion: String,
 }
 
@@ -170,10 +174,13 @@ pub(super) enum MilestoneAction {
     TrackInstrument,
     TrackMix,
     MidiExpression,
+    AudioPlan,
 }
 
 impl Milestone {
     fn normalize(&mut self) {
+        self.audio_sources = None;
+        if !matches!(self.action, MilestoneAction::AudioPlan) { self.audio_plan = None; }
         // 兼容接口可能填充未使用的可选字段，计划只记录所选动作的参数。
         if !matches!(self.action, MilestoneAction::DrumFill | MilestoneAction::BassTransition | MilestoneAction::VoiceLeading) {
             self.sections = None;
@@ -216,7 +223,7 @@ impl Milestone {
             (MilestoneAction::Arrangement, _, _) => Err("编曲步骤须指定一个段落".into()),
             (MilestoneAction::MidiExpression, Some(section), None) => Ok(vec![section]),
             (MilestoneAction::MidiExpression, _, _) => Err("MIDI 表情步骤须指定一个段落".into()),
-            (MilestoneAction::TrackInstrument | MilestoneAction::TrackMix, None, None) => Ok(Vec::new()),
+            (MilestoneAction::TrackInstrument | MilestoneAction::TrackMix | MilestoneAction::AudioPlan, None, None) => Ok(Vec::new()),
             (_, None, Some([first, second])) if first != second && self.parts.is_none() => {
                 Ok(vec![first, second])
             }
@@ -265,6 +272,18 @@ impl Milestone {
     fn groups(&self, workbench: &Workbench, song: &Song, style: ArrangementStyle) -> Result<Candidate> {
         let targets = self.targets()?;
         let kind = match self.action {
+            MilestoneAction::AudioPlan => {
+                let plan = self.audio_plan.as_ref().ok_or("音频步骤需要 audio_plan")?;
+                ensure(self.audio_sources.as_deref() == Some(plan.sources(&workbench.project)?.as_str()),
+                    "音频源片段或速度已修改，请重新拟定此步骤，保留手工修改")?;
+                let mut draft = song.clone();
+                let mut groups = Vec::new();
+                for mut group in plan.compile(song, workbench.group_limits.batch)? {
+                    if !groups.is_empty() { group.depends_on.push(groups.len() as u32); }
+                    Workbench::append_group(&mut draft, &mut groups, group)?;
+                }
+                return Ok(Candidate { groups });
+            }
             MilestoneAction::Arrangement => return SectionArrangement {
                 section: targets[0],
                 chords: None,
@@ -359,6 +378,11 @@ impl Plan {
             )?;
             let targets = milestone.targets()?;
             match milestone.action {
+                MilestoneAction::AudioPlan => {
+                    ensure(range.is_none() && selected_clip.is_none(), "音频编排须从整个工程拟定计划")?;
+                    let plan = milestone.audio_plan.as_ref().ok_or("音频步骤需要 audio_plan")?;
+                    milestone.audio_sources = Some(plan.sources(song)?);
+                }
                 MilestoneAction::TrackInstrument | MilestoneAction::TrackMix => {
                     ensure(range.is_none() && selected_clip.is_none(), "整轨音色与混音须从整个工程拟定计划")?;
                     milestone.track_change(workbench, song)?;
@@ -390,7 +414,7 @@ impl Plan {
                 )?;
             }
         }
-        Ok(Self {
+        let plan = Self {
             version,
             spec,
             base_revision: song.revision,
@@ -400,7 +424,14 @@ impl Plan {
             sections,
             meter: (song.time_sig_num, song.time_sig_den),
             timing_points: song.timing_points.clone(),
-        })
+        };
+        if plan.spec.milestones.iter().any(|m| m.audio_plan.is_some()) {
+            let mut preview = Candidate { groups: Vec::new() };
+            for index in 0..plan.spec.milestones.len() {
+                preview = plan.advance(workbench, &preview, index, None)?;
+            }
+        }
+        Ok(plan)
     }
 
     pub fn check(&self, song: &Song) -> Result<()> {
@@ -554,8 +585,9 @@ pub(super) struct Goal {
     pub next_arrangement_style: Option<ArrangementStyle>,
     #[serde(skip)]
     pub review_checkpoints: Vec<u32>,
-    #[serde(skip)]
-    pub retry_from: Option<Option<u32>>,
+    // 重试确认只对同一来源、有效前缀和当前修订生效。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_from: Option<(Option<u32>, Option<u32>, u32)>,
 }
 
 impl Goal {
@@ -709,7 +741,7 @@ impl Goal {
         }
         let mut guarded = workbench.project.clone();
         for &clip in &self.protected_clips {
-            if guarded.clip(clip).is_some() {
+            if guarded.clip(clip).is_some() || guarded.audio_clip(clip).is_some() {
                 guarded.set_clip_agent_lock(clip, true)?;
             }
         }
@@ -825,6 +857,8 @@ impl Goal {
                 "task_id":item.task_id,"redo":item.redo,
                 "redo_targets":self.redo_targets(item)
             })).collect::<Vec<_>>(),
+            "retry_from":self.retry_from.and_then(|(_,prefix,_)| prefix), "resume_milestone":self.retry_from.map(|(_,prefix,_)|
+                prefix.and_then(|id|self.checkpoint(id)).map_or(1,|step|step.milestone+1)),
             "active_checkpoint":self.active,"completed":self.completed(),"total":self.plan.spec.milestones.len(),
             "time_budget_ms":self.time_budget_ms,"elapsed_ms":self.elapsed_ms(),
             "cost_budget_usd":self.cost_budget_usd,"cost_usd":self.cost_usd(),

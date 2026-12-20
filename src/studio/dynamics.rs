@@ -273,7 +273,7 @@ impl Contour {
 }
 
 // 引擎将归一化音量映射到 Tracktion −60 至 +6 dB 的推子行程。
-fn fader(db: f64) -> f64 {
+pub(super) fn fader(db: f64) -> f64 {
     let lo = (-66.0_f64 / 20.).exp();
     ((((db.clamp(-60., 6.) - 6.) / 20.).exp() - lo) / (1. - lo)).clamp(0., 1.)
 }

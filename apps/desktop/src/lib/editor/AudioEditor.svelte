@@ -1,5 +1,6 @@
 <script lang="ts">
   import { beatPosition, millisecondsAt, tickAtMilliseconds, type AudioWaveform, type Clip, type StudioAction, type Timeline } from '../studio';
+  import { untrack } from 'svelte';
   import ClipWaveform from './ClipWaveform.svelte';
 
   let { clip, timeline, tick, busy, fadeInMs = $bindable(), fadeOutMs = $bindable(), onAct }: {
@@ -23,7 +24,8 @@
   const limit = $derived(Math.floor(duration));
   const origin = $derived(millisecondsAt(Math.max(0, clip.start + audio.startShiftTicks), timeline));
   const key = $derived([clip.id, clip.start, clip.length, audio.file, audio.offset, audio.frames,
-    audio.stretchBeats, audio.semitones, audio.loopEnd].join(':'));
+    audio.stretchBeats, audio.semitones, audio.loopEnd, JSON.stringify(audio.warp), audio.sourceOffset, audio.sourceLength,
+    audio.stretchBeats == null ? '' : JSON.stringify([timeline.microsPerQuarter ?? timeline.bpmTenths, timeline.timingPoints])].join(':'));
   const leftFade = $derived(Math.min(duration, Math.max(0, fadeInMs ?? 0)));
   const rightFade = $derived(Math.min(duration, Math.max(0, fadeOutMs ?? 0)));
   const changed = $derived(first > 0 || last < clip.length);
@@ -59,6 +61,33 @@
     return positions;
   });
 
+  let anchors = $state<[number,number][]>([]);
+  let selected = $state(0);
+  const dirty = $derived(JSON.stringify(anchors) !== JSON.stringify(audio.warp));
+  const cursor = $derived(Math.round(tick) - clip.start);
+  const limitFrame = $derived(audio.sourceOffset + audio.sourceLength);
+  $effect(() => {
+    void key;
+    anchors = untrack(() => audio.warp.map(([frame, at]) => [frame, at] as [number,number]));
+    selected = 0;
+  });
+
+  function placeAnchor() {
+    const next = anchors.findIndex(([,at]) => at >= cursor);
+    const index = next < 0 ? anchors.length : next;
+    selected = index;
+    if (anchors[index]?.[1] === cursor) return;
+    // 波形对应已提交映射。未应用的草稿不改变鼠标指向的原始采样。
+    const right = audio.warp.findIndex(([,at]) => at >= cursor);
+    const sourceIndex = right < 0 ? audio.warp.length : right;
+    const [lo, begin] = audio.warp[sourceIndex-1] ?? [audio.sourceOffset, 0];
+    const [hi, finish] = audio.warp[sourceIndex] ?? [limitFrame, clip.length];
+    const frame = audio.stretchBeats == null
+      ? audio.sourceOffset + Math.round((millisecondsAt(clip.start + cursor,timeline) - origin) * audio.sampleRate / 1000)
+      : lo + Math.round((hi-lo) * (cursor-begin) / (finish-begin));
+    anchors.splice(index, 0, [frame, cursor]);
+  }
+
   function seek(event: MouseEvent) {
     const bounds = (event.currentTarget as HTMLElement).getBoundingClientRect();
     const ratio = event.detail ? (event.clientX - bounds.left) / bounds.width : first / clip.length;
@@ -71,7 +100,7 @@
   <label><input type="checkbox" bind:checked={markAttacks}/>瞬态提示</label>
   <span class="mono">{beatPosition(start, timeline)} – {beatPosition(end, timeline)}</span>
   <button type="button" disabled={!changed || busy} onclick={reset}>全选</button>
-  <button type="button" disabled={!changed || busy} onclick={() => onAct({kind:'trim_audio_clip', clip:clip.id, start, end})}>保留选区</button>
+  <button type="button" disabled={!changed || busy || !!audio.warp.length} onclick={() => onAct({kind:'trim_audio_clip', clip:clip.id, start, end})}>保留选区</button>
 </div>
 <div class="wave" bind:clientWidth={width} bind:clientHeight={height}>
   <button type="button" class="surface" disabled={busy} aria-label="定位音频播放头" onclick={seek}>
@@ -79,6 +108,7 @@
       <ClipWaveform clipId={clip.id} {audio} {timeline} {width} displayHeight={height} sourceStart={clip.start}
         start={clip.start} length={clip.length} onLoaded={data => wave = data} />
     {/key}
+    {#each anchors as marker, i}<i class="marker" class:chosen={i===selected} style:left={pos(marker[1])+'%'}></i>{/each}
     {#each attacks as x}<i class="attack" style:left={x + '%'}></i>{/each}
     <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
       <polyline points={`0,100 ${at(leftFade)},0 ${at(duration-rightFade)},0 100,100`} vector-effect="non-scaling-stroke" />
@@ -100,7 +130,33 @@
 </div>
 <small>上方手柄调节淡入淡出，下方手柄选择保留范围。点击波形定位播放头。</small>
 
+{#if audio.loopEnd == null}
+  <div class="summary">
+    <button disabled={busy || cursor <= 0 || cursor >= clip.length || anchors.length >= 128} onclick={placeAnchor}>播放头加锚点</button>
+    {#if anchors[selected]}
+      <select aria-label="局部对拍锚点" bind:value={selected}>
+        {#each anchors as _, i}<option value={i}>锚点 {i+1}</option>{/each}
+      </select>
+      <label>源帧<input type="number" min={(anchors[selected-1]?.[0] ?? audio.sourceOffset)+1}
+        max={(anchors[selected+1]?.[0] ?? limitFrame)-1} bind:value={anchors[selected][0]}/></label>
+      <label>目标 tick<input type="number" min="1" max={clip.length-1} bind:value={anchors[selected][1]}/></label>
+      <button onclick={() => { anchors.splice(selected,1); selected = Math.max(0,selected-1); }}>移除锚点</button>
+      <input class="warp" type="range" aria-label="拖动锚点到目标拍位" min={(anchors[selected-1]?.[1] ?? 0)+1}
+        max={(anchors[selected+1]?.[1] ?? clip.length)-1} bind:value={anchors[selected][1]}/>
+    {/if}
+    {#if dirty || anchors.length}
+      <button disabled={busy || !dirty} onclick={() => void onAct({kind:'set_audio_warp', clip:clip.id, markers:anchors})}>应用局部对拍</button>
+      <button onclick={() => { anchors = []; selected = 0; }}>清空锚点</button>
+      <small>目标相对片段开头。应用后锁定拍长，剪裁、循环前请先清除锚点或渲染回轨。</small>
+    {/if}
+  </div>
+{/if}
+
 <style>
+  .marker { position: absolute; inset-block: 0; border-left: 2px solid var(--brand); pointer-events: none; z-index: 2; }
+  .marker.chosen { border-width: 3px; border-color: var(--text); }
+  .summary input[type="number"] { width: 108px; }
+  .warp { width: 100%; }
   .summary, label { display: flex; align-items: center; gap: 6px; }
   .summary { margin: 8px 0; flex-wrap: wrap; gap: 6px 10px; font-size: 12px; }
   .summary label { margin-right: auto; }

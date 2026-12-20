@@ -6,7 +6,7 @@ use crate::project::{Result, ensure, write_file};
 
 use super::{
     reference_audio,
-    song::{AudioClip, Change, Mix, Note, Song, TrackKind},
+    song::{AudioClip, AutomationPoint, Change, Mix, Note, ParamRef, ParamTarget, Song, TrackKind, TrackRole},
     workbench::{Excerpt, ExcerptSource, Workbench},
 };
 
@@ -206,43 +206,246 @@ fn measure_mix_range(
     })
 }
 
+// 48 kHz 双声道，40 ms Hann 窗、10 ms 步长。正负频率功率相加，避免反相声道抵消。
+fn mid_power(pcm: &Measurement, levels: &Levels) -> Vec<f64> {
+    use rustfft::{FftPlanner, num_complex::Complex32};
+    const N: usize = 1920;
+    let fft = FftPlanner::new().plan_fft_forward(N);
+    let mut scratch = vec![Complex32::default(); fft.get_inplace_scratch_len()];
+    let mut buf = vec![Complex32::default(); N];
+    let hann: Vec<_> = (0..N).map(|i|
+        0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / (N-1) as f32).cos()
+    ).collect();
+    let data = &pcm.pcm()[levels.start_frame*8..(levels.start_frame+levels.frames)*8];
+    data.windows(N*8).step_by(480*8).map(|window| {
+        for ((x, &weight), frame) in buf.iter_mut().zip(&hann).zip(window.chunks_exact(8)) {
+            let mut samples = measurement::samples(frame);
+            *x = Complex32::new(samples.next().unwrap() as f32, samples.next().unwrap() as f32) * weight;
+        }
+        fft.process_with_scratch(&mut buf, &mut scratch);
+        (10..100).map(|k| f64::from(buf[k].norm_sqr() + buf[N-k].norm_sqr())).sum()
+    }).collect()
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(super) struct Calibration {
+    pub tracks: Vec<u32>,
+    pub restore_backing: bool,
+}
+
+pub(super) fn is_backing(role: Option<TrackRole>) -> bool {
+    matches!(role, Some(TrackRole::Chords | TrackRole::Pad | TrackRole::Bass))
+}
+
+#[derive(Serialize)]
+struct Fader {
+    track: u32,
+    lufs: f64,
+    target_lufs: f64,
+    before_db: i32,
+    db: i32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    volume_points: Vec<AutomationPoint>,
+}
+
+#[derive(Default)]
+struct MidWindow {
+    lead: Vec<f64>,
+    adjusted_lead: Vec<f64>,
+    backing: Vec<(usize, Vec<f64>)>,
+}
+
+impl MidWindow {
+    fn add_lead(&mut self, power: &[f64], gain_db: i32) {
+        self.lead.resize(power.len(), 0.);
+        self.adjusted_lead.resize(power.len(), 0.);
+        let gain = 10f64.powf(f64::from(gain_db) / 10.);
+        for (i, p) in power.iter().enumerate() {
+            self.lead[i] += p;
+            self.adjusted_lead[i] += p * gain;
+        }
+    }
+
+    // 只在主奏发声的同一批帧上比较。推子变化按功率估算，主输出另行实测。
+    fn limit(&self, gate: f64, faders: &mut [Fader]) -> Result<(usize, Vec<(usize, f64, f64)>)> {
+        let active = self.adjusted_lead.iter().filter(|&&p| p > 0. && p >= gate).count();
+        let mut ratios = Vec::new();
+        if active == 0 { return Ok((active, ratios)); }
+        let sum = |power: &[f64]| power.iter().zip(&self.adjusted_lead)
+            .filter(|&(_, &p)| p >= gate).map(|(p, _)| p).sum::<f64>();
+        let before = sum(&self.lead);
+        let after = sum(&self.adjusted_lead);
+        for (index, power) in &self.backing {
+            let energy = sum(power);
+            if energy == 0. { continue; }
+            let relative = 10. * (energy / after).log10();
+            let fader = &mut faders[*index];
+            // 沿用跨段复核的 8 dB 中频余量，取所有窗口里最严格的整数推子上限。
+            fader.db = fader.db.min(fader.before_db + (-8. - relative).floor() as i32);
+            ensure(fader.db >= -60 && fader.db >= fader.before_db - 18,
+                "主奏与伴奏中频差距过大，超出单次推子调整范围，请先检查配器")?;
+            ratios.push((*index, 10. * (energy / before).log10(), relative));
+        }
+        Ok((active, ratios))
+    }
+
+    // 只在测过的窗口内回升。长留白两侧给主奏收尾和下一次起音让出余量。
+    fn restore(&self, gate: f64, song: &Song, range: Range<u32>, fader: &mut Fader, active_db: i32, rest_db: i32) {
+        if rest_db <= fader.db { return; }
+        let time = song.timing();
+        let start = time.seconds(range.start);
+        let end = time.seconds(range.end) - start;
+        let ramp = 0.2_f64.min(end / 3.);
+        let mut points = std::collections::BTreeMap::new();
+        let mut add = |offset: f64, db: i32| {
+            let tick = time.tick_at_seconds(start + offset).clamp(range.start, range.end);
+            points.insert(tick, db);
+        };
+        if active_db > fader.db {
+            add(ramp, active_db);
+            add(end - ramp, active_db);
+        }
+        if rest_db > active_db {
+            let mut left = 0.;
+            for (i, &power) in self.adjusted_lead.iter().enumerate() {
+                if power < gate { continue; }
+                let onset = i as f64 * 0.01;
+                let right = onset - 0.06;
+                if right - left >= 0.7 {
+                    add(left, active_db);
+                    add(left + ramp, rest_db);
+                    add(right - ramp, rest_db);
+                    add(right, active_db);
+                }
+                left = onset + 0.04 + 0.06;
+            }
+            if end - left >= 0.7 {
+                add(left, active_db);
+                add(left + ramp, rest_db);
+                add(end - ramp, rest_db);
+            }
+        }
+        if points.is_empty() { return; }
+        points.insert(range.start, fader.db);
+        points.insert(range.end, fader.db);
+        fader.volume_points.extend(points.into_iter().map(|(tick, db)| AutomationPoint {
+            tick, value: (super::dynamics::fader(f64::from(db)) * 1_000_000.).round() as u32,
+            curve: Default::default(), bend: 50,
+        }));
+    }
+}
+
 pub(super) fn calibrate(
     song: &Song,
-    ids: &[u32],
-    request: MixAnalysisRequest,
-    mut measure: impl FnMut(&Song, MixAnalysisRequest) -> Result<MixAnalysis>,
+    plan: &Calibration,
+    windows: &[MixAnalysisRequest],
+    mut render: impl FnMut(&Song, MixAnalysisRequest) -> Result<(MixAnalysis, Measurement)>,
 ) -> Result<serde_json::Value> {
-    use super::song::TrackRole;
-    let before = measure(song, request)?;
-    let mut proposed = song.clone();
-    let mut tracks = Vec::new();
-    let mut render_ms = before.render_ms;
-    let mut changed = false;
-    for &id in ids {
-        let stem = measure(song, MixAnalysisRequest { track: Some(id), ..request })?;
-        render_ms += stem.render_ms;
-        let lufs = stem.audio.integrated_lufs.filter(|v| v.is_finite() && *v > -60.)
-            .ok_or_else(|| format!("轨道 #{id} 在窗口内信号不足，请检查静音、路由或选区"))?;
-        let track = proposed.tracks.iter_mut().find(|t| t.id == id).ok_or("未找到目标轨道")?;
-        // 取自主旋律、节奏与伴奏的实测平衡，保留主输出叠加余量。
-        let target = match track.role {
-            Some(TrackRole::Lead) => -35.,
-            Some(TrackRole::Bass | TrackRole::Drums) => -37.,
-            _ => -39.,
-        };
-        let before_db = track.mix.db;
-        let db = (before_db + (target - lufs).round().clamp(-18., 18.) as i32).clamp(-60, 6);
-        track.mix.db = db;
-        changed |= db != before_db;
-        tracks.push(serde_json::json!({"track":id, "lufs":lufs, "target_lufs":target, "before_db":before_db, "db":db}));
+    use serde_json::json;
+    let selected = plan.tracks.iter().map(|id| song.tracks.iter().find(|t| t.id == *id)
+        .ok_or("未找到目标轨道")).collect::<std::result::Result<Vec<_>, _>>()?;
+    let check_mid = windows.len() > 1 && selected.iter().any(|t| t.role == Some(TrackRole::Lead))
+        && selected.iter().any(|t| is_backing(t.role));
+    if plan.restore_backing {
+        ensure(check_mid, "伴奏回升需要主奏、和声或贝斯，以及至少一个复核窗")?;
+        let compared = selected.iter().filter(|t| is_backing(t.role) || t.role == Some(TrackRole::Lead)).count();
+        ensure(1 + selected.len() + windows.len() + (windows.len()-1) * compared <= 14,
+            "伴奏回升将超过 14 次渲染，请减少轨道或复核窗")?;
+        for (i, w) in windows.iter().enumerate() {
+            ensure(windows[..i].iter().all(|p| p.last_bar < w.first_bar || p.first_bar > w.last_bar),
+                "伴奏回升的测量窗口不能重叠")?;
+        }
     }
-    let after = measure(&proposed, request)?;
-    ensure(after.audio.clipped_samples == 0 && after.audio.true_peak_dbtp.is_some_and(|p| p <= -1.)
-        && after.audio.integrated_lufs.is_some(), "校准后主输出静音或真峰值余量不足，未暂存")?;
-    Ok(serde_json::json!({
-        "tracks":tracks, "changed":changed, "preview_only":true, "renders":ids.len()+2,
-        "render_ms":render_ms+after.render_ms, "before_lufs":before.audio.integrated_lufs,
-        "after_lufs":after.audio.integrated_lufs, "true_peak_dbtp":after.audio.true_peak_dbtp
+    let (before, _) = render(song, windows[0])?;
+    let mut proposed = song.clone();
+    let mut tracks: Vec<Fader> = Vec::new();
+    let mut bands = Vec::new();
+    for (w, &request) in windows.iter().enumerate() {
+        let mut mid = MidWindow::default();
+        for (i, track) in selected.iter().enumerate() {
+            let lead = track.role == Some(TrackRole::Lead);
+            let compare = check_mid && (lead || is_backing(track.role));
+            if w != 0 && !compare { continue; }
+            let (stem, pcm) = render(song, MixAnalysisRequest { track: Some(track.id), ..request })?;
+            if w == 0 {
+                let lufs = stem.audio.integrated_lufs.filter(|v| v.is_finite() && *v > -60.)
+                    .ok_or_else(|| format!("轨道 #{} 在主窗口内信号不足，请检查静音、路由或选区", track.id))?;
+                let target_lufs = match track.role {
+                    Some(TrackRole::Lead) => -35.,
+                    Some(TrackRole::Bass | TrackRole::Drums) => -37.,
+                    _ => -39.,
+                };
+                let before_db = track.mix.db;
+                let db = (before_db + (target_lufs - lufs).round().clamp(-18., 18.) as i32).clamp(-60, 6);
+                tracks.push(Fader { track: track.id, lufs, target_lufs, before_db, db, volume_points: vec![] });
+            }
+            if compare {
+                let power = mid_power(&pcm, &stem.audio);
+                if lead {
+                    mid.add_lead(&power, tracks[i].db - tracks[i].before_db);
+                } else {
+                    mid.backing.push((i, power));
+                }
+            }
+        }
+        bands.push(mid);
+    }
+    let gate = bands.iter().flat_map(|w| w.adjusted_lead.iter().copied()).fold(0., f64::max) * 10f64.powf(-2.4);
+    let targets: Vec<_> = tracks.iter().map(|t| t.db).collect();
+    let mut checks = bands.iter().map(|w| w.limit(gate, &mut tracks)).collect::<Result<Vec<_>>>()?;
+    if plan.restore_backing {
+        ensure(gate > 0., "主奏中频信号不足，无法判断留白")?;
+        for ((mid, w), (_, ratios)) in bands.iter().zip(windows).zip(&mut checks) {
+            for (index, power) in &mid.backing {
+                if !power.iter().any(|&p| p > 0.) { continue; }
+                let t = &mut tracks[*index];
+                let rest = targets[*index].min(t.db + 6);
+                let mut active = t.db;
+                if let Some((_, _, relative)) = ratios.iter_mut().find(|(i, ..)| i == index) {
+                    active = rest.min(t.db + 3).min(t.before_db + (-8. - *relative).floor() as i32);
+                    *relative += f64::from(active - t.db);
+                }
+                mid.restore(gate, song, w.range(song)?, t, active, rest);
+            }
+        }
+    }
+    let changed = tracks.iter().any(|t| t.db != t.before_db || !t.volume_points.is_empty());
+    for t in &mut tracks {
+        proposed.track_mut(t.track)?.mix.db = t.db;
+        if !t.volume_points.is_empty() {
+            t.volume_points.sort_by_key(|p| p.tick);
+            // 相邻窗口共享边界，沿用两侧较低的增益，避免先跌回基值再抬升。
+            let points = &mut t.volume_points;
+            for i in 1..points.len().saturating_sub(2) {
+                if points[i].tick == points[i+1].tick {
+                    points[i].value = points[i-1].value.min(points[i+2].value);
+                }
+            }
+            t.volume_points.dedup_by_key(|p| p.tick);
+            proposed.apply(ParamRef { track: t.track, target: ParamTarget::Volume }.change(t.volume_points.clone()))?;
+        }
+    }
+
+    let mut reports = Vec::new();
+    let mut max_peak = f64::NEG_INFINITY;
+    for (i, (&request, (active, ratios))) in windows.iter().zip(checks).enumerate() {
+        let measured = if i == 0 && !changed { None } else { Some(render(&proposed, request)?.0) };
+        let audio = &measured.as_ref().unwrap_or(&before).audio;
+        ensure(audio.clipped_samples == 0 && audio.true_peak_dbtp.is_some_and(|p| p <= -1.)
+            && audio.integrated_lufs.is_some(), &format!("第 {}–{} 小节校准后主输出静音或真峰值余量不足，未暂存", request.first_bar, request.last_bar))?;
+        max_peak = max_peak.max(audio.true_peak_dbtp.unwrap());
+        let masking: Vec<_> = ratios.into_iter().map(|(index, prior, relative)| {
+            let t = &tracks[index];
+            json!({"track":t.track, "before_db":prior, "projected_db":relative + f64::from(t.db - t.before_db)})
+        }).collect();
+        reports.push(json!({"first_bar":request.first_bar, "last_bar":request.last_bar,
+            "after_lufs":audio.integrated_lufs, "true_peak_dbtp":audio.true_peak_dbtp,
+            "clipped_samples":audio.clipped_samples, "lead_active_frames":check_mid.then_some(active), "masking":masking}));
+    }
+    Ok(json!({
+        "tracks":tracks, "changed":changed, "preview_only":true, "before_lufs":before.audio.integrated_lufs,
+        "after_lufs":reports[0]["after_lufs"], "true_peak_dbtp":reports[0]["true_peak_dbtp"],
+        "max_true_peak_dbtp":max_peak, "windows":reports
     }))
 }
 

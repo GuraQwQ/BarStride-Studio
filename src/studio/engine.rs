@@ -408,6 +408,7 @@ pub struct Engine {
     scratch: Option<PathBuf>,
     pub(super) factory_folder: PathBuf,
     vst3_catalog: RefCell<Vec<Vst3Plugin>>,
+    pub(super) restored_plugins: HashMap<(u32,u32), (String,String)>,
     state: Status,
     seek: Seek,
     set_loop: SetLoop,
@@ -655,6 +656,7 @@ impl Engine {
                 asset_folder,
                 scratch,
                 factory_folder,
+                restored_plugins: HashMap::new(),
                 vst3_catalog: RefCell::new(super::surge::managed().into_iter().collect()),
                 state,
                 seek,
@@ -700,6 +702,26 @@ impl Engine {
         unsafe { (self.pump_messages)() }
     }
 
+    pub(super) fn safe_plugins() -> bool {
+        static SAFE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *SAFE.get_or_init(|| std::env::args_os().skip(1).any(|arg| arg == "--safe-plugins"))
+    }
+
+    pub(super) fn skipped_plugins<'a>(&'a self, song: &'a Song) -> impl Iterator<Item=(u32,u32,&'a str)> {
+        song.vst3_slots().filter_map(|(track,slot,path,uid)| {
+            (Self::safe_plugins() && !self.restored_plugins.get(&(track,slot))
+                .is_some_and(|(file,class)| file == path && Some(class.as_str()) == uid))
+                .then_some((track,slot,path))
+        })
+    }
+
+    pub(super) fn require_plugins(&self, song: &Song) -> Result<()> {
+        if let Some((track,slot,_)) = self.skipped_plugins(song).next() {
+            return Err(format!("安全模式已跳过轨道 #{track} 插件槽 #{slot}，请先恢复插件再渲染").into());
+        }
+        Ok(())
+    }
+
     pub fn set_project(&self, song: &Song) -> Result<()> {
         self.set_playback_project(song, false)
     }
@@ -729,12 +751,19 @@ impl Engine {
     ) -> Result<super::analysis::Measurement> {
         let scratch = tempfile::tempdir_in(folder)?;
         let path = scratch.path().join("measurement.wav");
-        self.render_range(song, &path, range, false)?;
+        self.render_range(song, &path, range)?;
         super::analysis::Measurement::open(&path)
     }
 
     pub(super) fn render_stem(&self, song: &Song, path: &Path, range: Range<u32>) -> Result<()> {
-        self.render_range(song, path, range, true)
+        // 冻结文件会代替原轨参与正式导出，必须检查实际离线实例并保护源文件。
+        let inputs = self.render_inputs(song)?;
+        let mut options = super::render::RenderSpec::window(range.start, range.end, true);
+        self.start_render(song, path, &mut options)?;
+        while self.step_wav_export()?.is_some() {}
+        drop(inputs);
+        self.render_inputs(song)?;
+        Ok(())
     }
 
     fn render_range(
@@ -742,10 +771,10 @@ impl Engine {
         song: &Song,
         path: &Path,
         range: Range<u32>,
-        freeze: bool,
     ) -> Result<()> {
         let path = wide(path);
-        let mut options = super::render::RenderSpec::window(range.start, range.end, freeze);
+        self.require_plugins(song)?;
+        let mut options = super::render::RenderSpec::window(range.start, range.end, false);
         let result = self.with_tracks(song, |tracks, clock| unsafe {
             (self.render_window)(
                 self.handle.as_ptr(),
@@ -810,9 +839,15 @@ impl Engine {
         let mut points = Vec::new();
         let output_frames = clip.output_frames(timing);
         let cycle = clip.loop_ticks.map_or(0, |_| clip.frames);
-        let map_source = |elapsed, length| super::song::frames_for_ticks(elapsed, clip.frames, length);
+        clip.validate_warp()?;
+        let map_source = |elapsed, length| {
+            let i = clip.warp.partition_point(|&(_, tick)| tick <= elapsed);
+            let (frame, tick) = if i == 0 { (clip.offset, 0) } else { clip.warp[i-1] };
+            let (next, end) = clip.warp.get(i).copied().unwrap_or((clip.offset + clip.frames, length));
+            frame - clip.offset + super::song::frames_for_ticks(elapsed - tick, next - frame, end - tick)
+        };
         let frames = if let Some(length) = clip.stretch_ticks {
-            let end = clip.start + clip.loop_ticks.unwrap_or(length);
+            let end = clip.start.checked_add(clip.loop_ticks.unwrap_or(length)).ok_or("拉伸超出时间轴")?;
             let start_frame = timing.frame(clip.start, clip.sample_rate);
             let mut micros = timing.points.iter().rev().find(|point| point.tick <= clip.start)
                 .map_or(timing.micros_per_quarter, |point| point.micros_per_quarter);
@@ -821,6 +856,14 @@ impl Engine {
                 let source_end = map_source(point.tick - clip.start, length);
                 let output_end = timing.frame(point.tick, clip.sample_rate) - start_frame;
                 points.push(StretchPoint { source_end, output_end });
+            }
+            if !clip.warp.is_empty() {
+                points.extend(clip.warp.iter().map(|&(frame, tick)| StretchPoint {
+                    source_end: frame - clip.offset,
+                    output_end: timing.frame(clip.start + tick, clip.sample_rate) - start_frame,
+                }));
+                points.sort_unstable_by_key(|p| p.output_end);
+                points.dedup_by_key(|p| (p.source_end, p.output_end));
             }
             map_source(end - clip.start, length)
         } else if cycle != 0 {
@@ -831,7 +874,7 @@ impl Engine {
         points.push(StretchPoint { source_end: frames, output_end: output_frames });
         let (mut input, mut output) = (0, 0);
         for point in &points {
-            let source = point.source_end - input;
+            let source = point.source_end.saturating_sub(input);
             let target = point.output_end - output;
             ensure(source > 0 && target > 0 && source <= target.saturating_mul(4) && target <= source.saturating_mul(4),
                 "音频拉伸每段支持 0.25–4 倍，请调整原始拍数或工程速度")?;
@@ -896,7 +939,22 @@ impl Engine {
     }
 
     fn with_tracks_until<T>(&self, song:&Song, project_end:u32, call:impl FnOnce(&[TrackView], ProjectClock)->T)->Result<T> {
-        let available = song.available_assets(&self.asset_folder);
+        let mut available = song.available_assets(&self.asset_folder);
+        // 仅移除播放副本中的类标识。原生层在枚举插件前检查空 UID，保留缺件占位。
+        if Self::safe_plugins() {
+            for (track,slot,_) in self.skipped_plugins(song) {
+                let view = available.to_mut();
+                let effects = if track == 0 { &mut view.master_effects } else {
+                    let t = view.track_mut(track)?;
+                    if slot == 0 { t.instrument_uid = None; continue; }
+                    &mut t.effects
+                };
+                if let Some(fx) = effects.iter_mut().find(|fx| fx.id == slot)
+                    && let super::song::EffectSource::Vst3 { class_uid, .. } = &mut fx.source {
+                    *class_uid = None;
+                }
+            }
+        }
         let song = available.as_ref();
         let projection;
         let song = if song.tracks.iter().any(|track| track.frozen.is_some()) {
@@ -1320,6 +1378,7 @@ impl Engine {
     }
 
     pub fn probe_vst3(path: &Path) -> Result<Vec<Vst3Plugin>> {
+        ensure(!Self::safe_plugins(), "安全模式下关闭 VST3 探测")?;
         ensure(path.is_absolute() && path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("vst3")), "请指定 VST3 文件")?;
         let dll = std::env::current_exe()?.with_file_name("music_agent_engine.dll");
         unsafe {
@@ -1344,6 +1403,7 @@ impl Engine {
     }
 
     pub fn scan_vst3(&self, retry: bool, file: Option<String>) -> Result<Vec<Vst3Plugin>> {
+        ensure(!Self::safe_plugins(), "安全模式下关闭 VST3 扫描")?;
         let paths: Vec<String> = if let Some(path) = file {
             ensure(Path::new(&path).is_absolute() && Path::new(&path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("vst3")), "请指定 VST3 文件")?;
             self.scan_failures.borrow_mut().retain(|item| item != &path);
@@ -1400,6 +1460,7 @@ impl Engine {
     }
 
     pub fn choose_vst3(&self) -> Result<Option<String>> {
+        ensure(!Self::safe_plugins(), "安全模式下关闭 VST3 载入")?;
         let response = unsafe { (self.choose_vst3)(self.handle.as_ptr()) };
         let path = native_response(response, "无法打开 VST3 文件选择器")?;
         Ok((!path.is_empty()).then_some(path))
@@ -1448,6 +1509,7 @@ impl Engine {
     }
 
     pub(super) fn staged_instrument_parameters(&self,path:&str,uid:&str,state:Option<&str>)->Result<Vec<PluginParameter>>{
+        ensure(!Self::safe_plugins(), "安全模式下关闭暂存插件探测")?;
         let response=unsafe{(self.instrument_parameters)(self.handle.as_ptr(),wide_text(Some(path)).as_ptr(),wide_text(Some(uid)).as_ptr(),wide_text(state).as_ptr())};
         Ok(serde_json::from_str(&native_response(response,"无法读取候选乐器参数")?)?)
     }
@@ -1460,6 +1522,7 @@ impl Engine {
 
     pub(super) fn vst3_parameters(&self, path: &str, uid: &str) -> Result<Vec<PluginParameter>> {
         let response = unsafe {
+            ensure(!Self::safe_plugins(), "安全模式下关闭暂存插件探测")?;
             (self.vst3_effect_parameters)(self.handle.as_ptr(), wide_text(Some(path)).as_ptr(), wide_text(Some(uid)).as_ptr())
         };
         Ok(serde_json::from_str(&native_response(response, "无法读取候选 VST3 效果器参数")?)?)
@@ -1498,6 +1561,7 @@ impl Engine {
 
     pub(super) fn start_render(&self, song: &Song, path: &Path, options: &mut RenderOptions) -> Result<()> {
         let path = wide(path);
+        // 实际冻结投影和旁通主链不加载被跳过的槽。原生导出器继续核对实际参与发声的实例。
         let mut missing = [0u32; 2];
         // 分轨会裁剪路由。冻结音频的尾音仍由原始导出区间决定。
         let result = self.with_tracks_until(song, options.end, |tracks, clock| unsafe {
@@ -1519,6 +1583,8 @@ impl Engine {
                 Err(super::tool_contract::fault("ENGINE_FAILURE", "inspect_engine",
                     &format!("导出已中止：轨道 #{track} 槽 #{slot} 的 VST3 {name}（类 {}）未能实例化，请重新定位插件",uid.unwrap_or("未知"))))
             }
+            4 => Err(super::tool_contract::fault("MISSING_OBJECT", "list_instruments",
+                &format!("轨道 #{} 的出厂音色缺失或加载失败，请补齐音色资源后重试", missing[0]))),
             2 => Err("无法在渲染副本中加载轨道乐器、效果或插件参数".into()),
             _ => Err("无法开始 WAV 导出，请检查输出目录及当前任务".into()),
         }

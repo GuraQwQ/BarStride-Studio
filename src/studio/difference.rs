@@ -103,18 +103,36 @@ fn fingerprint(files: &[PathBuf], stop: &Receiver<()>) -> Result<[u8; 32]> {
 
 #[derive(Serialize, Deserialize)]
 struct Side {
-    mix: Option<(analysis::MixAnalysisRequest, Option<String>, Vec<u32>)>,
+    mix: Option<(Vec<analysis::MixAnalysisRequest>, Option<String>, analysis::Calibration)>,
     song: Song,
     assets: PathBuf,
     range: Range<u32>,
+}
+
+fn mix_range(song: &Song, windows: &[analysis::MixAnalysisRequest], calibrating: bool) -> Result<Range<u32>> {
+    ensure((1..=3).contains(&windows.len()), "除主窗口外最多再复核两个窗口")?;
+    let timing = song.timing();
+    for (i, w) in windows.iter().enumerate() {
+        let range = w.range(song)?;
+        if calibrating {
+            ensure(timing.frame(range.end, 48000) - timing.frame(range.start, 48000) >= 19200,
+                "校准窗口去掉预卷后至少需要 400 毫秒，请扩大选区")?;
+        }
+        ensure(!windows[..i].iter().any(|p| (p.first_bar, p.last_bar) == (w.first_bar, w.last_bar)),
+            "混音测量窗口重复")?;
+        let start = timing.before_bar(w.first_bar.saturating_sub(1));
+        ensure(timing.seconds(range.end) - timing.seconds(start) <= 30.0,
+            "每个测量窗口含预卷最多 30 秒，请缩短范围")?;
+    }
+    windows[0].range(song)
 }
 
 impl Side {
     fn render(self, timing: &mut Timing) -> Result<Vec<u8>> {
         self.song.validate()?;
         let clock = self.song.timing();
-        if let Some((request, _, _)) = &self.mix {
-            ensure(request.range(&self.song)? == self.range, "测量选区与请求不一致")?;
+        if let Some((windows, _, plan)) = &self.mix {
+            ensure(mix_range(&self.song, windows, !plan.tracks.is_empty())? == self.range, "测量选区与请求不一致")?;
         }
         ensure(
             !self.range.is_empty() && self.range.end <= clock.end_tick(),
@@ -136,21 +154,22 @@ impl Side {
         };
         let engine = Engine::open_render(&folder, self.assets, threads)?;
         timing.engine_open = micros(opened);
-        if let Some((request, projection, tracks)) = self.mix {
-            let mut measure = |song: &Song, req| analysis::measure_with(
-                &self.song, song, req, self.range.clone(), projection.as_deref(),
+        if let Some((windows, projection, plan)) = self.mix {
+            let mut measure = |song: &Song, req: analysis::MixAnalysisRequest| analysis::measure_with(
+                &self.song, song, req, req.range(song)?, projection.as_deref(),
                 |excerpt, song| {
                     let started = Instant::now();
-                    let pcm = engine.render_measurement(song, &folder, excerpt.audio_start..excerpt.end)?;
+                    let pcm = engine.render_measurement(song, &folder, excerpt.audio_start..excerpt.end);
                     let elapsed = micros(started);
                     timing.render += elapsed;
-                    Ok((pcm, elapsed / 1000))
+                    *timing.mix_renders.get_or_insert(0) += 1;
+                    Ok((pcm?, elapsed / 1000))
                 },
-            ).map(|(report, _)| report);
-            if tracks.is_empty() {
-                return Ok(serde_json::to_vec(&measure(&self.song, request)?)?);
+            );
+            if plan.tracks.is_empty() {
+                return Ok(serde_json::to_vec(&measure(&self.song, windows[0])?.0)?);
             }
-            return Ok(serde_json::to_vec(&analysis::calibrate(&self.song, &tracks, request, measure)?)?);
+            return Ok(serde_json::to_vec(&analysis::calibrate(&self.song, &plan, &windows, measure)?)?);
         }
         let (pcm, stages) =
             analysis::verified_pcm(&engine, &folder, &self.song, start, self.range)?;
@@ -172,6 +191,8 @@ struct Timing {
     prepare: u64,
     spawn: u64,
     engine_open: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mix_renders: Option<u64>,
     render: u64,
     verify: u64,
     subtract: u64,
@@ -270,11 +291,13 @@ struct Job {
 
 // 只有快照交给子进程。任务被取消、切换工程或关闭会话时，断开的通道会终止子进程。
 pub(in crate::studio) struct MixJob {
-    pub(in crate::studio) tracks: Vec<u32>,
-    pub(in crate::studio) request: analysis::MixAnalysisRequest,
+    pub(in crate::studio) plan: analysis::Calibration,
+    pub(in crate::studio) windows: Vec<analysis::MixAnalysisRequest>,
+    pub(in crate::studio) reads: Vec<crate::studio::resource::EvidenceRef>,
+    pub(in crate::studio) render_stats: (u64, u64),
     revision: u32,
     review: Option<String>,
-    result: Receiver<std::result::Result<serde_json::Value, String>>,
+    result: Receiver<(std::result::Result<serde_json::Value, String>, (u64, u64))>,
     _cancel: mpsc::Sender<()>,
 }
 
@@ -282,16 +305,13 @@ impl MixJob {
     pub(in crate::studio) fn start(
         wb: &Workbench,
         song: Song,
-        request: analysis::MixAnalysisRequest,
+        windows: Vec<analysis::MixAnalysisRequest>,
         projection: Option<String>,
         version: Option<String>,
-        tracks: Vec<u32>,
+        plan: analysis::Calibration,
     ) -> Result<Self> {
-        let range = request.range(&song)?;
-        let timing = song.timing();
-        let start = timing.before_bar(request.first_bar.saturating_sub(1));
-        ensure(timing.seconds(range.end) - timing.seconds(start) <= 30.0,
-            "渲染文件含预卷最多 30 秒，请缩短范围")?;
+        wb.engine.require_plugins(&song)?;
+        let range = mix_range(&song, &windows, !plan.tracks.is_empty())?;
         let review = wb.review_id()?;
         let assets = wb.path.with_extension("barstride-audio");
         let files = dependencies([&song], &assets, &wb.engine.factory_folder);
@@ -299,33 +319,38 @@ impl MixJob {
             song,
             assets: assets.clone(),
             range,
-            mix: Some((request, projection, tracks.clone())),
+            mix: Some((windows.clone(), projection, plan.clone())),
         })?;
         let (send, result) = mpsc::channel();
         let (cancel, stop) = mpsc::channel();
         std::thread::Builder::new().name("mix-measurement".into()).spawn(move || {
-            let run = || -> Result<serde_json::Value> {
+            let mut stats = (0, 0);
+            let mut run = || -> Result<serde_json::Value> {
                 let started = Instant::now();
                 let before = fingerprint(&files, &stop)?;
-                let (_, bytes) = Worker::start_bytes(&assets, &side)?.finish(started, &stop)?;
+                let (_, bytes) = Worker::start_bytes(&assets, &side)?.finish_counted(started, &stop, &mut stats)?;
                 ensure(fingerprint(&files, &stop)? == before, "测量期间外部依赖已变化，请重试")?;
                 let mut data: serde_json::Value = serde_json::from_slice(&bytes)?;
                 if let Some(evidence) = data.get_mut("evidence") {
                     evidence["candidate_version"] = serde_json::json!(version);
+                } else {
+                    data["renders"] = stats.0.into();
+                    data["render_ms"] = stats.1.into();
                 }
                 Ok(data)
             };
-            let _ = send.send(run().map_err(|e| e.to_string()));
+            let _ = send.send((run().map_err(|e| e.to_string()), stats));
         })?;
-        Ok(Self { revision: wb.project.revision, review, tracks, request, result, _cancel: cancel })
+        Ok(Self { revision: wb.project.revision, review, plan, windows, reads: vec![], render_stats: (0, 0), result, _cancel: cancel })
     }
 
-    pub(in crate::studio) fn poll(&self, wb: &Workbench) -> Option<Result<serde_json::Value>> {
-        let result = match self.result.try_recv() {
+    pub(in crate::studio) fn poll(&mut self, wb: &Workbench) -> Option<Result<serde_json::Value>> {
+        let (result, stats) = match self.result.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => return Some(Err("混音测量任务中断".into())),
         };
+        self.render_stats = stats;
         Some((|| {
             if wb.project.revision != self.revision || wb.review_id()? != self.review {
                 return Err(crate::studio::tool_contract::fault("STALE_CONTEXT", "snapshot", "测量期间工程或候选已变化，请刷新"));
@@ -367,7 +392,11 @@ impl Worker {
         })
     }
 
-    fn finish(mut self, started: Instant, stop: &Receiver<()>) -> Result<(Timing, Vec<u8>)> {
+    fn finish(self, started: Instant, stop: &Receiver<()>) -> Result<(Timing, Vec<u8>)> {
+        self.finish_counted(started, stop, &mut (0, 0))
+    }
+
+    fn finish_counted(mut self, started: Instant, stop: &Receiver<()>, stats: &mut (u64, u64)) -> Result<(Timing, Vec<u8>)> {
         while self.child.try_wait()?.is_none() {
             ensure(
                 started.elapsed() < Duration::from_secs(90),
@@ -390,6 +419,8 @@ impl Worker {
         let mut line = String::new();
         std::io::BufRead::read_line(&mut reader, &mut line)?;
         let (ok, timing): (bool, Timing) = serde_json::from_str(&line)?;
+        // 失败也可能已经渲染了若干次。先保留子进程计数，再处理错误与过期回执。
+        *stats = (timing.mix_renders.unwrap_or_default(), timing.render / 1000);
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes)?;
         if !ok {
@@ -577,6 +608,9 @@ impl Workbench {
             Self::isolate_tracks(&mut original, &solo);
             Self::isolate_tracks(&mut candidate, &solo);
         }
+        // 子进程仅接收已按主进程恢复清单验证的投影，不重新探测或扩大范围。
+        self.engine.require_plugins(&original)?;
+        self.engine.require_plugins(&candidate)?;
         let request = Request {
             original,
             candidate,
