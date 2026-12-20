@@ -455,6 +455,7 @@ pub struct Engine {
     render_window: unsafe extern "C" fn(Handle, *const TrackView, usize, ProjectClock, *const u16, *mut RenderOptions) -> u32,
     pump_messages: PumpMessages,
     hosted_block: HostedBlock,
+    check_factory_samples: unsafe extern "C" fn(u32, *const u16) -> u32,
     #[cfg(barstride_local_verify)]
     test_midi_block: TestMidiBlock,
     _dll: std::sync::Arc<Library>,
@@ -617,6 +618,7 @@ impl Engine {
             let render_window = *library.get(b"ma_render_window_spec")?;
             let pump_messages = *library.get(b"ma_pump_messages")?;
             let hosted_block = *library.get(b"ma_hosted_block")?;
+            let check_factory_samples = *library.get(b"ma_check_factory_samples")?;
             #[cfg(barstride_local_verify)]
             let test_midi_block = *library.get(b"ma_test_midi_block")?;
             let path = wide(folder);
@@ -698,6 +700,7 @@ impl Engine {
                 render_window,
                 pump_messages,
                 hosted_block,
+                check_factory_samples,
                 #[cfg(barstride_local_verify)]
                 test_midi_block,
                 _dll: std::sync::Arc::new(library),
@@ -1604,6 +1607,11 @@ impl Engine {
                 == 1,
             "无法设置 插件参数",
         )
+    }
+
+    pub(super) fn check_samples(&self, track: &super::song::Track, path:&Path) -> bool {
+        let builtin = track.builtin_preset.map_or(track.builtin_instrument as u32, |preset| preset as u32);
+        unsafe { (self.check_factory_samples)(builtin, wide(path).as_ptr()) == 1 }
     }
 
     pub(super) fn render_inputs(&self, song: &Song) -> Result<Vec<std::fs::File>> {

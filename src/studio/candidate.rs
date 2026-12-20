@@ -1539,7 +1539,15 @@ fn bus_inputs(song: &Song, bus: u32) -> impl Iterator<Item = (u32, bool, Option<
 
 fn project_dependency(before: &Song, current: &Song, change: &Change) -> bool {
     let audio = |id| before.audio_clip(id).is_some_and(|(t,c)| {
-        current.audio_clip(id).is_some_and(|(now,clip)| now.id==t.id && now.frozen.is_none() && clip==c)
+        current.audio_clip(id).is_some_and(|(now,clip)| {
+            if now.id!=t.id || now.frozen.is_some() {return false;}
+            if matches!(change, Change::SetAudioWarp {..} | Change::SetAudioStretch {..} |
+                Change::SetAudioClipFades {..} | Change::MoveClip {..} | Change::MoveClipToTrack {..}) {
+                let mut expected = c.clone();
+                expected.gain_centidb = clip.gain_centidb;
+                *clip == expected
+            } else { clip==c }
+        })
             && !current.clip_agent_locked(id) && before.timing()==current.timing()
             && super::audio_plan::hash(before,&c.file).is_ok_and(|s|super::audio_plan::hash(current,&c.file).ok()==Some(s))
     });

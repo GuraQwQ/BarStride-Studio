@@ -113,11 +113,12 @@ fn access(command: &str) -> &'static str {
         | "dispatch.export_midi"
         | "dispatch.export_flac"
         | "dispatch.export_wav"
+        | "dispatch.start_candidate_preview"
         | "dispatch.start_export"
         | "dispatch.start_stems"
         | "dispatch.collect_project" => "output",
-        "dispatch.verify_package" | "dispatch.measure_loopback" | "dispatch.get_plugin_parameters" | "dispatch.audio_devices" => "read",
-        "dispatch.probe_playback" | "dispatch.cancel_probe" | "dispatch.cancel_long" | "dispatch.analyze_long" | "dispatch.retry_capture"
+        "dispatch.preflight_export" | "dispatch.verify_package" | "dispatch.measure_loopback" | "dispatch.get_plugin_parameters" | "dispatch.audio_devices" => "read",
+        "dispatch.probe_playback" | "dispatch.cancel_probe" | "dispatch.cancel_long" | "dispatch.analyze_long" | "dispatch.page_long_risks" | "dispatch.retry_capture"
         | "dispatch.set_memory_enabled"
         | "dispatch.set_group_limits"
         | "dispatch.preview_take"
@@ -179,7 +180,7 @@ fn blocked(command: &str, state: &Value) -> Option<&'static str> {
         | "compare_render"
         | "inspect_candidate"
         | "dispatch.inspect_transcription_note"
-        | "dispatch.accept" | "dispatch.deliver_goal"
+        | "dispatch.accept" | "dispatch.deliver_goal" | "dispatch.start_candidate_preview"
         | "dispatch.regenerate_candidate"
         | "dispatch.discard"
         | "dispatch.audition_difference"
@@ -189,7 +190,7 @@ fn blocked(command: &str, state: &Value) -> Option<&'static str> {
         }
         "prepare_blind_review"
         | "compare_render"
-        | "dispatch.accept" | "dispatch.deliver_goal"
+        | "dispatch.accept" | "dispatch.deliver_goal" | "dispatch.start_candidate_preview"
         | "dispatch.audition_difference"
             if state["enabled_groups"] == json!([]) =>
         {
@@ -232,7 +233,7 @@ fn contract(name: &str, access: &str) -> Value {
             ("pair", 2, Some("inspect_candidate"))
         }
         "analyze_mix" | "render_excerpt" => ("selected_source", 1, Some("inspect_song")),
-        "dispatch.audition" | "inspect_candidate" | "dispatch.deliver_goal" | "dispatch.accept" => ("candidate", 0, None),
+        "dispatch.audition" | "inspect_candidate" | "dispatch.deliver_goal" | "dispatch.start_candidate_preview" | "dispatch.accept" => ("candidate", 0, None),
         _ if access == "candidate" => ("candidate", 0, None),
         _ => ("project", 0, None),
     };
@@ -244,7 +245,7 @@ fn contract(name: &str, access: &str) -> Value {
         "propose_studio_pass" => vec!["context_id","pass"],
         "run_music_script" | "poll_music_script" | "cancel_music_script" => vec!["token"],
         "propose_music_script" => vec!["token","preview_id"],
-        "dispatch.deliver_goal"=>vec!["revision","candidate_review_id","enabled_groups"],
+        "dispatch.deliver_goal" | "dispatch.start_candidate_preview"=>vec!["revision","candidate_review_id","enabled_groups"],
         "dispatch.accept"
         | "compare_render"
         | "dispatch.audition_difference"

@@ -4,8 +4,8 @@
   import Icon from './ui/Icon.svelte';
   import { hint } from './ui/hint.svelte';
 
-  let { review, revision, bounceTrack, exportJob, exportPath = $bindable(), projectName, timeline, projectEnd = 0, loopRange = null, busy, canExport, canExportMidi, onAct, error }: {
-    review?:string|null;revision:number;
+  let { preflight, review, goalReview, revision, bounceTrack, exportJob, exportPath = $bindable(), projectName, timeline, projectEnd = 0, loopRange = null, busy, canExport, canExportMidi, onAct, error }: {
+    preflight:Snapshot['preflight'];review?:string|null;goalReview:boolean;revision:number;
     bounceTrack?: number; exportJob: Snapshot['exportJob']; exportPath: string; projectName: string; timeline: Timeline;
     projectEnd?: number; loopRange?: { start: number; end: number } | null;
     busy: boolean; canExport: boolean; canExportMidi: boolean; error: string;
@@ -79,6 +79,7 @@
       lastBar = finalBar;
       exactLoop = null;
     }
+    checked = '';
     dialog.showModal();
   }
 
@@ -106,6 +107,21 @@
     }
   }
 
+  function settings(): RenderSpec {
+    return {
+      format: codec, sample_rate: rate, bits: depth, include_master: includeMaster, dither: depth < 32 && dither,
+      tail_ms: tail === 'auto' ? 'auto' : tail === 'fixed' ? duration : 0,
+      ...(selection && { start_tick: startTick, end_tick: endTick }),
+    };
+  }
+  const fingerprint = $derived(JSON.stringify([revision,format,settings(),taps]));
+  let checked = $state('');
+  async function check() {
+    checked = '';
+    const key = fingerprint;
+    if (await onAct({kind:'preflight_export',spec:{...settings(),stems:exportingStems?taps:[]},stems:exportingStems})) checked = key;
+  }
+  const remedies: Record<string,string> = { retry_read:'关闭占用程序后重试', restore_folder:'恢复素材', refresh_assets:'刷新素材', restore_plugin:'授权插件槽', relink_plugin:'重定位插件', install:'安装音色包' };
   async function start(deliver=false) {
     const target = path.trim().replace(/^"(.*)"$/, '$1');
     if (!target || invalidRange) return;
@@ -113,11 +129,7 @@
       midiExported = '';
       if (await onAct({ kind: 'export_midi', path: target, overwrite })) midiExported = target;
     } else {
-      const spec: RenderSpec = {
-        format: codec, sample_rate: rate, bits: depth, include_master: includeMaster, dither: depth < 32 && dither,
-        tail_ms: tail === 'auto' ? 'auto' : tail === 'fixed' ? duration : 0,
-        ...(selection && { start_tick: startTick, end_tick: endTick }),
-      };
+      const spec = settings();
       if(deliver) {
         if(!exportingStems || !openedReview || openedReview!==review || openedRevision!==revision)return;
         await onAct({kind:'deliver_goal',directory:target,review_id:openedReview,revision:openedRevision,spec:{...spec,include_master:true,stems:taps}});
@@ -233,6 +245,22 @@
       </fieldset>
     {/if}
     {#if !exportingStems}<label class="check"><input type="checkbox" bind:checked={overwrite} disabled={exportJob?.running} /> 允许覆盖同名文件{exportingMidi ? '' : '与清单'}</label>{/if}
+    {#if !exportingMidi && !exportJob?.running}
+      <button type="button" disabled={busy || invalidRange || (exportingStems && !taps.length)} onclick={check}>检查当前工程的导出依赖</button>
+      {#if preflight && (preflight.review_id ? preflight.review_id===review : checked===fingerprint)}
+        <div role="status">
+          {#if preflight.review_id}<p>本次候选交付预检 · 未采纳</p>{/if}
+          <strong>{preflight.ready?'未发现阻断项':'请先处理导出依赖'}</strong>
+          · {preflight.stem_count} 分轨 · {preflight.runtime_slots.length} 个插件槽需运行时确认
+          {#if preflight.frozen_tracks.length}
+            <p>{preflight.rebuild_frozen?'带尾音，原轨重算':'零尾音，干声分轨仍需原件'} · {preflight.frozen_tracks.join(', ')}</p>
+          {/if}
+          {#each preflight.issues as item}
+            <p>{item.history?'仅历史':item.blocking?'阻断':'本次未用'} · {item.unfreeze?'先解冻再操作':''} {remedies[item.action]} {item.pack??''} {item.name} {item.track==null?'':'#'+item.track}{item.slot==null?'':' / '+item.slot}</p>
+          {/each}
+        </div>
+      {/if}
+    {/if}
     {#if exportJob?.running}
       <label>导出进度 <progress value={exportJob.progress} max="1"></progress></label>
       <button type="button" disabled={busy} onclick={() => void onAct({kind: 'cancel_export'})}>取消导出</button>
@@ -243,6 +271,7 @@
       {:else if exportJob?.error}<p class="error-text" role="alert">{exportJob.error}</p>
       {:else if exportJob && exportJob.progress >= 1}
         <p class="success-text" role="status">{exportJob.bounce_clip ? '已生成静音回轨 · 片段 #' + exportJob.bounce_clip : '已导出 ' + exportJob.path}</p>
+        {#if exportJob.reused_files}<p>实际渲染 {exportJob.rendered_files} · 同批复用 {exportJob.reused_files}</p>{/if}
         {#if exportJob.manifest}<p>清单 {exportJob.manifest}</p>{/if}
         {#each exportJob.warnings ?? [] as warning}<p>{warning}</p>{/each}
       {/if}
@@ -257,7 +286,12 @@
           <small>按当前范围和尾音生成静音新轨。含轨道效果与推子，绕过发送及主链，保留原轨。</small>
         </div>
       {/if}
-      {#if exportingStems && openedReview}
+      {#if format === 'wav' && openedReview}
+        <p>试听文件使用当前候选，不采纳改动。请另选新文件名。</p>
+        <button type="button" disabled={busy || choosing || invalidRange || !path.trim() || review!==openedReview || revision!==openedRevision}
+          onclick={()=>openedReview && void onAct({kind:'start_candidate_preview',path:path.trim(),review_id:openedReview,revision:openedRevision,spec:settings()})}>导出候选试听</button>
+      {/if}
+      {#if exportingStems && openedReview && goalReview}
         <p>采纳后会保存正式工程并导出带主链的总混及分轨。若导出失败，已采纳的修订仍保留。</p>
         <button type="button" disabled={busy || choosing || invalidRange || !path.trim() || !taps.length || review!==openedReview || revision!==openedRevision}
           onclick={()=>void start(true)}>确认采纳当前 Goal 并交付</button>

@@ -890,14 +890,19 @@ public:
 
     bool load(const juce::File& file, std::optional<std::size_t> sampleCount)
     {
-        if (!synth || !file.existsAsFile())
+        return loadSamples(synth.get(), file, sampleCount);
+    }
+
+    static bool loadSamples(sfizz_synth_t* sampler, const juce::File& file, std::optional<std::size_t> sampleCount)
+    {
+        if (!sampler || !file.existsAsFile())
             return false;
         // 出厂采样在控制线程读入，实时播放不等待文件流。
-        sfizz_set_preload_size(synth.get(), 1U << 20);
-        if (!sfizz_load_file(synth.get(), file.getFullPathName().toRawUTF8()))
+        sfizz_set_preload_size(sampler, 1U << 20);
+        if (!sfizz_load_file(sampler, file.getFullPathName().toRawUTF8()))
             return false;
-        return sampleCount ? sfizz_get_num_preloaded_samples(synth.get()) == *sampleCount
-                           : sfizz_get_num_regions(synth.get()) > 0;
+        return sampleCount ? sfizz_get_num_preloaded_samples(sampler) == *sampleCount
+                           : sfizz_get_num_regions(sampler) > 0;
     }
 
     void initialise(const te::PluginInitialisationInfo& info) override
@@ -981,6 +986,18 @@ FactorySfz factorySfz(BuiltinInstrument instrument)
 #undef BARSTRIDE_SFZ
         default: return {};
     }
+}
+
+extern "C" __declspec(dllexport) std::uint32_t ma_check_factory_samples(std::uint32_t builtin, const wchar_t* path) noexcept
+{
+    try
+    {
+        const auto spec = factorySfz(static_cast<BuiltinInstrument>(builtin));
+        if (!spec.file) return 0;
+        std::unique_ptr<sfizz_synth_t, decltype(&sfizz_free)> sampler{sfizz_create_synth(), sfizz_free};
+        return SfzInstrument::loadSamples(sampler.get(), juce::File(juce::String(path)), spec.samples) ? 1 : 0;
+    }
+    catch (...) { return 0; }
 }
 
 class StudioDelay : public te::DelayPlugin

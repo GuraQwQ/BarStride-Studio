@@ -127,6 +127,9 @@ impl Verify {
                     .collect(),
             )
         } else {
+            let (begin, end) = e.region_frames.map_or((0., f64::INFINITY), |[a,b]| {
+                (a as f64 / e.sample_rate as f64, b as f64 / e.sample_rate as f64)
+            });
             (
                 "detector_agreement",
                 e.notes
@@ -134,8 +137,8 @@ impl Verify {
                     .map(|n| Event {
                         note_id: None,
                         pitch: n.pitch,
-                        start_s: n.start_s,
-                        end_s: n.end_s,
+                        start_s: (n.start_s - begin).max(0.),
+                        end_s: n.end_s.min(end) - begin,
                     })
                     .collect(),
             )

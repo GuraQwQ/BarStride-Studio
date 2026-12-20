@@ -351,6 +351,13 @@ impl Conversation {
                 transcript.entries[index].role = role;
             }
         }
+        let state = &mut *transcript;
+        for goal in state.goal.iter_mut().chain(&mut state.past_goals) {
+            for a in goal.attempts.iter_mut().filter(|a| a.billing_pending) {
+                a.billing_pending = false;
+                a.cost_unknown = true;
+            }
+        }
         if let Some(goal) = transcript.goal.as_mut() {
             if goal.attempts.is_empty() && (goal.tokens_used > 0 || !goal.checkpoints.is_empty() || goal.status == GoalStatus::Running) {
                 goal.prior_cost_unknown = true;
@@ -885,6 +892,11 @@ impl Conversation {
     }
 
     fn stop_worker(&mut self, run: Run) {
+        // 等待模型关闭时先持久化未结算状态。本地测量阻塞期间，Worker 正在等待工具回复。
+        if run.mix.is_none() && let Some(a)=self.transcript.goal.as_mut()
+            .and_then(|g|g.attempts.last_mut()).filter(|a|a.task_id==run.task) {
+            a.billing_pending=true;
+        }
         let _ = run
             .worker
             .input
@@ -968,6 +980,14 @@ impl Conversation {
             }
         } else if Instant::now() < timeout {
             self.stopping = Some((worker, task, timeout));
+        }
+        let transcript = &mut *self.transcript;
+        if self.stopping.is_none()
+            && let Some(a) = transcript.goal.as_mut().into_iter().chain(transcript.past_goals.iter_mut())
+                .flat_map(|g| &mut g.attempts).find(|a| a.task_id == task && a.billing_pending) {
+            a.cost_unknown |= !done;
+            a.billing_pending = false;
+            usage_updated = true;
         }
         if usage_updated && self.save().is_err() {
             self.error = Some("会话记录写入失败。".into());
@@ -1074,8 +1094,12 @@ impl Conversation {
                 Ok(message) if message.task_id == run.task => message.event,
                 Ok(_) => continue,
                 Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => Event::Error {
-                    text: run.worker.failure_hint(&self.file),
+                Err(TryRecvError::Disconnected) => {
+                    if let Some(a)=self.transcript.goal.as_mut().and_then(|g|g.attempts.last_mut())
+                        .filter(|a|a.task_id==run.task) {
+                        a.cost_unknown=true;
+                    }
+                    Event::Error {text: run.worker.failure_hint(&self.file)}
                 },
             }};
             changed |= !matches!(event, Event::Listening { .. });
@@ -1653,10 +1677,7 @@ impl Conversation {
         for (_, plan) in &d.variants {
             wb.group_limits.check(&plan.groups, 0, [0,0])?;
         }
-        for group in candidate.groups.iter().filter(|g| g.enabled) {
-            super::transcription::check_source(wb, group)?;
-            if let Some(tone) = &group.tone { tone.check_preset(wb)?; }
-        }
+        wb.check_candidate_sources(&candidate)?;
         // 允许不相干的手动修改。重新投影时逐组检查引用、授权、锁与时间范围。
         wb.stage_batch(candidate.clone())?;
         wb.variants = if d.single { Vec::new() } else { d.variants.clone() };

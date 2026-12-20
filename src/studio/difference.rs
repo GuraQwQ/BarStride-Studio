@@ -603,9 +603,8 @@ impl Difference {
 impl Workbench {
     fn difference_request(&self) -> Result<(Request, Vec<u8>, [u8; 32])> {
         let (mut candidate, solo, range) = self.audition_selection()?;
-        let mut original = self.project.clone();
+        let original = self.original_audition(&solo)?;
         if !solo.is_empty() {
-            Self::isolate_tracks(&mut original, &solo);
             Self::isolate_tracks(&mut candidate, &solo);
         }
         // 子进程仅接收已按主进程恢复清单验证的投影，不重新探测或扩大范围。

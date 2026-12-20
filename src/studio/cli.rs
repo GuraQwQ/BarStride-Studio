@@ -78,15 +78,18 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
       directory、outputs、loudness_match、render_budget，A/B 至少 2 次，差分复测默认 4 次）
 差分：audition_difference.mode 和 compare_render.difference_mode 可选 enhanced（默认）或 raw（Float32 原电平）。
 归集：collect_project 默认不含会话，include_session:true 可携带。检查 collection.complete 和 skipped。
+      preflight_export（spec、stems?）检查当前工程的素材、外部插件授权、音色和历史缺件，不加载新插件。读取 preflight.ready 与 issues。
       verify_package（directory）校验归集或分轨目录。restore_folder（directory）从指定素材目录按原名和 SHA-256 修复。
       归集工程默认隔离外部插件，逐槽 restore_plugin 或 relink_plugin。probe_playback（start?）和 cancel_probe 仅诊断虚拟播放图。
       analyze_long（clip、redo? 相对起止帧对）、cancel_long 从 longAnalysis 查看进度与风险。
+      page_long_risks（clip、source_id、offset）按 previous_offset、next_offset 翻页，每页最多 64 条，index 是原检测序号。
       arrange 的 edit 支持 load_template（name、template?）及 import_articulations（track、entries）。
 素材：inspect_assets 返回素材清单，可用 offset、limit 分页，每页最多 128 项。dispatch 支持 refresh_assets 和 relink_asset（asset_id、path）。
 设备：dispatch audio_devices（可选 probe）列出设备及实际延迟，configure_audio（config）应用通道、采样率和缓冲。
 恢复：dispatch retry_capture、measure_loopback（clips、tick、threshold?）、retry_projection、cancel_recording、cancel_humming、cancel_stretch、cancel_export。
       recordingPending 为真时用 stop_recording 逐条重试，未落盘的目标轨会按原 ID 和类型重建。
       插件关窗写盘失败后用 save 重试，退出前检查 project.dirty。
+试听：start_candidate_preview（path、revision、review_id、spec?）异步生成未采纳候选试听文件，读取 exportJob，禁止覆盖。
 交付：deliver_goal（directory、spec、revision、review_id）仅限用户明确确认最终存档，采纳后启动总混与分轨。失败可用 start_stems 重试。
 导出：export_wav、export_flac、start_export、start_stems 可带 spec（format 为 wav/flac，FLAC 支持 16/24 位，sample_rate、bits、dither、start_tick、end_tick、
       tail_ms、include_master、stems），从 exportJob 读取进度、错误与 manifest。时间轴最长 48 小时。WAV 按双声道、含尾音、每文件预留 4 KiB 校验 RIFF 上限。
@@ -107,7 +110,7 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
       check_audio_hypotheses（clip、可选 stem、start_s/end_s、claims:[{at_s,pitch,confidence,onset_s?,octave_base?,repeat_of?}] 或 chords:[{start_s,end_s,chord}]，可分项核对主线、和弦与转位）
       dispatch.separate_audio（clip）后台生成六条估计分轨、重建差值和静音总线。保持 CLI 运行，snapshot 的 separation.state 为 ready 后可切换，dispatch.cancel_separation 取消。
       render_source（clip、path、可选 start_s/end_s 和 role，最多 30 秒，原音和分离试听均保留声道数。boost_weak 自动补偿或 gain_db 指定增益）
-      propose_batch 支持 propose_audio_transcription，按声部指定 role、expected_source 和 corrections，默认复音。按 voice_id 暂存时传同窗 expected_source。新轨可选已安装的内置 instrument，旋律与伴奏默认试奏原声钢琴。已有 track 保留音源。
+      propose_batch 支持 propose_audio_transcription，按声部指定 role、expected_source 和 corrections，dsp_long 可传 region_frames 相对起止帧，修订秒数仍相对整个片段。默认复音。按 voice_id 暂存时传同窗 expected_source。新轨可选已安装的内置 instrument，旋律与伴奏默认试奏原声钢琴。已有 track 保留音源。
       compare_transcription（clip 原音频、first_bar、last_bar、可选 track/source/measure_tracks/expected_candidate。逐段比较任意 MIDI，默认优先重扒疑点小节，recheck=false 可关闭。看 bars[].accent_gaps、impact_gaps 与 voices[].octave_layers，按 local_recheck 修订后传 retest 复测）
       match_timbre（clip、start_s/end_s、可选 stem、family、profiles、surge_search、optimize。family=piano 只试原声钢琴，或选 list_instruments 的 category。family 与 profiles/surge_search 互斥。核对 coverage，省略 clip 标定音色。实际 MIDI 试奏用 track、first_bar、last_bar 和 family、profiles 或 sample_key 替代秒数。optimize 支持内置宏、采样包络和 Surge XT，optimization.groups 需完整暂存并原样传入每组 tone_evidence，可选 source、expected_candidate。实际乐句有效交集 0.4–12 秒。render_budget 为 1–54，coverage.comparison 与 near_tie 提示对照不足及近似并列）
       扒谱先独听原音，先写旋律走向、节奏、乐器假设，再按起音、泛音、左右声道和重复句核验。默认 dsp 无需模型。先用单音色重放实际乐句，检查 voices[].unison_layers 后再叠层。

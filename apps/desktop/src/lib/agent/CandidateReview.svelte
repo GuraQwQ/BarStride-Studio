@@ -123,7 +123,7 @@
           {#if group.issue && group.enabled}<p class="group-issue" role="status">{group.issue}</p>{/if}
           {#if group.transcriptionEvidence}
             {@const e = group.transcriptionEvidence}
-            <p>原素材 {(e.start_frame/e.sample_rate).toFixed(2)}–{(e.end_frame/e.sample_rate).toFixed(2)} 秒{#if e.low_confidence && e.algorithm !== 'yin-v1'} · {e.low_confidence} 个低置信检测{/if}</p>
+            <p>原素材 {((e.start_frame+(e.region_frames?.[0]??0))/e.sample_rate).toFixed(2)}–{((e.region_frames?e.start_frame+e.region_frames[1]:e.end_frame)/e.sample_rate).toFixed(2)} 秒{#if e.low_confidence && e.algorithm !== 'yin-v1'} · {e.low_confidence} 个低置信检测{/if}</p>
           {/if}
           {#if group.rationale}<p>{group.rationale}</p>{/if}
           {#if group.details?.length}<ul class="changes">

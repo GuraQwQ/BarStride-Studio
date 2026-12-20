@@ -22,6 +22,6 @@ description: 分析工程内参考音频或录音片段的速度、起音与频�
 
 非循环片段只需校正局部拍位时，读取现有 warp、源帧范围和时间图，再用 `propose_audio_plan` 的 `edit.warp` 提交全部内部锚点。每点按 [绝对源帧, 片段内相对 tick] 排列，两列严格递增。保留无需改动的锚点。带锚点的片段可按时间轴拆分，按源帧截取部分素材的 place 仍需先回轨。未经授权不得清空锚点。
 
-完整片段长曲取证可用 `analyze_transcription` 的 backend=dsp_long、focus=notes，最长 30 分钟。每次新算至多 6 块，complete 为 false 时按相同参数续做。完成后用返回的 source.source_id 传 expected_source，按原时间核对跨窗延音和同音重奏。短窗局部复听后用 corrections 修订，不自动覆盖人工 MIDI。
+完整片段长曲取证可用 `analyze_transcription` 的 backend=dsp_long、focus=notes，最长 30 分钟。每次新算至多 6 块，complete 为 false 时按相同参数续做。完成后用返回的 source.source_id 传 expected_source，按原时间核对跨窗延音和同音重奏。修改长曲局部时传入 region_frames，按相对片段的整数采样帧指定左闭右开选区，只取其中起音。corrections 的秒数仍相对整个片段，index 始终取原检测编号。先核实疑点与漏音，再补删改并提交候选。保留人工 MIDI。
 
 全工程和限定小节的 `audio_plan` 里程碑沿用相同 lanes。comp 显式列出已有素材、选段和重叠区。curve 需用户授权，核对边界与联动，脚本还要 ramp 权限。仅引用正式工程已有 ID。对拍和增益分步给出验收标准。出现手改或材料过期时保留人工结果，重新读受影响范围。已暂停的目标由用户明确续做，测量与试听分别说明来源。

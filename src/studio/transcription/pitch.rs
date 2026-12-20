@@ -260,6 +260,16 @@ fn emit(
     if count < 3 || (role == "accompaniment" && count < 5 && t.partials < 5) {
         return;
     }
+    // 同时起音的高八度只有单一弱峰且持续锁定低音的二次谐波时，避免再造一个伴奏音。
+    if role == "accompaniment" && p >= FIRST + 12 && t.partials <= 2
+        && (start < 3 || frames[start-3][p-12].amplitude < frames[start+1][p-12].amplitude * 0.5) {
+        let locked = span.iter().filter(|f| {
+            let low = f[p - 12];
+            low.partials >= 3 && low.level > f[p].level * 2.
+                && f[p].level > 0. && (f[p].hz / (2. * low.hz) - 1.).abs() < 0.005
+        }).count();
+        if locked * 4 >= count * 3 {return;}
+    }
     let upper = span.iter().map(|f| f[p].upper).sum::<f32>() / count as f32;
     let confidence = (0.25
         + 0.25 * count as f32 / span.len() as f32
@@ -607,6 +617,25 @@ pub(super) fn analyze(samples: &[f32], side: &[f32], rate: u32) -> Vec<DetectedN
             }
         }
     }
+    // 能量暂时被掩盖时保留相同基频。连续弱帧不延长，遇到独立起音仍由后续重击判断拆分。
+    for p in FIRST..PITCHES {
+        let mut last: Option<usize> = None;
+        for i in 0..frames.len() {
+            if roles[i][p].is_empty() { continue; }
+            if let Some(prev) = last {
+                let before: Tone = frames[prev][p];
+                let after = frames[i][p];
+                if i > prev + 1 && i <= prev + 4 && before.level > 0. && after.level > 0.
+                    && after.amplitude <= before.amplitude * 1.1
+                    && (after.hz / before.hz - 1.).abs() < 0.012
+                    && frames[prev+1..i].iter().all(|f| f[p].amplitude > before.amplitude * 0.45)
+                {
+                    for j in prev+1..i { roles[j][p] = roles[prev][p]; }
+                }
+            }
+            last = Some(i);
+        }
+    }
     let mut notes: Vec<DetectedNote> = Vec::new();
     for p in FIRST..PITCHES {
         let mut start = 0;
@@ -621,6 +650,8 @@ pub(super) fn analyze(samples: &[f32], side: &[f32], rate: u32) -> Vec<DetectedN
                 && (i - start > 8 || frames[start..i - 2].iter()
                     .any(|f| f[p].amplitude >= frames[i - 2][p].amplitude.max(frames[i + 1][p].amplitude * 0.12)))
                 && frames[i + 1][p].amplitude > frames[i - 2][p].amplitude * 1.8
+                // 跨帧重击需在新音头后维持，过滤衰减尾部的瞬时尖峰。
+                && frames[i + 2][p].amplitude > frames[i - 2][p].amplitude
                 && frames[i + 1][p].amplitude > frames[i - 4][p].amplitude * 0.75
                 && (frames[i + 1][p].overtones > frames[i - 2][p].overtones * 1.35
                     || frames[i - 2][p].amplitude < frames[i - 4][p].amplitude * 0.5);
@@ -638,7 +669,7 @@ pub(super) fn analyze(samples: &[f32], side: &[f32], rate: u32) -> Vec<DetectedN
                     let joined = continued(&frames, p, stop, start);
                     let mut part = role;
                     let onset = if joined {
-                        let last = notes.pop().unwrap();
+                        let last = notes.last().unwrap();
                         if last.role != role || roles[stop..start].iter().any(|r| r.contains(&role))
                         {
                             part = "accompaniment";
@@ -647,10 +678,13 @@ pub(super) fn analyze(samples: &[f32], side: &[f32], rate: u32) -> Vec<DetectedN
                     } else {
                         attack(&frames, p, start, i, stop)
                     };
+                    let prior = notes.len();
                     emit(&frames, p, part, onset, i, duration, &mut notes);
-                    if joined && let Some(n) = notes.last_mut() {
-                        n.evidence["instrument_risk"] = json!("role_transition");
-                        n.evidence["continuous_f0"] = json!(true);
+                    if joined && notes.len() > prior {
+                        let mut merged = notes.pop().unwrap();
+                        merged.evidence["instrument_risk"] = json!("role_transition");
+                        merged.evidence["continuous_f0"] = json!(true);
+                        notes[prior - 1] = merged;
                     }
                 }
                 start = i;

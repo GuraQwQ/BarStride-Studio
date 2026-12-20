@@ -1024,7 +1024,15 @@ impl Conversation {
         let goal=self.transcript.goal.as_ref().ok_or("没有待审查的制作任务")?;
         let id=*goal.review_checkpoints.get(variant).ok_or("未找到当前审查存档")?;
         ensure(goal.checkpoint(id).is_some_and(|c|c.milestone==goal.plan.spec.milestones.len()),"请先完成全部里程碑，再交付最终存档")?;
+        let requests: Vec<_> = self.transcript.usage.iter().filter(|u| u["goal_id"]==goal.id).collect();
+        let sum = |key:&str| {
+            if requests.is_empty() { return None; }
+            requests.iter().try_fold(0u64, |n,u| n.checked_add(u[key].as_u64()?))
+        };
         Ok(json!({"goal":goal.id,"checkpoint":id,"review_id":review,"tokens":goal.tokens_used,
+            "plan_version":goal.plan.version,"milestones":goal.plan.spec.milestones.len(),
+            "attempts":goal.attempts.len(),"elapsed_ms":goal.elapsed_ms(),"requests":requests.len(),
+            "usage":{"input":sum("input"),"output":sum("output"),"cache_read":sum("cache_read"),"cache_write":sum("cache_write")},
             "renders":goal.renders_used,"cost_usd":(!goal.cost_unknown()).then(||goal.cost_usd()),"cost_unknown":goal.cost_unknown()}))
     }
 
@@ -1089,6 +1097,11 @@ impl Conversation {
     }
 
     pub(crate) fn reconcile_goal(&mut self, workbench: &Workbench) {
+        let migrated = self.transcript.plan.as_mut().is_some_and(|p| p.migrate_audio_sources(&workbench.project));
+        let updated = self.transcript.goal.as_mut().is_some_and(|g| g.plan.migrate_audio_sources(&workbench.project));
+        if (migrated || updated) && self.save().is_err() {
+            self.error = Some("计划来源更新未保存，下次打开时重试。".into());
+        }
         let Some(goal) = self.transcript.goal.as_mut() else {
             return;
         };

@@ -158,7 +158,7 @@ export interface CandidateGroup {
   memorySuggestion?: boolean;
   transcription?: boolean;
   doubtfulNotes?: [number, number][] | null;
-  transcriptionEvidence?: { low_confidence: number; start_frame: number; end_frame: number; sample_rate: number; algorithm: string } | null;
+  transcriptionEvidence?: { region_frames?: [number,number] | null; low_confidence: number; start_frame: number; end_frame: number; sample_rate: number; algorithm: string } | null;
   id: number;
   section?: number;
   sectionName?: string;
@@ -300,6 +300,7 @@ export type AssetRef = {
   channels: number | null; entry: string | null; track_ids: number[]; clip_ids: number[];
 };
 
+export type NoteCorrection = { index?: number; delete?: boolean; pitch?: number; start_s?: number; end_s?: number; velocity?: number };
 export type RenderSpec = {
   format?: 'wav' | 'flac';
   sample_rate?: number; bits?: number; dither?: boolean; start_tick?: number; end_tick?: number;
@@ -344,8 +345,11 @@ export interface Snapshot {
   separation?: { state: 'running'; clip: number; frames: number; completed: number }
     | { state: 'ready'; clip: number; revision: number; bus: number; tracks: {stem: string; track: number; clip: number}[] }
     | { state: 'cancelled'; clip: number } | { state: 'failed'; clip: number; error: string } | null;
-  longAnalysis: {state:string;clip:number;done?:number;blocks?:number;total?:number;computed?:number;reused?:number;error?:string;source_id?:string;risks?:{index:number;pitch:number;start_s:number;end_s:number;voice?:number;confidence:number;reason:string}[]}|null;
+  longAnalysis: {state:string;clip:number;done?:number;blocks?:number;total?:number;computed?:number;reused?:number;error?:string;source_id?:string;risk_count?:number;risk_offset?:number;previous_offset?:number|null;next_offset?:number|null;risks?:{index:number;pitch:number;drums:boolean;start_s:number;end_s:number;voice:number|null;confidence:number;reason:"voice"|"drum_overlap"|"confidence"}[]}|null;
   portablePlugins:boolean;
+  preflight: {review_id?:string;revision:number; ready:boolean; frozen_tracks:number[];rebuild_frozen:boolean;stem_count:number;
+    issues:{name:string; track?:number;slot?:number;history:boolean;blocking:boolean;unfreeze?:boolean;action:string;pack?:string}[];
+    runtime_slots:{track:number;slot:number}[]} | null;
   packageCheck:{directory?:string;kind?:string;complete:boolean;checked?:number;issues?:{path:string;status:string}[];restored?:string[];unresolved?:{id:string;reason:string}[];plugins?:{name:string;track:number;slot:number}[];resource_packs?:string[]}|null;
   loopback:{tick:number;spread_frames:number|null;inputs:{track:number;clip:number;channel:number;delta_frames:number|null}[]}|null;
   probe:{state:string;revision?:number;max_callback_us?:number;overruns?:number;changes?:unknown[];silent?:boolean;fallback?:unknown[];error?:string}|null;
@@ -369,7 +373,7 @@ export interface Snapshot {
   conversation: Conversation;
   conversations?: Conversations;
   loop: { enabled: boolean; start: number; end: number } | null;
-  exportJob: { bounce_track?: number; bounce_clip?: number; manifest?: string | null; warnings?: string[]; running: boolean; progress: number; error: string | null; path: string } | null;
+  exportJob: { preview_review_id?:string; rendered_files:number; reused_files:number; input_files:number; bounce_track?: number; bounce_clip?: number; manifest?: string | null; warnings?: string[]; running: boolean; progress: number; error: string | null; path: string } | null;
   plugins: { path: string; name: string; instrument: boolean; class_uid: string; vendor: string; version: string }[];
   pluginInfo: PluginInfo[];
   scanFailures: string[];
@@ -437,20 +441,24 @@ export type NoteOperation =
   | { kind: 'edit'; before: Note; after: Note };
 
 export type StudioAction =
-  | { kind: 'propose_batch'; expected_revision: number; expected_candidate: string | null; groups: { tool: 'propose_track_instrument'; args: { track: number; instrument: string } }[] }
+  | { kind: 'propose_batch'; expected_revision: number; expected_candidate: string | null; groups: ({ tool: 'propose_track_instrument'; args: { track: number; instrument: string } } |
+    {tool:'propose_audio_transcription';args:{clip:number;backend:'dsp_long';region_frames:[number,number];expected_source:string;min_confidence:number;role?:'drums';corrections:NoteCorrection[]}})[] }
+  | {kind:'preflight_export';spec:RenderSpec;stems:boolean}
+  | {kind:'start_candidate_preview';path:string;revision:number;review_id:string;spec:RenderSpec}
   | {kind:'verify_package'|'restore_folder';directory:string}
   | {kind:'deliver_goal';revision:number;review_id:string;directory:string;spec:RenderSpec}
   | {kind:'probe_playback';start:number}
   | {kind:'measure_loopback';clips:number[];tick:number;threshold?:number}
   | {kind:'cancel_probe'|'retry_capture'|'cancel_long'}
   | {kind:'analyze_long';clip:number;redo?:[number,number]}
+  | {kind:'page_long_risks';clip:number;source_id:string;offset:number}
   | {kind:'switch_take';group:number;output:number;stamp:string;index:number;clip:number}
   | { kind: 'add_bus' }
   | { kind: 'add_audio_track' | 'stop_recording' }
   | { kind:'set_track_inputs'; inputs:TrackInput[] }
   | { kind:'record_armed'; start:number; end?:number; looping?:boolean }
   | { kind:'comp_takes'; segments:TakeSegment[]; track?:number; linked?:boolean;stamp?:string }
-  | { kind:'preview_take'; clip:number; start:number; end:number }
+  | { kind:'preview_take'; clip:number; start:number; end:number; source_id?:string }
   | { kind:'retry_plugin_startup' }
   | { kind:'calibrate_input'; config:DeviceConfig; residual_frames:number }
   | { kind:'write_automation'; track:number; target:ParamTarget; mode:'touch'|'latch'; value:number; release:boolean }

@@ -719,7 +719,7 @@
       if (next.snapshot.candidate || action.kind==='deliver_goal' || action.kind === 'accept' || action.kind === 'restore_candidate') discarded = false;
       return true;
     } catch (cause) {
-      if (reviewId || ['verify_package','restore_folder','deliver_goal','measure_loopback','write_automation','finish_automation','set_track_inputs','record_armed','configure_audio','reopen_device','stop_recording','cancel_recording','stop'].includes(action.kind)) {
+      if (reviewId || ['preflight_export','verify_package','restore_folder','deliver_goal','measure_loopback','write_automation','finish_automation','set_track_inputs','record_armed','configure_audio','reopen_device','stop_recording','cancel_recording','stop'].includes(action.kind)) {
         try { showSnapshot(await studio.snapshot()); } catch { /* 保留原操作的错误信息 */ }
       }
       error = String(cause);
@@ -1246,7 +1246,7 @@
         {#if snapshot?.project.dirty}<i class="dirty-dot" transition:scale={{ duration: motionDuration(150), start: 0.35 }} aria-hidden="true"></i>{/if}
       </button>
       {#if snapshot}
-        <ExportControl review={snapshot.conversation.goal?.review_open ? snapshot.candidate?.reviewId : null}
+        <ExportControl preflight={snapshot.preflight} review={snapshot.candidate?.reviewId} goalReview={!!snapshot.conversation.goal?.review_open}
           revision={snapshot.project.revision} bounceTrack={activeTrack?.id} exportJob={snapshot.exportJob} projectName={snapshot.project.name} {timeline}
           projectEnd={snapshot.project.end} {loopRange}
           bind:exportPath busy={busy || recording} canExport={snapshot.project.end > 0}
@@ -1401,7 +1401,7 @@
                       {/if}
                     {/if}
                   </div>
-                  <AudioEditor analysis={snapshot.longAnalysis} clip={activeClip} {timeline} tick={transport.tick} bind:fadeInMs bind:fadeOutMs busy={busy || recording || !!activeTrack.frozen} onAct={act} />
+                  <AudioEditor revision={snapshot.project.revision} reviewing={!!candidate} analysis={snapshot.longAnalysis} clip={activeClip} {timeline} tick={transport.tick} bind:fadeInMs bind:fadeOutMs busy={busy || recording || !!activeTrack.frozen} onAct={act} />
                   {#if fadeClip}
                     <form class="clip-fades" onsubmit={event => {
                       event.preventDefault();

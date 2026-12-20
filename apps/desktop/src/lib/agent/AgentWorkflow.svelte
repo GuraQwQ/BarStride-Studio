@@ -74,7 +74,7 @@
       {@const attempt = item.attempts.find(a => a.task_id === entry.task_id)}
       <li><strong>{entry.label}</strong><span>修订 {entry.base_revision} · {entry.groups} 组候选{entry.parent != null ? ` · 来自 #${entry.parent}` : ''}{entry.id === item.active_checkpoint ? ' · 制作位置' : ''}</span>
         {#if attempt}
-          <span>任务 #{attempt.task_id} · {attempt.tokens} tokens · {(attempt.elapsed_ms / 1000).toFixed(2)} 秒 · {money(attempt.cost_usd, attempt.cost_unknown)}</span>
+          <span>任务 #{attempt.task_id} · {attempt.tokens} tokens · {(attempt.elapsed_ms / 1000).toFixed(2)} 秒 · {money(attempt.known_cost_usd, attempt.cost_unknown)}</span>
         {:else if entry.redo}
           <span>本地重做 · 段落 #{entry.redo.section} · {partNames[entry.redo.part]} · 未调用模型</span>
         {/if}
@@ -134,14 +134,17 @@
   <section class="workflow" aria-label="制作目标">
     <header class="section-heading"><h2>{goal.title}</h2><span class="state" class:is-running={goal.status === 'running'}>{goalStatuses[goal.status] ?? goal.status}</span></header>
     <p class="state">里程碑 {goal.completed} / {goal.total} · {goal.tokens_used.toLocaleString('zh-CN')} tokens{goal.token_budget ? ' / ' + goal.token_budget.toLocaleString('zh-CN') : ''}</p>
-    <p class="state">活跃 {(goal.elapsed_ms / 1000).toFixed(2)}{goal.time_budget_ms ? ' / ' + goal.time_budget_ms / 1000 : ''} 秒 · {money(goal.cost_usd, goal.cost_unknown)}{goal.cost_budget_usd ? ' / $' + goal.cost_budget_usd : ''}</p>
+    <p class="state">活跃 {(goal.elapsed_ms / 1000).toFixed(2)}{goal.time_budget_ms ? ' / ' + goal.time_budget_ms / 1000 : ''} 秒 · {money(goal.known_cost_usd, goal.cost_unknown)}{goal.cost_budget_usd ? ' / $' + goal.cost_budget_usd : ''}</p>
+    {#if goal.status === 'accepted' && goal.delivery}
+      <p class="state">已确认交付 · 修订 #{goal.delivery.revision} · 存档 #{goal.delivery.checkpoint} · {goal.delivery.requests} 次请求</p>
+    {/if}
     {#if goal.attempts.length}
       <details>
         <summary>执行与重试记录（{goal.attempts.length}）</summary>
         <ol class="checkpoints">
           {#each goal.attempts as a (a.task_id)}
             <li><strong>任务 #{a.task_id} · 里程碑 {a.milestone} · {a.stop_reason ? stopLabels[a.stop_reason] ?? a.stop_reason : '执行中'}</strong>
-              <span>{a.parent ? '来自 #' + a.parent : '起点'} · {a.requests} 次请求 · {a.tokens} tokens · 渲染 {a.renders} 次 · {(a.elapsed_ms / 1000).toFixed(2)} 秒 · {money(a.cost_usd, a.cost_unknown)}</span>
+              <span>{a.parent ? '来自 #' + a.parent : '起点'} · {a.requests} 次请求 · {a.tokens} tokens · 渲染 {a.renders} 次 · {(a.elapsed_ms / 1000).toFixed(2)} 秒 · {money(a.known_cost_usd, a.cost_unknown)}</span>
             </li>
           {/each}
         </ol>

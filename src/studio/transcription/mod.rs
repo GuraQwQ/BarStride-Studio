@@ -79,6 +79,7 @@ pub struct Proposal {
     pub mode: Option<String>,
     pub align_to_beats: Option<bool>,
     pub corrections: Option<Vec<Correction>>,
+    pub region_frames: Option<[u64; 2]>,
     pub depends_on: Option<Vec<u32>>,
 }
 #[derive(Deserialize, JsonSchema)]
@@ -102,6 +103,8 @@ pub(crate) struct Evidence {
     pub role: Option<String>,
     pub notes: Vec<DetectedNote>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region_frames: Option<[u64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_track_sound: Option<(BuiltinInstrument, Option<BuiltinPreset>)>,
@@ -114,7 +117,7 @@ struct Input<'a> {
     core: std::ops::Range<usize>,
     id: String,
 }
-const ALGORITHM: &str = "polyphonic-v8";
+const ALGORITHM: &str = "polyphonic-v9";
 pub(crate) fn tone_source(
     wb: &Workbench,
     clip: u32,
@@ -904,8 +907,8 @@ pub(super) fn doubtful_notes(song: &Song, group: &CandidateGroup) -> Value {
         return Value::Null;
     };
     let timing = song.timing();
-    let origin = timing.seconds(audio.start)
-        + e.start_frame.saturating_sub(audio.offset) as f64 / audio.sample_rate as f64;
+    let origin = (audio.clock_start(&timing) as f64 / timing.frame_units() as f64
+        + e.start_frame.saturating_sub(audio.offset) as f64) / audio.sample_rate as f64;
     json!(
         e.notes
             .iter()
@@ -936,7 +939,7 @@ pub(crate) fn summary(group: &CandidateGroup) -> Value {
         .and_then(|_| super::instrument::profile(builtin, preset));
     json!({"instrument":profile.map(|p|p.id),"source_id":e.source_id,"algorithm":e.algorithm,"start_frame":e.start_frame,"end_frame":e.end_frame,
         "sample_rate":e.sample_rate,"role":e.role,"voice_id":e.voice_id,"transcribed_notes":group.edits.len(),
-        "low_confidence":e.notes.iter().filter(|n|e.algorithm != "yin-v1" && n.confidence<0.6).count()})
+        "region_frames":e.region_frames,"low_confidence":e.notes.iter().filter(|n|e.algorithm != "yin-v1" && n.confidence<0.6).count()})
 }
 // 只有多数主奏起音与独立检测出的拍点相符，才校正慢起音造成的整体滞后。
 fn align_lead(notes: &mut [DetectedNote], x: &Input) {
@@ -1043,6 +1046,8 @@ impl Proposal {
             }),
             "按声部转录需有效 voice_id 和 expected_source，使用检测原始时间",
         )?;
+        ensure(self.region_frames.is_none() || self.backend.as_deref() == Some("dsp_long"),
+            "按原始帧选段需要长曲检测结果")?;
         let corrections = self.corrections.unwrap_or_default();
         ensure(
             corrections.is_empty() || self.expected_source.is_some(),
@@ -1137,17 +1142,22 @@ impl Proposal {
             "源窗口已变化，请重新分析",
         )?;
         let rate = clip.sample_rate;
-        let start = timing.seconds(clip.start) + first as f64 / rate as f64;
-        let duration = count as f64 / rate as f64;
-        let span = timing.tick_at_seconds(start)..timing.tick_at_seconds(start + duration);
+        let start = (clip.clock_start(&timing) as f64 / timing.frame_units() as f64 + first as f64) / rate as f64;
+        let [from, to] = self.region_frames.unwrap_or([0, count]);
+        ensure(from < to && to <= count, "转录选区超出原始片段")?;
+        let begin = from as f64 / rate as f64;
+        let finish = to as f64 / rate as f64;
+        let span = timing.tick_at_seconds(start + begin)..timing.tick_at_seconds(start + finish);
         ensure(!span.is_empty(), "片段短于一个 tick")?;
         let threshold = self.min_confidence.unwrap_or(0.);
         ensure(
             (0.0..=1.).contains(&threshold) && corrections.len() <= 128,
             "置信度范围为 0–1，每次最多修订 128 项",
         )?;
+        let frame = |s:f64| (s * rate as f64).round() as u64;
         let selected = |n: &DetectedNote| {
             n.evidence["outside_window"] != true
+                && (from..to).contains(&frame(n.start_s))
                 && self.voice_id.is_none_or(|id| n.evidence["voice"] == id)
                 && self
                     .role
@@ -1166,6 +1176,9 @@ impl Proposal {
             .collect();
         let mut seen = std::collections::HashSet::new();
         for (position, c) in corrections.into_iter().enumerate() {
+            ensure(c.start_s.is_none_or(|s| s >= 0. && (from..to).contains(&frame(s)))
+                && c.end_s.is_none_or(|s| (from+1..=to).contains(&frame(s))),
+                "修订时间必须落在选区内")?;
             if let Some(id) = c.index {
                 ensure(
                     seen.insert(id) && found.get(id).is_some_and(&selected),
@@ -1205,15 +1218,15 @@ impl Proposal {
         let mut notes = Vec::new();
         for n in keep.values() {
             ensure(
-                n.start_s >= 0.
+                n.start_s >= 0. && (from..to).contains(&frame(n.start_s))
                     && n.end_s > n.start_s
-                    && n.end_s <= duration + 1e-6
+                    && n.end_s <= count as f64 / rate as f64 + 1e-6
                     && n.pitch <= 127
                     && (1..=127).contains(&n.velocity),
                 "音符时间、音高或力度超出窗口",
             )?;
-            let onset = timing.tick_at_seconds(start + n.start_s);
-            let end = timing.tick_at_seconds(start + n.end_s).min(span.end);
+            let onset = timing.tick_at_seconds(start + n.start_s.max(begin));
+            let end = timing.tick_at_seconds(start + n.end_s.min(finish)).min(span.end);
             ensure(end > onset, "请保留至少一个 tick 的时长")?;
             notes.push(Note {
                 id: 0,
@@ -1247,6 +1260,7 @@ impl Proposal {
             end_frame: clip.offset + first + count,
             sample_rate: rate,
             notes: found.into_iter().filter(selected).collect(),
+            region_frames: self.region_frames,
             role: self.role,
             voice_id: self.voice_id,
             new_track_sound,

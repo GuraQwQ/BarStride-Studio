@@ -1,5 +1,21 @@
 # JSONL CLI
 
+## 选区修订、试听与本机预检
+
+- 在 `analyze_long` 或 `analyze_transcription` 的 `dsp_long` 分析完成后，用完整的 `source_id` 与原始检测序号提交 `propose_audio_transcription`。可选 `region_frames` 为相对片段的两个整数采样帧，含起点、不含终点。仅取选区内起音，持续至右界的音符在此截断。修订的 `start_s`、`end_s` 以片段开头为零，跨 30 秒分块时也不重置。使用 `corrections` 的 index 修改或删除检测事件，省略 index 补音。引用失效或越界时整组拒绝。结果进入候选。单组新轨默认按选区独听原声与修订轨。
+- 例如在 16 kHz 完整片段中修订第 29–32 秒，以下为 `propose_batch.groups` 内的单项。请换成同一次查询的真实编号和来源。
+
+```json
+{"tool":"propose_audio_transcription","args":{"clip":2,"backend":"dsp_long","expected_source":"SOURCE_ID","region_frames":[464000,512000],"corrections":[{"index":59,"delete":true},{"index":60,"pitch":67},{"start_s":30.15,"end_s":30.45,"pitch":69,"velocity":88}]}}
+```
+
+以下为用户工作台的 `dispatch` 动作，受限 CLI 没有直接输出文件权限。
+
+- `preview_take` 可附同一长曲分析的 source_id。疑点翻页和该回听入口检查片段及文件标识。另有 `start_candidate_preview`，传新 path、revision、review_id 和可选 spec，支持整曲或选区 WAV / FLAC。它保留当前候选，不采纳、不覆盖已有文件。轮询 exportJob，原单文件发布机制和 cancel_export 均适用。清单的 preview_review_id 标明试听快照。对照分析仍用 compare_render，含预卷最多 30 秒。
+- `preflight_export` 接收 spec 和可选布尔值 stems。stems 为 true 才按 spec.stems 检查分轨。读取 preflight 的 ready、revision、issues、runtime_slots、frozen_tracks、rebuild_frozen 和 stem_count。issues 的 history 区分历史引用，blocking 表示本次是否阻断，action 给出修复方式，unfreeze 提醒先解冻。预检检查本机素材读锁、音色采样和插件授权，不加载新 VST3，runtime_slots 仍需运行时核实。正尾音或自动尾音会重算冻结轨，干声需要原件。文件或授权状态改变后重新检查。
+- `deliver_goal` 在明确确认后对候选再做交付预检，阻断时保留候选，报告附 review_id。采纳后的渲染失败可对同一修订重试。delivery 记录 plan_version、里程碑、请求、尝试次数及分项 usage。未报告或部分缺失的分项和未知总费用为 null。Goal 与 attempts 的 known_cost_usd 仅为已报告小计。只改时间或淡化的音频步骤保留手调增益，直接写入同一增益的冲突仍需处理。
+- exportJob 和清单新增 rendered_files、reused_files 和 input_files。分别统计实际渲染文件数、同批复用文件数及实际渲染所需的受管输入句柄累计数。复用仅限关闭抖动、无 MIDI 或 VST3、同轨且完整渲染投影相同的分轨。每份输出独立写入和校验。
+
 ## 迁移、复核与确认交付
 
 下列操作均为工作台 `dispatch` 动作。路径使用绝对路径。先读取最新快照中的 ID 和版本。受限 Agent 不得替用户采纳。
@@ -9,7 +25,8 @@
 - `restore_folder` 的 directory 指向备份中同名工程的 `.barstride-audio` 目录。仅恢复同名同摘要素材，逐项检查 restored、unresolved，再核验。若归集时已 skipped，补件后重新归集。
 - `measure_loopback` 传原始录音 clips、预期 tick 以及可选 threshold（默认 0.25）。读取 loopback.inputs 各声道的 delta_frames 与 spread_frames，漏检为 null。正数为迟到。只测量，不改校正值。`retry_capture` 在释放空间或修复恢复队列后重试采集日志。
 - `probe_playback` 可指定起点 start（tick）。轮询 probe，`cancel_probe` 取消。独立虚拟设备运行 375 个 256 帧回调，检查两声道最大块 RMS、替代音色、回调超时、插件延迟快照和变化。实际播放仍在宿主进程内。
-- `analyze_long` 传原始音频 clip，选传 redo 如 `[48000,96000]`，按相对片段的起止帧重算涉及的分析窗。`cancel_long` 协作取消。轮询 longAnalysis，紧凑回执为 long_analysis。完成时返回 computed、reused 与最多 64 个 risks。stale 要按最新片段重算。
+- `analyze_long` 传原始音频 clip，选传 redo 如 `[48000,96000]`，按相对片段的起止帧重算涉及的分析窗。`cancel_long` 协作取消。轮询 longAnalysis，紧凑回执为 long_analysis。完成时返回 computed、reused、source_id、risk_count（疑点总数）、risk_offset（本页起始位置）和 risks（每页最多 64 条）。stale 要按最新片段重算。
+- `page_long_risks` 传 clip、source_id 和 offset。使用上页的 next_offset 或 previous_offset，null 表示没有对应页面。翻页不重新分析音频，也不产生工程修订。risks 中的 index 是未筛选的检测序号，修订应与同一来源的 expected_source 配对。来源不符、位置越界或片段已修改时拒绝。
 - `switch_take` 从 project.layout.comps 取 group、output（该行 track）、stamp，传零基 index 与同批同输入的替换 clip。重选后刷新快照。联动组整体更新，原录音保留。
 - `arrange` 的 edit 用 `load_template`，传 name 和 template，template 为源工程快照中的内置模板对象。只迁移演奏法可用 `{"op":"import_articulations","track":3,"entries":{"短奏":[0,1,3]}}`。同名不同值会拒绝。
 - `deliver_goal` 仅在用户已明确确认当前最终存档及输出后调用。传当前 revision、review_id（candidate.reviewId）、新 directory 和含总混与至少一种可用分轨的 spec。要求自动保存。先检查候选和资源，再整体采纳，最后异步导出。轮询 exportJob。采纳成功后即使导出失败也保留修订，可对当前修订用 `start_stems` 重试。清单 delivery 记录任务、存档、审查版本、预算实耗和费用未知标志，未知金额为 null。普通采纳不会自动交付。

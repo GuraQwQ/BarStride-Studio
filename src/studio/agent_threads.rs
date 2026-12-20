@@ -388,11 +388,12 @@ impl Conversations {
     pub fn approved_delivery(&self, wb: &Workbench) -> Option<Value> {
         let label = wb.undo_label()?;
         self.sessions.iter().find_map(|thread| {
-            let goal = thread.transcript.goal.as_ref()?;
-            let receipt = goal.delivery.as_ref()?;
-            (goal.status == GoalStatus::Accepted && goal.accepted_saved
-                && goal.accept_label.as_deref() == Some(label)
-                && receipt["revision"] == wb.project.revision).then(|| receipt.clone())
+            thread.transcript.goal.iter().chain(&thread.transcript.past_goals).find_map(|goal| {
+                let receipt = goal.delivery.as_ref()?;
+                (goal.status == GoalStatus::Accepted && goal.accepted_saved
+                    && goal.accept_label.as_deref() == Some(label)
+                    && receipt["revision"] == wb.project.revision).then(|| receipt.clone())
+            })
         })
     }
 

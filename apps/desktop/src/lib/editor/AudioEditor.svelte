@@ -1,10 +1,12 @@
 <script lang="ts">
-  import { beatPosition, millisecondsAt, tickAtMilliseconds, type AudioWaveform, type Snapshot, type Clip, type StudioAction, type Timeline } from '../studio';
+  import { beatPosition, millisecondsAt, tickAtMilliseconds, type AudioWaveform, type NoteCorrection, type Snapshot, type Clip, type StudioAction, type Timeline } from '../studio';
   import { untrack } from 'svelte';
   import ClipWaveform from './ClipWaveform.svelte';
 
-  let { clip, analysis, timeline, tick, busy, fadeInMs = $bindable(), fadeOutMs = $bindable(), onAct }: {
+  let { clip, analysis, revision, reviewing, timeline, tick, busy, fadeInMs = $bindable(), fadeOutMs = $bindable(), onAct }: {
     analysis:Snapshot['longAnalysis'];
+    revision:number;
+    reviewing:boolean;
     clip: Clip;
     timeline: Timeline;
     tick: number;
@@ -21,11 +23,61 @@
   let last = $state(0);
   let gain = $state(0);
   const analyzing=$derived(analysis?.state==='running'||analysis?.state==='cancelling');
-  function longAnalysis(local:boolean){
-    const frame=(atTick:number)=>Math.max(0, Math.min(audio.sourceLength,
-      Math.round((millisecondsAt(atTick,timeline)-origin)*audio.sampleRate/1000)));
-    void onAct({kind:'analyze_long',clip:clip.id,redo:local?[frame(start),frame(end)]:undefined});
+  const frame = (atTick: number) => atTick <= clip.start ? 0 : atTick >= clip.start+clip.length ? audio.sourceLength : Math.max(0, Math.min(audio.sourceLength,
+    Math.round((millisecondsAt(atTick, timeline) - origin) * audio.sampleRate / 1000)));
+  function longAnalysis(local: boolean) {
+    void onAct({kind:'analyze_long',clip:clip.id,redo:local ? [frame(start),frame(end)] : undefined});
   }
+  type Risk = NonNullable<NonNullable<Snapshot['longAnalysis']>['risks']>[number];
+  let corrections = $state<NoteCorrection[]>([]);
+  let chosen = $state<Risk>();
+  let drums = $state(false);
+  let pitch = $state(60);
+  let from = $state(0);
+  let to = $state(0.25);
+  const sourceKey = $derived(analysis?.clip === clip.id && analysis.state === 'ready' ? analysis.source_id : undefined);
+  $effect(() => {
+    void sourceKey; void key;
+    chosen = undefined;
+    drums = false;
+    pitch = 60;
+    from = 0;
+    to = untrack(() => Math.min(0.25, audio.sourceLength / audio.sampleRate));
+    corrections = [];
+  });
+  function listen(r: Risk) {
+    if (!corrections.length) drums = r.drums;
+    chosen = r;
+    pitch = r.pitch;
+    from = r.start_s;
+    to = Math.min(r.end_s, frame(end) / audio.sampleRate);
+    void onAct({kind:'preview_take',clip:clip.id,source_id:sourceKey,
+      start:Math.max(clip.start,Math.floor(tickAtMilliseconds(origin+1000*r.start_s-200,timeline))),
+      end:Math.min(clip.start+clip.length,Math.ceil(tickAtMilliseconds(origin+1000*r.end_s+200,timeline)))});
+  }
+  function addNote() {
+    chosen = undefined;
+    from = frame(Math.max(start,Math.min(end-1,Math.round(tick)))) / audio.sampleRate;
+    to = Math.min(from+0.25,frame(end)/audio.sampleRate);
+  }
+  function queue(remove: boolean) {
+    const index = chosen?.index;
+    const next = remove ? {index,delete:true,start_s:chosen?.start_s} : {index,pitch,start_s:from,end_s:to};
+    corrections = [...corrections.filter(c => index == null || c.index !== index),next];
+    addNote();
+  }
+  async function stage() {
+    if (!sourceKey || reviewing) return;
+    if (await onAct({kind:'propose_batch',expected_revision:revision,expected_candidate:null,
+      groups:[{tool:'propose_audio_transcription',args:{clip:clip.id,backend:'dsp_long',
+        expected_source:sourceKey,region_frames:[frame(start),frame(end)],min_confidence:0,
+        role:drums?'drums':undefined,corrections:$state.snapshot(corrections)}}]})) corrections = [];
+  }
+  function showRisks(offset: number | null | undefined) {
+    if (offset == null || analysis?.clip !== clip.id || !analysis.source_id) return;
+    void onAct({kind:'page_long_risks', clip:clip.id, source_id:analysis.source_id, offset});
+  }
+  const reasons = {voice:'声部歧义', drum_overlap:'鼓声重叠', confidence:'低置信度'};
   let markAttacks = $state(true);
   const audio = $derived(clip.audio!);
   const raw=$derived(audio.stretchBeats==null && !audio.loopEnd && !audio.semitones);
@@ -43,6 +95,14 @@
   const start = $derived(clip.start + first);
   const end = $derived(clip.start + last);
 
+  const inside = (seconds:number) => {
+    const onset = Math.round(seconds*audio.sampleRate);
+    return onset>=frame(start) && onset<frame(end);
+  };
+  const selectedInRange = $derived(!chosen || (chosen.drums===drums && inside(chosen.start_s)));
+  const outside = $derived(corrections.some(c => !inside(c.start_s!) || (c.end_s!=null && Math.round(c.end_s*audio.sampleRate)>frame(end))));
+  const valid = $derived(selectedInRange && Number.isInteger(pitch) && pitch>=0 && pitch<=127 && inside(from)
+    && to>from && Math.round(to*audio.sampleRate)<=frame(end));
   function reset() {
     first = 0;
     last = clip.length;
@@ -169,16 +229,48 @@
     </div>
     {#if analysis?.clip===clip.id && !analyzing}
       {#if analysis.state==='ready'}
-        <p>检测 {analysis.total} 音 · 复用 {analysis.reused}/{analysis.blocks} 块 · 疑点最多显示 64 个</p>
+        {@const offset = analysis.risk_offset ?? 0}
+        {@const count = analysis.risks?.length ?? 0}
+        <div class="summary">
+          <span>检测 {analysis.total} 音 · 复用 {analysis.reused}/{analysis.blocks} 块</span>
+          <span role="status">疑点 {count ? offset+1 : 0}–{offset+count} / {analysis.risk_count}</span>
+          {#if analysis.previous_offset != null || analysis.next_offset != null}
+            <button disabled={busy || analysis.previous_offset == null} onclick={()=>showRisks(analysis?.previous_offset)}>上一页</button>
+            <button disabled={busy || analysis.next_offset == null} onclick={()=>showRisks(analysis?.next_offset)}>下一页</button>
+          {/if}
+        </div>
+        {#key offset}
         <div class="risks">
           {#each analysis.risks??[] as r}
-            <button disabled={busy} title={r.reason} onclick={()=>onAct({kind:'preview_take',clip:clip.id,
-              start:Math.max(clip.start,Math.floor(tickAtMilliseconds(origin+1000*r.start_s-200,timeline))),
-              end:Math.min(clip.start+clip.length,Math.ceil(tickAtMilliseconds(origin+1000*r.end_s+200,timeline)))})}>
-              ▶ {r.start_s.toFixed(2)} s · MIDI {r.pitch} · {Math.round(100*r.confidence)}%
+            <button disabled={busy} title={'#'+r.index} aria-pressed={chosen?.index===r.index} onclick={()=>listen(r)}>
+              ▶ {r.start_s.toFixed(2)} s · MIDI {r.pitch} · {reasons[r.reason]} · {Math.round(100*r.confidence)}%
             </button>
           {/each}
         </div>
+        {/key}
+        <details>
+          <summary>修订选区并生成 MIDI 候选</summary>
+          <p>用波形两端的手柄选区。点疑点后可改音或删除，补音以片段开头为零秒。候选只包含选区内起音。</p>
+          <div class="summary">
+            <label><input type="checkbox" bind:checked={drums} onchange={addNote} disabled={!!corrections.length} />仅鼓组</label>
+            <button disabled={busy} onclick={addNote}>从播放头补音</button>
+            {#if chosen}<span>#{chosen.index}</span>{/if}
+            <label>MIDI <input type="number" min="0" max="127" bind:value={pitch} /></label>
+            <label>起点（秒）<input type="number" step="0.01" min="0" bind:value={from} /></label>
+            <label>终点（秒）<input type="number" step="0.01" min="0" bind:value={to} /></label>
+            <button disabled={busy || !valid || corrections.length>=128} onclick={()=>queue(false)}>{chosen?'记录改音':'记录补音'}</button>
+            {#if chosen}<button disabled={busy || !selectedInRange || corrections.length>=128} onclick={()=>queue(true)}>记录删音</button>{/if}
+          </div>
+          <div class="risks">
+            {#each corrections as change,i}
+              <button title="撤销这条修订" onclick={()=>corrections=corrections.filter((_,j)=>i!==j)}>
+                {change.index==null?'补音':'#'+change.index} {change.delete?'删除':change.pitch+' · '+change.start_s?.toFixed(2)+' s'} ×
+              </button>
+            {/each}
+          </div>
+          {#if outside || !selectedInRange}<small role="alert">请核对选区范围和声部，或移除越界修订。</small>{/if}
+          <button disabled={busy || reviewing || outside || frame(end)<=frame(start)} onclick={stage}>暂存选区转录</button>
+        </details>
       {:else}<small>{analysis.error??(analysis.state==='stale'?'片段已修改，请重新分析':'已取消，保留完成的块')}</small>{/if}
     {/if}
   </details>

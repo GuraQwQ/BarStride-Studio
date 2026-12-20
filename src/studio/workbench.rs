@@ -463,10 +463,7 @@ impl Workbench {
                     candidate.groups.iter().any(|group| group.enabled),
                     "请选择要提交的改动",
                 )?;
-                for group in candidate.groups.iter().filter(|g|g.enabled) {
-                    super::transcription::check_source(self, group)?;
-                    if let Some(tone) = &group.tone { tone.check_preset(self)?; }
-                }
+                self.check_candidate_sources(candidate)?;
                 let pending = self.candidate_preview(candidate)?;
                 self.commit(
                     pending,
@@ -821,9 +818,15 @@ impl Workbench {
             self.variant = 0;
         }
         self.renew_review();
+        // 局部转录按原声选段独听新音轨，不让原录音和修订版叠响。
+        let region = candidate.groups.iter().find_map(|g| {
+            let h = g.humming.as_ref()?;
+            (candidate.groups.len() == 1 && h.track.is_none() && h.transcription.as_ref()?.region_frames.is_some())
+                .then(|| g.range())
+        });
         self.candidate = Some(candidate);
-        self.audition_solo = false;
-        self.audition_window = None;
+        self.audition_solo = region.is_some();
+        self.audition_window = region;
         self.discarded = None;
         Ok(())
     }
@@ -948,6 +951,28 @@ impl Workbench {
         Ok(())
     }
 
+    pub(super) fn check_candidate_sources(&self, candidate: &Candidate) -> Result<()> {
+        for group in candidate.groups.iter().filter(|g| g.enabled) {
+            super::transcription::check_source(self, group)?;
+            if let Some(tone) = &group.tone { tone.check_preset(self)?; }
+        }
+        Ok(())
+    }
+
+    fn original_audition(&self, solo: &HashSet<u32>) -> Result<Song> {
+        if !solo.is_empty() && let Some(candidate) = &self.candidate
+            && let [group] = candidate.groups.as_slice()
+            && let Some(h) = &group.humming
+            && h.track.is_none() && h.transcription.as_ref().is_some_and(|e| e.region_frames.is_some())
+            && let Some(audio) = &h.audio_source {
+            super::transcription::check_source(self, group)?;
+            return self.reference_song(audio.clone());
+        }
+        let mut original = self.project.clone();
+        if !solo.is_empty() { Self::isolate_tracks(&mut original, solo); }
+        Ok(original)
+    }
+
     fn audition_selection(&self) -> Result<(Song, HashSet<u32>, Range<u32>)> {
         let selected = self.candidate.as_ref().ok_or("请选择一个候选")?;
         ensure(
@@ -990,14 +1015,8 @@ impl Workbench {
     pub fn audition(&mut self, candidate: bool) -> Result<()> {
         let (edited, solo, range) = self.audition_selection()?;
         let end = range.end;
-        let mut preview = if candidate {
-            edited
-        } else {
-            self.project.clone()
-        };
-        if !solo.is_empty() {
-            Self::isolate_tracks(&mut preview, &solo);
-        }
+        let mut preview = if candidate { edited } else { self.original_audition(&solo)? };
+        if candidate && !solo.is_empty() { Self::isolate_tracks(&mut preview, &solo); }
         let timed_silence = preview.end() < end;
         if timed_silence {
             // 两版试听共用时长，较短的一版用临时空片段补足。
@@ -1379,6 +1398,17 @@ impl Workbench {
                 id
             };
             self.place_comp(&mut draft,output,&row)?;
+            // 同一选段且淡化和采样边界都不变时，保留未触及片段的身份。
+            if let Some(old) = previous.get(i) {
+                let originals = &self.project.tracks.iter().find(|t|t.id==output).ok_or("原合成轨已移除")?.audio_clips;
+                for (k, (placed, original)) in draft.track_mut(output)?.audio_clips.iter_mut().zip(originals).enumerate() {
+                    if row.get(k)==old.segments.get(k) {
+                        let mut kept = placed.clone();
+                        kept.id = original.id;
+                        if kept == *original { placed.id = original.id; }
+                    }
+                }
+            }
             let stamp=comp_stamp(&draft,output,&row)?;
             draft.layout.comps.retain(|c|c.track!=output);
             draft.layout.comps.push(Comp{track:output,group:*group.get_or_insert(output),segments:row,stamp});
@@ -1683,19 +1713,27 @@ impl Workbench {
         super::transcription::check_source(self, group)?;
         let audio = group.humming.as_ref().and_then(|h|h.audio_source.clone())
             .or_else(||self.humming_audio.as_ref().map(|(clip,_)|clip.clone())).ok_or("原始音频不可用")?;
-        self.audition_audio(audio, group.range(), None, false)
+        let range = self.audition_window.clone().unwrap_or_else(|| group.range());
+        self.audition_audio(audio, range, None, false)
+    }
+
+    fn reference_song(&self, audio: AudioClip) -> Result<Song> {
+        // 原声只带来源素材和时间图，不能把别的轨道锁、文件夹或录音分层带入差分子进程。
+        let mut probe = Song::empty();
+        probe.next_id = self.project.next_id;
+        probe.bpm_tenths = self.project.bpm_tenths;
+        probe.time_sig_num = self.project.time_sig_num;
+        probe.time_sig_den = self.project.time_sig_den;
+        probe.micros_per_quarter = self.project.micros_per_quarter;
+        probe.timing_points = self.project.timing_points.clone();
+        probe.assets = self.project.assets.iter().filter(|a| a.path()==audio.file).cloned().collect();
+        let track = probe.apply(Change::AddAudioTrack)?.ok_or("无法准备试听")?;
+        probe.apply(Change::AddAudioClip { track, clip: audio })?;
+        Ok(probe)
     }
 
     fn audition_audio(&mut self, audio: AudioClip, range: Range<u32>, path: Option<tempfile::TempPath>, paused: bool) -> Result<()> {
-        let mut probe = self.project.clone();
-        probe.tracks.clear();
-        probe.master_effects.clear();
-        probe.master_parameters.clear();
-        probe.master_automation.clear();
-        probe.master_mix_automation.clear();
-        probe.master_db = 0;
-        let track = probe.apply(Change::AddAudioTrack)?.ok_or("无法准备试听")?;
-        probe.apply(Change::AddAudioClip { track, clip: audio })?;
+        let probe = self.reference_song(audio)?;
         self.play_audition(&probe, Audition {
             candidate: true, difference: path.is_some(), reference: path.is_none(), range, audio: path,
         }, false, paused)

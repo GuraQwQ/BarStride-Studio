@@ -144,6 +144,10 @@ impl AudioPlan {
     }
     // 只绑定计划实际读取的源片段和时间图，保留其他轨道上的手动编辑。
     pub(super) fn sources(&self, song: &Song) -> Result<String> {
+        self.source_key(song, false)
+    }
+
+    pub(super) fn source_key(&self, song:&Song, full:bool) -> Result<String> {
         for id in self.lanes.iter().filter_map(|lane| lane.track) {
             ensure(
                 song.tracks
@@ -152,26 +156,24 @@ impl AudioPlan {
                 "请使用正式工程已有的音频轨 ID，不可预猜新轨编号",
             )?;
         }
-        let mut ids = std::collections::BTreeSet::new();
+        // 逐片段合并读取范围。纯时间和淡化编辑沿用当前增益，放置和合成仍绑定整个来源。
+        let mut inputs = std::collections::BTreeMap::<u32,bool>::new();
         for op in self.lanes.iter().flat_map(|l| &l.operations) {
+            let mut add = |id, gain| *inputs.entry(id).or_default() |= gain;
             match op {
-                Operation::Place { clip, .. }
-                | Operation::Split { clip, .. }
-                | Operation::Edit { clip, .. } => {
-                    ids.insert(*clip);
-                }
-                Operation::Comp { segments } => ids.extend(segments.iter().map(|s| s.clip)),
-                Operation::Curve { .. } => {}
-                Operation::Crossfade { left, right } => {
-                    ids.extend([*left, *right]);
-                }
+                Operation::Edit {clip,gain_db,..} => add(*clip,gain_db.is_some()),
+                Operation::Place {clip,..} | Operation::Split {clip,..} => add(*clip,true),
+                Operation::Comp {segments} => { for s in segments { add(s.clip,true); } }
+                Operation::Crossfade {left,right} => { add(*left,true); add(*right,true); }
+                Operation::Curve {..} => {}
             }
         }
-        let inputs = ids
-            .into_iter()
-            .map(|id| {
+        let inputs = inputs.into_iter()
+            .map(|(id, gain)| {
                 let (track, clip) = song.audio_clip(id).ok_or("计划引用的音频片段已删除")?;
-                Ok((track.id, clip, hash(song, &clip.file)?))
+                let mut source = clip.clone();
+                if !full && !gain { source.gain_centidb = 0; }
+                Ok((track.id, source, hash(song, &clip.file)?))
             })
             .collect::<Result<Vec<_>>>()?;
         if self.writes_curve() {

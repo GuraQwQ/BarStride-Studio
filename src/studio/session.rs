@@ -52,7 +52,7 @@ pub enum Action {
     Arrange { edit: super::arrangement_edit::Edit },
     SwitchTake { group:u32, output:u32, stamp:String, index:usize, clip:u32 },
     CompTakes { segments: Vec<TakeSegment>, track: Option<u32>, stamp:Option<String>, #[serde(default)] linked: bool },
-    PreviewTake { clip: u32, start: u32, end: u32 },
+    PreviewTake { clip: u32, start: u32, end: u32, source_id: Option<String> },
     RemapCc { clip: u32, from: MidiController, to: MidiController },
     PerformNotes { clip: u32, ids: Vec<u32>, style: Phrasing },
     AddTrack,
@@ -61,6 +61,7 @@ pub enum Action {
     ImportMidi { path: PathBuf, start: u32 },
     ImportAudio { track: Option<u32>, path: PathBuf, start: u32 },
     AnalyzeLong { clip:u32, redo:Option<[u64;2]> },
+    PageLongRisks { clip: u32, source_id: String, offset: usize },
     CancelLong,
     SeparateAudio { clip: u32 },
     RetryPluginStartup,
@@ -111,8 +112,10 @@ pub enum Action {
     CancelProbe,
     RetryCapture,
     MeasureLoopback { clips: Vec<u32>, tick:u32, #[serde(default)] threshold:Option<f32> },
+    PreflightExport { spec: super::render::RenderSpec, #[serde(default)] stems: bool },
     VerifyPackage { directory:PathBuf },
     RestoreFolder { directory:PathBuf },
+    StartCandidatePreview { path:PathBuf, #[serde(default)] spec:RenderSpec, revision:u32, review_id:String },
     DeliverGoal { directory:PathBuf, #[serde(default)] spec:RenderSpec, revision:u32, review_id:String },
     CollectProject { directory: PathBuf, #[serde(default)] include_session:bool },
     ImportUserSfz { track: u32, path: PathBuf },
@@ -573,6 +576,7 @@ pub enum Action {
 pub struct StudioSession {
     pub(super) script:Option<script::Grant>,
     pub collection:Option<Value>,
+    pub(crate) preflight: Option<Value>,
     pub(crate) package_check: Option<Value>,
     pub(crate) probe:super::render::offline::Probe,
     pub(crate) loopback:Option<Value>,
@@ -680,7 +684,7 @@ impl StudioSession {
             desktop_patterns: Default::default(),
             script:None,
             long_analysis:Default::default(),
-            collection:None, package_check:None,probe:Default::default(),loopback:None,
+            collection:None, preflight:None, package_check:None,probe:Default::default(),loopback:None,
             blind_review: None,
             conversations,
             export_job: None,
@@ -1214,6 +1218,13 @@ impl StudioSession {
                 | Action::ProposeVoiceLeading { .. } | Action::RestoreCandidate
             ), "请先暂停制作或结束当前 Goal 审查")?;
         }
+        if matches!(&action, Action::RestorePlugin{..} | Action::RelinkPlugin{..} | Action::RefreshAssets |
+            Action::RelinkAsset{..} | Action::RestoreFolder{..} | Action::DeliverGoal{..}) {
+            self.preflight = None;
+        }
+        if let Action::StartCandidatePreview { path,spec,revision,review_id }=action {
+            return self.preview_candidate_file(path,spec,revision,review_id).map(|_|None);
+        }
         if let Action::DeliverGoal{directory,spec,revision,review_id}=action {
             return self.deliver_goal(directory,spec,revision,review_id).map(|_|None);
         }
@@ -1249,6 +1260,9 @@ impl StudioSession {
             }
             self.plugin_parameters = None;
             return Ok(None);
+        }
+        if let Action::PreviewTake {clip,source_id:Some(source),..} = &action {
+            self.long_analysis.check(&self.workbench,*clip,source)?;
         }
         if matches!(&action, Action::PreviewTake {..} | Action::AuditionHumming {..} | Action::InspectTranscriptionNote {listen:true,..}) {
             self.persist_windows()?;
@@ -1317,6 +1331,10 @@ impl StudioSession {
             Action::AddBus => Command::Edit(Change::AddBus),
             Action::AddAudioTrack => Command::Edit(Change::AddAudioTrack),
             Action::ImportMidi { .. } | Action::SetParamAutomation { .. } => unreachable!(),
+            Action::PageLongRisks { clip, source_id, offset } => {
+                self.long_analysis.page(workbench, clip, &source_id, offset)?;
+                return Ok(None);
+            }
             Action::AnalyzeLong {clip,redo}=>{
                 ensure(!self.separation.running() && !self.export_job.as_ref().is_some_and(|j|j.running),"请先结束分离或导出")?;
                 self.long_analysis.start(workbench,clip,redo)?;
@@ -1402,6 +1420,11 @@ impl StudioSession {
                 self.loopback=Some(workbench.measure_loopback(&clips,tick,threshold.unwrap_or(0.25))?);
                 return Ok(None)
             }
+            Action::PreflightExport { spec, stems } => {
+                self.preflight = None;
+                self.preflight = Some(super::render::preflight(workbench, &workbench.project, &spec, stems)?.0);
+                return Ok(None);
+            }
             Action::VerifyPackage{directory}=>{
                 self.package_check=None;
                 self.package_check=Some(super::delivery::verify(&directory)?);
@@ -1462,7 +1485,7 @@ impl StudioSession {
                 }
                 return workbench.comp_takes(segments,track,linked).map(Some)
             }
-            Action::PreviewTake {clip,start,end} => return workbench.preview_take(clip,start,end).map(|()|None),
+            Action::PreviewTake {clip,start,end,..} => return workbench.preview_take(clip,start,end).map(|()|None),
             Action::RemapCc { clip, from, to } => return workbench.remap_cc(clip, from, to).map(|()|None),
             Action::PerformNotes { clip, ids, style } => return workbench.perform_notes(clip, ids, style),
             Action::CalibrateInput {config,residual_frames} => return workbench.engine.devices.calibrate(&config,residual_frames).map(|()|None),

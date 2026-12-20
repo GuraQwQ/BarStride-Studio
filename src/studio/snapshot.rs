@@ -177,6 +177,7 @@ impl StudioSession {
             Some("relink_asset" | "refresh_assets") => state["assets"] = json!(self.workbench.project.assets),
             Some("measure_loopback")=>state["loopback"]=json!(self.loopback),
             Some("collect_project")=>state["collection"]=json!(self.collection),
+            Some("preflight_export")=>state["preflight"]=json!(self.preflight),
             Some("verify_package"|"restore_folder")=>state["package_check"]=json!(self.package_check),
             Some("get_plugin_parameters") => state["plugin_parameters"] = json!(self.plugin_parameters),
             Some("scan_plugins") => {
@@ -350,6 +351,7 @@ impl StudioSession {
         snapshot["probe"]=self.probe.status.clone();
         snapshot["loopback"]=json!(self.loopback);
         snapshot["portablePlugins"]=json!(workbench.portable && !super::engine::Engine::safe_plugins() && !workbench.engine.interrupted_load);
+        snapshot["preflight"]=json!(self.preflight.as_ref().filter(|r|r["revision"]==workbench.project.revision));
         snapshot["packageCheck"]=json!(self.package_check);
         snapshot["automationWrite"] = json!(workbench.gesture);
         snapshot["bankActive"] = json!(workbench.bank_active);

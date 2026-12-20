@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Correct, remove and add notes inside an audio selection. Compare the source with the proposed MIDI on the same timeline.
+- Export a full candidate preview without accepting edits. Check local assets, instrument samples, plug-in authorization and frozen-track dependencies before delivery.
+- Reuse identical audio-only stems within one export. Preserve unaffected clip identities during linked take changes.
+- Keep manual gain edits when resuming compatible audio tasks. Include usage and retry information in delivery receipts. Unreported costs remain unknown.
+- Refine octave suppression, same-pitch retriggers and note continuity across short dips in level.
+
+- Page through all flagged notes in a long transcription and audition them without rerunning detection. Each snapshot contains at most 64 flags.
+
 - Verify collected projects and stems with SHA-256 manifests. Restore matching media from backups and authorize external plug-ins per slot when opening a collected project.
 - Measure loopback offsets per channel, retry interrupted captures and run a two-second playback diagnostic on a virtual device. Plug-in freezes use a separate process.
 - Cancel background DSP transcription, recompute selected blocks, audition flagged notes and change linked takes on the timeline. Updating an existing comp requires its current stamp.

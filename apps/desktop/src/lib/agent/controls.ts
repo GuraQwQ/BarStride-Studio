@@ -92,9 +92,10 @@ export const stopLabels: Record<string, string> = {
 
 type GoalBudgets = { token_budget?: number; render_budget?: number; time_budget_ms?: number; cost_budget_usd?: number };
 export type AgentGoal = {
-  time_budget_ms?: number | null; cost_budget_usd?: number | null; elapsed_ms: number; cost_usd: number; cost_unknown: boolean;
+  time_budget_ms?: number | null; cost_budget_usd?: number | null; elapsed_ms: number; cost_usd: number | null; known_cost_usd:number; cost_unknown: boolean;
+  delivery?: {revision:number;checkpoint:number;requests:number;attempts:number} | null;
   attempts: {task_id: number; parent: number | null; milestone: number; elapsed_ms: number; tokens: number; renders: number;
-    requests: number; cost_usd: number; cost_unknown: boolean; stop_reason: string | null}[];
+    requests: number; cost_usd: number | null; known_cost_usd:number; cost_unknown: boolean; stop_reason: string | null}[];
   id: number; plan_version: number; title: string;
   status: 'running' | 'paused' | 'budget_limited' | 'await_review' | 'accepted' | 'cancelled' | 'conflict';
   resume_milestone?: number | null;

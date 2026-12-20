@@ -352,6 +352,20 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    // 只迁移仍与完整来源一致的存档，不能把用户的新编辑当成已批准的原始输入。
+    pub fn migrate_audio_sources(&mut self, song:&Song) -> bool {
+        let mut changed=false;
+        for step in &mut self.spec.milestones {
+            if let (Some(plan), Some(saved)) = (&step.audio_plan, &mut step.audio_sources)
+                && let Ok(current) = plan.sources(song)
+                && *saved!=current && plan.source_key(song,true).is_ok_and(|full| *saved==full) {
+                *saved=current;
+                changed=true;
+            }
+        }
+        changed
+    }
+
     pub fn draft(
         mut spec: PlanSpec,
         workbench: &Workbench,
@@ -555,6 +569,8 @@ pub(super) struct GoalAttempt {
     pub renders: u64,
     pub cost_usd: f64,
     pub cost_unknown: bool,
+    #[serde(default)]
+    pub billing_pending: bool,
     pub requests: u64,
     pub stop_reason: Option<super::agent::StopReason>,
 }
@@ -701,7 +717,7 @@ impl Goal {
     }
 
     pub fn cost_unknown(&self) -> bool {
-        self.prior_cost_unknown || self.attempts.iter().any(|a| a.cost_unknown)
+        self.prior_cost_unknown || self.attempts.iter().any(|a| a.cost_unknown || a.billing_pending)
     }
 
     pub fn time_reached(&self) -> bool {
@@ -734,7 +750,10 @@ impl Goal {
         while let Some(checkpoint) = active.and_then(|id| self.checkpoint(id)) {
             if self
                 .restrict_candidate(workbench, checkpoint.candidate.clone())
-                .and_then(|(candidate, _)| workbench.candidate_preview(&candidate))
+                .and_then(|(candidate, _)| {
+                    workbench.check_candidate_sources(&candidate)?;
+                    workbench.candidate_preview(&candidate)
+                })
                 .is_ok()
             {
                 break;
@@ -875,8 +894,17 @@ impl Goal {
                 prefix.and_then(|id|self.checkpoint(id)).map_or(1,|step|step.milestone+1)),
             "active_checkpoint":self.active,"completed":self.completed(),"total":self.plan.spec.milestones.len(),
             "time_budget_ms":self.time_budget_ms,"elapsed_ms":self.elapsed_ms(),
-            "cost_budget_usd":self.cost_budget_usd,"cost_usd":self.cost_usd(),
-            "cost_unknown":self.cost_unknown(),"attempts":self.attempts,
+            "cost_budget_usd":self.cost_budget_usd,"cost_usd":(!self.cost_unknown()).then(|| self.cost_usd()),
+            "known_cost_usd":self.cost_usd(),"delivery":self.delivery,
+            "cost_unknown":self.cost_unknown(),"attempts":self.attempts.iter().map(|a| {
+                let mut row=json!(a);
+                row["known_cost_usd"]=json!(a.cost_usd);
+                if a.cost_unknown || a.billing_pending {
+                    row["cost_usd"]=Value::Null;
+                    row["cost_unknown"]=Value::Bool(true);
+                }
+                row
+            }).collect::<Vec<_>>(),
             "token_budget":self.token_budget,"tokens_used":self.tokens_used,
             "render_budget":self.render_budget,"renders_used":self.renders_used,
             "steering":self.steering,"guidance":self.guidance,"protected_clips":self.protected_clips,

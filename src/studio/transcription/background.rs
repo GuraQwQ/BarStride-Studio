@@ -17,9 +17,31 @@ impl Progress<'_> {
     }
 }
 
+const PAGE_SIZE: usize = 64;
+
+// 后台只保留复听所需的字段，快照只携带当前页。index 始终对应原始检测序号。
+#[derive(Serialize)]
+struct Risk {
+    index: usize,
+    pitch: u32,
+    drums: bool,
+    start_s: f64,
+    end_s: f64,
+    voice: Option<u64>,
+    confidence: f32,
+    reason: &'static str,
+}
+
+type Analysis = (Value, Vec<Risk>);
+
+fn file_stamp(wb: &Workbench, source: &AudioClip) -> Result<(u64, std::time::SystemTime)> {
+    let meta = std::fs::metadata(wb.engine.asset_folder.join(&source.file))?;
+    Ok((meta.len(), meta.modified()?))
+}
 struct Task {
+    stamp: (u64, std::time::SystemTime),
     worker: AudioWorker,
-    rx: mpsc::Receiver<std::result::Result<Value, String>>,
+    rx: mpsc::Receiver<std::result::Result<Analysis, String>>,
     source: AudioClip,
     hash: String,
     done: Arc<AtomicUsize>,
@@ -29,7 +51,8 @@ struct Task {
 pub(crate) struct AnalysisJob {
     task: Option<Task>,
     last: Value,
-    completed: Option<(AudioClip, String)>,
+    completed: Option<(AudioClip, String, (u64, std::time::SystemTime))>,
+    risks: Vec<Risk>,
 }
 
 impl AnalysisJob {
@@ -43,19 +66,53 @@ impl AnalysisJob {
                 "blocks":t.source.frames.div_ceil(u64::from(t.source.sample_rate)*30),"done":t.done.load(Ordering::Relaxed)})
             }
             None => {
-                if let Some((source, hash)) = &self.completed
+                if let Some((source, hash, stamp)) = &self.completed
                     && (wb
                         .project
                         .audio_clip(source.id)
                         .is_none_or(|(_, c)| c != source)
                         || crate::studio::audio_plan::hash(&wb.project, &source.file).ok()
-                            != Some(hash.as_str()))
+                            != Some(hash.as_str())
+                        || file_stamp(wb, source).ok() != Some(*stamp))
                 {
                     return json!({"state":"stale","clip":source.id});
                 }
                 self.last.clone()
             }
         }
+    }
+    fn select_page(&mut self, offset: usize) {
+        let total = self.risks.len();
+        let end = (offset + PAGE_SIZE).min(total);
+        self.last["risk_count"] = json!(total);
+        self.last["risk_offset"] = json!(offset);
+        self.last["previous_offset"] =
+            json!((offset > 0).then(|| offset.saturating_sub(PAGE_SIZE)));
+        self.last["next_offset"] = json!((end < total).then_some(end));
+        self.last["risks"] = json!(&self.risks[offset..end]);
+    }
+    pub fn check(&self, wb: &Workbench, clip: u32, source_id: &str) -> Result<()> {
+        ensure(
+            self.status(wb)["state"] == "ready"
+                && self.last["clip"] == clip
+                && self.last["source_id"] == source_id,
+            "长曲分析结果已变化，请刷新后重试",
+        )
+    }
+    pub fn page(
+        &mut self,
+        wb: &Workbench,
+        clip: u32,
+        source_id: &str,
+        offset: usize,
+    ) -> Result<()> {
+        self.check(wb, clip, source_id)?;
+        ensure(
+            offset == 0 || offset < self.risks.len(),
+            "疑点页超出分析范围",
+        )?;
+        self.select_page(offset);
+        Ok(())
     }
     pub fn start(&mut self, wb: &Workbench, clip: u32, redo: Option<[u64; 2]>) -> Result<()> {
         ensure(!self.running(), "已有长曲任务")?;
@@ -76,6 +133,7 @@ impl AnalysisJob {
             redo.is_none_or(|[a, b]| a < b && b <= source.frames),
             "重算范围须为片段内相对帧",
         )?;
+        let stamp = file_stamp(wb, &source)?;
         let path = wb.path.clone();
         let file = path.with_extension("barstride-audio").join(&source.file);
         let hash = crate::studio::audio_plan::hash(&wb.project, &source.file)?.to_owned();
@@ -85,7 +143,7 @@ impl AnalysisJob {
         let done = Arc::new(AtomicUsize::new(0));
         let count = done.clone();
         let worker = AudioWorker::start("长曲转录", move |cancel| {
-            let run = || -> Result<Value> {
+            let run = || -> Result<Analysis> {
                 let progress = Progress {
                     done: &count,
                     redo: redo.map(|[a, b]| a..b),
@@ -114,22 +172,28 @@ impl AnalysisJob {
                     } else {
                         continue;
                     };
-                    risks.push(
-                        json!({"index":index,"pitch":n.pitch,"start_s":n.start_s,"end_s":n.end_s,
-                        "voice":n.evidence["voice"],"confidence":n.confidence,"reason":reason}),
-                    );
-                    if risks.len() == 64 {
-                        break;
-                    }
+                    risks.push(Risk {
+                        index,
+                        pitch: n.pitch,
+                        drums: n.role == "drums",
+                        start_s: n.start_s,
+                        end_s: n.end_s,
+                        voice: n.evidence["voice"].as_u64(),
+                        confidence: n.confidence,
+                        reason,
+                    });
                 }
-                Ok(
+                Ok((
                     json!({"state":"ready","clip":clip,"source_id":result.id,"total":result.notes.len(),
-                    "blocks":result.total,"computed":result.computed,"reused":result.reused,"risks":risks}),
-                )
+                    "blocks":result.total,"computed":result.computed,"reused":result.reused}),
+                    risks,
+                ))
             };
             let _ = tx.send(run().map_err(|e| e.to_string()));
         })?;
+        self.risks = Vec::new();
         self.task = Some(Task {
+            stamp,
             worker,
             rx,
             source,
@@ -162,10 +226,18 @@ impl AnalysisJob {
         {
             json!({"state":"stale","clip":id})
         } else {
-            result.unwrap_or_else(|error| json!({"state":"error","clip":id,"error":error}))
+            match result {
+                Ok((summary, risks)) => {
+                    self.risks = risks;
+                    summary
+                }
+                Err(error) => json!({"state":"error","clip":id,"error":error}),
+            }
         };
         self.completed = if self.last["state"] == "ready" {
-            Some((t.source.clone(), t.hash.clone()))
+            let identity = (t.source.clone(), t.hash.clone(), t.stamp);
+            self.select_page(0);
+            Some(identity)
         } else {
             None
         };

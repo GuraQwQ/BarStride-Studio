@@ -92,9 +92,28 @@ impl AssetRef {
         asset
     }
 
+    pub(crate) fn hold_for_render(&self, folder: &Path, files: &mut Vec<File>) -> Result<()> {
+        let mut retain = |path: &Path| -> Result<(String, u64)> {
+            ensure(fs::symlink_metadata(path)?.is_file(), "请选择普通素材文件")?;
+            let mut options = File::options();
+            options.read(true);
+            // 原生渲染器会按需重开 WAV。持有本次投影的共享读句柄，避免文件被中途替换。
+            #[cfg(windows)]
+            std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 1);
+            let mut input = options.open(path)?;
+            let digest = digest_reader(&mut input)?;
+            files.push(input);
+            Ok(digest)
+        };
+        let path = folder.join(&self.path);
+        let (hash, _) = if self.entry.is_some() {digest_bundle_with(&path, &mut retain)?} else {retain(&path)?};
+        ensure(self.ready() && self.sha256.as_ref()==Some(&hash), "素材已离线或内容变化")
+    }
+
     pub(crate) fn ready(&self) -> bool {
         self.status == Status::Ready
     }
+    pub(crate) fn path(&self) -> &str { &self.path }
     pub(crate) fn id(&self) -> &str {
         &self.id
     }
@@ -451,20 +470,7 @@ impl<'a> AssetScan<'a> {
 
 impl Song {
     // 正式导出只允许使用当前播放图中可验证的素材。冻结轨使用冻结文件，干声分轨使用原件。
-    pub(crate) fn render_inputs(&self, folder: &Path) -> Result<Vec<File>> {
-        let mut files = Vec::new();
-        let mut retain = |path: &Path| -> Result<(String, u64)> {
-            ensure(fs::symlink_metadata(path)?.is_file(), "请选择普通素材文件")?;
-            let mut options = File::options();
-            options.read(true);
-            // 原生渲染器会按需重开 WAV。持有本次投影的共享读句柄，避免文件被中途替换。
-            #[cfg(windows)]
-            std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 1);
-            let mut input = options.open(path)?;
-            let digest = digest_reader(&mut input)?;
-            files.push(input);
-            Ok(digest)
-        };
+    pub(crate) fn render_asset_paths(&self) -> BTreeMap<&String, (u32, Option<u32>)> {
         let routing = self.routing();
         let mut needed = BTreeMap::new();
         for t in &self.tracks {
@@ -486,11 +492,15 @@ impl Song {
                 needed.insert(&sfz.sfz_bundle, (t.id, None));
             }
         }
+        needed
+    }
+
+    pub(crate) fn render_inputs(&self, folder: &Path) -> Result<Vec<File>> {
+        let mut files = Vec::new();
+        let mut needed = self.render_asset_paths();
         for a in &self.assets {
             let Some((track, clip)) = needed.remove(&a.path) else {continue};
-            let file = folder.join(&a.path);
-            let digest = if a.entry.is_some() {digest_bundle_with(&file,&mut retain)} else {retain(&file)};
-            if !a.ready() || !digest.is_ok_and(|(hash,_)| a.sha256.as_ref()==Some(&hash)) {
+            if a.hold_for_render(folder, &mut files).is_err() {
                 let clip = clip.map_or(String::new(),|id| format!(" 片段 #{id}"));
                 let kind=match a.kind {
                     Kind::Audio=>"音频",Kind::Recording=>"录音",Kind::Freeze=>"冻结",
