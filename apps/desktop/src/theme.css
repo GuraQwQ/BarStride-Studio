@@ -8,6 +8,7 @@
   --recessed: #edebe9;
   --surface-hover: #f5f4f3;
   --surface-active: #edebe9;
+  --surface-raised: #ffffff;
   --ink: #201f1e;
   --subtle: #555351;
   --line: #e1dfdd;
@@ -72,6 +73,7 @@
   --recessed: #101216;
   --surface-hover: #262b34;
   --surface-active: #16191f;
+  --surface-raised: #242934;
   --ink: #eef0f4;
   --subtle: #9ea5b2;
   --line: #2d313a;

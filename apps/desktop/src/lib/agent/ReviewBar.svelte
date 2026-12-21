@@ -78,11 +78,11 @@
 </section>
 
 <style>
-  .review-bar { flex: none; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; min-height: 38px; padding: 5px 12px; border-bottom: 1px solid var(--selection-line); background: var(--glass-tint); backdrop-filter: blur(10px); color: var(--brand-text); animation: studio-pop-down 140ms var(--ease-out) backwards; transform-origin: top center; }
-  .review-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; min-width: 0; }
-  .review-meta strong { font-size: 12.5px; white-space: nowrap; }
-  .review-actions { display: flex; align-items: center; flex-wrap: wrap; min-width: 0; gap: 5px; margin-left: auto; }
-  .review-actions button { min-height: 25px; font-size: 12px; white-space: nowrap; }
+  .review-bar { flex: none; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 8px; min-height: 34px; padding: 4px 10px; border-bottom: 1px solid var(--selection-line); background: var(--glass-tint); backdrop-filter: blur(10px); color: var(--brand-text); animation: studio-pop-down 140ms var(--ease-out) backwards; transform-origin: top center; }
+  .review-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 8px; min-width: 0; }
+  .review-meta strong { font-size: 12px; white-space: nowrap; }
+  .review-actions { display: flex; align-items: center; flex-wrap: wrap; min-width: 0; gap: 4px; margin-left: auto; }
+  .review-actions button { min-height: 24px; font-size: 12px; white-space: nowrap; }
   .ab-group { flex-wrap: wrap; }
   .ab-group > button { min-height: 22px; padding: 1px 8px; }
   .ab-tag { font-size: 10.5px; font-weight: 700; opacity: 0.78; }

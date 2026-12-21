@@ -27,13 +27,18 @@
   } = $props();
 
   let channels = $state<HTMLDivElement>();
-  const widths = { compact: 110, normal: 146, expanded: 198 };
+  const widths = { compact: 110, normal: 154, expanded: 204 };
   let density = $state<keyof typeof widths>('normal');
   let viewportWidth = $state(0);
   let expanded = $state<number[]>([]);
   const active = $derived(tracks.find(item => item.id === trackId) ?? tracks[0]);
   const roomForDetails = $derived(viewportWidth - tracks.length * widths[density] >= 364);
   const buses = $derived(new Map(tracks.filter(t => t.kind === 'bus').map(t => [t.id, t.name || 'Bus ' + t.id])));
+  const sendFill = (db: number) => `${Math.min(100, Math.max(0, ((db + 60) / 66) * 100)).toFixed(0)}%`;
+  const formatPan = (pan: number) => {
+    const rounded = Math.round(pan);
+    return rounded === 0 ? 'C' : rounded < 0 ? `L${Math.abs(rounded)}` : `R${rounded}`;
+  };
   function effectLabel(track: Track, effect: TrackEffect) {
     return effect.type === 'builtin' ? builtinEffects[effect.effect]
       : pluginInfo.find(item => item.track === track.id && item.slot === effect.id)?.name ?? effect.path.split(/[\\/]/).at(-1);
@@ -148,15 +153,24 @@
                 </button>
               {/if}
             </div>
-            {#if rackOpen}
-              <div class="rack-list">
+            {#if rackOpen || density === 'normal'}
+              <div class="rack-list" class:compact-rack={!rackOpen}>
                 {#each track.effects as effect (effect.id)}
-                  <button class="slot" type="button" onclick={() => onInspect(track)}>{effectLabel(track, effect)}</button>
+                  {@const info = pluginInfo.find(item => item.track === track.id && item.slot === effect.id)}
+                  {@const missing = effect.type === 'vst3' && !!info?.missing}
+                  <button class="slot" type="button" title={effectLabel(track, effect)} onclick={() => onInspect(track)}>
+                    <i class="slot-led" class:warn={missing} aria-hidden="true"></i>
+                    <span>{effectLabel(track, effect)}</span>
+                  </button>
                 {:else}
-                  <button type="button" class="slot" onclick={() => onInspect(track)}>添加效果</button>
+                  <button type="button" class="slot slot-empty" onclick={() => onInspect(track)}>+ 添加效果</button>
                 {/each}
                 {#each track.sends as send (send.bus)}
-                  <small>↗ {buses.get(send.bus)} · {send.db} dB</small>
+                  <button type="button" class="send-pill" style:--send-fill={sendFill(send.db)}
+                    title={`${buses.get(send.bus) ?? 'Bus'} · ${send.db} dB`} onclick={() => onInspect(track)}>
+                    <span class="send-target">↗ {buses.get(send.bus)}</span>
+                    <span class="mono">{send.db} dB</span>
+                  </button>
                 {/each}
               </div>
             {/if}
@@ -186,17 +200,44 @@
         </button>
       </div>
       {#if active && roomForDetails}
-        <aside class="signal" aria-label="选中通道信号链">
-          <h2>{active.name || '轨道 ' + active.id}</h2>
+        {@const activeIndex = tracks.findIndex(item => item.id === active.id)}
+        <aside class="signal" aria-label="选中通道信号链" data-track-color={Math.max(0, activeIndex) % 6}
+          style:--track-accent={active.color ? '#' + active.color.toString(16).padStart(6, '0') : undefined}>
+          <div class="signal-head">
+            <div class="signal-title">
+              <i class="signal-dot" aria-hidden="true"></i>
+              <h2 title={active.name || '轨道 ' + active.id}>{active.name || '轨道 ' + active.id}</h2>
+              <span class="kind-tag mono">{active.kind === 'bus' ? 'BUS' : active.kind === 'audio' ? 'AUD' : 'MID'}</span>
+            </div>
+            <button type="button" class="plain signal-open" onclick={() => onInspect(active)}>检查器</button>
+          </div>
+          <div class="signal-metrics mono">
+            <span>{active.mix.db} dB</span>
+            <span>声像 {formatPan(active.mix.pan)}</span>
+            {#if active.mix.muted}<span class="pill-warn">M</span>{/if}
+            {#if active.mix.solo}<span class="pill-active">S</span>{/if}
+            {#if active.frozen}<span class="pill-active">已冻结</span>{/if}
+          </div>
           <div class="chain">
-            <small>输入</small>
-            {active.instrumentProfile?.name ?? active.instrument?.split(/[\\/]/).at(-1) ?? (active.kind === 'bus' ? 'Bus' : active.kind === 'midi' ? 'MIDI' : '音频')}
-            <small>插入效果</small>
-            {#each active.effects as fx (fx.id)}
-              <button class="slot" type="button" onclick={() => onInspect(active)}>{effectLabel(active, fx)}</button>
-            {:else}
-              <button type="button" class="plain" onclick={() => onInspect(active)}>添加效果</button>
-            {/each}
+            <div class="chain-row">
+              <small>输入音源</small>
+              <strong>{active.instrumentProfile?.name ?? active.instrument?.split(/[\\/]/).at(-1) ?? (active.kind === 'bus' ? 'Bus 编组' : active.kind === 'midi' ? 'MIDI' : '音频输入')}</strong>
+            </div>
+            <div class="chain-block">
+              <div class="chain-block-head">
+                <small>插入效果</small>
+                <span class="mono">{active.effects.length}</span>
+              </div>
+              {#each active.effects as fx, slotIndex (fx.id)}
+                <button class="slot" type="button" onclick={() => onInspect(active)}>
+                  <i class="slot-led" aria-hidden="true"></i>
+                  <span class="mono slot-idx">{slotIndex + 1}</span>
+                  <span>{effectLabel(active, fx)}</span>
+                </button>
+              {:else}
+                <button type="button" class="slot slot-empty" onclick={() => onInspect(active)}>+ 添加效果</button>
+              {/each}
+            </div>
           </div>
           <TrackRouting track={active} {tracks} {busy} {onAct} />
         </aside>
@@ -306,6 +347,21 @@
           <div class="master-loudness mono" use:hint={{ title: '瞬时响度 (LUFS)', detail: '主总线实时响度读数（低于 -70 LUFS 显示 −∞）' }}>
             {formatLufs(transport.masterLufs)} LUFS<span>瞬时</span>
           </div>
+          {#if !showMasterChain && masterEffects.length}
+            <div class="master-fx-preview" aria-label="主输出效果摘要">
+              {#each masterEffects.slice(0, 3) as fx (fx.id)}
+                {@const info = pluginInfo.find(item => item.track === 0 && item.slot === fx.id)}
+                {@const fxName = fx.type === 'builtin' ? builtinEffects[fx.effect] : info?.name ?? fx.path.split(/[\\/]/).at(-1)}
+                <button type="button" class="slot" title={fxName} onclick={() => showMasterChain = true}>
+                  <i class="slot-led" class:warn={fx.type === 'vst3' && !!info?.missing} aria-hidden="true"></i>
+                  <span>{fxName}</span>
+                </button>
+              {/each}
+              {#if masterEffects.length > 3}
+                <button type="button" class="plain master-fx-more" onclick={() => showMasterChain = true}>+{masterEffects.length - 3} 个效果</button>
+              {/if}
+            </div>
+          {/if}
           <div class="master-fader-rack">
             <div class="master-fader-col">
               <div class="master-fader-slot">
@@ -350,8 +406,8 @@
   header { padding: 8px 12px; border-bottom: 1px solid var(--line); }
   .track-actions { display: flex; gap: 6px; }
   .mixer-add-btn { display: inline-flex; align-items: center; justify-content: center; gap: 3px; min-width: 34px; padding-inline: 8px; }
-  .mixer-body { display: grid; grid-template-columns: minmax(0, 1fr) 156px; min-height: 0; }
-  .mixer-body.editing-master { grid-template-columns: minmax(0, 1fr) min(416px, 68%); }
+  .mixer-body { display: grid; grid-template-columns: minmax(0, 1fr) 176px; min-height: 0; }
+  .mixer-body.editing-master { grid-template-columns: minmax(0, 1fr) min(432px, 68%); }
   .channels { display: flex; align-items: stretch; overflow: auto; }
   .channel-add-slot {
     flex: 0 0 96px;
@@ -391,20 +447,40 @@
   }
   .mixer[data-density="compact"] .channel { padding-inline: 6px; }
   .mixer[data-density="compact"] .kind-tag { display: none; }
-  .mixer[data-density="expanded"], .mixer:has(.rack-list) { --fader-length: clamp(112px, calc(100vh - 574px), 560px); }
+  .mixer[data-density="expanded"], .mixer:has(.rack-list) { --fader-length: clamp(104px, calc(100vh - 592px), 540px); }
   .track-actions .seg-group button { padding-inline: 8px; font-size: 12px; }
   .rack-head { display: flex; gap: 3px; }
   .rack-head .effects { flex: 1; min-width: 0; padding-inline: 2px; }
   .rack-toggle { padding-inline: 5px; }
-  .mixer:has(.rack-list) .rack { min-height: 118px; }
-  .rack-list { display: grid; min-width: 0; gap: 4px; margin-top: 5px; max-height: 80px; overflow: auto; }
-  .rack-list small { font-size: 11px; color: var(--subtle); }
-  .slot { min-width: 0; max-width: 100%; padding: 2px 6px; font-size: 12px; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; text-align: left; }
-  .signal { margin: 12px 16px 12px auto; display: grid; grid-template-columns: minmax(0,1fr); gap: 14px; flex: 0 0 clamp(220px, 25%, 300px); min-width: 0; padding: 14px; border: 1px solid var(--line-soft); border-radius: 8px; background: var(--canvas); align-content: start; overflow: auto; overflow-wrap: anywhere; }
-  .signal h2 { padding-bottom: 8px; border-bottom: 1px solid var(--line); }
-  .chain { display: grid; gap: 6px; font-size: 12px; }
+  .mixer:has(.rack-list) .rack { min-height: 98px; }
+  .rack-list { display: grid; align-content: start; min-width: 0; gap: 3px; margin-top: 5px; max-height: 92px; overflow: auto; }
+  .rack-list.compact-rack { max-height: 76px; }
+  .slot { display: flex; align-items: center; gap: 5px; min-width: 0; min-height: 22px; max-width: 100%; padding: 2px 6px; font-size: 11.5px; text-align: left; }
+  .slot > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .slot-led { width: 5px; height: 5px; border-radius: 50%; flex: none; background: var(--success); }
+  .slot-led.warn { background: var(--danger); }
+  .slot-idx { font-size: 10px; color: var(--subtle); flex: none; }
+  .slot-empty { justify-content: center; border-style: dashed; border-color: var(--line); background: transparent; color: var(--subtle); }
+  .slot-empty:hover:enabled { color: var(--brand-text); border-color: var(--selection-line); background: var(--selection); }
+  .send-pill { position: relative; display: flex; align-items: center; justify-content: space-between; gap: 4px; min-height: 20px; padding: 1px 6px; font-size: 10.5px; color: var(--subtle); background: linear-gradient(to right, var(--selection) 0%, var(--selection) var(--send-fill, 50%), var(--canvas) var(--send-fill, 50%), var(--canvas) 100%); border-color: var(--line-soft); overflow: hidden; }
+  .send-target { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .signal { align-self: start; max-height: calc(100% - 24px); margin: 12px 16px 12px auto; display: grid; grid-template-columns: minmax(0,1fr); gap: 10px; flex: 0 0 clamp(236px, 24%, 312px); min-width: 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); align-content: start; overflow: auto; overflow-wrap: anywhere; }
+  .signal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 8px; border-bottom: 1px solid var(--line-soft); }
+  .signal-title { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .signal-title h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .signal-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--track-accent, var(--brand)); }
+  .signal-open { flex: none; min-height: 24px; padding: 1px 6px; font-size: 11.5px; }
+  .signal-metrics { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 11.5px; color: var(--subtle); padding: 5px 8px; border-radius: 6px; background: var(--canvas); border: 1px solid var(--line-soft); }
+  .signal-metrics .pill-warn { padding: 0 5px; border-radius: 4px; background: var(--chip-warning-bg); color: var(--chip-warning-ink); font-weight: 600; }
+  .signal-metrics .pill-active { padding: 0 5px; border-radius: 4px; background: var(--selection); color: var(--brand-text); font-weight: 600; }
+  .chain { display: grid; gap: 8px; font-size: 12px; }
+  .chain-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 0; border-bottom: 1px solid var(--line-soft); }
+  .chain-row strong { font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .chain-block { display: grid; gap: 4px; }
+  .chain-block-head { display: flex; align-items: center; justify-content: space-between; color: var(--subtle); }
   .chain small { color: var(--subtle); }
-  .chain .plain { justify-self: start; }
+  .master-fx-preview { display: grid; gap: 3px; }
+  .master-fx-more { min-height: 20px; padding: 0 4px; font-size: 11px; justify-self: center; }
   .channel-accent-bar {
     position: absolute;
     inset: 0 0 auto 0;

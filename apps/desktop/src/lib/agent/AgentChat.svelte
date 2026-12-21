@@ -17,14 +17,16 @@
   import type { InlineNode } from './markdown';
   import { formatCompactCount, formatPercent, summarizeTelemetry } from './telemetry';
   import BrandMark from '../ui/BrandMark.svelte';
+  import Icon from '../ui/Icon.svelte';
 
   type Anchor = NonNullable<Entry['target']>;
   type ScopeTarget = { kind: 'section'; sectionId: number } | { kind: 'clip'; trackId: number; clipId: number } | { kind: 'project' };
+  type ProjectSummary = { name: string; bpm: number; meter: string; playing: boolean; canPlay: boolean };
   let { language = 'zh-CN', predictInput = false, paletteShortcut = 'Ctrl+K', recoverable = false,
     conversation, clip, protectedTarget, trackNumber, tracks = [], section, sections, canCreate, pending, busy, timeline, selectedIds, docked = false,
     draft = $bindable(), useSelection = $bindable(), knownClips, agentSelection, agentConnections, review,
-    activeThread, threadCommands = [], otherRunning, foreignCandidate, threadsOpen = false,
-    onBindScope, onAct, onReview, onEditor, onAnchor, onSettings, onUsage, onPalette, onToggleThreads, onSelectThread }: {
+    activeThread, threadCommands = [], otherRunning, foreignCandidate, threadsOpen = false, projectSummary,
+    onBindScope, onAct, onReview, onEditor, onAnchor, onSettings, onUsage, onPalette, onToggleThreads, onSelectThread, onTogglePlay }: {
     conversation: Conversation;
     clip: Clip | null;
     protectedTarget?: number;
@@ -53,9 +55,11 @@
     otherRunning?: ConversationSummary;
     foreignCandidate?: ConversationSummary;
     threadsOpen?: boolean;
+    projectSummary?: ProjectSummary;
     onBindScope?: (target: ScopeTarget) => void;
     onToggleThreads?: () => void;
     onSelectThread?: (id: string) => void;
+    onTogglePlay?: () => void;
     onAct: (action: StudioAction) => Promise<boolean>;
     onReview: () => void;
     onEditor: () => void;
@@ -64,6 +68,20 @@
     onUsage: () => void;
     onPalette?: () => void;
   } = $props();
+
+  const starterCards = $derived(language === 'en'
+    ? [
+        { tag: 'Draft', title: 'Write an 8-bar sketch', prompt: 'Write an 8-bar verse groove with drums, bass, chords, and a simple lead hook with clear dynamics.' },
+        { tag: 'Variation', title: 'Develop bars 5–8', prompt: 'Keep the core motif and harmony, and write a brighter second-half variation with a clean turnaround.' },
+        { tag: 'Mix', title: 'Diagnose balance & masking', prompt: 'Measure track loudness and mid-band masking, then propose a balanced fader and EQ calibration candidate.' },
+        { tag: 'Polish', title: 'Refine rhythm & velocity', prompt: 'Refine the rhythm, note lengths, and velocity contour in the active scope so the lead stays clear.' },
+      ]
+    : [
+        { tag: '起稿', title: '生成 8 小节编曲骨架', prompt: '写一段 8 小节编曲骨架，包含鼓组、贝斯、和弦与简洁主旋律，前后四小节有层次递进。' },
+        { tag: '变奏', title: '保留动机写后半段变奏', prompt: '保留当前动机与和声骨架，改写后半段旋律与节奏细节，结尾留出自然收束。' },
+        { tag: '混音诊断', title: '实测响度与频段平衡', prompt: '测量当前工程各轨响度与中频掩蔽情况，给出均衡的推子与基础效果校准候选。' },
+        { tag: '选区修补', title: '细化律动与力度层次', prompt: '优化当前选区的音符时值、重音与力度层次，让律动更自然且不盖过主奏。' },
+      ]);
 
   type Turn = { id: number; request: Entry | null; entries: Entry[] };
   const turns = $derived.by(() => {
@@ -759,26 +777,51 @@
         {#if turns.length === 0 && !pending}
           {#if docked}
             <div class="empty-chat compact-empty">
-              {#if clip}
-                <h2>{clip.notes.length ? '调整当前 MIDI 片段' : '从空片段写一段音乐'}</h2>
-                <button onclick={example}>{clip.notes.length ? '试试移调' : '写一段 D 小调旋律'}</button>
-              {:else if canCreate}
-                <h2>开始制作</h2>
-                <div class="starter-actions">
-                  <button onclick={() => fill('写八小节 D 小调主旋律和贝斯，前四小节简洁，结尾收束。', 'edit')}>起草旋律与贝斯</button>
-                  <button disabled={busy} onclick={() => void onAct({ kind: 'create_first_clip' })}>创建 MIDI 片段</button>
-                </div>
-              {:else}
-                <h2>选择要制作的 MIDI 片段</h2>
-                <button onclick={onEditor}>打开编辑器</button>
-              {/if}
+              <div class="dock-empty-head">
+                <h2>{clip ? (clip.notes.length ? '微调当前 MIDI 片段' : '从空片段起草旋律') : canCreate ? '从这里开始制作' : '全曲协作制作'}</h2>
+                <span class="dock-scope-meta">{scope ? describe(scope) : '整个工程'}</span>
+              </div>
+              <div class="starter-actions">
+                {#if clip}
+                  <button type="button" onclick={example}>{clip.notes.length ? '试试移调变奏' : '写 D 小调旋律'}</button>
+                {:else if canCreate}
+                  <button type="button" onclick={() => fill(starterCards[0].prompt, 'edit')}>起草 8 小节骨架</button>
+                  <button type="button" disabled={busy} onclick={() => void onAct({ kind: 'create_first_clip' })}>新建 MIDI 片段</button>
+                {/if}
+                <button type="button" onclick={() => fill(starterCards[2].prompt, 'edit')}>混音诊断</button>
+                <button type="button" onclick={() => fill(starterCards[3].prompt, 'edit')}>细化力度</button>
+              </div>
             </div>
           {:else}
             <div class="launchpad">
               <div class="launch-mark" aria-hidden="true">
-                <BrandMark size={44} agent />
+                <BrandMark size={40} agent />
               </div>
               <h2>{canCreate ? '从这里，开始下一段乐句。' : clip ? (clip.notes.length ? '继续雕琢当前乐段' : '从空片段起草旋律') : '选择片段，或从全曲出发'}</h2>
+              {#if projectSummary}
+                <div class="studio-context-pill" aria-label="当前工程概览">
+                  <strong title={projectSummary.name}>{projectSummary.name}</strong>
+                  <span class="ctx-sep" aria-hidden="true">·</span>
+                  <span class="mono">{tracks.length} 轨</span>
+                  <span class="ctx-sep" aria-hidden="true">·</span>
+                  <span class="mono">{projectSummary.bpm} BPM {projectSummary.meter}</span>
+                  {#if onTogglePlay}
+                    <button type="button" class="pill-btn" disabled={busy || (!projectSummary.playing && !projectSummary.canPlay)} onclick={onTogglePlay}>
+                      <Icon name={projectSummary.playing ? 'stop' : 'play'} size={11} />
+                      <span>{projectSummary.playing ? '停止' : '试听'}</span>
+                    </button>
+                  {/if}
+                  <button type="button" class="pill-btn" onclick={onEditor}>打开编辑器</button>
+                </div>
+              {/if}
+              <div class="starter-grid" aria-label="快速起手模板">
+                {#each starterCards as card (card.tag)}
+                  <button type="button" class="starter-card" disabled={busy} onclick={() => fill(card.prompt, 'edit')}>
+                    <span class="starter-tag">{card.tag}</span>
+                    <strong>{card.title}</strong>
+                  </button>
+                {/each}
+              </div>
             </div>
           {/if}
         {/if}
@@ -1221,11 +1264,25 @@
   .empty-column { min-height: 100%; display: grid; align-content: center; }
 
   /* 居中极简启动台 */
-  .launchpad { display: grid; justify-items: center; text-align: center; gap: 10px; padding: 12px 12px 6px; }
+  .launchpad { display: grid; justify-items: center; text-align: center; gap: 12px; padding: 12px 12px 6px; }
   .launch-mark { display: grid; place-items: center; }
   .launchpad h2 { font-size: 22px; font-weight: 600; letter-spacing: -0.025em; color: var(--ink); }
+  .studio-context-pill { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 999px; background: var(--panel); font-size: 12px; color: var(--subtle); max-width: 100%; }
+  .studio-context-pill strong { color: var(--ink); font-weight: 600; max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .studio-context-pill .ctx-sep { opacity: 0.45; }
+  .studio-context-pill .pill-btn { display: inline-flex; align-items: center; gap: 4px; min-height: 22px; padding: 1px 8px; border-radius: 999px; font-size: 11.5px; background: var(--paper); }
+  .starter-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; width: 100%; max-width: 560px; margin-top: 4px; }
+  .starter-card { display: grid; justify-items: start; gap: 3px; padding: 9px 11px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); text-align: left; }
+  .starter-card:hover:enabled { background: var(--selection); border-color: var(--selection-line); }
+  .starter-tag { font-size: 11px; font-weight: 600; color: var(--brand-text); }
+  .starter-card strong { font-size: 12.5px; font-weight: 550; color: var(--ink); }
+  @media (max-width: 560px) { .starter-grid { grid-template-columns: minmax(0, 1fr); } }
 
-  .empty-chat { display: grid; gap: 10px; justify-items: start; margin-top: 12px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+  .empty-chat { display: grid; gap: 8px; justify-items: start; margin-top: 4px; padding: 11px 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); }
+  .docked .conversation-scroll { padding: 10px; }
+  .dock-empty-head { display: grid; gap: 2px; }
+  .dock-scope-meta { font-size: 11.5px; color: var(--subtle); }
+  .compact-empty .starter-actions button { min-height: 24px; padding: 2px 8px; font-size: 11.5px; }
   .turn + .turn { margin-top: 20px; }
   .turn { display: grid; gap: 8px; animation: turn-in 160ms var(--ease) both; }
   @keyframes turn-in { from { opacity: 0.01; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }

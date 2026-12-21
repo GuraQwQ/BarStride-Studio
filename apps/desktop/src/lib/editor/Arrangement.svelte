@@ -1086,7 +1086,7 @@
   .timeline-scroll::-webkit-scrollbar-thumb:horizontal { min-width: 32px; border-width: 4px 0; background-color: color-mix(in srgb, var(--scroll-thumb) 80%, var(--subtle)); }
   .timeline-scroll::-webkit-scrollbar-thumb:horizontal:hover { border-width: 3px 0; background-color: var(--scroll-thumb-hover); }
   .timeline-scroll::-webkit-scrollbar-thumb:horizontal:active { background-color: var(--brand); }
-  .timeline { --track-head: clamp(160px, 17vw, 188px); display: grid; grid-template-columns: var(--track-head) var(--timeline-width); width: calc(var(--track-head) + var(--timeline-width)); min-height: 100%; }
+  .timeline { --track-head: clamp(160px, 17vw, 188px); display: grid; align-content: start; grid-template-columns: var(--track-head) var(--timeline-width); width: calc(var(--track-head) + var(--timeline-width)); min-height: 100%; }
   .track-head, .track-title { position: sticky; left: 0; z-index: 3; text-align: left; background: var(--paper); border-right: 1px solid var(--line); border-bottom: 1px solid var(--line-soft); }
   .track-title { z-index: 6; top: 0; padding: 4px 10px; color: var(--subtle); font-size: 11.5px; font-weight: 600; background: var(--panel); }
   .track-title span { margin-inline-start: 4px; font-weight: 400; }

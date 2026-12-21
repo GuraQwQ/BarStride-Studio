@@ -25,7 +25,7 @@
   import HintOverlay from './lib/ui/HintOverlay.svelte';
   import { hint, hintStore } from './lib/ui/hint.svelte';
   import { applyAppearance, loadPreferences, motionDuration, savePreferences } from './lib/preferences';
-  import type { AppPreferences } from './lib/preferences';
+  import type { AppPreferences, ThemePreference } from './lib/preferences';
   import AgentChat from './lib/agent/AgentChat.svelte';
   import ThreadDrawer from './lib/agent/ThreadDrawer.svelte';
   import AgentSettings from './lib/agent/AgentSettings.svelte';
@@ -42,6 +42,7 @@
   import SectionHarmonyPanel from './lib/editor/SectionHarmonyPanel.svelte';
   import TrackInspector from './lib/editor/TrackInspector.svelte';
   import Mixer from './lib/editor/Mixer.svelte';
+  import QuickMixer from './lib/editor/QuickMixer.svelte';
   import { auditionNames, auditionSource, barNumber, barSpan, barStart, beatPosition, defaultTimeline, meterAt, timingAt, TICKS_PER_BEAT, studio } from './lib/studio';
   import type { CandidateEdit, CandidateGroup, Entry, Mix, Note, Section, Snapshot, StudioAction, Track, Transport } from './lib/studio';
 
@@ -150,16 +151,28 @@
   let compactInspector = $state(false);
   let agentSidebarOpen = $state(false);
   let mixerInspectorOpen = $state(false);
-  let windowWidth = $state(1180);
+  let windowWidth = $state(typeof window !== 'undefined' ? window.innerWidth : 1280);
   let editorHeight = $state(600);
-  let arrangementHeight = $state(282);
+  let arrangementRatio = $state(0.36);
+  let editorLayout = $state<'split' | 'arrangement' | 'roll'>('split');
+  let lowerMixerOpen = $state(false);
   let diffClip = $state<number | null>(null);
-  let sidebarWidths = $state({ agent: 268, editor: 296, mixer: 296, diff: 272 });
+  let sidebarWidths = $state({ agent: 280, editor: 312, mixer: 312, diff: 296 });
   const visibleSidebar = $derived(mode.view === 'mixer' ? mixerInspectorOpen : mode.view === 'agent' ? agentSidebarOpen : mode.view === 'editor' && windowWidth < 1000 ? compactInspector : sidebarOpen);
-  const maxSidebar = $derived(Math.max(232, Math.min(460, windowWidth * 0.42)));
-  const sidebarWidth = $derived(Math.min(sidebarWidths[mode.view], maxSidebar, windowWidth < 980 ? 268 : 460));
+  const maxSidebar = $derived(Math.max(232, Math.min(560, windowWidth * 0.42)));
+  const sidebarWidth = $derived(Math.min(sidebarWidths[mode.view], maxSidebar, windowWidth < 980 ? 268 : 560));
   const arrangementMinimum = $derived(editorHeight < 500 ? 98 : 124);
-  const arrangementLimit = $derived(Math.max(arrangementMinimum, editorHeight - (snapshot?.candidate ? 306 : 268)));
+  const lowerMixerHeight = $derived(lowerMixerOpen ? 154 : 0);
+  const arrangementLimit = $derived(Math.max(arrangementMinimum, editorHeight - lowerMixerHeight - (snapshot?.candidate ? 290 : 254)));
+  const arrangementHeight = $derived(Math.max(arrangementMinimum, Math.min(arrangementLimit, Math.round((editorHeight - lowerMixerHeight) * arrangementRatio))));
+
+  function cycleEditorLayout() {
+    editorLayout = editorLayout === 'split' ? 'roll' : editorLayout === 'roll' ? 'arrangement' : 'split';
+  }
+
+  function setTheme(theme: ThemePreference) {
+    updatePreferences({ ...preferences, theme });
+  }
 
   $effect(() => {
     const data = snapshot?.conversation.settings?.data;
@@ -914,7 +927,16 @@
     const value = chord(event);
     if (!value) return;
     const id = commandIds.find(k => keys[k] === value);
-    if (!id || (input && (!event.ctrlKey && !event.metaKey && !event.altKey || ['undo','redo','redoAlt','record','play','resume','solo','mute'].includes(id)))) return;
+    if (!id) {
+      if (!input && mode.view === 'editor' && !recording) {
+        if (value === 'Alt+1') { event.preventDefault(); editorLayout = 'split'; return; }
+        if (value === 'Alt+2') { event.preventDefault(); editorLayout = 'arrangement'; return; }
+        if (value === 'Alt+3') { event.preventDefault(); editorLayout = 'roll'; return; }
+        if (value === 'Alt+M') { event.preventDefault(); lowerMixerOpen = !lowerMixerOpen; return; }
+      }
+      return;
+    }
+    if (input && (!event.ctrlKey && !event.metaKey && !event.altKey || ['undo','redo','redoAlt','record','play','resume','solo','mute'].includes(id))) return;
     if (key === ' ' && (target?.closest('button, summary, [role=option], .thread-drawer, .dock-thread-bar'))) return;
     if (recording && id !== 'settings') {
       if ((id === 'play' || id === 'record') && !busy) { event.preventDefault(); void act({ kind: 'stop_recording' }); }
@@ -1020,6 +1042,14 @@
     return transport.deviceReady && Boolean(snapshot?.project.end);
   }
 
+  const agentProjectSummary = $derived(snapshot ? {
+    name: snapshot.project.name,
+    bpm: (activeTiming?.bpmTenths ?? snapshot.project.bpmTenths) / 10,
+    meter: `${activeTiming?.timeSigNum ?? snapshot.project.timeSigNum}/${activeTiming?.timeSigDen ?? snapshot.project.timeSigDen}`,
+    playing: transport.playing || Boolean(snapshot.audition),
+    canPlay: canPlay(),
+  } : undefined);
+
   function resize(value: number) {
     sidebarWidths[mode.view] = Math.min(maxSidebar, Math.max(232, value));
   }
@@ -1057,6 +1087,11 @@
       { id: 'dock-agent', group: '工作区与走带', label: mode.view === 'editor' && mode.editorPanel === 'agent' && sidebarOpen ? '展开 Agent 主工作区' : '在编辑器中停靠对话', keywords: 'dock agent 停靠 展开', run: () => { if (mode.view === 'editor' && mode.editorPanel === 'agent' && sidebarOpen) mode.view = 'agent'; else dock(); } },
       { id: 'view-editor', group: '工作区与走带', label: '切到编辑器视图', shortcut: keys.editor, keywords: 'editor 钢琴卷帘 编排', active: mode.view === 'editor', run: () => { showEditor(); } },
       { id: 'view-mixer', group: '工作区与走带', label: '切到调音台视图', shortcut: keys.mixer, keywords: 'mixer 调音台 混音', active: mode.view === 'mixer', run: () => { mode.view = 'mixer'; } },
+      { id: 'layout-split', group: '工作区与走带', label: '编辑器：双栏视图', shortcut: 'Alt+1', keywords: 'split 双栏 编排 卷帘', active: mode.view === 'editor' && editorLayout === 'split', run: () => { showEditor(); editorLayout = 'split'; } },
+      { id: 'layout-arrangement', group: '工作区与走带', label: '编辑器：编排专注', shortcut: 'Alt+2', keywords: 'arrangement 编排 全高 专注', active: mode.view === 'editor' && editorLayout === 'arrangement', run: () => { showEditor(); editorLayout = 'arrangement'; } },
+      { id: 'layout-roll', group: '工作区与走带', label: '编辑器：卷帘专注', shortcut: 'Alt+3', keywords: 'piano roll 卷帘 全高 专注', active: mode.view === 'editor' && editorLayout === 'roll', run: () => { showEditor(); editorLayout = 'roll'; } },
+      { id: 'lower-mixer', group: '工作区与走带', label: lowerMixerOpen ? '收起底部快捷混音' : '展开底部快捷混音', shortcut: 'Alt+M', keywords: 'quick mixer lower zone 快捷混音 推子', active: lowerMixerOpen, run: () => { showEditor(); lowerMixerOpen = !lowerMixerOpen; } },
+      { id: 'cycle-theme', group: '应用', label: '切换明暗主题', keywords: 'theme dark light 主题 深色 浅色', run: () => { setTheme(preferences.theme === 'dark' ? 'light' : preferences.theme === 'light' ? 'system' : 'dark'); } },
       { id: 'play-toggle', group: '工作区与走带', label: transport.playing || playingAudition ? '停止播放' : '开始播放', shortcut: keys.play, keywords: 'play stop 播放 停止', disabled: busy || (!transport.playing && !playingAudition && !canPlay()), run: () => { void act({ kind: transport.playing || playingAudition ? 'stop' : 'play' }); } },
       { id: 'loop-toggle', group: '工作区与走带', label: activeLoop ? '关闭循环' : '开启循环', shortcut: keys.loop, keywords: 'loop 循环', disabled: busy || (!current.project.end && !candidate), run: () => { toggleLoop(); } },
       { id: 'save', group: '工作区与走带', label: '保存工程', shortcut: keys.save, keywords: 'save 保存', disabled: busy, run: () => { void act({ kind: 'save' }); } },
@@ -1266,6 +1301,15 @@
         </button>
         {#if appMenuOpen}
           <div class="app-menu popover-down-right" role="menu" aria-label="应用菜单">
+            <div class="app-menu-theme" role="group" aria-label="外观主题">
+              <span>主题</span>
+              <div class="seg-group">
+                <button type="button" aria-pressed={preferences.theme === 'system'} onclick={() => setTheme('system')}>系统</button>
+                <button type="button" aria-pressed={preferences.theme === 'light'} onclick={() => setTheme('light')}>浅色</button>
+                <button type="button" aria-pressed={preferences.theme === 'dark'} onclick={() => setTheme('dark')}>深色</button>
+              </div>
+            </div>
+            <span class="app-menu-sep" aria-hidden="true"></span>
             <button type="button" role="menuitem" disabled={!snapshot || projectSwitching} onclick={() => { appMenuOpen = false; personalPresets?.show(); }}>个人音色库</button>
             <button type="button" role="menuitem" onclick={() => openAppSettings('resources')}>
               <span>资源下载</span>{#if missingPacks}<small>缺少 {missingPacks} 个包</small>{/if}
@@ -1330,10 +1374,11 @@
           {#key activeThread?.id}
             <AgentChat language={preferences.language} predictInput={preferences.predictInput} paletteShortcut={keys.palette}
                 recoverable={Boolean(discarded || snapshot.recoverableCandidate) && !candidate} conversation={snapshot.conversation} clip={midiClip} protectedTarget={activeClip?.id} {trackNumber} tracks={snapshot.project.tracks} canCreate={snapshot.project.end === 0}
-              section={activeSection} {sections} {activeThread} {threadCommands} {otherRunning} {foreignCandidate}
+              section={activeSection} {sections} {activeThread} {threadCommands} {otherRunning} {foreignCandidate} projectSummary={agentProjectSummary}
               pending={candidate !== null && !foreignCandidate} busy={busy || recording} bind:draft bind:useSelection review={pendingReview} {timeline}
               selectedIds={selection.notes} {knownClips} {agentSelection} {agentConnections} onSettings={() => agentSettings?.show()} onUsage={() => agentUsage?.show()}
               onPalette={() => commandPalette?.show()} onSelectThread={selectThread} onToggleThreads={conversations ? toggleThreadDrawer : undefined} threadsOpen={drawerOpen}
+              onTogglePlay={() => void act({ kind: transport.playing || snapshot?.audition ? 'stop' : 'play' })}
               onBindScope={bindAgentScope} onAct={act} onReview={showDiff} onAnchor={locateAnchor} onEditor={() => showEditor()} />
           {/key}
         </main>
@@ -1341,21 +1386,49 @@
         <Mixer plugins={snapshot.plugins} pluginInfo={snapshot.pluginInfo} tracks={tracksWithPeaks} trackId={selection.track} {transport} masterEffects={snapshot.project.masterEffects}
           masterDb={snapshot.project.masterDb} parameters={snapshot.pluginParameters} busy={busy || recording} onAct={act} onMixPreview={previewMix} onInspect={inspectMixTrack} />
       {:else}
-        <main class="editor-main" bind:clientHeight={editorHeight} style:--arrangement-height={`${Math.min(arrangementHeight, arrangementLimit)}px`}>
-          <div class="panel arrangement-dock">
-            <Arrangement playing={transport.playing} loopback={snapshot.loopback} assets={snapshot.assets} project={snapshot.project} tracks={tracksWithPeaks} end={snapshot.project.end} timelineLimit={snapshot.project.timelineEnd} tick={transport.tick} trackId={selection.track} {loopRange} onLoopRange={changeLoopRange}
-              {sections} {sectionId} onSection={selectSection} clipId={selection.clip} busy={busy || recording} pluginParameters={snapshot.pluginParameters}
-              {timeline}
-              onSelect={(track, clip) => { sectionId = null; select(track, clip); }} onAct={act} onMixPreview={previewMix} onImport={importMedia}
-              canHum={canRecord && hummingAvailable && !snapshot.trackInputs.length} canTranscribe={hummingAvailable} />
-          </div>
-          <SplitHandle axis="y" label="调整编排区高度" onDelta={(delta) => { arrangementHeight = Math.max(arrangementMinimum, Math.min(arrangementLimit, Math.min(arrangementHeight, arrangementLimit) + delta)); }} />
+        <main class="editor-main" class:layout-arrangement={editorLayout === 'arrangement'} class:layout-roll={editorLayout === 'roll'} class:with-lower-mixer={lowerMixerOpen}
+          bind:clientHeight={editorHeight} style:--arrangement-height={`${arrangementHeight}px`}>
+          {#if editorLayout !== 'roll'}
+            <div class="panel arrangement-dock">
+              <Arrangement playing={transport.playing} loopback={snapshot.loopback} assets={snapshot.assets} project={snapshot.project} tracks={tracksWithPeaks} end={snapshot.project.end} timelineLimit={snapshot.project.timelineEnd} tick={transport.tick} trackId={selection.track} {loopRange} onLoopRange={changeLoopRange}
+                {sections} {sectionId} onSection={selectSection} clipId={selection.clip} busy={busy || recording} pluginParameters={snapshot.pluginParameters}
+                {timeline}
+                onSelect={(track, clip) => { sectionId = null; select(track, clip); }} onAct={act} onMixPreview={previewMix} onImport={importMedia}
+                canHum={canRecord && hummingAvailable && !snapshot.trackInputs.length} canTranscribe={hummingAvailable} />
+            </div>
+          {/if}
+          {#if editorLayout === 'split'}
+            <SplitHandle axis="y" label="调整编排区高度（双击切换专注布局）" onReset={cycleEditorLayout} onDelta={(delta) => {
+              const usable = Math.max(1, editorHeight - lowerMixerHeight);
+              const next = Math.max(arrangementMinimum, Math.min(arrangementLimit, arrangementHeight + delta));
+              arrangementRatio = next / usable;
+            }} />
+          {/if}
+          {#if editorLayout !== 'arrangement'}
           <div class="roll-panel panel">
             {#if candidate}
               <ReviewBar {candidate} audition={snapshot.audition} auditionSolo={Boolean(auditionConfig?.solo)} {transport} busy={busy || recording}
-                {timeline} onAct={act} onCompare={showDiff} />
-            {/if}
-            {#if follow.current}
+                {timeline} onAct={act} onCompare={showDiff}>
+                {#snippet controls()}
+                  {#if follow.current}
+                    <span class="follow-inline" data-clip={follow.current.clip.id} data-notes={follow.current.clip.notes.length}>
+                      <span class="follow-tag">{follow.current.token ? '制作预览' : '编辑候选'}</span>
+                      {#if follow.choices.length > 1}
+                        <select aria-label="候选片段" value={follow.current.clip.id} onchange={event => follow.choose(Number(event.currentTarget.value), openTake)}>
+                          {#each follow.choices as take}
+                            <option value={take.clip.id}>#{take.group} · {take.title}</option>
+                          {/each}
+                        </select>
+                      {/if}
+                      <span class="follow-title" title={follow.current.title}>{follow.current.title}</span>
+                      {#if follow.total}<span class="mono">{follow.count}/{follow.total}</span>{/if}
+                      {#if follow.paused}<button type="button" class="plain" onclick={resumeFollow}>继续跟随</button>{/if}
+                      <button type="button" class="plain" onclick={() => follow.stop(true)}>返回工程</button>
+                    </span>
+                  {/if}
+                {/snippet}
+              </ReviewBar>
+            {:else if follow.current}
               <div class="follow-strip" data-clip={follow.current.clip.id} data-notes={follow.current.clip.notes.length}>
                 <strong>{follow.current.token ? '制作预览' : '编辑候选'}</strong>
                 {#if follow.choices.length > 1}
@@ -1461,6 +1534,15 @@
             {/key}
             {/if}
           </div>
+          {/if}
+          {#if lowerMixerOpen}
+            <QuickMixer tracks={tracksWithPeaks} trackId={selection.track} {transport} masterDb={snapshot.project.masterDb}
+              busy={busy || recording}
+              onSelect={(track) => { sectionId = null; select(track.id, track.clips[0]?.id ?? null); }}
+              onAct={act} onMixPreview={previewMix}
+              onOpenMixer={() => { mode.view = 'mixer'; }}
+              onClose={() => { lowerMixerOpen = false; }} />
+          {/if}
         </main>
       {/if}
 
@@ -1662,6 +1744,26 @@
           {#if hintStore.active.shortcut}<kbd class="mono">{hintStore.active.shortcut}</kbd>{/if}
         </span>
       {/if}
+      {#if mode.view === 'editor'}
+        <div class="status-editor-controls" role="group" aria-label="编辑器布局">
+          <div class="seg-group status-layout-seg">
+            <button type="button" aria-pressed={editorLayout === 'split'}
+              use:hint={{ title: '双栏视图', detail: '同时显示编排区与钢琴卷帘', shortcut: 'Alt+1' }}
+              onclick={() => { editorLayout = 'split'; }}>双栏</button>
+            <button type="button" aria-pressed={editorLayout === 'arrangement'}
+              use:hint={{ title: '编排专注', detail: '全高显示多轨编排区', shortcut: 'Alt+2' }}
+              onclick={() => { editorLayout = 'arrangement'; }}>编排</button>
+            <button type="button" aria-pressed={editorLayout === 'roll'}
+              use:hint={{ title: '卷帘专注', detail: '全高显示钢琴卷帘或音频编辑器', shortcut: 'Alt+3' }}
+              onclick={() => { editorLayout = 'roll'; }}>卷帘</button>
+          </div>
+          <button type="button" class="status-mixer-btn" aria-pressed={lowerMixerOpen}
+            use:hint={{ title: lowerMixerOpen ? '收起底部快捷混音' : '展开底部快捷混音', detail: '在编辑器下方快速调整各轨推子、静音与独奏', shortcut: 'Alt+M' }}
+            onclick={() => { lowerMixerOpen = !lowerMixerOpen; }}>
+            <Icon name="sliders" size={12} /><span>快捷混音</span>
+          </button>
+        </div>
+      {/if}
       <span class="status-right mono">
         {#if activeClip}选区：全曲{barSpan(activeClip.start, activeClip.start + activeClip.length, timeline)}
         {:else if activeSection}段落：{activeSection.name}
@@ -1833,7 +1935,7 @@
     z-index: 40;
     display: grid;
     gap: 2px;
-    min-width: 176px;
+    min-width: 216px;
     padding: 5px;
     background: var(--glass);
     backdrop-filter: blur(16px);
@@ -1867,6 +1969,11 @@
     border-radius: 3px;
     padding: 0 4px;
   }
+  .app-menu-theme { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 4px 7px; font-size: 12px; color: var(--subtle); }
+  .app-menu-theme > span { white-space: nowrap; flex-shrink: 0; }
+  .app-menu-theme .seg-group { flex: none; }
+  .app-menu-theme .seg-group button { width: auto; min-height: 22px; padding: 1px 7px; font-size: 11.5px; }
+  .app-menu-sep { height: 1px; margin: 3px 4px; background: var(--line-soft); }
   .workspace { position: relative; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); padding: 8px; }
   .workspace.with-sidebar { grid-template-columns: minmax(0, 1fr) 8px var(--sidebar); }
   .workspace.with-threads { grid-template-columns: 232px minmax(0, 1fr); }
@@ -1886,6 +1993,14 @@
   .thread-drawer-overlay > :global(.thread-drawer) { box-shadow: var(--shadow-popover); }
   .agent-main, .editor-main, .sidebar, .roll-panel { min-width: 0; min-height: 0; }
   .editor-main { display: grid; grid-template-rows: var(--arrangement-height) 8px minmax(0,1fr); overflow: hidden; }
+  .editor-main.with-lower-mixer { grid-template-rows: var(--arrangement-height) 8px minmax(0,1fr) 152px; }
+  .editor-main.layout-arrangement, .editor-main.layout-roll { grid-template-rows: minmax(0, 1fr); }
+  .editor-main.layout-arrangement.with-lower-mixer, .editor-main.layout-roll.with-lower-mixer { grid-template-rows: minmax(0, 1fr) 152px; }
+  .follow-inline { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 5px; padding-left: 8px; border-left: 1px solid var(--selection-line); font-size: 11.5px; min-width: 0; }
+  .follow-tag { padding: 1px 6px; border-radius: 4px; background: var(--selection); color: var(--brand-text); font-weight: 600; white-space: nowrap; }
+  .follow-inline select { max-width: 150px; min-height: 22px; padding: 1px 22px 1px 6px; font-size: 11.5px; }
+  .follow-title { max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--subtle); }
+  .follow-inline button { min-height: 22px; padding: 1px 5px; font-size: 11.5px; }
   .diff-main { display: flex; flex-direction: column; gap: 8px; overflow: auto; }
   .arrangement-dock { min-height: 0; overflow: auto; }
   .follow-switch[aria-pressed="true"], .follow-strip strong { color: var(--brand-text); }
@@ -1906,6 +2021,9 @@
   .context-actions { display: grid; gap: 6px; margin-top: 4px; }
   .context-actions button { width: 100%; justify-content: center; }
   .pane-tabs { display: flex; align-items: center; justify-content: space-between; gap: 4px; padding: 8px; min-width: 0; border-bottom: 1px solid var(--line-soft); }
+  .pane-tabs .switcher { min-width: 0; }
+  .pane-tabs .switcher button { padding-inline: 8px; }
+  .pane-tabs > button { flex-shrink: 0; white-space: nowrap; }
   .dock-thread-bar { flex: 0 0 38px; display: grid; grid-template-columns: minmax(0, 1fr) 28px; gap: 6px; align-items: center; min-width: 0; padding-inline: 8px; border-bottom: 1px solid var(--line-soft); }
   .dock-thread-bar select { width: 100%; min-width: 0; min-height: 28px; text-overflow: ellipsis; }
   .dock-thread-bar button { display: grid; place-items: center; padding: 0; }
@@ -1921,6 +2039,10 @@
     .statusbar > .hint-corner { display: none; }
   }
   .status-right { margin-left: auto; color: var(--subtle); font-size: 11.5px; }
+  .status-editor-controls { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .status-editor-controls + .status-right { margin-left: 6px; }
+  .status-layout-seg > button { min-height: 20px; padding: 0 7px; font-size: 11px; }
+  .status-mixer-btn { display: inline-flex; align-items: center; gap: 4px; min-height: 22px; padding: 1px 8px; font-size: 11px; }
   .unsaved { color: var(--warning-ink, var(--warning)); font-weight: 600; }
   .sync-state { display: flex; align-items: center; gap: 6px; }
   .sync-state i { width: 7px; height: 7px; border-radius: 50%; background: var(--success); }

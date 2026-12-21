@@ -1,10 +1,11 @@
 <script lang="ts">
-  let { axis, label, onDelta }: { axis: 'x' | 'y'; label: string; onDelta: (delta: number) => void } = $props();
+  let { axis, label, onDelta, onReset }: { axis: 'x' | 'y'; label: string; onDelta: (delta: number) => void; onReset?: () => void } = $props();
   let last = 0;
   const coordinate = (event: PointerEvent) => axis === 'x' ? event.clientX : event.clientY;
 </script>
 
 <button class="split-handle" class:vertical={axis === 'y'} aria-label={label} title={label}
+  ondblclick={() => onReset?.()}
   onpointerdown={(event) => {
     if (event.button !== 0) return;
     last = coordinate(event);

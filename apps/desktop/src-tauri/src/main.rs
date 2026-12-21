@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 mod live;
 mod projects;
 mod resources;
+mod window_state;
 
 struct Desktop {
     app: tauri::AppHandle,
@@ -19,6 +20,7 @@ struct Desktop {
     project: PathBuf,
     opened: Option<StudioSession>,
     recent: projects::RecentProjects,
+    window: window_state::WindowState,
 }
 
 thread_local! {
@@ -395,6 +397,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let data = std::path::absolute(installed_data_directory().unwrap_or_else(|| PathBuf::from(".barstride")))?;
     let recent = projects::RecentProjects::new(&data);
+    let saved_window = window_state::WindowState::load(&data);
     let first = if first.as_deref().is_some_and(|a| a == "--safe-plugins") { args.next() } else { first };
     let project = first.map(PathBuf::from).or_else(|| recent.available().into_iter().next())
         .unwrap_or_else(|| data.join("studio/project.bar"));
@@ -404,11 +407,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .setup(move |app| {
             SESSION.with(|slot| *slot.borrow_mut() = Some(Desktop {
                 app: app.handle().clone(), bridge: None,
-                data, project, opened: None, recent,
+                data, project, opened: None, recent, window: saved_window,
             }));
-            tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
+            let config = &app.config().app.windows[0];
+            let min_logical = (config.min_width.unwrap_or(800.0), config.min_height.unwrap_or(560.0));
+            let window = tauri::WebviewWindowBuilder::from_config(app, config)?
+                .visible(false)
                 .data_directory(profile.clone())
                 .build()?;
+            let _ = with_desktop(|desktop| {
+                desktop.window.apply(&window, min_logical);
+                Ok(())
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -449,20 +459,57 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ])
         .build(tauri::generate_context!())?;
     app.run(|app, event| {
+        use tauri::Manager;
+        let main_label = &app.config().app.windows[0].label;
         match event {
+            tauri::RunEvent::WindowEvent {
+                label,
+                event: tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_),
+                ..
+            } if &label == main_label => {
+                if let Some(window) = app.get_webview_window(&label) {
+                    let _ = with_desktop(|desktop| {
+                        desktop.window.capture(&window);
+                        Ok(())
+                    });
+                }
+            }
             tauri::RunEvent::WindowEvent {label,event:tauri::WindowEvent::CloseRequested {api,..},..}
-                if label==app.config().app.windows[0].label => {
-                if !confirm_close(app) { api.prevent_close(); }
+                if &label == main_label => {
+                if let Some(window) = app.get_webview_window(&label) {
+                    let _ = with_desktop(|desktop| {
+                        desktop.window.capture(&window);
+                        Ok(())
+                    });
+                }
+                if !confirm_close(app) {
+                    api.prevent_close();
+                } else {
+                    let _ = with_desktop(|desktop| {
+                        desktop.window.save();
+                        Ok(())
+                    });
+                }
             }
             tauri::RunEvent::ExitRequested {api,..} => {
-                if !confirm_close(app) { api.prevent_exit(); }
+                if !confirm_close(app) {
+                    api.prevent_exit();
+                } else {
+                    let _ = with_desktop(|desktop| {
+                        desktop.window.save();
+                        Ok(())
+                    });
+                }
             }
             tauri::RunEvent::Exit => {
-            SESSION.with(|slot| {
-                if let Some(Desktop { opened: Some(mut session), .. }) = slot.borrow_mut().take() {
-                    session.close();
-                }
-            });
+                SESSION.with(|slot| {
+                    if let Some(mut desktop) = slot.borrow_mut().take() {
+                        desktop.window.save();
+                        if let Some(mut session) = desktop.opened.take() {
+                            session.close();
+                        }
+                    }
+                });
             }
             _ => {}
         }

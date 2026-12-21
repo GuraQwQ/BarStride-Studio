@@ -13,25 +13,25 @@ const RULER_HEIGHT = 24;
 const VELOCITY_HEIGHT = 58;
 
 const lightColors = {
-  paper: '#ffffff', blackRow: '#faf9f8', whiteKey: '#ffffff', blackKey: '#2b2a29',
-  keyBorder: '#e1dfdd', inScale: '#eff6fc',
-  ink: '#201f1e', subtle: '#605e5c', barLine: '#d2d0ce', beat: '#e4e2e0', subdivision: '#f2f1f0',
-  rowLine: '#eceae8', note: '#6aaae8', noteRgb: '88 162 232', noteBorder: '#4e91d4',
+  paper: '#ffffff', blackRow: '#f5f4f2', whiteKey: '#ffffff', blackKey: '#252423',
+  keyBorder: '#dbd9d6', inScale: '#edf5fc',
+  ink: '#201f1e', subtle: '#605e5c', barLine: '#bfbdb9', beat: '#dedcd8', subdivision: '#efeeec',
+  rowLine: '#eae8e5', note: '#5b9fe3', noteRgb: '82 154 226', noteBorder: '#3b7fc4',
   blue: '#0078d4', blueDeep: '#005fa8', noteText: '#201f1e', selectedText: '#ffffff', candidateText: '#ffffff',
   focus: '#005299', original: '#605e5c', originalFill: '#f3f2f1',
-  ghost: '#d2d0ce', selection: 'rgb(0 120 212 / 14%)', removed: '#c42b1c', removedFill: '#fde7e9',
+  ghost: '#c8c6c4', selection: 'rgb(0 120 212 / 14%)', removed: '#c42b1c', removedFill: '#fde7e9',
   pillBg: '#ffffff', pillBorder: '#0078d4',
 };
 
 const darkColors = {
-  paper: '#1b1e24', blackRow: '#15181d', whiteKey: '#252932', blackKey: '#101216',
-  keyBorder: '#2d313a', inScale: '#1c2b3d',
-  ink: '#eef0f4', subtle: '#9ea5b2', barLine: '#3a404c', beat: '#2a2f39', subdivision: '#21252e',
-  rowLine: '#232730', note: '#4a98e6', noteRgb: '78 148 220', noteBorder: '#72b4f5',
+  paper: '#1b1f26', blackRow: '#14171d', whiteKey: '#2b303b', blackKey: '#0e1014',
+  keyBorder: '#353b47', inScale: '#1c2d42',
+  ink: '#eef0f4', subtle: '#a1a8b6', barLine: '#4a5364', beat: '#2f3542', subdivision: '#222732',
+  rowLine: '#252a35', note: '#4b9cf0', noteRgb: '75 156 240', noteBorder: '#82c0ff',
   blue: '#52a9f5', blueDeep: '#2072c6', noteText: '#eef0f4', selectedText: '#ffffff', candidateText: '#0b1623',
-  focus: '#86c8ff', original: '#9ea5b2', originalFill: '#24272f',
-  ghost: '#4a5262', selection: 'rgb(82 169 245 / 22%)', removed: '#f37680', removedFill: 'rgb(243 118 128 / 20%)',
-  pillBg: '#232730', pillBorder: '#52a9f5',
+  focus: '#86c8ff', original: '#a8b0be', originalFill: '#282d37',
+  ghost: '#566074', selection: 'rgb(82 169 245 / 24%)', removed: '#f37680', removedFill: 'rgb(243 118 128 / 22%)',
+  pillBg: '#242934', pillBorder: '#52a9f5',
 };
 
 const colors = new Proxy(lightColors, {
