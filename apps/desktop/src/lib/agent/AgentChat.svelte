@@ -22,7 +22,7 @@
   type Anchor = NonNullable<Entry['target']>;
   type ScopeTarget = { kind: 'section'; sectionId: number } | { kind: 'clip'; trackId: number; clipId: number } | { kind: 'project' };
   type ProjectSummary = { name: string; bpm: number; meter: string; playing: boolean; canPlay: boolean };
-  let { language = 'zh-CN', predictInput = false, paletteShortcut = 'Ctrl+K', recoverable = false,
+  let { language = 'zh-CN', predictInput = false, showStarterPrompts = false, paletteShortcut = 'Ctrl+K', recoverable = false,
     conversation, clip, protectedTarget, trackNumber, tracks = [], section, sections, canCreate, pending, busy, timeline, selectedIds, docked = false,
     draft = $bindable(), useSelection = $bindable(), knownClips, agentSelection, agentConnections, review,
     activeThread, threadCommands = [], otherRunning, foreignCandidate, threadsOpen = false, projectSummary,
@@ -34,6 +34,7 @@
     sections: Section[];
     language?: 'zh-CN' | 'en';
     predictInput?: boolean;
+    showStarterPrompts?: boolean;
     paletteShortcut?: string;
     recoverable?: boolean;
     trackNumber: number;
@@ -802,7 +803,7 @@
                 <div class="studio-context-pill" aria-label="当前工程概览">
                   <strong title={projectSummary.name}>{projectSummary.name}</strong>
                   <span class="ctx-sep" aria-hidden="true">·</span>
-                  <span class="mono">{tracks.length} 轨</span>
+                  <span class="mono">{tracks.length} 条轨道</span>
                   <span class="ctx-sep" aria-hidden="true">·</span>
                   <span class="mono">{projectSummary.bpm} BPM {projectSummary.meter}</span>
                   {#if onTogglePlay}
@@ -814,14 +815,16 @@
                   <button type="button" class="pill-btn" onclick={onEditor}>打开编辑器</button>
                 </div>
               {/if}
-              <div class="starter-grid" aria-label="快速起手模板">
-                {#each starterCards as card (card.tag)}
-                  <button type="button" class="starter-card" disabled={busy} onclick={() => fill(card.prompt, 'edit')}>
-                    <span class="starter-tag">{card.tag}</span>
-                    <strong>{card.title}</strong>
-                  </button>
-                {/each}
-              </div>
+              {#if showStarterPrompts}
+                <div class="starter-grid" aria-label="快速起手模板">
+                  {#each starterCards as card (card.tag)}
+                    <button type="button" class="starter-card" disabled={busy} onclick={() => fill(card.prompt, 'edit')}>
+                      <span class="starter-tag">{card.tag}</span>
+                      <strong>{card.title}</strong>
+                    </button>
+                  {/each}
+                </div>
+              {/if}
             </div>
           {/if}
         {/if}

@@ -2383,4 +2383,6 @@ export const english: Readonly<Record<string, string>> = {
   "卷帘专注": "Piano roll focus",
   "全高显示钢琴卷帘或音频编辑器": "Show full-height piano roll or audio editor",
   "在编辑器下方快速调整各轨推子、静音与独奏": "Adjust track faders, mute, and solo below the editor",
+  "新对话展示推荐需求候选": "Show starter prompts in new chats",
+  "在空白制作对话首屏显示起稿、变奏、混音诊断等快捷起手卡片。": "Show quick starter cards such as drafting, variation, and mix check on empty chat screens.",
 };

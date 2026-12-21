@@ -1372,7 +1372,7 @@
       {:else if mode.view === 'agent'}
         <main class="agent-main panel">
           {#key activeThread?.id}
-            <AgentChat language={preferences.language} predictInput={preferences.predictInput} paletteShortcut={keys.palette}
+            <AgentChat language={preferences.language} predictInput={preferences.predictInput} showStarterPrompts={preferences.showStarterPrompts} paletteShortcut={keys.palette}
                 recoverable={Boolean(discarded || snapshot.recoverableCandidate) && !candidate} conversation={snapshot.conversation} clip={midiClip} protectedTarget={activeClip?.id} {trackNumber} tracks={snapshot.project.tracks} canCreate={snapshot.project.end === 0}
               section={activeSection} {sections} {activeThread} {threadCommands} {otherRunning} {foreignCandidate} projectSummary={agentProjectSummary}
               pending={candidate !== null && !foreignCandidate} busy={busy || recording} bind:draft bind:useSelection review={pendingReview} {timeline}
@@ -1609,7 +1609,7 @@
               {/if}
               <div class="docked-chat">
                 {#key activeThread?.id}
-                  <AgentChat language={preferences.language} predictInput={preferences.predictInput} paletteShortcut={keys.palette}
+                  <AgentChat language={preferences.language} predictInput={preferences.predictInput} showStarterPrompts={preferences.showStarterPrompts} paletteShortcut={keys.palette}
                 recoverable={Boolean(discarded || snapshot.recoverableCandidate) && !candidate} conversation={snapshot.conversation} clip={midiClip} protectedTarget={activeClip?.id} {trackNumber} tracks={snapshot.project.tracks} canCreate={snapshot.project.end === 0}
                     section={activeSection} {sections} {activeThread} {threadCommands} {otherRunning} {foreignCandidate}
                     pending={candidate !== null && !foreignCandidate} busy={busy || recording} docked bind:draft bind:useSelection {timeline}

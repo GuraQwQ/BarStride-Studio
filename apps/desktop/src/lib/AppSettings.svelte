@@ -92,7 +92,7 @@
   const isDefault = $derived(
     (!limits || limits.batch === 12 && limits.candidate === 64)
     && preferences.language === DEFAULT_PREFERENCES.language
-    && !preferences.asyncQuestions && preferences.notifications && preferences.followAgent && !preferences.predictInput
+    && !preferences.asyncQuestions && preferences.notifications && preferences.followAgent && !preferences.predictInput && !preferences.showStarterPrompts
     && commandIds.every(id => preferences.shortcuts[id] === defaults[id])
     && preferences.defaultView === DEFAULT_PREFERENCES.defaultView
     && preferences.keyboardOctave === DEFAULT_PREFERENCES.keyboardOctave
@@ -273,6 +273,10 @@
             <label class="field-row">
               <span class="field-label"><strong>预测输入</strong><small>由当前模型根据对话和可用的工程记忆建议下一条指令。仅在采纳后填入，不自动发送。</small></span>
               <input type="checkbox" role="switch" checked={preferences.predictInput} onchange={e => update({predictInput: e.currentTarget.checked})} />
+            </label>
+            <label class="field-row">
+              <span class="field-label"><strong>新对话展示推荐需求候选</strong><small>在空白制作对话首屏显示起稿、变奏、混音诊断等快捷起手卡片。</small></span>
+              <input type="checkbox" role="switch" checked={preferences.showStarterPrompts} onchange={e => update({showStarterPrompts: e.currentTarget.checked})} />
             </label>
           </div>
           <button class="plain" onclick={() => {dialog.close(); onModels()}}>模型与连接设置</button>

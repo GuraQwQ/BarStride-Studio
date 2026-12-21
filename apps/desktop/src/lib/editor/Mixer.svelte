@@ -452,7 +452,8 @@
   .rack-head { display: flex; gap: 3px; }
   .rack-head .effects { flex: 1; min-width: 0; padding-inline: 2px; }
   .rack-toggle { padding-inline: 5px; }
-  .mixer:has(.rack-list) .rack { min-height: 98px; }
+  .mixer:has(.rack-list) .rack { min-height: 58px; }
+  .mixer[data-density="expanded"] .rack { min-height: 98px; }
   .rack-list { display: grid; align-content: start; min-width: 0; gap: 3px; margin-top: 5px; max-height: 92px; overflow: auto; }
   .rack-list.compact-rack { max-height: 76px; }
   .slot { display: flex; align-items: center; gap: 5px; min-width: 0; min-height: 22px; max-width: 100%; padding: 2px 6px; font-size: 11.5px; text-align: left; }

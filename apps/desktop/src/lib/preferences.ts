@@ -11,6 +11,7 @@ export interface AppPreferences {
   notifications: boolean;
   followAgent: boolean;
   predictInput: boolean;
+  showStarterPrompts: boolean;
   shortcuts: Shortcuts;
   defaultView: DefaultView;
   keyboardOctave: number;
@@ -28,6 +29,7 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
   notifications: true,
   followAgent: true,
   predictInput: false,
+  showStarterPrompts: false,
   shortcuts: defaults,
   defaultView: 'agent',
   keyboardOctave: 4,
@@ -58,6 +60,7 @@ export function normalizePreferences(raw: unknown): AppPreferences {
     notifications: data.notifications !== false,
     followAgent: data.followAgent !== false,
     predictInput: data.predictInput === true,
+    showStarterPrompts: data.showStarterPrompts === true,
     shortcuts: normalizeShortcuts(data.shortcuts),
     defaultView,
     keyboardOctave: clampInt(data.keyboardOctave, 0, 6, DEFAULT_PREFERENCES.keyboardOctave),
