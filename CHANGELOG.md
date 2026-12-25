@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.1.0-alpha.3 · Windows x64
+
+- Start maximized on first launch while preserving the title bar and taskbar, and remember window position, size and maximized state across restarts with multi-monitor bounds checks.
+- Add editor focus layouts (Split / Arrange / Roll via `Alt+1/2/3` or split-handle double-click), a collapsible lower-zone Quick Mixer drawer (`Alt+M`), and inline follow controls inside the candidate review bar.
+- Increase mixer strip information density with live FX slots, send bars, a compact selected-track signal card and master FX previews.
+- Add a one-click theme switcher (`System / Light / Dark`) in the app menu, calibrate light and dark piano-roll grid contrast, add a compact project overview bar to the Agent launchpad, and add an opt-in **Show starter prompts in new chats** toggle (off by default) under **Settings → Agent**.
 - Correct, remove and add notes inside an audio selection. Compare the source with the proposed MIDI on the same timeline.
 - Export a full candidate preview without accepting edits. Check local assets, instrument samples, plug-in authorization and frozen-track dependencies before delivery.
 - Reuse identical audio-only stems within one export. Preserve unaffected clip identities during linked take changes.

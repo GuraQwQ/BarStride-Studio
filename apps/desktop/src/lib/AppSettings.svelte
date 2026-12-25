@@ -358,7 +358,7 @@
             </div>
             <div>
               <h3>BarStride Studio</h3>
-              <p class="about-version mono">版本 {info?.version ?? '0.1.0-alpha.2'}</p>
+              <p class="about-version mono">版本 {info?.version ?? '0.1.0-alpha.3'}</p>
               <p class="about-desc">Agent-first 独立桌面音乐制作工作台。</p>
             </div>
           </div>

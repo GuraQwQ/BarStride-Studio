@@ -8,7 +8,7 @@
 
 **开发者预览版 · Windows x64 · 简体中文与英文界面 · AGPL-3.0-only**
 
-[下载 Windows x64 预览版 · v0.1.0-alpha.2 · 未签名](https://github.com/GuraQwQ/BarStride-Studio/releases/tag/v0.1.0-alpha.2)
+[下载 Windows x64 预览版 · v0.1.0-alpha.3 · 未签名](https://github.com/GuraQwQ/BarStride-Studio/releases/tag/v0.1.0-alpha.3)
 
 源码开发版支持媒体池检索和拖放、录音分层、工程轨道模板、带锚点片段的拆分与循环，以及显式 MIDI 通道、Bank 和 Program。CLI 可按 30 秒块继续转录。保存升级到格式 11，使用旧版回退前请先备份原工程、会话和媒体目录。
 

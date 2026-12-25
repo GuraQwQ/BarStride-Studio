@@ -8,7 +8,7 @@
 
 **Developer preview · Windows x64 · English & 简体中文 · AGPL-3.0-only**
 
-[Windows x64 · v0.1.0-alpha.2 · unsigned](https://github.com/GuraQwQ/BarStride-Studio/releases/tag/v0.1.0-alpha.2)
+[Windows x64 · v0.1.0-alpha.3 · unsigned](https://github.com/GuraQwQ/BarStride-Studio/releases/tag/v0.1.0-alpha.3)
 
 ![Original and proposed MIDI side by side. The proposed A5 pickup appears at the end of bar eight.](docs/screenshots/compare-en.png)
 
