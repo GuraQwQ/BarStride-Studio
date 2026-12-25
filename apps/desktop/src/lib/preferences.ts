@@ -34,7 +34,7 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
   defaultView: 'agent',
   keyboardOctave: 4,
   keyboardVelocity: 96,
-  theme: 'system',
+  theme: 'dark',
   motion: 'system',
   density: 'comfortable',
 };
@@ -49,7 +49,7 @@ export function normalizePreferences(raw: unknown): AppPreferences {
   const defaultView: DefaultView =
     data.defaultView === 'editor' || data.defaultView === 'mixer' ? data.defaultView : 'agent';
   const theme: ThemePreference =
-    data.theme === 'light' || data.theme === 'dark' ? data.theme : 'system';
+    data.theme === 'light' || data.theme === 'system' ? data.theme : 'dark';
   const motion: MotionPreference =
     data.motion === 'full' || data.motion === 'reduced' ? data.motion : 'system';
   const density: DensityPreference =

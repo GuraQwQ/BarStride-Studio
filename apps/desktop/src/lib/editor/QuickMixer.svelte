@@ -1,27 +1,75 @@
 <script lang="ts">
-  import type { Mix, StudioAction, Track, Transport } from '../studio';
+  import { builtinEffects, type BuiltinEffect, type EffectSource, type Mix, type Snapshot, type StudioAction, type Track, type TrackEffect, type Transport } from '../studio';
   import Icon from '../ui/Icon.svelte';
   import LevelMeter from '../ui/LevelMeter.svelte';
+  import InstrumentMacroControl from './InstrumentMacroControl.svelte';
   import { hint } from '../ui/hint.svelte';
 
-  let { tracks, trackId, transport, masterDb, busy, onSelect, onAct, onMixPreview, onOpenMixer, onClose }: {
+  let { tracks, trackId, transport, masterDb, plugins = [], pluginInfo = [], parameters = null, busy, onSelect, onInspect, onAct, onMixPreview, onOpenMixer, onClose }: {
     tracks: Track[];
     trackId: number | null;
     transport: Transport;
     masterDb: number;
+    plugins?: Snapshot['plugins'];
+    pluginInfo?: Snapshot['pluginInfo'];
+    parameters?: Snapshot['pluginParameters'];
     busy: boolean;
     onSelect: (track: Track) => void;
+    onInspect?: (track: Track) => void;
     onAct: (action: StudioAction) => Promise<boolean>;
     onMixPreview: (track: number, mix: Mix) => void;
     onOpenMixer: () => void;
     onClose: () => void;
   } = $props();
 
+  let tab = $state<'mixer' | 'devices'>('mixer');
+  let effectChoice = $state('equaliser');
   let previewDb = $state<Record<number, number>>({});
   let masterPreview = $state<number | null>(null);
   const shownMaster = $derived(masterPreview ?? masterDb);
+  const activeTrack = $derived(tracks.find(item => item.id === trackId) ?? tracks[0] ?? null);
+  const activeTrackIndex = $derived(activeTrack ? tracks.findIndex(item => item.id === activeTrack.id) : -1);
+  const activeTrackLabel = $derived(activeTrack
+    ? activeTrack.name || `${activeTrack.kind === 'bus' ? 'Bus ' : activeTrack.kind === 'audio' ? '音频轨 ' : 'MIDI 轨 '}${activeTrackIndex + 1}`
+    : '');
   const fillOf = (db: number) => `${Math.min(100, Math.max(0, ((db + 60) / 66) * 100)).toFixed(1)}%`;
   const formatLufs = (lufs: number | null) => lufs != null && Number.isFinite(lufs) && lufs > -70 ? lufs.toFixed(1) : '−∞';
+  const basename = (path: string) => path.split(/[\\/]/).at(-1) ?? path;
+
+  function effectLabel(track: Track, effect: TrackEffect): string {
+    if (effect.type === 'builtin') return builtinEffects[effect.effect];
+    return pluginInfo.find(item => item.track === track.id && item.slot === effect.id)?.name ?? basename(effect.path);
+  }
+
+  function isEffectBypassed(track: Track, effectId: number): boolean {
+    const lane = track.mixAutomation.find(item => item.target.kind === 'bypass' && item.target.effect_id === effectId);
+    return Boolean(lane?.points.length && lane.points[0].value >= 0.5);
+  }
+
+  function toggleBypass(track: Track, effectId: number) {
+    const bypassed = isEffectBypassed(track, effectId);
+    void onAct({
+      kind: 'set_mix_automation',
+      track: track.id,
+      target: { kind: 'bypass', effect_id: effectId },
+      points: bypassed ? [] : [{ tick: 0, value: 1, curve: 'step' }],
+    });
+  }
+
+  async function addDeviceEffect(track: Track) {
+    const choice = effectChoice;
+    if (!choice) return;
+    const plugin = plugins.find(item => !item.instrument && item.class_uid === choice);
+    const source: EffectSource | null = Object.hasOwn(builtinEffects, choice)
+      ? { type: 'builtin', effect: choice as BuiltinEffect }
+      : plugin ? { type: 'vst3', path: plugin.path, class_uid: choice } : null;
+    if (source) await onAct({ kind: 'add_effect', track: track.id, ...source });
+  }
+
+  function openEffectParameters(track: Track, effectId: number) {
+    void onAct({ kind: 'get_plugin_parameters', track: track.id, instrument: false, effectId });
+    onInspect?.(track);
+  }
 
   function shownDb(track: Track) {
     return previewDb[track.id] ?? track.mix.db;
@@ -50,76 +98,202 @@
   }
 </script>
 
-<section class="quick-mixer panel" aria-label="底部快捷混音">
+<section class="quick-mixer panel" aria-label="底部快捷面板">
   <header class="qm-head">
-    <span class="qm-title"><Icon name="sliders" size={13} />快捷混音</span>
-    <span class="qm-count">{tracks.length} 条轨道</span>
+    <div class="seg-group qm-tabs" role="group" aria-label="底部面板视图">
+      <button type="button" aria-pressed={tab === 'mixer'} onclick={() => { tab = 'mixer'; }}>
+        <Icon name="sliders" size={12} />快捷混音
+      </button>
+      <button type="button" aria-pressed={tab === 'devices'} onclick={() => { tab = 'devices'; }}>
+        <Icon name="plug" size={12} />设备链
+      </button>
+    </div>
+    {#if tab === 'mixer'}
+      <span class="qm-count">{tracks.length} 条轨道</span>
+    {:else if activeTrack}
+      <span class="qm-count">{activeTrackLabel} · {activeTrack.effects.length} 效果</span>
+    {/if}
     <div class="qm-actions">
-      <button type="button" class="plain" onclick={onOpenMixer}>完整调音台</button>
-      <button type="button" class="icon-btn qm-close" aria-label="收起快捷混音" onclick={onClose}>
+      {#if tab === 'mixer'}
+        <button type="button" class="plain" onclick={onOpenMixer}>完整调音台</button>
+      {:else if activeTrack && onInspect}
+        <button type="button" class="plain" onclick={() => onInspect(activeTrack)}>在检查器打开</button>
+      {/if}
+      <button type="button" class="icon-btn qm-close" aria-label="收起底部面板" onclick={onClose}>
         <Icon name="close" size={12} />
       </button>
     </div>
   </header>
-  <div class="qm-body">
-    <div class="qm-strips">
-      {#each tracks as track, index (track.id)}
-        {@const db = shownDb(track)}
-        {@const label = track.name || (track.kind === 'bus' ? 'Bus ' : track.kind === 'audio' ? '音频轨 ' : 'MIDI 轨 ') + (index + 1)}
-        <div class="qm-strip" class:selected={track.id === trackId} class:bus={track.kind === 'bus'} data-track-color={index % 6}
-          style:--track-accent={track.color ? '#' + track.color.toString(16).padStart(6, '0') : undefined}>
-          <div class="qm-accent" aria-hidden="true"></div>
-          <button type="button" class="qm-name" title={label} onclick={() => onSelect(track)}>
-            <span>{label}</span>
-            <small class="mono">{track.kind === 'bus' ? 'BUS' : track.kind === 'audio' ? 'AUD' : 'MID'}</small>
-          </button>
-          <div class="qm-fader-row">
-            <input type="range" class="fill-range" min="-60" max="6" value={db} disabled={busy}
-              style:--fill={fillOf(db)} aria-label={`${label} 音量`} aria-valuetext={`${db} dB`}
-              oninput={(event) => updateTrackDb(track, event.currentTarget.valueAsNumber)}
-              onpointercancel={() => cancelTrackDb(track)}
-              onchange={(event) => void commitTrackDb(track, event.currentTarget.valueAsNumber)} />
-            <output class="mono">{db} dB</output>
+
+  {#if tab === 'mixer'}
+    <div class="qm-body">
+      <div class="qm-strips">
+        {#each tracks as track, index (track.id)}
+          {@const db = shownDb(track)}
+          {@const label = track.name || (track.kind === 'bus' ? 'Bus ' : track.kind === 'audio' ? '音频轨 ' : 'MIDI 轨 ') + (index + 1)}
+          <div class="qm-strip" class:selected={track.id === trackId} class:bus={track.kind === 'bus'} data-track-color={index % 6}
+            style:--track-accent={track.color ? '#' + track.color.toString(16).padStart(6, '0') : undefined}>
+            <div class="qm-accent" aria-hidden="true"></div>
+            <button type="button" class="qm-name" title={label} onclick={() => onSelect(track)}>
+              <span>{label}</span>
+              <small class="mono">{track.kind === 'bus' ? 'BUS' : track.kind === 'audio' ? 'AUD' : 'MID'}</small>
+            </button>
+            <div class="qm-fader-row">
+              <input type="range" class="fill-range" min="-60" max="6" value={db} disabled={busy}
+                style:--fill={fillOf(db)} aria-label={`${label} 音量`} aria-valuetext={`${db} dB`}
+                oninput={(event) => updateTrackDb(track, event.currentTarget.valueAsNumber)}
+                onpointercancel={() => cancelTrackDb(track)}
+                onchange={(event) => void commitTrackDb(track, event.currentTarget.valueAsNumber)} />
+              <output class="mono">{db} dB</output>
+            </div>
+            <LevelMeter value={track.peak} orientation="horizontal" segments={12} label={`${label} 电平`} />
+            <div class="qm-controls">
+              <button type="button" class="qm-ms mute" disabled={busy} aria-label={`${label} 静音`} aria-pressed={track.mix.muted}
+                onclick={() => void onAct({ kind: 'mix', track: track.id, mix: { ...track.mix, muted: !track.mix.muted } })}>M</button>
+              <button type="button" class="qm-ms solo" disabled={busy} aria-label={`${label} 独奏`} aria-pressed={track.mix.solo}
+                onclick={() => void onAct({ kind: 'mix', track: track.id, mix: { ...track.mix, solo: !track.mix.solo } })}>S</button>
+              <button type="button" class="qm-fx" aria-label={`${label} 设备链`}
+                use:hint={{ title: `${label} · 设备链`, detail: '选中轨道并在底部展开该轨乐器与效果设备链' }}
+                onclick={() => { onSelect(track); tab = 'devices'; }}>FX{track.effects.length ? ' ' + track.effects.length : ''}</button>
+            </div>
           </div>
-          <LevelMeter value={track.peak} orientation="horizontal" segments={12} label={`${label} 电平`} />
-          <div class="qm-controls">
-            <button type="button" class="qm-ms mute" disabled={busy} aria-label={`${label} 静音`} aria-pressed={track.mix.muted}
-              onclick={() => void onAct({ kind: 'mix', track: track.id, mix: { ...track.mix, muted: !track.mix.muted } })}>M</button>
-            <button type="button" class="qm-ms solo" disabled={busy} aria-label={`${label} 独奏`} aria-pressed={track.mix.solo}
-              onclick={() => void onAct({ kind: 'mix', track: track.id, mix: { ...track.mix, solo: !track.mix.solo } })}>S</button>
-            <button type="button" class="qm-fx" aria-label={`${label} 效果链`}
-              use:hint={{ title: `${label} · 效果链`, detail: '在右侧检查器查看并编辑该轨效果链' }}
-              onclick={() => onSelect(track)}>FX{track.effects.length ? ' ' + track.effects.length : ''}</button>
+        {/each}
+      </div>
+      <div class="qm-master" aria-label="主输出快捷控制">
+        <div class="qm-master-head">
+          <strong>主输出</strong>
+          <span class="mono">{formatLufs(transport.masterLufs)} LUFS</span>
+        </div>
+        <div class="qm-fader-row">
+          <input type="range" class="fill-range" min="-60" max="6" value={shownMaster} disabled={busy}
+            style:--fill={fillOf(shownMaster)} aria-label="主输出音量" aria-valuetext={`${shownMaster} dB`}
+            oninput={(event) => { masterPreview = event.currentTarget.valueAsNumber; }}
+            onchange={(event) => { masterPreview = null; void onAct({ kind: 'set_master', db: event.currentTarget.valueAsNumber }); }} />
+          <output class="mono">{shownMaster} dB</output>
+        </div>
+        <div class="qm-stereo">
+          <LevelMeter value={transport.peakLeft} orientation="horizontal" segments={12} label="左声道" />
+          <LevelMeter value={transport.peakRight} orientation="horizontal" segments={12} label="右声道" />
+        </div>
+      </div>
+    </div>
+  {:else}
+    <div class="device-chain-wrap" aria-label="当前轨道设备链">
+      {#if activeTrack}
+        <div class="device-chain" data-track-color={Math.max(0, activeTrackIndex) % 6}
+          style:--track-accent={activeTrack.color ? '#' + activeTrack.color.toString(16).padStart(6, '0') : undefined}>
+          {#if activeTrack.kind === 'midi'}
+            {@const instrumentName = activeTrack.userSfz
+              ? activeTrack.userSfz
+              : activeTrack.instrument
+                ? pluginInfo.find(item => item.track === activeTrack.id && item.slot === 0)?.name ?? basename(activeTrack.instrument)
+                : activeTrack.instrumentProfile?.name ?? (activeTrack.builtinInstrument === 'drum_kit' ? '内置鼓组' : '内置合成器')}
+            {@const macros = !activeTrack.instrument ? activeTrack.instrumentProfile?.macros ?? [] : []}
+            <article class="device-card device-instrument" aria-label="乐器设备">
+              <header class="device-head">
+                <Icon name="instrument" size={12} />
+                <strong title={instrumentName}>{instrumentName}</strong>
+                {#if activeTrack.instrument}
+                  <button type="button" class="dev-mini" disabled={busy || activeTrack.frozen} aria-label="打开乐器界面"
+                    onclick={() => void onAct({ kind: 'plugin_ui', track: activeTrack.id, instrument: true })}>界面</button>
+                {/if}
+                {#if onInspect}
+                  <button type="button" class="dev-mini" aria-label="更换音色"
+                    onclick={() => onInspect(activeTrack)}>音色</button>
+                {/if}
+              </header>
+              <div class="device-body">
+                {#if macros.length}
+                  <div class="device-macros">
+                    {#each macros as macro (macro.id)}
+                      <InstrumentMacroControl track={activeTrack.id} {macro} value={activeTrack.instrumentMacros[macro.id] ?? macro.default} disabled={busy || activeTrack.frozen} {onAct} />
+                    {/each}
+                  </div>
+                {:else if activeTrack.instrument}
+                  <div class="device-meta">
+                    <span>VST3 乐器插件</span>
+                    <button type="button" class="dev-btn" disabled={busy || activeTrack.frozen}
+                      onclick={() => { void onAct({ kind: 'get_plugin_parameters', track: activeTrack.id, instrument: true }); onInspect?.(activeTrack); }}>参数</button>
+                  </div>
+                {:else}
+                  <div class="device-meta">
+                    <span>{activeTrack.userSfz ? '自定义 SFZ 采样' : '内置软音源'}</span>
+                    {#if onInspect}<button type="button" class="dev-btn" onclick={() => onInspect(activeTrack)}>音色库</button>{/if}
+                  </div>
+                {/if}
+              </div>
+            </article>
+            <span class="chain-arrow" aria-hidden="true">→</span>
+          {/if}
+
+          {#each activeTrack.effects as effect, index (effect.id)}
+            {@const info = pluginInfo.find(item => item.track === activeTrack.id && item.slot === effect.id)}
+            {@const label = effectLabel(activeTrack, effect)}
+            {@const missing = effect.type === 'vst3' && !!info?.missing}
+            {@const bypassed = isEffectBypassed(activeTrack, effect.id)}
+            <article class="device-card" class:bypassed aria-label={`效果器 ${label}`}>
+              <header class="device-head">
+                <button type="button" class="dev-power" disabled={busy || missing} aria-label={bypassed ? '启用效果' : '旁路效果'} aria-pressed={!bypassed}
+                  use:hint={{ title: bypassed ? '已旁路（点击启用）' : '点击旁路效果', detail: '就地开关当前效果器处理' }}
+                  onclick={() => toggleBypass(activeTrack, effect.id)}>
+                  <i class="dev-led" class:warn={missing} class:off={bypassed} aria-hidden="true"></i>
+                </button>
+                <strong title={label}>{label}</strong>
+                <button type="button" class="dev-mini dev-del" disabled={busy} aria-label={`移除 ${label}`}
+                  onclick={() => void onAct({ kind: 'remove_effect', track: activeTrack.id, effectId: effect.id })}>
+                  <Icon name="close" size={11} />
+                </button>
+              </header>
+              <div class="device-body device-fx-body">
+                <div class="device-status">
+                  <span class="mono">FX {index + 1}</span>
+                  <span>{missing ? '缺失' : bypassed ? '已旁路' : effect.type === 'vst3' ? 'VST3' : '内置'}</span>
+                </div>
+                <div class="device-controls">
+                  {#if effect.type === 'vst3'}
+                    <button type="button" class="dev-btn" disabled={busy || activeTrack.frozen || missing}
+                      onclick={() => void onAct({ kind: 'plugin_ui', track: activeTrack.id, instrument: false, effectId: effect.id })}>界面</button>
+                  {/if}
+                  <button type="button" class="dev-btn" disabled={busy || activeTrack.frozen || missing}
+                    aria-pressed={parameters?.track === activeTrack.id && parameters.effectId === effect.id}
+                    onclick={() => openEffectParameters(activeTrack, effect.id)}>参数</button>
+                  <div class="device-order">
+                    <button type="button" class="dev-mini" disabled={busy || index === 0} aria-label={`左移 ${label}`}
+                      onclick={() => void onAct({ kind: 'move_effect', track: activeTrack.id, effectId: effect.id, index: index - 1 })}>◀</button>
+                    <button type="button" class="dev-mini" disabled={busy || index === activeTrack.effects.length - 1} aria-label={`右移 ${label}`}
+                      onclick={() => void onAct({ kind: 'move_effect', track: activeTrack.id, effectId: effect.id, index: index + 1 })}>▶</button>
+                  </div>
+                </div>
+              </div>
+            </article>
+            <span class="chain-arrow" aria-hidden="true">→</span>
+          {/each}
+
+          <div class="device-add-card">
+            <span class="device-add-title">插入效果</span>
+            <select aria-label="选择要添加的效果" bind:value={effectChoice} disabled={busy}>
+              {#each Object.entries(builtinEffects) as [effect, label] (effect)}<option value={effect}>{label}</option>{/each}
+              {#each plugins.filter(plugin => !plugin.instrument) as plugin (plugin.class_uid)}<option value={plugin.class_uid}>{plugin.name}</option>{/each}
+            </select>
+            <button type="button" class="dev-add-btn" disabled={busy || !effectChoice}
+              onclick={() => void addDeviceEffect(activeTrack)}>
+              <Icon name="plus" size={12} />添加效果
+            </button>
           </div>
         </div>
-      {/each}
+      {:else}
+        <p class="device-empty">请先在编排区选择一条轨道以查看设备链。</p>
+      {/if}
     </div>
-    <div class="qm-master" aria-label="主输出快捷控制">
-      <div class="qm-master-head">
-        <strong>主输出</strong>
-        <span class="mono">{formatLufs(transport.masterLufs)} LUFS</span>
-      </div>
-      <div class="qm-fader-row">
-        <input type="range" class="fill-range" min="-60" max="6" value={shownMaster} disabled={busy}
-          style:--fill={fillOf(shownMaster)} aria-label="主输出音量" aria-valuetext={`${shownMaster} dB`}
-          oninput={(event) => { masterPreview = event.currentTarget.valueAsNumber; }}
-          onchange={(event) => { masterPreview = null; void onAct({ kind: 'set_master', db: event.currentTarget.valueAsNumber }); }} />
-        <output class="mono">{shownMaster} dB</output>
-      </div>
-      <div class="qm-stereo">
-        <LevelMeter value={transport.peakLeft} orientation="horizontal" segments={12} label="左声道" />
-        <LevelMeter value={transport.peakRight} orientation="horizontal" segments={12} label="右声道" />
-      </div>
-    </div>
-  </div>
+  {/if}
 </section>
 
 <style>
   .quick-mixer { display: grid; grid-template-rows: auto minmax(0, 1fr); min-height: 0; overflow: hidden; margin-top: 6px; }
   .qm-head { display: flex; align-items: center; gap: 8px; padding: 3px 10px; border-bottom: 1px solid var(--line-soft); background: var(--panel); font-size: 12px; }
-  .qm-title { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; color: var(--ink); }
-  .qm-count { color: var(--subtle); font-size: 11.5px; }
-  .qm-actions { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; }
+  .qm-tabs > button { display: inline-flex; align-items: center; gap: 4px; min-height: 22px; padding: 1px 8px; font-size: 11.5px; }
+  .qm-count { color: var(--subtle); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .qm-actions { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
   .qm-actions button { min-height: 22px; padding: 1px 7px; font-size: 11.5px; }
   .qm-close { min-width: 22px; padding-inline: 4px; border-color: transparent; background: transparent; color: var(--subtle); }
   .qm-body { display: grid; grid-template-columns: minmax(0, 1fr) 172px; min-height: 0; }
@@ -144,4 +318,34 @@
   .qm-master-head span { font-size: 10.5px; color: var(--subtle); }
   .qm-stereo { display: grid; gap: 3px; }
   .qm-strip :global(.led-meter.horizontal), .qm-stereo :global(.led-meter.horizontal) { height: 5px; padding: 1px; gap: 1px; }
+
+  .device-chain-wrap { min-height: 0; overflow-x: auto; overflow-y: hidden; display: flex; align-items: stretch; padding: 7px 10px; background: var(--canvas); }
+  .device-chain { display: flex; align-items: stretch; gap: 6px; min-height: 0; }
+  .chain-arrow { align-self: center; color: var(--subtle); font-size: 12px; opacity: 0.65; user-select: none; }
+  .device-card { flex: 0 0 166px; display: grid; grid-template-rows: auto minmax(0, 1fr); border: 1px solid var(--line); border-radius: 6px; background: var(--panel); overflow: hidden; }
+  .device-card.device-instrument { flex: 0 0 auto; min-width: 178px; border-top: 2px solid var(--track-accent, var(--brand)); }
+  .device-card.bypassed { opacity: 0.62; border-style: dashed; }
+  .device-card.bypassed .device-head strong { text-decoration: line-through; color: var(--subtle); }
+  .device-head { display: flex; align-items: center; gap: 5px; padding: 4px 7px; border-bottom: 1px solid var(--line-soft); background: var(--surface-subtle, var(--canvas)); font-size: 11.5px; }
+  .device-head strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; }
+  .dev-power { flex: none; width: 18px; height: 18px; min-height: 0; padding: 0; border: 0; background: transparent; display: grid; place-items: center; }
+  .dev-led { width: 7px; height: 7px; border-radius: 50%; background: var(--success); }
+  .dev-led.warn { background: var(--warning); }
+  .dev-led.off { background: transparent; border: 1.5px solid var(--subtle); opacity: 0.65; }
+  .dev-mini { flex: none; min-height: 19px; padding: 0 5px; font-size: 10.5px; color: var(--subtle); }
+  .dev-del { border-color: transparent; background: transparent; padding: 0 3px; }
+  .dev-del:hover:enabled { color: var(--danger); }
+  .device-body { padding: 6px 8px; display: flex; align-items: center; min-height: 0; }
+  .device-macros { display: flex; align-items: center; gap: 8px; }
+  .device-meta { display: flex; flex-direction: column; gap: 6px; width: 100%; font-size: 11.5px; color: var(--subtle); }
+  .device-fx-body { flex-direction: column; align-items: stretch; justify-content: space-between; gap: 6px; }
+  .device-status { display: flex; align-items: center; justify-content: space-between; font-size: 10.5px; color: var(--subtle); }
+  .device-controls { display: flex; align-items: center; gap: 4px; }
+  .dev-btn { min-height: 22px; padding: 1px 7px; font-size: 11px; }
+  .device-order { margin-left: auto; display: inline-flex; gap: 2px; }
+  .device-add-card { flex: 0 0 144px; display: grid; align-content: center; gap: 5px; padding: 7px 8px; border: 1px dashed var(--line); border-radius: 6px; background: color-mix(in srgb, var(--panel) 65%, transparent); }
+  .device-add-title { font-size: 11px; color: var(--subtle); font-weight: 600; }
+  .device-add-card select { width: 100%; min-height: 24px; font-size: 11px; padding: 1px 6px; }
+  .dev-add-btn { display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-height: 24px; font-size: 11px; }
+  .device-empty { margin: auto; color: var(--subtle); font-size: 12px; }
 </style>

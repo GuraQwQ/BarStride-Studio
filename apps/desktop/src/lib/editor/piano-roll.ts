@@ -14,10 +14,10 @@ const VELOCITY_HEIGHT = 58;
 
 const lightColors = {
   paper: '#ffffff', blackRow: '#f5f4f2', whiteKey: '#ffffff', blackKey: '#252423',
-  keyBorder: '#dbd9d6', inScale: '#edf5fc',
+  keyBorder: '#dbd9d6', inScale: '#edf5fc', chordTone: 'rgb(0 120 212 / 11%)',
   ink: '#201f1e', subtle: '#605e5c', barLine: '#bfbdb9', beat: '#dedcd8', subdivision: '#efeeec',
   rowLine: '#eae8e5', note: '#5b9fe3', noteRgb: '82 154 226', noteBorder: '#3b7fc4',
-  blue: '#0078d4', blueDeep: '#005fa8', noteText: '#201f1e', selectedText: '#ffffff', candidateText: '#ffffff',
+  blue: '#0078d4', blueDeep: '#005fa8', noteText: '#142334', selectedText: '#ffffff', candidateText: '#ffffff',
   focus: '#005299', original: '#605e5c', originalFill: '#f3f2f1',
   ghost: '#c8c6c4', selection: 'rgb(0 120 212 / 14%)', removed: '#c42b1c', removedFill: '#fde7e9',
   pillBg: '#ffffff', pillBorder: '#0078d4',
@@ -25,10 +25,10 @@ const lightColors = {
 
 const darkColors = {
   paper: '#1b1f26', blackRow: '#14171d', whiteKey: '#2b303b', blackKey: '#0e1014',
-  keyBorder: '#353b47', inScale: '#1c2d42',
+  keyBorder: '#353b47', inScale: '#1c2d42', chordTone: 'rgb(82 169 245 / 14%)',
   ink: '#eef0f4', subtle: '#a1a8b6', barLine: '#4a5364', beat: '#2f3542', subdivision: '#222732',
   rowLine: '#252a35', note: '#4b9cf0', noteRgb: '75 156 240', noteBorder: '#82c0ff',
-  blue: '#52a9f5', blueDeep: '#2072c6', noteText: '#eef0f4', selectedText: '#ffffff', candidateText: '#0b1623',
+  blue: '#52a9f5', blueDeep: '#2072c6', noteText: '#071424', selectedText: '#ffffff', candidateText: '#0b1623',
   focus: '#86c8ff', original: '#a8b0be', originalFill: '#282d37',
   ghost: '#566074', selection: 'rgb(82 169 245 / 24%)', removed: '#f37680', removedFill: 'rgb(243 118 128 / 22%)',
   pillBg: '#242934', pillBorder: '#52a9f5',
@@ -223,6 +223,33 @@ export function moveNotes(notes: Note[], timeDelta: number, pitchDelta: number, 
   return notes.map(note => ({ ...note, start: note.start + time, pitch: note.pitch + pitch }));
 }
 
+export type ChordSpan = { start: number; end: number; label: string; pitches: Set<number> };
+
+const ROOT_OFFSETS: Record<string, number> = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
+
+export function parseChordPitches(symbol: string): Set<number> | null {
+  const match = /^([A-G])([#b]?)(.*?)(?:\/([A-G])([#b]?))?$/.exec(symbol.trim());
+  if (!match) return null;
+  const [, letter, acc, rawQuality, bassLetter, bassAcc] = match;
+  const root = (ROOT_OFFSETS[letter] + (acc === '#' ? 1 : acc === 'b' ? 11 : 0)) % 12;
+  const quality = rawQuality.toLowerCase();
+  const intervals = quality.startsWith('dim') ? [0, 3, 6]
+    : quality.startsWith('aug') || quality.startsWith('+') ? [0, 4, 8]
+    : quality.includes('sus2') ? [0, 2, 7]
+    : quality.includes('sus4') || quality.includes('sus') ? [0, 5, 7]
+    : quality === '5' ? [0, 7]
+    : /^m(?!aj)/.test(quality) || quality.startsWith('-') ? [0, 3, 7]
+    : [0, 4, 7];
+  if (quality.includes('maj7') || quality.includes('△')) intervals.push(11);
+  else if (quality.includes('dim7')) intervals.push(9);
+  else if (quality.includes('7')) intervals.push(10);
+  if (quality.includes('9')) intervals.push(2);
+  if (quality.includes('6') && !quality.includes('16')) intervals.push(9);
+  const pitches = new Set(intervals.map(step => (root + step) % 12));
+  if (bassLetter) pitches.add((ROOT_OFFSETS[bassLetter] + (bassAcc === '#' ? 1 : bassAcc === 'b' ? 11 : 0)) % 12);
+  return pitches;
+}
+
 export type GhostNote = Note & { sourceTrack: number; sourceClip: number; sourceNote: Note };
 
 export function referenceNotes(tracks: { id: number; clips: Clip[] }[], trackId: number | null, target: Clip | null): GhostNote[] {
@@ -308,7 +335,9 @@ function drawNote(ctx: CanvasRenderingContext2D, layout: RollLayout, note: Note,
       ctx.fillRect(x + 1, y + 2, 2, Math.max(2, height - 4));
     }
   }
-  if (width > 24 && height >= 9) {
+  if (width >= 16 && height >= 8) {
+    ctx.save();
+    ctx.font = drumMap ? '500 9.5px "Microsoft YaHei UI", sans-serif' : '600 9.5px Consolas, monospace';
     ctx.fillStyle = kind === 'candidate'
       ? colors.candidateText
       : kind === 'selected'
@@ -316,7 +345,8 @@ function drawNote(ctx: CanvasRenderingContext2D, layout: RollLayout, note: Note,
         : kind === 'original'
           ? colors.subtle
           : colors.noteText;
-    ctx.fillText(t(drumMap?.get(note.pitch) ?? pitchName(note.pitch)), x + 5, y + height / 2, width - 7);
+    ctx.fillText(t(drumMap?.get(note.pitch) ?? pitchName(note.pitch)), x + 4, y + height / 2 + 0.5, width - 6);
+    ctx.restore();
   }
   if (showVelocity && x >= layout.keyboardWidth) {
     const barX = x + 2.5;
@@ -455,7 +485,7 @@ function drawControlLane(ctx: CanvasRenderingContext2D, layout: RollLayout, lane
 
 type PaintState = {
   clip: Clip; tick: number; edits: CandidateEdit[]; focus: CandidateEdit | null; selected: ReadonlySet<number>;
-  preview: Note[]; ghosts: Note[]; scale: ReadonlySet<number> | null; step: number;
+  preview: Note[]; ghosts: Note[]; scale: ReadonlySet<number> | null; chords?: ChordSpan[]; step: number;
   marquee: { origin: Point; point: Point } | null;
   ramp?: { origin: Point; point: Point };
   comparisonRole?: 'original' | 'candidate';
@@ -466,7 +496,7 @@ type PaintState = {
 
 export function paintRoll(ctx: CanvasRenderingContext2D, layout: RollLayout, state: PaintState) {
   const { width, height, gridBottom, bottom, top, row, start, end, tickWidth, timeline, drumRows } = layout;
-  const { clip, tick, edits, focus, selected, preview, ghosts, scale, step, marquee, ramp, comparisonRole, loopRange, drumMap, controlLane } = state;
+  const { clip, tick, edits, focus, selected, preview, ghosts, scale, chords, step, marquee, ramp, comparisonRole, loopRange, drumMap, controlLane } = state;
   ctx.fillStyle = colors.paper;
   ctx.fillRect(0, 0, width, height);
   // 标尺底色
@@ -515,6 +545,31 @@ export function paintRoll(ctx: CanvasRenderingContext2D, layout: RollLayout, sta
       ctx.font = mod === 0 ? '600 10px Consolas, monospace' : '10px Consolas, monospace';
       ctx.fillText(pitchName(pitch), 27, y + row / 2, layout.keyboardWidth - 29);
     }
+  }
+  if (!drumRows && chords?.length) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(layout.keyboardWidth, RULER_HEIGHT, width - layout.keyboardWidth, gridBottom - RULER_HEIGHT);
+    ctx.clip();
+    for (const span of chords) {
+      if (span.end <= start || span.start >= end) continue;
+      const sx = Math.max(layout.keyboardWidth, xAt(layout, span.start));
+      const ex = Math.min(width, xAt(layout, span.end));
+      if (ex <= sx) continue;
+      ctx.fillStyle = colors.chordTone;
+      for (let index = 0; index < rowCount; index++) {
+        const pitch = top - index;
+        if (span.pitches.has(pitch % 12)) {
+          ctx.fillRect(sx, RULER_HEIGHT + index * row, ex - sx, row);
+        }
+      }
+      if (ex - sx >= 28) {
+        ctx.fillStyle = colors.blue;
+        ctx.font = '600 10px Consolas, monospace';
+        ctx.fillText(span.label, sx + 4, RULER_HEIGHT + 8, ex - sx - 6);
+      }
+    }
+    ctx.restore();
   }
   line(ctx, colors.barLine, layout.keyboardWidth, 0, layout.keyboardWidth, height, 1);
 

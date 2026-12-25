@@ -162,7 +162,7 @@
   const maxSidebar = $derived(Math.max(232, Math.min(560, windowWidth * 0.42)));
   const sidebarWidth = $derived(Math.min(sidebarWidths[mode.view], maxSidebar, windowWidth < 980 ? 268 : 560));
   const arrangementMinimum = $derived(editorHeight < 500 ? 98 : 124);
-  const lowerMixerHeight = $derived(lowerMixerOpen ? 154 : 0);
+  const lowerMixerHeight = $derived(lowerMixerOpen ? 170 : 0);
   const arrangementLimit = $derived(Math.max(arrangementMinimum, editorHeight - lowerMixerHeight - (snapshot?.candidate ? 290 : 254)));
   const arrangementHeight = $derived(Math.max(arrangementMinimum, Math.min(arrangementLimit, Math.round((editorHeight - lowerMixerHeight) * arrangementRatio))));
 
@@ -1090,7 +1090,7 @@
       { id: 'layout-split', group: '工作区与走带', label: '编辑器：双栏视图', shortcut: 'Alt+1', keywords: 'split 双栏 编排 卷帘', active: mode.view === 'editor' && editorLayout === 'split', run: () => { showEditor(); editorLayout = 'split'; } },
       { id: 'layout-arrangement', group: '工作区与走带', label: '编辑器：编排专注', shortcut: 'Alt+2', keywords: 'arrangement 编排 全高 专注', active: mode.view === 'editor' && editorLayout === 'arrangement', run: () => { showEditor(); editorLayout = 'arrangement'; } },
       { id: 'layout-roll', group: '工作区与走带', label: '编辑器：卷帘专注', shortcut: 'Alt+3', keywords: 'piano roll 卷帘 全高 专注', active: mode.view === 'editor' && editorLayout === 'roll', run: () => { showEditor(); editorLayout = 'roll'; } },
-      { id: 'lower-mixer', group: '工作区与走带', label: lowerMixerOpen ? '收起底部快捷混音' : '展开底部快捷混音', shortcut: 'Alt+M', keywords: 'quick mixer lower zone 快捷混音 推子', active: lowerMixerOpen, run: () => { showEditor(); lowerMixerOpen = !lowerMixerOpen; } },
+      { id: 'lower-mixer', group: '工作区与走带', label: lowerMixerOpen ? '收起底部混音与设备链' : '展开底部混音与设备链', shortcut: 'Alt+M', keywords: 'quick mixer device chain lower zone 快捷混音 设备链 推子', active: lowerMixerOpen, run: () => { showEditor(); lowerMixerOpen = !lowerMixerOpen; } },
       { id: 'cycle-theme', group: '应用', label: '切换明暗主题', keywords: 'theme dark light 主题 深色 浅色', run: () => { setTheme(preferences.theme === 'dark' ? 'light' : preferences.theme === 'light' ? 'system' : 'dark'); } },
       { id: 'play-toggle', group: '工作区与走带', label: transport.playing || playingAudition ? '停止播放' : '开始播放', shortcut: keys.play, keywords: 'play stop 播放 停止', disabled: busy || (!transport.playing && !playingAudition && !canPlay()), run: () => { void act({ kind: transport.playing || playingAudition ? 'stop' : 'play' }); } },
       { id: 'loop-toggle', group: '工作区与走带', label: activeLoop ? '关闭循环' : '开启循环', shortcut: keys.loop, keywords: 'loop 循环', disabled: busy || (!current.project.end && !candidate), run: () => { toggleLoop(); } },
@@ -1304,9 +1304,9 @@
             <div class="app-menu-theme" role="group" aria-label="外观主题">
               <span>主题</span>
               <div class="seg-group">
-                <button type="button" aria-pressed={preferences.theme === 'system'} onclick={() => setTheme('system')}>系统</button>
-                <button type="button" aria-pressed={preferences.theme === 'light'} onclick={() => setTheme('light')}>浅色</button>
                 <button type="button" aria-pressed={preferences.theme === 'dark'} onclick={() => setTheme('dark')}>深色</button>
+                <button type="button" aria-pressed={preferences.theme === 'light'} onclick={() => setTheme('light')}>浅色</button>
+                <button type="button" aria-pressed={preferences.theme === 'system'} onclick={() => setTheme('system')}>系统</button>
               </div>
             </div>
             <span class="app-menu-sep" aria-hidden="true"></span>
@@ -1384,7 +1384,7 @@
         </main>
       {:else if mode.view === 'mixer'}
         <Mixer plugins={snapshot.plugins} pluginInfo={snapshot.pluginInfo} tracks={tracksWithPeaks} trackId={selection.track} {transport} masterEffects={snapshot.project.masterEffects}
-          masterDb={snapshot.project.masterDb} parameters={snapshot.pluginParameters} busy={busy || recording} onAct={act} onMixPreview={previewMix} onInspect={inspectMixTrack} />
+          masterMixAutomation={snapshot.project.masterMixAutomation} masterDb={snapshot.project.masterDb} parameters={snapshot.pluginParameters} busy={busy || recording} onAct={act} onMixPreview={previewMix} onInspect={inspectMixTrack} />
       {:else}
         <main class="editor-main" class:layout-arrangement={editorLayout === 'arrangement'} class:layout-roll={editorLayout === 'roll'} class:with-lower-mixer={lowerMixerOpen}
           bind:clientHeight={editorHeight} style:--arrangement-height={`${arrangementHeight}px`}>
@@ -1525,7 +1525,7 @@
             {#key follow.current ? 'candidate' : 'project'}
             <PianoRoll clip={rollClip} drumKeys={rollTrack?.instrumentFallback?.drumMap ?? rollTrack?.instrumentProfile?.drumMap} clipLabel={rollClip ? `${rollTrack?.name || 'MIDI'} · 全曲${barSpan(rollClip.start, rollClip.start + rollClip.length, timeline)}` : ''}
               tick={transport.tick} edits={follow.current ? [] : editorEdits} focus={follow.current ? follow.focus : focus} selectedIds={follow.current ? follow.selected : selection.notes} {loopRange} onLoopRange={changeLoopRange}
-              trackId={follow.current && !knownClips.has(follow.current.clip.id) ? null : selection.track} tracks={snapshot.project.tracks} {timeline}
+              trackId={follow.current && !knownClips.has(follow.current.clip.id) ? null : selection.track} tracks={snapshot.project.tracks} {sections} {timeline}
               canEditControls={!follow.current && !busy && !recording && !activeTrack?.frozen} canEditNotes={!busy && !recording && !rollTrack?.frozen && !rollClip?.agentLocked}
               clipboard={noteClipboard} onCopy={notes => { noteClipboard = notes.map(note => ({ ...note })); }} onGhost={locateGhost}
               onDock={!visibleSidebar || mode.editorPanel !== 'agent' ? dock : undefined}
@@ -1537,8 +1537,10 @@
           {/if}
           {#if lowerMixerOpen}
             <QuickMixer tracks={tracksWithPeaks} trackId={selection.track} {transport} masterDb={snapshot.project.masterDb}
+              plugins={snapshot.plugins} pluginInfo={snapshot.pluginInfo} parameters={snapshot.pluginParameters}
               busy={busy || recording}
               onSelect={(track) => { sectionId = null; select(track.id, track.clips[0]?.id ?? null); }}
+              onInspect={(track) => { sectionId = null; select(track.id, track.clips[0]?.id ?? null); showEditor('inspector'); }}
               onAct={act} onMixPreview={previewMix}
               onOpenMixer={() => { mode.view = 'mixer'; }}
               onClose={() => { lowerMixerOpen = false; }} />
@@ -1758,9 +1760,9 @@
               onclick={() => { editorLayout = 'roll'; }}>卷帘</button>
           </div>
           <button type="button" class="status-mixer-btn" aria-pressed={lowerMixerOpen}
-            use:hint={{ title: lowerMixerOpen ? '收起底部快捷混音' : '展开底部快捷混音', detail: '在编辑器下方快速调整各轨推子、静音与独奏', shortcut: 'Alt+M' }}
+            use:hint={{ title: lowerMixerOpen ? '收起底部面板' : '展开底部混音与设备链', detail: '在编辑器下方切换快捷混音推子与当前轨横向设备链', shortcut: 'Alt+M' }}
             onclick={() => { lowerMixerOpen = !lowerMixerOpen; }}>
-            <Icon name="sliders" size={12} /><span>快捷混音</span>
+            <Icon name="sliders" size={12} /><span>混音 / 设备</span>
           </button>
         </div>
       {/if}
@@ -1993,9 +1995,9 @@
   .thread-drawer-overlay > :global(.thread-drawer) { box-shadow: var(--shadow-popover); }
   .agent-main, .editor-main, .sidebar, .roll-panel { min-width: 0; min-height: 0; }
   .editor-main { display: grid; grid-template-rows: var(--arrangement-height) 8px minmax(0,1fr); overflow: hidden; }
-  .editor-main.with-lower-mixer { grid-template-rows: var(--arrangement-height) 8px minmax(0,1fr) 152px; }
+  .editor-main.with-lower-mixer { grid-template-rows: var(--arrangement-height) 8px minmax(0,1fr) 168px; }
   .editor-main.layout-arrangement, .editor-main.layout-roll { grid-template-rows: minmax(0, 1fr); }
-  .editor-main.layout-arrangement.with-lower-mixer, .editor-main.layout-roll.with-lower-mixer { grid-template-rows: minmax(0, 1fr) 152px; }
+  .editor-main.layout-arrangement.with-lower-mixer, .editor-main.layout-roll.with-lower-mixer { grid-template-rows: minmax(0, 1fr) 168px; }
   .follow-inline { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 5px; padding-left: 8px; border-left: 1px solid var(--selection-line); font-size: 11.5px; min-width: 0; }
   .follow-tag { padding: 1px 6px; border-radius: 4px; background: var(--selection); color: var(--brand-text); font-weight: 600; white-space: nowrap; }
   .follow-inline select { max-width: 150px; min-height: 22px; padding: 1px 22px 1px 6px; font-size: 11.5px; }

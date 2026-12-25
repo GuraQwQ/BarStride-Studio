@@ -52,9 +52,9 @@
   ];
 
   const themeOptions: { value: ThemePreference; label: string; hint: string }[] = [
-    { value: 'system', label: '跟随系统', hint: '随 Windows 浅色或深色模式自动切换' },
+    { value: 'dark', label: '深色', hint: '默认低眩光暗色工作室外观，适合长时间编曲与对话' },
     { value: 'light', label: '浅色', hint: '明亮通透的日常工作区' },
-    { value: 'dark', label: '深色', hint: '低眩光暗色工作室外观，适合长时间编曲与对话' },
+    { value: 'system', label: '跟随系统', hint: '随 Windows 浅色或深色模式自动切换' },
   ];
 
   const motionOptions: { value: MotionPreference; label: string; hint: string }[] = [

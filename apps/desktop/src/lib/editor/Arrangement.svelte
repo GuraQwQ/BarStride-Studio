@@ -163,6 +163,15 @@
   const shownLoop = $derived(loopPreview ?? loopRange);
   const selectedMidi = $derived(tracks.some(track => track.id === trackId && track.kind === 'midi'));
   const hidden = $derived(new Set(project.layout.folders.filter(f=>f.collapsed).flatMap(f=>f.tracks)));
+  const folderByTrack = $derived.by(() => {
+    const map = new Map<number, { id: number; name: string; colorIndex: number }>();
+    project.layout.folders.forEach((folder, idx) => {
+      for (const id of folder.tracks) map.set(id, { id: folder.id, name: folder.name, colorIndex: idx % 6 });
+    });
+    return map;
+  });
+  let trackDensity = $state<'compact' | 'normal' | 'tall'>('normal');
+  const trackRowHeight = $derived(trackDensity === 'compact' ? 48 : trackDensity === 'tall' ? 84 : 62);
   const visibleTracks = $derived(tracks.filter(t=>!hidden.has(t.id)));
   const templateAvailable = $derived(!tracks.length && !sections.length);
   const selectedAudio = $derived(tracks.some(track => track.id === trackId && track.kind === 'audio'));
@@ -782,12 +791,20 @@
         <Icon name="plus" size={12} />
       </button>
     </div>
+    <div class="zoom-seg" role="group" aria-label="轨道行高">
+      <button type="button" class="zoom-btn" aria-label="减小轨道高度" disabled={trackDensity === 'compact'}
+        use:hint={{ title: '收窄轨道高度', detail: '切换更紧凑的轨道行高以同屏浏览更多轨道' }}
+        onclick={() => { trackDensity = trackDensity === 'tall' ? 'normal' : 'compact'; }}>矮</button>
+      <button type="button" class="zoom-btn" aria-label="增大轨道高度" disabled={trackDensity === 'tall'}
+        use:hint={{ title: '加高轨道高度', detail: '切换更高轨道行以更清晰地查看波形与音符预览' }}
+        onclick={() => { trackDensity = trackDensity === 'compact' ? 'normal' : 'tall'; }}>高</button>
+    </div>
     {#if selectedMidi}<span class="arrangement-hint">双击轨道空白处快速新建</span>{/if}
   </header>
 
   {#if tracks.length > 0 || sections.length > 0}
     <div class="timeline-scroll" bind:this={viewport} onscroll={event => scrollLeft = event.currentTarget.scrollLeft}>
-      <div class="timeline" style:--timeline-width={ticks * tickWidth + 'px'} style:--lane-grid={laneGrid}>
+      <div class="timeline" style:--timeline-width={ticks * tickWidth + 'px'} style:--lane-grid={laneGrid} style:--track-row-h={trackRowHeight + 'px'}>
         {#if sections.length}
           <div class="track-title section-label">曲式</div>
           <div class="section-ruler" aria-label="曲式段落">
@@ -825,8 +842,12 @@
         </div>
         {#each visibleTracks as track, index (track.id)}
           {@const tint = track.color ? rgb(track.color) : null}
-        {@const dim = !track.routed}
-          <div class="track-head" class:chosen={trackId === track.id} data-track-color={index % 6} style:--track-tint={tint}>
+          {@const dim = !track.routed}
+          {@const folder = folderByTrack.get(track.id)}
+          <div class="track-head" role="group" class:chosen={trackId === track.id} class:in-folder={Boolean(folder)} data-track-color={index % 6} style:--track-tint={tint}
+            ondragover={e => { if (poolClip && track.kind === 'audio' && !track.frozen) e.preventDefault(); }}
+            ondrop={e => { if (poolClip && track.kind === 'audio' && !track.frozen) dropMedia(e, track); }}>
+            {#if folder}<span class="folder-rail" title={`文件夹：${folder.name}`} aria-hidden="true"></span>{/if}
             <div class="track-head-line">
               <input type="color" class="track-color" aria-label={trackName(track, index) + ' 颜色'}
                 value={tint || rgb(palette[index % palette.length])}
@@ -1090,7 +1111,9 @@
   .track-head, .track-title { position: sticky; left: 0; z-index: 3; text-align: left; background: var(--paper); border-right: 1px solid var(--line); border-bottom: 1px solid var(--line-soft); }
   .track-title { z-index: 6; top: 0; padding: 4px 10px; color: var(--subtle); font-size: 11.5px; font-weight: 600; background: var(--panel); }
   .track-title span { margin-inline-start: 4px; font-weight: 400; }
-  .track-head { display: grid; align-content: center; row-gap: 2px; padding: 3px 6px; transition: background-color 120ms var(--ease); }
+  .track-head { position: relative; display: grid; align-content: center; row-gap: 2px; min-height: var(--track-row-h, 62px); padding: 3px 6px; transition: background-color 120ms var(--ease); }
+  .track-head.in-folder { padding-left: 14px; }
+  .folder-rail { position: absolute; inset: 3px auto 3px 5px; width: 3px; border-radius: 999px; background: var(--focus); opacity: 0.65; }
   .track-head.chosen { background: var(--selection); }
   .track-head-line, .track-sliders { display: flex; align-items: center; gap: 4px; min-width: 0; }
   .track-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; font-size: 12.5px; font-weight: 600; }

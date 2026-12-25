@@ -1,14 +1,14 @@
 <script lang="ts">
   import { untrack } from 'svelte';
-  import { beatPosition, defaultTimeline, pitchName, TICKS_PER_BEAT } from '../studio';
-  import type { CandidateEdit, Clip, MidiControlPoint, MidiController, Note, NoteOperation, StudioAction, Timeline, Track } from '../studio';
+  import { barStart, beatPosition, defaultTimeline, pitchName, TICKS_PER_BEAT } from '../studio';
+  import type { CandidateEdit, Clip, MidiControlPoint, MidiController, Note, NoteOperation, Section, StudioAction, Timeline, Track } from '../studio';
   import { clamp, DragSnap, roundDelta } from './editor-grid';
   import {
     DEFAULT_LOW_PITCH, VISIBLE_PITCHES, changeVelocity, containsPitch, controlPointAt, dragVelocity, drumRowCapacity, focusPitch, focusTime, hitControlPoint, hitNote, hitVelocity, initialRoll,
-    insertAt, layoutRoll, marqueeNotes, moveNotes, paintRoll, pitchAt, referenceNotes, resizeNote, rollZone, tickAt,
+    insertAt, layoutRoll, marqueeNotes, moveNotes, paintRoll, parseChordPitches, pitchAt, referenceNotes, resizeNote, rollZone, tickAt,
     velocityAt, zoomTime,
   } from './piano-roll';
-  import type { NoteEdge, Point, RollWindow } from './piano-roll';
+  import type { ChordSpan, NoteEdge, Point, RollWindow } from './piano-roll';
   import { loopHandle, RulerDrag } from './timeline-ruler';
   import type { LoopRange } from './timeline-ruler';
   import { compareControlPoints, describeControlValue, midiControllerIds, midiControllers, replaceControlPoint, takeControlPoints } from './midi-controls';
@@ -26,6 +26,7 @@
     onEdit: (action: StudioAction) => void;
     trackId?: number | null;
     tracks?: Track[];
+    sections?: Section[];
     timeline?: Timeline;
     readOnly?: boolean;
     comparison?: { start: number; end: number; pitchBottom: number; rows?: number };
@@ -63,7 +64,7 @@
   type ControlDrag = { pointerId: number; clipId: number; controller: MidiController; previous: number | null; origin: Point; next: MidiControlPoint };
 
   let {
-    clip, clipLabel = '', tick, edits, focus, selectedIds, onSelect, onEdit, trackId = null, tracks = [],
+    clip, clipLabel = '', tick, edits, focus, selectedIds, onSelect, onEdit, trackId = null, tracks = [], sections = [],
     timeline = defaultTimeline, readOnly = false, comparison, comparisonRole, loopRange = null, onLoopRange, onDock, canVary = false,
     canEditControls = true, canEditNotes = true, clipboard = [], onCopy, onGhost, drumKeys, comparisonController = null, comparisonOriginal, comparisonPoints,
   }: Props = $props();
@@ -78,6 +79,7 @@
   let tool = $state<'draw' | 'select'>('draw');
   let lastLength = $state(TICKS_PER_BEAT / 2);
   let showGhosts = $state(false);
+  let showChords = $state(true);
   let follow = $state(false);
   let scale = $state('');
   let viewMenuOpen = $state(false);
@@ -101,7 +103,28 @@
   let editTick = $state<number | undefined>();
   let editValue = $state<number | undefined>();
   const drumMap = $derived(drumKeys?.length ? new Map(drumKeys) : undefined);
-  const viewOptionCount = $derived((scale && !drumMap ? 1 : 0) + (showGhosts ? 1 : 0) + (follow ? 1 : 0));
+  const chordSpans = $derived.by((): ChordSpan[] => {
+    if (!clip || drumMap || !sections.length) return [];
+    const spans: ChordSpan[] = [];
+    for (const section of sections) {
+      if (!section.chords?.trim()) continue;
+      const tokens = section.chords.split(/[\s|,;—–-]+/).map(item => item.trim()).filter(Boolean);
+      if (!tokens.length) continue;
+      const secStart = barStart(section.startBar, timeline);
+      const secEnd = barStart(section.startBar + section.bars, timeline);
+      if (secEnd <= clip.start || secStart >= clip.start + clip.length) continue;
+      const step = (secEnd - secStart) / tokens.length;
+      tokens.forEach((label, idx) => {
+        const pitches = parseChordPitches(label);
+        if (!pitches) return;
+        const start = Math.max(0, secStart + idx * step - clip.start);
+        const end = Math.min(clip.length, secStart + (idx + 1) * step - clip.start);
+        if (end > start) spans.push({ start, end, label, pitches });
+      });
+    }
+    return spans;
+  });
+  const viewOptionCount = $derived((scale && !drumMap ? 1 : 0) + (follow ? 1 : 0));
   let drumScroll = $state(0);
   const drumPitches = $derived.by(() => {
     if (!drumMap) return undefined;
@@ -239,7 +262,7 @@
     if (!ctx) return;
     ctx.setTransform(width / layout.width, 0, 0, height / layout.height, 0, 0);
     paintRoll(ctx, layout, {
-      clip, tick, edits, focus, selected, preview, ghosts, scale: scaleTones, step: snap,
+      clip, tick, edits, focus, selected, preview, ghosts, scale: scaleTones, chords: showChords ? chordSpans : undefined, step: snap,
       marquee: gesture?.kind === 'marquee' ? gesture : null,
       ramp: gesture?.kind === 'velocity' && gesture.mode === 'ramp' ? gesture : undefined,
       comparisonRole, loopRange: loopPreview ?? loopRange, drumMap,
@@ -268,6 +291,15 @@
     const vertical = event.deltaY * multiplier;
     const horizontal = event.deltaX * multiplier;
     event.preventDefault();
+    if (event.altKey && event.shiftKey && canEditNotes) {
+      const hit = hitNote(layout, clip.notes, point);
+      const targets = hit ? (selected.has(hit.note.id) ? selectedNotes : [hit.note]) : selectedNotes;
+      if (targets.length) {
+        const delta = vertical < 0 ? 6 : -6;
+        submitEdits(targets, targets.map(note => changeVelocity(note, delta)));
+        return;
+      }
+    }
     if (event.ctrlKey || event.metaKey) {
       view = { ...view, ...zoomTime(layout, point.x, Math.exp(vertical / 360), clip.length) };
     } else if (event.altKey && !drumMap) {
@@ -857,6 +889,14 @@
               <Icon name="fit" size={13} />
             </button>
           </div>
+          <button type="button" class="roll-pill-btn" aria-pressed={showGhosts}
+            use:hint={{ title: '他轨幽灵音符', detail: '在卷帘背景叠显其他轨道的音符，方便对齐和声与节奏' }}
+            onclick={() => { showGhosts = !showGhosts; }}>他轨</button>
+          {#if chordSpans.length}
+            <button type="button" class="roll-pill-btn" aria-pressed={showChords}
+              use:hint={{ title: '和弦内音高亮', detail: '按当前段落和弦标记在卷帘网格高亮对应和弦内音' }}
+              onclick={() => { showChords = !showChords; }}>和弦</button>
+          {/if}
           <div class="view-anchor">
             <button type="button" class="roll-icon-btn" aria-label="视图" aria-expanded={viewMenuOpen} class:has-active={viewOptionCount > 0}
               use:hint={{ title: '卷帘视图参考', detail: '开启大/小调音阶高亮、他轨和声幽灵音符与播放头自动跟随' }}
@@ -875,7 +915,6 @@
                     {/each}
                   </select>
                 </label>{/if}
-                <label class="view-check"><input type="checkbox" bind:checked={showGhosts} /> 他轨参考</label>
                 <label class="view-check"><input type="checkbox" bind:checked={follow} /> 播放跟随</label>
               </div>
             {/if}
@@ -991,6 +1030,7 @@
   .tool-seg button:hover:enabled:not([aria-pressed="true"]) { color: var(--ink); background: var(--surface-hover); }
   .tool-seg button[aria-pressed="true"] { background: var(--paper); border-color: var(--line); color: var(--brand-text); font-weight: 600; }
   .roll-icon-btn { display: inline-flex; align-items: center; justify-content: center; gap: 3px; min-width: 26px; padding-inline: 6px; }
+  .roll-pill-btn { font-size: 11.5px; padding-inline: 8px; white-space: nowrap; }
   .icon-select { gap: 4px; color: var(--subtle); }
   .danger-icon:hover:enabled { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, transparent); }
   .roll-actions label { font-size: 12px; color: var(--subtle); white-space: nowrap; display: inline-flex; align-items: center; gap: 4px; }

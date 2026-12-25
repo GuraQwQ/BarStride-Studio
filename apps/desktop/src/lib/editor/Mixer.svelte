@@ -11,11 +11,12 @@
   import PeakMeter from './PeakMeter.svelte';
   import { hint } from '../ui/hint.svelte';
 
-  let { tracks, trackId, transport, masterEffects, masterDb, parameters, plugins, pluginInfo, busy, onAct, onMixPreview, onInspect }: {
+  let { tracks, trackId, transport, masterEffects, masterMixAutomation = [], masterDb, parameters, plugins, pluginInfo, busy, onAct, onMixPreview, onInspect }: {
     tracks: Track[];
     trackId: number | null;
     transport: Transport;
     masterEffects: TrackEffect[];
+    masterMixAutomation?: Track['mixAutomation'];
     masterDb: number;
     parameters: Snapshot['pluginParameters'];
     plugins: Snapshot['plugins'];
@@ -25,6 +26,43 @@
     onMixPreview: (track: number, mix: Mix) => void;
     onInspect: (track: Track) => void;
   } = $props();
+
+  let dragFx = $state<{ trackId: number; effect: TrackEffect; index: number } | null>(null);
+  let dropTrackId = $state<number | null>(null);
+
+  function isEffectBypassed(automation: Track['mixAutomation'], effectId: number): boolean {
+    const lane = automation.find(item => item.target.kind === 'bypass' && item.target.effect_id === effectId);
+    return Boolean(lane?.points.length && lane.points[0].value >= 0.5);
+  }
+
+  function toggleBypass(trackIdValue: number, automation: Track['mixAutomation'], effectId: number) {
+    const bypassed = isEffectBypassed(automation, effectId);
+    void onAct({
+      kind: 'set_mix_automation',
+      track: trackIdValue,
+      target: { kind: 'bypass', effect_id: effectId },
+      points: bypassed ? [] : [{ tick: 0, value: 1, curve: 'step' }],
+    });
+  }
+
+  function dropFxOnTrack(targetTrackId: number, targetIndex?: number) {
+    const source = dragFx;
+    dragFx = null;
+    dropTrackId = null;
+    if (!source || busy) return;
+    if (source.trackId === targetTrackId) {
+      if (targetIndex !== undefined && targetIndex !== source.index) {
+        void onAct({ kind: 'move_effect', track: targetTrackId, effectId: source.effect.id, index: targetIndex });
+      }
+      return;
+    }
+    const { effect } = source;
+    if (effect.type === 'builtin') {
+      void onAct({ kind: 'add_effect', track: targetTrackId, type: 'builtin', effect: effect.effect });
+    } else {
+      void onAct({ kind: 'add_effect', track: targetTrackId, type: 'vst3', path: effect.path, class_uid: effect.class_uid });
+    }
+  }
 
   let channels = $state<HTMLDivElement>();
   const widths = { compact: 110, normal: 154, expanded: 204 };
@@ -131,8 +169,12 @@
         {@const name = track.name || (track.kind === 'bus' ? 'Bus ' : track.kind === 'audio' ? '音频轨 ' : 'MIDI 轨 ') + (index + 1)}
         {@const rackOpen = density === 'expanded' || expanded.includes(track.id)}
         <section class="channel" class:bus={track.kind === 'bus'} class:selected={track.id === trackId}
+          class:drop-target={dropTrackId === track.id && dragFx?.trackId !== track.id}
           aria-label={name} data-mixer-track={track.id} data-track-color={index % 6}
-          style:--track-accent={track.color ? '#' + track.color.toString(16).padStart(6, '0') : undefined}>
+          style:--track-accent={track.color ? '#' + track.color.toString(16).padStart(6, '0') : undefined}
+          ondragover={(event) => { if (dragFx && !busy) { event.preventDefault(); dropTrackId = track.id; } }}
+          ondragleave={() => { if (dropTrackId === track.id) dropTrackId = null; }}
+          ondrop={(event) => { if (dragFx) { event.preventDefault(); dropFxOnTrack(track.id); } }}>
           <div class="channel-accent-bar" aria-hidden="true"></div>
           <div class="channel-heading">
             <h2 title={name}><span>{name}</span></h2>
@@ -155,13 +197,25 @@
             </div>
             {#if rackOpen || density === 'normal'}
               <div class="rack-list" class:compact-rack={!rackOpen}>
-                {#each track.effects as effect (effect.id)}
+                {#each track.effects as effect, slotIndex (effect.id)}
                   {@const info = pluginInfo.find(item => item.track === track.id && item.slot === effect.id)}
                   {@const missing = effect.type === 'vst3' && !!info?.missing}
-                  <button class="slot" type="button" title={effectLabel(track, effect)} onclick={() => onInspect(track)}>
-                    <i class="slot-led" class:warn={missing} aria-hidden="true"></i>
-                    <span>{effectLabel(track, effect)}</span>
-                  </button>
+                  {@const bypassed = isEffectBypassed(track.mixAutomation, effect.id)}
+                  <div class="slot-wrap" role="group" class:bypassed draggable={!busy}
+                    ondragstart={(event) => { dragFx = { trackId: track.id, effect, index: slotIndex }; event.dataTransfer?.setData('text/plain', String(effect.id)); }}
+                    ondragend={() => { dragFx = null; dropTrackId = null; }}
+                    ondragover={(event) => { if (dragFx && !busy) { event.preventDefault(); dropTrackId = track.id; } }}
+                    ondrop={(event) => { if (dragFx) { event.preventDefault(); event.stopPropagation(); dropFxOnTrack(track.id, slotIndex); } }}>
+                    <button type="button" class="slot-power" disabled={busy || missing} aria-label={bypassed ? '启用效果' : '旁路效果'}
+                      aria-pressed={!bypassed}
+                      use:hint={{ title: bypassed ? '已旁路（点击启用）' : '点击旁路效果', detail: '就地开关效果器处理，支持拖拽排序或拖到其他轨道复制' }}
+                      onclick={() => toggleBypass(track.id, track.mixAutomation, effect.id)}>
+                      <i class="slot-led" class:warn={missing} class:off={bypassed} aria-hidden="true"></i>
+                    </button>
+                    <button class="slot" type="button" title={`${effectLabel(track, effect)}（可拖拽排序或跨轨复制）`} onclick={() => onInspect(track)}>
+                      <span>{effectLabel(track, effect)}</span>
+                    </button>
+                  </div>
                 {:else}
                   <button type="button" class="slot slot-empty" onclick={() => onInspect(track)}>+ 添加效果</button>
                 {/each}
@@ -229,11 +283,17 @@
                 <span class="mono">{active.effects.length}</span>
               </div>
               {#each active.effects as fx, slotIndex (fx.id)}
-                <button class="slot" type="button" onclick={() => onInspect(active)}>
-                  <i class="slot-led" aria-hidden="true"></i>
-                  <span class="mono slot-idx">{slotIndex + 1}</span>
-                  <span>{effectLabel(active, fx)}</span>
-                </button>
+                {@const bypassed = isEffectBypassed(active.mixAutomation, fx.id)}
+                <div class="slot-wrap" role="group" class:bypassed>
+                  <button type="button" class="slot-power" disabled={busy} aria-label={bypassed ? '启用效果' : '旁路效果'}
+                    aria-pressed={!bypassed} onclick={() => toggleBypass(active.id, active.mixAutomation, fx.id)}>
+                    <i class="slot-led" class:off={bypassed} aria-hidden="true"></i>
+                  </button>
+                  <button class="slot" type="button" onclick={() => onInspect(active)}>
+                    <span class="mono slot-idx">{slotIndex + 1}</span>
+                    <span>{effectLabel(active, fx)}</span>
+                  </button>
+                </div>
               {:else}
                 <button type="button" class="slot slot-empty" onclick={() => onInspect(active)}>+ 添加效果</button>
               {/each}
@@ -352,10 +412,17 @@
               {#each masterEffects.slice(0, 3) as fx (fx.id)}
                 {@const info = pluginInfo.find(item => item.track === 0 && item.slot === fx.id)}
                 {@const fxName = fx.type === 'builtin' ? builtinEffects[fx.effect] : info?.name ?? fx.path.split(/[\\/]/).at(-1)}
-                <button type="button" class="slot" title={fxName} onclick={() => showMasterChain = true}>
-                  <i class="slot-led" class:warn={fx.type === 'vst3' && !!info?.missing} aria-hidden="true"></i>
-                  <span>{fxName}</span>
-                </button>
+                {@const bypassed = isEffectBypassed(masterMixAutomation, fx.id)}
+                <div class="slot-wrap" class:bypassed>
+                  <button type="button" class="slot-power" disabled={busy || (fx.type === 'vst3' && !!info?.missing)}
+                    aria-label={bypassed ? '启用主输出效果' : '旁路主输出效果'} aria-pressed={!bypassed}
+                    onclick={() => toggleBypass(0, masterMixAutomation, fx.id)}>
+                    <i class="slot-led" class:warn={fx.type === 'vst3' && !!info?.missing} class:off={bypassed} aria-hidden="true"></i>
+                  </button>
+                  <button type="button" class="slot" title={fxName} onclick={() => showMasterChain = true}>
+                    <span>{fxName}</span>
+                  </button>
+                </div>
               {/each}
               {#if masterEffects.length > 3}
                 <button type="button" class="plain master-fx-more" onclick={() => showMasterChain = true}>+{masterEffects.length - 3} 个效果</button>
@@ -456,10 +523,19 @@
   .mixer[data-density="expanded"] .rack { min-height: 98px; }
   .rack-list { display: grid; align-content: start; min-width: 0; gap: 3px; margin-top: 5px; max-height: 92px; overflow: auto; }
   .rack-list.compact-rack { max-height: 76px; }
+  .channel.drop-target { outline: 2px dashed var(--focus); outline-offset: -3px; background: var(--selection); }
+  .slot-wrap { display: flex; align-items: stretch; min-width: 0; border: 1px solid var(--line-strong); border-radius: 5px; background: var(--paper); overflow: hidden; }
+  .slot-wrap:hover { border-color: var(--hover-border); }
+  .slot-wrap.bypassed { opacity: 0.56; }
+  .slot-wrap.bypassed .slot > span { text-decoration: line-through; }
+  .slot-power { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 18px; min-height: 20px; padding: 0; border: 0; border-right: 1px solid var(--line-soft); border-radius: 0; background: transparent; }
+  .slot-power:hover:enabled { background: var(--surface-hover); }
+  .slot-wrap .slot { flex: 1; border: 0; border-radius: 0; min-height: 20px; padding: 1px 5px; }
   .slot { display: flex; align-items: center; gap: 5px; min-width: 0; min-height: 22px; max-width: 100%; padding: 2px 6px; font-size: 11.5px; text-align: left; }
   .slot > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .slot-led { width: 5px; height: 5px; border-radius: 50%; flex: none; background: var(--success); }
   .slot-led.warn { background: var(--danger); }
+  .slot-led.off { background: var(--line-strong); }
   .slot-idx { font-size: 10px; color: var(--subtle); flex: none; }
   .slot-empty { justify-content: center; border-style: dashed; border-color: var(--line); background: transparent; color: var(--subtle); }
   .slot-empty:hover:enabled { color: var(--brand-text); border-color: var(--selection-line); background: var(--selection); }
