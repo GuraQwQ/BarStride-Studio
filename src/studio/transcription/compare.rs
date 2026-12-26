@@ -42,7 +42,7 @@ fn ratio(x: usize, y: usize) -> Option<f64> {
     (y > 0).then(|| rounded(x as f64 / y as f64))
 }
 
-fn correlation(a: &[f64], b: &[f64]) -> Option<f64> {
+pub(in crate::studio) fn correlation(a: &[f64], b: &[f64]) -> Option<f64> {
     let n = a.len() as f64;
     if n < 3. || a.len() != b.len() {
         return None;

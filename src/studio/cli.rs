@@ -112,6 +112,7 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
       role 选 lead/bass/accompaniment/drums、voice_id 选同一窗口内联合追踪的声部、step_s、below_confidence、offset、limit，默认 30 秒，显式复音分析可到 180 秒）
       check_audio_hypotheses（clip、可选 stem、start_s/end_s、claims:[{at_s,pitch,confidence,onset_s?,octave_base?,repeat_of?}] 或 chords:[{start_s,end_s,chord}]，可分项核对主线、和弦与转位）
       dispatch.separate_audio（clip）后台生成六条估计分轨、重建差值和静音总线。保持 CLI 运行，snapshot 的 separation.state 为 ready 后可切换，dispatch.cancel_separation 取消。
+      measure_render（path 为 48 kHz 双声道成品绝对路径，整曲可选 reference_clip 对照原声包络），仅独立非受限 CLI。流式核对全长响度、真峰值、采样峰值、满刻度与超量程样本数，不再渲染。
       render_source（clip、path、可选 start_s/end_s 和 role，最多 30 秒，原音和分离试听均保留声道数。boost_weak 自动补偿或 gain_db 指定增益）
       analyze_transcription 的 focus=structure 复用整曲分块，complete=false 时续算，offset 按乐段分页。返回 segments 的 region_frames、project_ticks、index_range、tempo、key、repeat_of、roles。crosscheck=["auto"] 和 limit=1 按需复查一段。
       propose_batch 的 propose_reconstruction 需要 clip、整曲 expected_source 和 parts，region_frames 可选。每声部指定唯一 role（lead、accompaniment、bass、drums），可选 instrument 和 performance（velocity_percent、gate_percent、pedal、bend、dynamics）。返回 review_groups。制作计划可用 reconstruction 步骤。

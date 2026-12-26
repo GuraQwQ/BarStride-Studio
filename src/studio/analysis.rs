@@ -1116,8 +1116,7 @@ fn measure_pcm(data: &[u8], source_id: &str, excerpt: &Excerpt) -> Result<Levels
         Vec::with_capacity(data.len() / stride),
         Vec::with_capacity(data.len() / stride),
     ];
-    let mut shelf_history = [[0.0; 4]; 2];
-    let mut high_pass_history = [[0.0; 4]; 2];
+    let mut filters = [KWeight::default(), KWeight::default()];
     let mut bands = BandMeter::new(sample_rate);
     for frame in data.chunks_exact(stride) {
         let mut weighted = 0.0;
@@ -1126,23 +1125,7 @@ fn measure_pcm(data: &[u8], source_id: &str, excerpt: &Excerpt) -> Result<Levels
             samples[channel].push(x);
             peak = peak.max(x.abs());
             squares += x * x;
-            let boosted = biquad(
-                x,
-                &mut shelf_history[channel],
-                [
-                    1.53512485958697,
-                    -2.69169618940638,
-                    1.19839281085285,
-                    -1.69065929318241,
-                    0.73248077421585,
-                ],
-            );
-            let k = biquad(
-                boosted,
-                &mut high_pass_history[channel],
-                [1.0, -2.0, 1.0, -1.99004745483398, 0.99007225036621],
-            );
-            weighted += k * k;
+            weighted += filters[channel].power(x);
             bands.push(channel, x);
         }
         weighted_frames.push(weighted);
@@ -1223,19 +1206,51 @@ fn biquad(x: f64, history: &mut [f64; 4], [b0, b1, b2, a1, a2]: [f64; 5]) -> f64
     y
 }
 
+#[derive(Default)]
+struct KWeight {
+    shelf: [f64; 4],
+    high_pass: [f64; 4],
+}
+
+impl KWeight {
+    fn power(&mut self, x: f64) -> f64 {
+        let boosted = biquad(
+            x,
+            &mut self.shelf,
+            [
+                1.53512485958697,
+                -2.69169618940638,
+                1.19839281085285,
+                -1.69065929318241,
+                0.73248077421585,
+            ],
+        );
+        let k = biquad(
+            boosted,
+            &mut self.high_pass,
+            [1.0, -2.0, 1.0, -1.99004745483398, 0.99007225036621],
+        );
+        k * k
+    }
+}
+
 fn integrated_lufs(frames: &[f64], sample_rate: u32) -> Option<f64> {
     let hop = (sample_rate / 10) as usize;
     let size = 4 * hop;
     if frames.len() < size {
         return None;
     }
+    gated_lufs(
+        frames
+            .windows(size)
+            .step_by(hop)
+            .map(|w| w.iter().sum::<f64>() / size as f64),
+    )
+}
+
+fn gated_lufs(power: impl Iterator<Item = f64>) -> Option<f64> {
     let loudness = |power: f64| -0.691 + 10.0 * power.log10();
-    let blocks: Vec<_> = frames
-        .windows(size)
-        .step_by(hop)
-        .map(|window| window.iter().sum::<f64>() / size as f64)
-        .filter(|&power| loudness(power) >= -70.0)
-        .collect();
+    let blocks: Vec<_> = power.filter(|&p| loudness(p) >= -70.0).collect();
     if blocks.is_empty() {
         return None;
     }
@@ -1250,6 +1265,14 @@ fn integrated_lufs(frames: &[f64], sample_rate: u32) -> Option<f64> {
 }
 
 fn true_peak(channels: &[Vec<f64>; 2], sample_peak: f64) -> f64 {
+    peak_range(
+        channels,
+        sample_peak,
+        0..channels[0].len().saturating_sub(1),
+    )
+}
+
+fn peak_range(channels: &[Vec<f64>; 2], sample_peak: f64, range: Range<usize>) -> f64 {
     const TAPS: usize = 16;
     let weights = [0.25, 0.5, 0.75].map(|phase| {
         std::array::from_fn::<_, TAPS, _>(|index| {
@@ -1262,7 +1285,7 @@ fn true_peak(channels: &[Vec<f64>; 2], sample_peak: f64) -> f64 {
     for samples in channels {
         // 选区外补零，只检查相邻真实帧之间的三个相位。短音频也要检测采样间峰值。
         let mut edge = [0.; TAPS];
-        for index in 0..samples.len().saturating_sub(1) {
+        for index in range.clone() {
             let window = if index >= 7 && index + 8 < samples.len() {
                 &samples[index - 7..=index + 8]
             } else {
@@ -1284,6 +1307,262 @@ fn true_peak(channels: &[Vec<f64>; 2], sample_peak: f64) -> f64 {
         }
     }
     peak
+}
+
+// 长文件仅保留一个响度窗口和真峰值插值所需的边界。跨块延用滤波状态。
+#[derive(Default)]
+struct RenderMeter {
+    filters: [KWeight; 2],
+    powers: Vec<f64>,
+    blocks: Vec<f64>,
+    samples: [Vec<f64>; 2],
+    frames: usize,
+    peak: f64,
+    interpolated: f64,
+    over: usize,
+    energy: f64,
+}
+
+impl RenderMeter {
+    fn push(&mut self, data: &[f64]) -> Result<()> {
+        ensure(
+            data.len().is_multiple_of(2) && data.iter().all(|v| v.is_finite()),
+            "音频包含无效采样",
+        )?;
+        const HOP: usize = 4_800;
+        for frame in data.chunks_exact(2) {
+            let mut power = 0.;
+            for (channel, &x) in frame.iter().enumerate() {
+                self.samples[channel].push(x);
+                self.peak = self.peak.max(x.abs());
+                self.over += usize::from(x.abs() > 1.);
+                self.energy += x * x;
+                power += self.filters[channel].power(x);
+            }
+            self.frames += 1;
+            self.powers.push(power);
+            if self.powers.len() == 4 * HOP {
+                self.blocks
+                    .push(self.powers.iter().sum::<f64>() / (4 * HOP) as f64);
+                self.powers.drain(..HOP);
+            }
+        }
+        if self.samples[0].len() >= 48_000 {
+            self.scan_peak(false);
+        }
+        Ok(())
+    }
+
+    fn scan_peak(&mut self, last: bool) {
+        let len = self.samples[0].len();
+        let start = if self.frames == len { 0 } else { 7 };
+        let end = len.saturating_sub(if last { 1 } else { 8 });
+        self.interpolated = peak_range(&self.samples, self.interpolated, start..end);
+        if !last {
+            for samples in &mut self.samples {
+                samples.drain(..len - 15);
+            }
+        }
+    }
+
+    fn finish(mut self) -> Result<serde_json::Value> {
+        ensure(self.frames > 0, "未找到可测量的采样")?;
+        self.scan_peak(true);
+        Ok(serde_json::json!({
+            "algorithm":"stereo-k-gated-4x-sinc-v3", "sample_rate":48000, "channels":2, "frames":self.frames,
+            "integrated_lufs":gated_lufs(self.blocks.into_iter()), "true_peak_dbtp":dbfs(self.interpolated.max(self.peak)),
+            "peak_dbfs":dbfs(self.peak),"rms_dbfs":dbfs((self.energy / (self.frames*2) as f64).sqrt()),
+            "clipped_samples":self.over,
+        }))
+    }
+}
+
+// 按乐句能量差给出相对起伏。只为干净的独立参考工程提供主输出建议。
+fn envelope_points(
+    source: &[f64],
+    actual: &[f64],
+    hop: f64,
+    start: f64,
+    duration: f64,
+    song: &Song,
+    peak: f64,
+) -> Vec<AutomationPoint> {
+    let count = (source.len() / 10).min(126);
+    if count < 2
+        || peak > -1.
+        || song.master_db != 0
+        || !song.master_mix_automation.is_empty()
+        || !song.master_effects.is_empty()
+        || song.tracks.len() != 1
+        || song.tracks[0].audio_clips.len() != 1
+    {
+        return vec![];
+    }
+    let timing = song.timing();
+    let windows: Vec<_> = (0..count)
+        .map(|i| {
+            let a = i * source.len() / count;
+            let b = (i + 1) * source.len() / count;
+            let level = |values: &[f64]| {
+                let power = values[a..b].iter().map(|x| x * x).sum::<f64>() / (b - a) as f64;
+                (power > 1e-6).then(|| 10. * power.log10())
+            };
+            let tick = timing.tick_at_seconds(start + (a + b) as f64 * 0.5 * hop);
+            (tick, level(source).zip(level(actual)).map(|(x, y)| x - y))
+        })
+        .collect();
+    let mut active: Vec<_> = windows.iter().filter_map(|p| p.1).collect();
+    if active.len() < 2 {
+        return vec![];
+    }
+    active.sort_by(f64::total_cmp);
+    let center = (active[active.len() / 2] + active[(active.len() - 1) / 2]) * 0.5;
+    let point = |tick, db| AutomationPoint {
+        tick,
+        value: (super::dynamics::fader(db) * 1_000_000.).round() as u32,
+        curve: Default::default(),
+        bend: 50,
+    };
+    let mut points = vec![point(timing.tick_at_seconds(start), 0.)];
+    for (tick, delta) in windows {
+        let db = (delta.unwrap_or(center) - center).clamp(-3., 3_f64.min((-1.1 - peak).max(0.)));
+        points.push(point(tick, db));
+    }
+    points.push(point(
+        timing
+            .tick_at_seconds(start + duration)
+            .saturating_sub(1),
+        0.,
+    ));
+    if points.windows(2).any(|w| w[0].tick >= w[1].tick)
+        || points.iter().all(|p| p.value == points[0].value)
+    {
+        return vec![];
+    }
+    points
+}
+
+pub(super) fn measure_render(
+    wb: &Workbench,
+    path: &Path,
+    reference_clip: Option<u32>,
+) -> Result<serde_json::Value> {
+    let mut meter = RenderMeter::default();
+    let mut full_scale = 0_u64;
+    let reference = if let Some(id) = reference_clip {
+        let clip = wb.project.audio_clip(id).ok_or("未找到参考音频片段")?.1;
+        ensure(
+            clip.stretch_ticks.is_none() && clip.loop_ticks.is_none() && clip.semitones == 0,
+            "全曲对照需要原速、未移调的非循环片段",
+        )?;
+        let timing = wb.project.timing();
+        let rate = f64::from(clip.sample_rate);
+        let offset = clip.clock_start(&timing) as f64 / timing.frame_units() as f64 / rate;
+        ensure(offset >= 0., "请使用起点在工程内的参考片段")?;
+        let source = wb.path.with_extension("barstride-audio").join(&clip.file);
+        let stats = measure_audio_source(&source, clip)?;
+        Some((clip, offset, stats))
+    } else {
+        None
+    };
+    // 每个边界独立换算到成品采样帧，不能先把录音起点舍入为 10 ms 的整数倍。
+    let boundary = |index: usize| -> usize {
+        let Some((clip, start, stats)) = &reference else {
+            return 0;
+        };
+        let frames = (index as u64 * stats.hop).min(clip.frames);
+        ((start + frames as f64 / f64::from(clip.sample_rate)) * 48000.).round() as usize
+    };
+    let mut actual = Vec::new();
+    let (mut left, mut right) = (boundary(0), boundary(1));
+    let mut energy = 0_f64;
+    reference_audio::read_render(path, |samples, ceiling| {
+        // 整数文件无法反推量化前的过载，只统计达到编码端点的样本。
+        full_scale += samples
+            .iter()
+            .filter(|&&s| s >= ceiling || s <= -1.)
+            .count() as u64;
+        for (i, frame) in samples.chunks_exact(2).enumerate() {
+            let at = meter.frames + i;
+            if at >= right {
+                break;
+            }
+            if at < left {
+                continue;
+            }
+            energy += frame[0] * frame[0] + frame[1] * frame[1];
+            if at + 1 == right {
+                actual.push((energy / (2 * (right - left)) as f64).sqrt());
+                energy = 0.;
+                left = right;
+                right = boundary(actual.len() + 1);
+            }
+        }
+        meter.push(samples)
+    })?;
+    let frames = meter.frames;
+    let mut result = meter.finish()?;
+    result["full_scale_samples"] = serde_json::json!(full_scale);
+    if let Some((clip, offset, stats)) = &reference {
+        let rate = f64::from(clip.sample_rate);
+        let duration = clip.frames as f64 / rate;
+        // 导出边界按工程 tick 取整，末尾不足一个分析窗时只比较有效交集。
+        ensure(
+            offset + duration <= frames as f64 / 48000. + 0.001,
+            "对照文件须从工程起点开始且覆盖整个参考片段",
+        )?;
+        if frames > left && frames < right {
+            actual.push((energy / (2 * (frames - left)) as f64).sqrt());
+        }
+        let source = &stats.envelope[..actual.len()];
+        let correlation = super::transcription::compare::correlation(source, &actual);
+        let suggestions = result["true_peak_dbtp"]
+            .as_f64()
+            .zip(correlation)
+            .map(|(peak, _)| {
+                envelope_points(
+                    source,
+                    &actual,
+                    stats.hop as f64 / rate,
+                    *offset,
+                    duration,
+                    &wb.project,
+                    peak,
+                )
+            })
+            .unwrap_or_default();
+        result["reference"] = serde_json::json!({"clip":clip.id,"start_s":offset,"duration_s":duration,
+            "dynamics_points":suggestions,
+            "envelope_r":correlation, "windows":actual.len(), "hop_frames":stats.hop,"sample_rate":clip.sample_rate});
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+#[test]
+fn render_meter_keeps_block_edges() -> Result<()> {
+    let mut data = vec![0.1_f64; 2 * 95_999];
+    data[95_998] = 0.9;
+    data[96_000] = 0.9;
+    let mut meter = RenderMeter::default();
+    for chunk in data.chunks(2_000) {
+        meter.push(chunk)?;
+    }
+    let result = meter.finish()?;
+    let channels = [0, 1].map(|i| data.iter().skip(i).step_by(2).copied().collect());
+    let peak = true_peak(&channels, 0.9);
+    assert!(peak > 1.);
+    assert_eq!(result["true_peak_dbtp"], serde_json::json!(dbfs(peak)));
+    let mut filters = [KWeight::default(), KWeight::default()];
+    let power: Vec<_> = data
+        .chunks_exact(2)
+        .map(|f| filters[0].power(f[0]) + filters[1].power(f[1]))
+        .collect();
+    assert_eq!(
+        result["integrated_lufs"],
+        serde_json::json!(integrated_lufs(&power, 48000))
+    );
+    Ok(())
 }
 
 #[cfg(all(test, barstride_local_verify))]

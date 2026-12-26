@@ -2051,6 +2051,7 @@ struct MidiCc {
     #[schemars(required)]
     clip: Option<u32>,
     controller: MidiController,
+    #[schemars(length(max = 128))]
     points: Vec<MidiControlPoint>,
     first_bar: Option<u32>,
     last_bar: Option<u32>,
@@ -2075,7 +2076,7 @@ struct NoteBatch {
     depends_on: Vec<u32>,
     #[serde(default)]
     evidence_refs: Vec<String>,
-    #[schemars(with = "Vec<Edit>")]
+    #[schemars(with = "Vec<Edit>", length(min = 1, max = 128))]
     operations: Vec<Value>,
 }
 #[derive(Deserialize, schemars::JsonSchema)]

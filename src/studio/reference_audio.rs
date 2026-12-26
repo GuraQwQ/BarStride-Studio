@@ -267,6 +267,34 @@ pub(super) fn decode_to_wav(
     })
 }
 
+pub(super) fn read_render(
+    path: &Path,
+    mut visit: impl FnMut(&[f64], f64) -> Result<()>,
+) -> Result<()> {
+    ensure(
+        path.is_absolute() && path.is_file(),
+        "请指定本地音频文件的绝对路径",
+    )?;
+    let mut samples = Vec::new();
+    AudioSource::new(path)?.read(|audio| {
+        ensure(
+            audio.spec().rate() == 48000 && audio.spec().channels().count() == 2,
+            "成品测量需要 48 kHz 双声道音频",
+        )?;
+        let ceiling = match audio {
+            GenericAudioBufferRef::S32(_) | GenericAudioBufferRef::U32(_) => 1. - 1. / 2147483648.,
+            GenericAudioBufferRef::S16(_) | GenericAudioBufferRef::U16(_) => 1. - 1. / 32768.,
+            GenericAudioBufferRef::S24(_) | GenericAudioBufferRef::U24(_) => 1. - 1. / 8388608.,
+            GenericAudioBufferRef::S8(_) | GenericAudioBufferRef::U8(_) => 1. - 1. / 128.,
+            _ => 1.,
+        };
+        samples.clear();
+        audio.copy_to_vec_interleaved(&mut samples);
+        visit(&samples, ceiling)?;
+        Ok(true)
+    })
+}
+
 pub(super) fn read_audio_frames(
     path: &Path,
     offset: u64,

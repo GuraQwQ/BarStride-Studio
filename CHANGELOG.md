@@ -11,6 +11,9 @@
 
 ### Audio & Device Chain
 
+- Meter a full 48 kHz stereo render through the CLI. Check loudness, true peak and the level envelope against a reference recording. The reconstruction example supports solo instruments and an optional dynamics pass.
+- Read the accepted controller strings and batch sizes directly from the CLI command schemas.
+
 - Resume analysis of long clips, select a passage and recreate up to four parts in one proposal. Restore selected note onsets from the first draft.
 - Compare up to four audio models on the same two pitch-order trials. Inspect request usage, elapsed time and reported costs.
 

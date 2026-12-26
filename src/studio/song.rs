@@ -697,12 +697,30 @@ impl AudioClip {
     }
 }
 
-#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub enum MidiController {
     Cc(u8),
     Program,
     PitchBend,
+}
+
+impl schemars::JsonSchema for MidiController {
+    fn schema_name() -> String {
+        "MidiController".into()
+    }
+
+    fn json_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+        let mut schema = String::json_schema(generator).into_object();
+        schema.enum_values = Some(
+            (0..120)
+                .map(Self::Cc)
+                .chain([Self::Program, Self::PitchBend])
+                .map(|c| serde_json::json!(c))
+                .collect(),
+        );
+        schema.into()
+    }
 }
 
 impl TryFrom<String> for MidiController {

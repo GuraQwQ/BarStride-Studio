@@ -275,7 +275,9 @@ fn contract(name: &str, access: &str) -> Value {
         "search_audio" => vec!["matches","cuts","cache_hits","total","next_offset","algorithm","context_id"],
         "match_timbre" => vec!["phrase","render_budget","coverage","matches","personal","optimization","cache_hits","skipped","context_id"],
         "compare_transcription" => vec!["summary","voices","bars","repair_windows","local_recheck","retest","context_id"],
-        "analyze_transcription" => vec!["source","algorithm","models","assist","task","complete","blocks","computed","reused","context_id"],
+        "analyze_transcription" => vec!["source","algorithm","context_id"],
+        "measure_render" => vec!["algorithm","sample_rate","channels","frames","integrated_lufs",
+            "true_peak_dbtp","peak_dbfs","rms_dbfs","clipped_samples","full_scale_samples"],
         "submit_blind_review" => vec!["judgment", "judgment_status", "mapping", "source"],
         "propose_studio_pass" => vec!["variants","before","candidate_version","renders","preview_only"],
         "inspect_arrangement" => vec!["source","revision","findings","segments","scores","context_id"],
@@ -352,6 +354,7 @@ pub fn describe(mut state: Value, command: Option<&str>) -> Result<Value> {
     let limits: GroupLimits =
         serde_json::from_value(state["group_limits"].clone()).unwrap_or_default();
     state["limits"] = json!({"music_script":crate::studio::session::script::limits(),"audio_format":"wav", "seconds_including_preroll":30,
+        "measure_render":{"sample_rate":48000,"channels":2,"standalone":true},
         "transcription":{"seconds":180,"stem":"HTDemucs 6s","backend":["dsp","basic_pitch","dsp_long"],"long_seconds":1800,"blocks_per_call":6,"models_query":"analyze_transcription","page_limit":256,"timbre_seconds":12,"verify_any_midi":"compare_transcription"},
         "audio_attachments_per_turn":2, "compare_render":{"ab":2,"with_repeats":4},
         "batch_groups":limits.batch, "candidate_groups":limits.candidate,"jsonl_bytes":MAX_LINE,"batch_bytes":MAX_BATCH_BYTES,"batch_items":MAX_BATCH_ITEMS,

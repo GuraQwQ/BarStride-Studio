@@ -36,7 +36,28 @@ Use an original clip up to 30 minutes long. Repeat the first request until `comp
 - Each section lists estimated tempo, key, similar earlier sections (`repeat_of`, zero-based), roles and flags. `region_frames` is relative to the clip. `project_ticks` uses the current tempo map. `index_range` addresses unfiltered whole-clip notes. All three ranges exclude the end. A supplementary `guide` has its own source IDs and indices. `guide_reused` indicates a cache hit. Failed checks can be retried.
 - Select a continuous range with `region_frames` or omit it for the whole recording. Use each role once. Empty parts are skipped. Inspect `review_groups` for the resulting track, clip and group IDs. Each part accepts an installed built-in `instrument` and optional `performance` settings. Use `velocity_percent` (25–175), `gate_percent` (25–125), piano `pedal`, isolated lead or bass `bend` and pitched-part `dynamics`. These controls are inferred. A plan can use the same arguments in a `reconstruction` object with `action` set to `reconstruction`.
 - With a first draft available, select the revision and dispatch `revert_transcription_region` with `group`, `start` and `end`. Pass the latest review ID as top-level `if_review`. The operation restores notes starting within the half-open range in project ticks. It leaves earlier sustained notes alone.
-- Solo preview of new parts from one clip excludes the original recording. The original is still present on acceptance. Check the track mutes before confirming. For a separate project containing just the source recording, run `python examples/cli/reconstruct.py <executable> <project.bar> <new.wav>` from the repository root. The [local example](../examples/cli/reconstruct.py) stages a separate source mute if needed, checks up to three bars, tests a level correction and exports a preview. It leaves approval to you. This requires a standalone CLI with file output permission. The sampled peaks cover only the measured bars.
+- Solo preview of new parts from one clip excludes the original. The original is still present on acceptance. Check the track mutes before confirming.
+- Query `capabilities` with `command` set to `propose_batch.propose_midi_cc`. The controller is a string such as `"cc64"`, `"pitch_bend"` or `"program"`. Use up to 128 points per group. A `propose_note_batch` group takes 1–128 edits. Specify `operation:"add_clip"` to create a clip and, if needed, its track. `add_track` alone creates no clip to reference. Use `keep_first:true` once when appending the first revision.
+
+### Check the rendered file
+
+On a standalone CLI with file access, use a 48 kHz stereo render. This reads the file without rendering the project again. Supply an absolute path. The optional reference requires the file to start at project time zero and include the entire unwarped clip. No automatic time shift is applied.
+
+```jsonl
+{"op":"measure_render","path":"D:/Music/preview.wav","reference_clip":2}
+```
+
+Check `integrated_lufs`, `true_peak_dbtp`, `peak_dbfs`, `rms_dbfs` and `frames`. A null reading indicates insufficient signal or duration. `full_scale_samples` counts samples at or beyond the encoding limits. `clipped_samples` counts decoded values outside ±1. Integer files cannot reveal the original amount of overload. Use a floating-point render for gain decisions. `reference.envelope_r` compares changes in level with the source recording, using roughly 10 ms windows. It does not measure pitch or score accuracy.
+
+### Run the reconstruction example
+
+Use a dedicated project with just one source recording and no open proposal. Run the [example](../examples/cli/reconstruct.py) with a new output path. It stages a separate source mute when needed, checks up to three bars at different times, measures a 32-bit floating-point preview, tests a gain change and writes a 24-bit audition file. It leaves the proposal open for review. Check `peak_ok` and `final_render` before deciding on delivery. A preview with `peak_ok=false` is retained for inspection. Reduce the level and measure a fresh render before delivery.
+
+```powershell
+python examples/cli/reconstruct.py .\.barstride\cli\barstride.exe D:/Music/source.bar D:/Music/preview.wav --instrument builtin:keyboard/grand --follow-dynamics
+```
+
+Omit `--instrument` for the four-part workflow. For a solo recording, pass the installed instrument ID to keep the pitched notes on one track. The example uses Basic Pitch if installed for clips up to 180 seconds, otherwise the cached whole-clip analysis. Optional `--follow-dynamics` tries a separate master curve on an unprocessed master at unity. It uses up to 128 points and at most 3 dB of adjustment. The script disables the group if the envelope correlation fails to improve, the true peak exceeds −1 dBTP, samples hit full scale or integrated loudness changes by more than 1 LU. Review any changes in articulation and balance by ear.
 
 ## Polyphony and voice assignment
 
