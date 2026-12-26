@@ -674,10 +674,62 @@ export const studio = {
   chooseStemsDirectory: () => invoke<string | null>('studio_choose_stems_directory'),
   automationSample: (action: StudioAction) => invoke<void>('studio_automation_sample', {action}),
   previewMix: (track: number, mix: Mix) => invoke<void>('studio_preview_mix', { track, mix }),
+  previewMaster: (db: number | null) => invoke<void>('studio_preview_master', { db }),
+  previewPluginParameter: (track: number, instrument: boolean, effectId: number | null, parameter: number, value: number | null) =>
+    invoke<void>('studio_preview_plugin_parameter', { track, instrument, effectId, parameter, value }),
   previewInstrumentMacro: (track: number, macroId: string, value: number | null) => invoke<void>('studio_preview_instrument_macro', { track, macroId, value }),
   instrumentPreview: (profileId: string | null, vst3Path: string | null) => invoke<void>('studio_instrument_preview', { profileId, vst3Path }),
   stopInstrumentPreview: () => invoke<void>('studio_stop_instrument_preview'),
 };
+
+// 节流实时音频预览：拖动期间按 ~32ms 合并并串行下发，取消或松手时可立即恢复或清空队列。
+export function createThrottledPreview<T>(send: (value: T) => Promise<void>, delayMs = 32) {
+  let pending: { value: T } | null = null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let inFlight: Promise<void> | undefined;
+
+  function flush() {
+    if (timer !== undefined || inFlight || !pending) return;
+    const next = pending;
+    pending = null;
+    inFlight = send(next.value)
+      .catch(() => {})
+      .finally(() => {
+        inFlight = undefined;
+        if (pending) schedule();
+      });
+  }
+
+  function schedule() {
+    if (timer !== undefined || inFlight || !pending) return;
+    timer = setTimeout(() => {
+      timer = undefined;
+      flush();
+    }, delayMs);
+  }
+
+  return {
+    preview(value: T) {
+      pending = { value };
+      schedule();
+    },
+    immediate(value: T) {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      pending = { value };
+      flush();
+    },
+    clear() {
+      pending = null;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    },
+  };
+}
 
 export function pitchName(pitch: number): string {
   const names = ['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A', 'A♯', 'B'];

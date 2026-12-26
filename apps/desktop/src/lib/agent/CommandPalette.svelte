@@ -6,13 +6,41 @@
   let { commands }: { commands: PaletteCommand[] } = $props();
   let dialog: HTMLDialogElement;
   let searchInput = $state<HTMLInputElement>();
+  let listEl = $state<HTMLDivElement>();
   let query = $state('');
   let activeIndex = $state(0);
 
   const visible = $derived(filterCommands(commands, query));
 
+  function firstEnabledIndex(items: PaletteCommand[]): number {
+    return items.findIndex((item) => !item.disabled);
+  }
+
+  function nextEnabledIndex(items: PaletteCommand[], current: number, delta: 1 | -1): number {
+    if (!items.length) return -1;
+    const total = items.length;
+    const start = current >= 0 && current < total ? current : (delta === 1 ? -1 : 0);
+    for (let step = 1; step <= total; step++) {
+      const idx = (start + delta * step + total * 2) % total;
+      if (!items[idx]?.disabled) return idx;
+    }
+    return -1;
+  }
+
+  function scrollActiveIntoView(index: number) {
+    if (index < 0 || !listEl) return;
+    void tick().then(() => {
+      const options = listEl?.querySelectorAll<HTMLElement>('[role="option"]');
+      options?.[index]?.scrollIntoView({ block: 'nearest' });
+    });
+  }
+
   $effect(() => {
-    if (activeIndex >= visible.length) activeIndex = 0;
+    if (!visible.length) {
+      activeIndex = -1;
+    } else if (activeIndex < 0 || activeIndex >= visible.length || visible[activeIndex]?.disabled) {
+      activeIndex = firstEnabledIndex(visible);
+    }
   });
 
   export function show() {
@@ -21,9 +49,13 @@
       return;
     }
     query = '';
-    activeIndex = 0;
+    activeIndex = firstEnabledIndex(commands);
     dialog.showModal();
-    void tick().then(() => searchInput?.focus());
+    void tick().then(() => {
+      searchInput?.focus();
+      if (listEl) listEl.scrollTop = 0;
+      scrollActiveIntoView(activeIndex);
+    });
   }
 
   function run(command: PaletteCommand) {
@@ -36,12 +68,20 @@
     if (event.isComposing) return;
     if (event.key === 'ArrowDown') {
       event.preventDefault();
-      if (visible.length) activeIndex = (activeIndex + 1) % visible.length;
+      const next = nextEnabledIndex(visible, activeIndex, 1);
+      if (next >= 0) {
+        activeIndex = next;
+        scrollActiveIntoView(next);
+      }
     } else if (event.key === 'ArrowUp') {
       event.preventDefault();
-      if (visible.length) activeIndex = (activeIndex - 1 + visible.length) % visible.length;
+      const next = nextEnabledIndex(visible, activeIndex, -1);
+      if (next >= 0) {
+        activeIndex = next;
+        scrollActiveIntoView(next);
+      }
     } else if (event.key === 'Enter') {
-      const picked = visible[activeIndex];
+      const picked = activeIndex >= 0 ? visible[activeIndex] : undefined;
       if (picked && !picked.disabled) {
         event.preventDefault();
         run(picked);
@@ -60,7 +100,7 @@
     <input bind:this={searchInput} bind:value={query} placeholder="搜索 Agent、候选审查或工作区命令…" aria-label="搜索命令" onkeydown={handleKey} />
     <kbd class="mono">Esc</kbd>
   </div>
-  <div class="palette-list" role="listbox" aria-label="可用命令">
+  <div class="palette-list" bind:this={listEl} role="listbox" aria-label="可用命令">
     {#if visible.length}
       {#each visible as command, index (command.id)}
         {#if index === 0 || visible[index - 1].group !== command.group}
@@ -68,7 +108,7 @@
         {/if}
         <button type="button" role="option" aria-selected={index === activeIndex} class="palette-item"
           class:active={index === activeIndex} class:current={command.active} disabled={command.disabled}
-          onmouseenter={() => { activeIndex = index; }} onclick={() => run(command)}>
+          onmouseenter={() => { if (!command.disabled) activeIndex = index; }} onclick={() => run(command)}>
           <div class="palette-row">
             <span class="palette-label">{command.label}</span>
             {#if command.slash}<span class="palette-slash mono">{command.slash}</span>{/if}

@@ -2,7 +2,7 @@
 mod capture;
 use std::{
     cell::Cell,
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     ops::Range,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -187,6 +187,7 @@ pub struct Workbench {
     excerpt_renders: Cell<(u64, Duration)>,
     pub(super) render_ceiling: Cell<Option<u64>>,
     discarded: Option<DiscardedCandidate>,
+    preview_param_baselines: HashMap<(u32, u32, u32), f32>,
     undo: Vec<(Song, String)>,
     redo: Vec<(Song, String)>,
 }
@@ -277,6 +278,7 @@ impl Workbench {
             excerpt_renders: Cell::default(),
             render_ceiling: Cell::default(),
             discarded: None,
+            preview_param_baselines: HashMap::new(),
             undo: history.undo,
             redo: history.redo,
         };
@@ -512,6 +514,7 @@ impl Workbench {
         pending.validate()?;
         AssetScan::new(&self.engine, &self.path).update(&mut pending, false);
         if check_plugin {
+            self.restore_preview_plugin_parameters();
             let result = self.engine.set_project(&pending)
                 .and_then(|()| super::vst3::check_loaded(&self.engine, &self.project, &pending));
             self.restore_on_error(result)?;
@@ -580,6 +583,7 @@ impl Workbench {
         self.difference.cancel();
         let previous = self.playback_revision.take();
         self.clear_audition();
+        self.restore_preview_plugin_parameters();
         if let Err(error) = self.project_for_playback(&self.project) {
             let _ = self.engine.play(false, None);
             let mut message = error.to_string();
@@ -659,6 +663,127 @@ impl Workbench {
         song.apply(Change::Mix { track, mix })?;
         song.validate()?;
         self.engine.set_project(&song)
+    }
+
+    pub fn preview_master(&self, db: Option<i32>) -> Result<()> {
+        if self.gesture.is_some() || self.audition.is_some() || self.recording.is_some() {
+            return Ok(());
+        }
+        if let Some(db) = db {
+            ensure((-60..=6).contains(&db), "无效的主音量")?;
+        }
+        if self.engine.status().device_ready == 0 {
+            return Ok(());
+        }
+        if let Some(db) = db {
+            let mut song = self.project.clone();
+            song.apply(Change::SetMaster { db })?;
+            song.validate()?;
+            self.engine.set_project(&song)
+        } else {
+            self.engine.set_project(&self.project)
+        }
+    }
+
+    fn committed_plugin_parameter(
+        &self,
+        track: u32,
+        instrument: bool,
+        slot: u32,
+        parameter: u32,
+    ) -> Option<f32> {
+        let effect_id = (slot != 0).then_some(slot);
+        let list = if track == 0 {
+            self.project.master_parameters.as_slice()
+        } else {
+            self.project
+                .tracks
+                .iter()
+                .find(|item| item.id == track)?
+                .plugin_parameters
+                .as_slice()
+        };
+        list.iter()
+            .find(|item| {
+                item.instrument == instrument
+                    && item.effect_id == effect_id
+                    && item.parameter == parameter
+            })
+            .map(|item| (f64::from(item.value) / f64::from(super::song::PARAMETER_SCALE)) as f32)
+    }
+
+    fn restore_preview_plugin_parameters(&mut self) {
+        if self.preview_param_baselines.is_empty() {
+            return;
+        }
+        let baselines = std::mem::take(&mut self.preview_param_baselines);
+        if self.engine.status().device_ready == 0 {
+            return;
+        }
+        for ((track, slot, parameter), baseline) in baselines {
+            let _ = self.engine.set_plugin_parameter(track, slot, parameter, baseline);
+        }
+    }
+
+    pub fn preview_plugin_parameter(
+        &mut self,
+        track: u32,
+        instrument: bool,
+        effect_id: Option<u32>,
+        parameter: u32,
+        value: Option<f32>,
+    ) -> Result<()> {
+        if self.gesture.is_some() || self.audition.is_some() || self.recording.is_some() {
+            return Ok(());
+        }
+        let Some(value) = value else {
+            let Ok(slot) = self.project.plugin_slot(track, instrument, effect_id) else {
+                return Ok(());
+            };
+            let baseline = self.preview_param_baselines.remove(&(track, slot, parameter));
+            if self.engine.status().device_ready == 0 {
+                return Ok(());
+            }
+            if let Some(restore) = self
+                .committed_plugin_parameter(track, instrument, slot, parameter)
+                .or(baseline)
+            {
+                let _ = self.engine.set_plugin_parameter(track, slot, parameter, restore);
+            }
+            return Ok(());
+        };
+        ensure(value.is_finite() && (0.0..=1.0).contains(&value), "插件参数须在 0–1 范围")?;
+        let slot = self.project.plugin_slot(track, instrument, effect_id)?;
+        if track != 0
+            && self
+                .project
+                .tracks
+                .iter()
+                .any(|item| item.id == track && item.frozen.is_some())
+        {
+            return Ok(());
+        }
+        if self.engine.status().device_ready == 0 {
+            return Ok(());
+        }
+        let key = (track, slot, parameter);
+        if !self.preview_param_baselines.contains_key(&key) {
+            let baseline = self
+                .committed_plugin_parameter(track, instrument, slot, parameter)
+                .or_else(|| {
+                    self.engine.plugin_parameters(track, slot).ok().and_then(|items| {
+                        items
+                            .into_iter()
+                            .find(|item| item.index == parameter)
+                            .map(|item| item.value)
+                    })
+                });
+            if let Some(baseline) = baseline {
+                self.preview_param_baselines.insert(key, baseline);
+            }
+        }
+        let _ = self.engine.set_plugin_parameter(track, slot, parameter, value);
+        Ok(())
     }
 
     #[cfg(barstride_local_verify)]

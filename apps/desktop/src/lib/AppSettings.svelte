@@ -52,9 +52,9 @@
   ];
 
   const themeOptions: { value: ThemePreference; label: string; hint: string }[] = [
-    { value: 'dark', label: '深色', hint: '默认低眩光暗色工作室外观，适合长时间编曲与对话' },
-    { value: 'light', label: '浅色', hint: '明亮通透的日常工作区' },
-    { value: 'system', label: '跟随系统', hint: '随 Windows 浅色或深色模式自动切换' },
+    { value: 'dark', label: '深色', hint: '低眩光暗色工作室外观，适合长时间编曲与混音' },
+    { value: 'light', label: '浅色', hint: '明亮通透浅色工作区，适合日间编曲与谱面查看' },
+    { value: 'system', label: '跟随系统', hint: '随 Windows 主题设置，自动切换深色或浅色外观' },
   ];
 
   const motionOptions: { value: MotionPreference; label: string; hint: string }[] = [
@@ -307,12 +307,12 @@
             <div class="theme-row">
               {#each themeOptions as option (option.value)}
                 <label class="choice-card theme-card" class:selected={preferences.theme === option.value}>
-                  <input type="radio" name="pref-theme" value={option.value} checked={preferences.theme === option.value}
-                    onchange={() => update({ theme: option.value })} />
-                  <span class="field-label">
+                  <span class="theme-card-head">
+                    <input type="radio" name="pref-theme" value={option.value} checked={preferences.theme === option.value}
+                      onchange={() => update({ theme: option.value })} />
                     <strong>{option.label}</strong>
-                    <small>{option.hint}</small>
                   </span>
+                  <small>{option.hint}</small>
                 </label>
               {/each}
             </div>
@@ -492,18 +492,6 @@
     font-weight: 600;
     color: var(--subtle);
   }
-  .theme-row {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 6px;
-  }
-  .theme-card {
-    flex-direction: column;
-    gap: 6px;
-  }
-  .theme-card input {
-    margin-top: 0;
-  }
   .choice-card {
     display: flex;
     align-items: flex-start;
@@ -526,6 +514,40 @@
   .choice-card input {
     margin-top: 3px;
     accent-color: var(--focus);
+  }
+  .theme-row {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .choice-card.theme-card {
+    display: grid;
+    grid-template-rows: auto 1fr;
+    align-content: start;
+    gap: 6px;
+    height: 100%;
+  }
+  .theme-card-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .choice-card.theme-card .theme-card-head input {
+    margin: 0;
+    flex-shrink: 0;
+  }
+  .theme-card-head strong {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink);
+    line-height: 1.3;
+    white-space: nowrap;
+  }
+  .theme-card small {
+    font-size: 11.5px;
+    color: var(--subtle);
+    line-height: 1.45;
+    text-wrap: balance;
   }
   .panel-footer {
     display: flex;

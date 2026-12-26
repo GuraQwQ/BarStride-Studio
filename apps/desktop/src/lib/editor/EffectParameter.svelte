@@ -1,9 +1,10 @@
 <script lang="ts">
-  import { pluginPhysical, pluginValue, type PluginParameter, type Snapshot, type StudioAction } from '../studio';
+  import { onDestroy } from 'svelte';
+  import { createThrottledPreview, pluginPhysical, pluginValue, studio, type PluginParameter, type Snapshot, type StudioAction } from '../studio';
 
   let { item, parameters, busy, onAct }: {
     item: PluginParameter; parameters: NonNullable<Snapshot['pluginParameters']>;
-    busy: boolean; onAct: (action: StudioAction) => void;
+    busy: boolean; onAct: (action: StudioAction) => void | Promise<boolean>;
   } = $props();
   const semantics: Record<string, string> = {
     frequency: '截止频率', threshold: '压缩阈值', ratio: '压缩比', attack: '启动时间', release: '释放时间',
@@ -18,14 +19,49 @@
   };
   const label = $derived(parameters.profile.source === 'builtin' && item.role ? semantics[item.role] ?? item.name : item.name);
   let preview = $state<number>();
+  let cancelled = false;
   const ratio = $derived(preview ?? item.value);
   const physical = $derived(pluginPhysical(item, ratio));
   const disabled = $derived(busy || !item.writable);
-  function set(value: number, unit?: string) {
-    preview = undefined;
-    onAct({ kind: 'set_plugin_parameter', track: parameters.track, instrument: parameters.instrument,
-      effectId: parameters.effectId ?? undefined, parameter: item.index, value, unit });
+
+  const paramPreview = createThrottledPreview<number | null>(
+    value => studio.previewPluginParameter(parameters.track, parameters.instrument, parameters.effectId ?? null, item.index, value),
+    32,
+  );
+
+  function startPreview(next: number) {
+    cancelled = false;
+    preview = next;
+    paramPreview.preview(next);
   }
+
+  function cancelPreview() {
+    if (preview === undefined) return;
+    cancelled = true;
+    preview = undefined;
+    paramPreview.immediate(null);
+  }
+
+  function set(value: number, unit?: string) {
+    paramPreview.clear();
+    preview = undefined;
+    if (unit === undefined && Math.abs(value - item.value) < 0.0005) {
+      paramPreview.immediate(null);
+      return;
+    }
+    const result = onAct({ kind: 'set_plugin_parameter', track: parameters.track, instrument: parameters.instrument,
+      effectId: parameters.effectId ?? undefined, parameter: item.index, value, unit });
+    if (result && typeof (result as Promise<boolean>).then === 'function') {
+      void (result as Promise<boolean>).then(ok => {
+        if (ok === false) paramPreview.immediate(null);
+      });
+    }
+  }
+
+  onDestroy(() => {
+    if (preview !== undefined) paramPreview.immediate(null);
+    else paramPreview.clear();
+  });
 </script>
 
 <div class="parameter">
@@ -45,8 +81,24 @@
   <input type="range" aria-label={label} aria-valuetext={pluginValue(item, ratio)} class="fill-range"
     min="0" max="1" step={item.steps && item.steps > 1 ? 1 / (item.steps - 1) : 0.001}
     style:--fill={ratio * 100 + '%'} value={ratio} {disabled}
-    oninput={event => preview = event.currentTarget.valueAsNumber} onpointercancel={() => preview = undefined}
-    onchange={event => set(event.currentTarget.valueAsNumber)} />
+    oninput={event => startPreview(event.currentTarget.valueAsNumber)}
+    onpointercancel={cancelPreview}
+    onkeydown={event => {
+      if (event.key === 'Escape' && preview !== undefined) {
+        event.preventDefault();
+        event.stopPropagation();
+        cancelPreview();
+        event.currentTarget.blur();
+      }
+    }}
+    onchange={event => {
+      if (cancelled) {
+        cancelled = false;
+        event.currentTarget.value = String(item.value);
+        return;
+      }
+      set(event.currentTarget.valueAsNumber);
+    }} />
 </div>
 
 <style>

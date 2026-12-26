@@ -37,12 +37,12 @@
   <div class="review-actions">
     <div class="seg-group ab-group" role="group" aria-label="A/B 与差分试听">
       <button type="button" disabled={!canAudition} aria-pressed={source === 'original'}
-        use:hint={{ title: '试听原版 (A)', detail: '播放应用修改前的当前工程片段以做对照' }}
+        use:hint={{ title: '试听原版 (A)', detail: '播放应用修改前的当前工程片段以做对照', shortcut: 'Alt+A / Tab' }}
         onclick={() => onAct({ kind: 'audition', candidate: false })}>
         <span class="ab-tag mono">A</span>原版
       </button>
       <button type="button" disabled={!canAudition} aria-pressed={source === 'candidate'}
-        use:hint={{ title: '试听候选 (B)', detail: '无缝试听 Agent 生成的候选修改效果' }}
+        use:hint={{ title: '试听候选 (B)', detail: '无缝试听 Agent 生成的候选修改效果', shortcut: 'Alt+B / Tab' }}
         onclick={() => onAct({ kind: 'audition', candidate: true })}>
         <span class="ab-tag mono">B</span>候选
       </button>
@@ -94,5 +94,5 @@
     .review-actions button { padding-inline: 5px; }
     .review-actions .tool-sep { display: none; }
   }
-  .discard-btn:hover:enabled { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 42%, transparent); }
+  .discard-btn:hover:enabled { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 42%, transparent); background: color-mix(in srgb, var(--danger) 8%, transparent); }
 </style>

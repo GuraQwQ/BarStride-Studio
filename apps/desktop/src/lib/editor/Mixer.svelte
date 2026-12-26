@@ -1,17 +1,17 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { onDestroy, tick } from 'svelte';
   import { slide } from 'svelte/transition';
   import { motionDuration } from '../preferences';
   import TrackMix from './TrackMix.svelte';
   import EffectParameter from './EffectParameter.svelte';
   import TrackRouting from './TrackRouting.svelte';
   import Sidechain from './Sidechain.svelte';
-  import { studio, builtinEffects, type BuiltinEffect, type Mix, type Snapshot, type StudioAction, type Track, type TrackEffect, type Transport } from '../studio';
+  import { createThrottledPreview, studio, builtinEffects, type BuiltinEffect, type Mix, type Snapshot, type StudioAction, type Track, type TrackEffect, type Transport } from '../studio';
   import Icon from '../ui/Icon.svelte';
   import PeakMeter from './PeakMeter.svelte';
   import { hint } from '../ui/hint.svelte';
 
-  let { tracks, trackId, transport, masterEffects, masterMixAutomation = [], masterDb, parameters, plugins, pluginInfo, busy, onAct, onMixPreview, onInspect }: {
+  let { tracks, trackId, transport, masterEffects, masterMixAutomation = [], masterDb, parameters, plugins, pluginInfo, peaks, busy, onAct, onMixPreview, onInspect, onSelect }: {
     tracks: Track[];
     trackId: number | null;
     transport: Transport;
@@ -21,14 +21,18 @@
     parameters: Snapshot['pluginParameters'];
     plugins: Snapshot['plugins'];
     pluginInfo: Snapshot['pluginInfo'];
+    peaks?: Record<number, number>;
     busy: boolean;
     onAct: (action: StudioAction) => Promise<boolean>;
     onMixPreview: (track: number, mix: Mix) => void;
     onInspect: (track: Track) => void;
+    onSelect?: (trackId: number) => void;
   } = $props();
 
   let dragFx = $state<{ trackId: number; effect: TrackEffect; index: number } | null>(null);
   let dropTrackId = $state<number | null>(null);
+  let dropSlot = $state<{ trackId: number; index: number; after: boolean } | null>(null);
+  const trackPeak = (track: Track) => peaks ? (peaks[track.id] ?? 0) : track.peak;
 
   function isEffectBypassed(automation: Track['mixAutomation'], effectId: number): boolean {
     const lane = automation.find(item => item.target.kind === 'bypass' && item.target.effect_id === effectId);
@@ -45,14 +49,19 @@
     });
   }
 
-  function dropFxOnTrack(targetTrackId: number, targetIndex?: number) {
+  function dropFxOnTrack(targetTrackId: number, slotIndex?: number, after = false) {
     const source = dragFx;
     dragFx = null;
     dropTrackId = null;
+    dropSlot = null;
     if (!source || busy) return;
     if (source.trackId === targetTrackId) {
-      if (targetIndex !== undefined && targetIndex !== source.index) {
-        void onAct({ kind: 'move_effect', track: targetTrackId, effectId: source.effect.id, index: targetIndex });
+      if (slotIndex !== undefined) {
+        const rawInsert = after ? slotIndex + 1 : slotIndex;
+        const targetIndex = source.index < rawInsert ? rawInsert - 1 : rawInsert;
+        if (targetIndex !== source.index) {
+          void onAct({ kind: 'move_effect', track: targetTrackId, effectId: source.effect.id, index: targetIndex });
+        }
       }
       return;
     }
@@ -129,7 +138,62 @@
     }
   }
   let masterPreview = $state<number | null>(null);
+  let masterCancelled = false;
+  const masterPreviewer = createThrottledPreview<number | null>(
+    db => studio.previewMaster(db),
+    32,
+  );
   const shownMaster = $derived(masterPreview ?? masterDb);
+
+  function previewMasterDb(db: number) {
+    masterCancelled = false;
+    masterPreview = db;
+    if (transport.deviceReady) masterPreviewer.preview(db);
+  }
+
+  function cancelMasterDb() {
+    if (masterPreview === null) return;
+    masterCancelled = true;
+    masterPreview = null;
+    if (transport.deviceReady) masterPreviewer.immediate(null);
+    else masterPreviewer.clear();
+  }
+
+  async function commitMasterDb(db: number) {
+    if (masterCancelled) {
+      masterCancelled = false;
+      return;
+    }
+    masterPreviewer.clear();
+    masterPreview = null;
+    if (db === masterDb) {
+      if (transport.deviceReady) masterPreviewer.immediate(null);
+      return;
+    }
+    if (!await onAct({ kind: 'set_master', db }) && transport.deviceReady) {
+      masterPreviewer.immediate(null);
+    }
+  }
+
+  async function resetMasterDb() {
+    if (busy) return;
+    masterCancelled = false;
+    masterPreviewer.clear();
+    masterPreview = null;
+    if (masterDb === 0) {
+      if (transport.deviceReady) masterPreviewer.immediate(null);
+      return;
+    }
+    if (transport.deviceReady) masterPreviewer.immediate(0);
+    if (!await onAct({ kind: 'set_master', db: 0 }) && transport.deviceReady) {
+      masterPreviewer.immediate(null);
+    }
+  }
+
+  onDestroy(() => {
+    if (masterPreview !== null && transport.deviceReady) masterPreviewer.immediate(null);
+    else masterPreviewer.clear();
+  });
   const masterFill = $derived(`${Math.min(100, Math.max(0, ((shownMaster + 60) / 66) * 100)).toFixed(1)}%`);
   const masterParameters = $derived(parameters?.track === 0 ? parameters : null);
   const visibleParameters = $derived(masterParameters?.items.filter(item => !searchText || item.name.toLocaleLowerCase().includes(searchText) || String(item.index).includes(searchText)) ?? []);
@@ -172,13 +236,26 @@
           class:drop-target={dropTrackId === track.id && dragFx?.trackId !== track.id}
           aria-label={name} data-mixer-track={track.id} data-track-color={index % 6}
           style:--track-accent={track.color ? '#' + track.color.toString(16).padStart(6, '0') : undefined}
+          onpointerdown={(event) => {
+            if (event.button === 0 && !(event.target as HTMLElement | null)?.closest('button, input, select, a, [role="slider"]')) {
+              onSelect?.(track.id);
+            }
+          }}
           ondragover={(event) => { if (dragFx && !busy) { event.preventDefault(); dropTrackId = track.id; } }}
-          ondragleave={() => { if (dropTrackId === track.id) dropTrackId = null; }}
+          ondragleave={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+              if (dropTrackId === track.id) dropTrackId = null;
+              if (dropSlot?.trackId === track.id) dropSlot = null;
+            }
+          }}
           ondrop={(event) => { if (dragFx) { event.preventDefault(); dropFxOnTrack(track.id); } }}>
           <div class="channel-accent-bar" aria-hidden="true"></div>
           <div class="channel-heading">
-            <h2 title={name}><span>{name}</span></h2>
-            <span class="kind-tag mono">{track.kind === 'bus' ? 'BUS' : track.kind === 'audio' ? 'AUD' : 'MID'}</span>
+            <button type="button" class="channel-select-btn" title={name} aria-pressed={track.id === trackId}
+              onclick={() => onSelect?.(track.id)}>
+              <span class="channel-name">{name}</span>
+              <span class="kind-tag mono">{track.kind === 'bus' ? 'BUS' : track.kind === 'audio' ? 'AUD' : 'MID'}</span>
+            </button>
           </div>
           <div class="rack">
             <div class="rack-head">
@@ -201,11 +278,33 @@
                   {@const info = pluginInfo.find(item => item.track === track.id && item.slot === effect.id)}
                   {@const missing = effect.type === 'vst3' && !!info?.missing}
                   {@const bypassed = isEffectBypassed(track.mixAutomation, effect.id)}
-                  <div class="slot-wrap" role="group" class:bypassed draggable={!busy}
+                  <div class="slot-wrap" role="group" class:bypassed
+                    class:drop-before={dropSlot?.trackId === track.id && dropSlot.index === slotIndex && !dropSlot.after && dragFx?.trackId === track.id && dragFx.effect.id !== effect.id}
+                    class:drop-after={dropSlot?.trackId === track.id && dropSlot.index === slotIndex && dropSlot.after && dragFx?.trackId === track.id && dragFx.effect.id !== effect.id}
+                    draggable={!busy}
                     ondragstart={(event) => { dragFx = { trackId: track.id, effect, index: slotIndex }; event.dataTransfer?.setData('text/plain', String(effect.id)); }}
-                    ondragend={() => { dragFx = null; dropTrackId = null; }}
-                    ondragover={(event) => { if (dragFx && !busy) { event.preventDefault(); dropTrackId = track.id; } }}
-                    ondrop={(event) => { if (dragFx) { event.preventDefault(); event.stopPropagation(); dropFxOnTrack(track.id, slotIndex); } }}>
+                    ondragend={() => { dragFx = null; dropTrackId = null; dropSlot = null; }}
+                    ondragover={(event) => {
+                      if (!dragFx || busy) return;
+                      event.preventDefault();
+                      dropTrackId = track.id;
+                      if (dragFx.trackId === track.id) {
+                        const rect = event.currentTarget.getBoundingClientRect();
+                        const after = event.clientY >= rect.top + rect.height / 2;
+                        if (dropSlot?.trackId !== track.id || dropSlot.index !== slotIndex || dropSlot.after !== after) {
+                          dropSlot = { trackId: track.id, index: slotIndex, after };
+                        }
+                      } else if (dropSlot) {
+                        dropSlot = null;
+                      }
+                    }}
+                    ondrop={(event) => {
+                      if (!dragFx) return;
+                      event.preventDefault();
+                      event.stopPropagation();
+                      const rect = event.currentTarget.getBoundingClientRect();
+                      dropFxOnTrack(track.id, slotIndex, event.clientY >= rect.top + rect.height / 2);
+                    }}>
                     <button type="button" class="slot-power" disabled={busy || missing} aria-label={bypassed ? '启用效果' : '旁路效果'}
                       aria-pressed={!bypassed}
                       use:hint={{ title: bypassed ? '已旁路（点击启用）' : '点击旁路效果', detail: '就地开关效果器处理，支持拖拽排序或拖到其他轨道复制' }}
@@ -229,7 +328,7 @@
               </div>
             {/if}
           </div>
-          <TrackMix {track} {busy} {onAct} {onMixPreview} strip />
+          <TrackMix {track} peak={trackPeak(track)} {busy} {onAct} {onMixPreview} strip />
           <TrackRouting {track} {tracks} {busy} {onAct} strip showSends={rackOpen} />
         </section>
       {:else}
@@ -435,9 +534,19 @@
                 <input type="range" class="fader-range" min="-60" max="6" value={shownMaster} disabled={busy}
                   style:--fill={masterFill}
                   aria-label="主推子" aria-valuetext={`${shownMaster} dB`} aria-orientation="vertical"
-                  use:hint={{ title: '主输出推子', detail: `总总线输出电平 ${shownMaster} dB` }}
-                  oninput={(event) => { masterPreview = event.currentTarget.valueAsNumber; }}
-                  onchange={(event) => { masterPreview = null; onAct({ kind: 'set_master', db: event.currentTarget.valueAsNumber }); }} />
+                  use:hint={{ title: '主输出推子', detail: `总总线输出电平 ${shownMaster} dB（双击归零 0 dB）` }}
+                  oninput={(event) => previewMasterDb(event.currentTarget.valueAsNumber)}
+                  onpointercancel={cancelMasterDb}
+                  onkeydown={(event) => {
+                    if (event.key === 'Escape' && masterPreview !== null) {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      cancelMasterDb();
+                      event.currentTarget.blur();
+                    }
+                  }}
+                  ondblclick={() => void resetMasterDb()}
+                  onchange={(event) => void commitMasterDb(event.currentTarget.valueAsNumber)} />
               </div>
             </div>
             <div class="stereo" aria-label="主输出峰值">
@@ -516,18 +625,22 @@
   .mixer[data-density="compact"] .kind-tag { display: none; }
   .mixer[data-density="expanded"], .mixer:has(.rack-list) { --fader-length: clamp(104px, calc(100vh - 592px), 540px); }
   .track-actions .seg-group button { padding-inline: 8px; font-size: 12px; }
+  .rack { display: grid; grid-template-rows: auto minmax(0, 1fr); min-width: 0; overflow: hidden; }
+  .mixer[data-density="compact"] .rack { height: 30px; }
+  .mixer[data-density="compact"]:has(.rack-list) .rack { height: 108px; }
+  .mixer[data-density="normal"] .rack { height: 108px; }
+  .mixer[data-density="expanded"] .rack { height: 132px; }
   .rack-head { display: flex; gap: 3px; }
   .rack-head .effects { flex: 1; min-width: 0; padding-inline: 2px; }
   .rack-toggle { padding-inline: 5px; }
-  .mixer:has(.rack-list) .rack { min-height: 58px; }
-  .mixer[data-density="expanded"] .rack { min-height: 98px; }
-  .rack-list { display: grid; align-content: start; min-width: 0; gap: 3px; margin-top: 5px; max-height: 92px; overflow: auto; }
-  .rack-list.compact-rack { max-height: 76px; }
+  .rack-list { display: grid; align-content: start; min-width: 0; min-height: 0; gap: 3px; margin-top: 5px; overflow-y: auto; }
   .channel.drop-target { outline: 2px dashed var(--focus); outline-offset: -3px; background: var(--selection); }
-  .slot-wrap { display: flex; align-items: stretch; min-width: 0; border: 1px solid var(--line-strong); border-radius: 5px; background: var(--paper); overflow: hidden; }
+  .slot-wrap { position: relative; display: flex; align-items: stretch; min-width: 0; border: 1px solid var(--line-strong); border-radius: 5px; background: var(--paper); overflow: hidden; }
   .slot-wrap:hover { border-color: var(--hover-border); }
+  .slot-wrap.drop-before { box-shadow: 0 -2px 0 var(--focus); }
+  .slot-wrap.drop-after { box-shadow: 0 2px 0 var(--focus); }
   .slot-wrap.bypassed { opacity: 0.56; }
-  .slot-wrap.bypassed .slot > span { text-decoration: line-through; }
+  .slot-wrap.bypassed .slot > span:last-child { text-decoration: line-through; }
   .slot-power { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 18px; min-height: 20px; padding: 0; border: 0; border-right: 1px solid var(--line-soft); border-radius: 0; background: transparent; }
   .slot-power:hover:enabled { background: var(--surface-hover); }
   .slot-wrap .slot { flex: 1; border: 0; border-radius: 0; min-height: 20px; padding: 1px 5px; }
@@ -568,9 +681,11 @@
   .channel.selected .channel-accent-bar { opacity: 1; height: 3px; box-shadow: 0 1px 6px color-mix(in srgb, var(--track-accent, var(--brand)) 55%, transparent); }
   .channel.bus, .master { background: var(--panel); }
   .channel.selected .channel-heading { background: var(--selection); }
-  .channel-heading { display: flex; align-items: center; gap: 6px; padding: 4px 5px; border-radius: 5px; transition: background-color 120ms var(--ease); }
-  .channel-heading h2 { display: flex; align-items: center; gap: 5px; flex: 1; min-width: 0; font-size: 12.5px; }
-  .channel-heading h2 span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .channel-heading { display: flex; align-items: center; border-radius: 5px; transition: background-color 120ms var(--ease); }
+  .channel-select-btn { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; min-height: 26px; padding: 4px 5px; border: 0; border-radius: 5px; background: transparent; color: var(--ink); font-size: 12.5px; font-weight: 600; text-align: left; }
+  .channel-select-btn:hover:enabled { background: var(--surface-hover); border-color: transparent; }
+  .channel.selected .channel-select-btn:hover:enabled { background: transparent; }
+  .channel-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .kind-tag { color: var(--subtle); font-size: 9.5px; padding: 1px 4px; border-radius: 3px; background: var(--canvas); border: 1px solid var(--line-soft); }
   .effects { display: inline-flex; align-items: center; justify-content: center; gap: 5px; font-size: 12px; }
   .master { display: grid; grid-template-rows: auto minmax(0, 1fr); gap: 8px; padding: 12px; border-left: 1px solid var(--line); min-height: 0; overflow: hidden; }

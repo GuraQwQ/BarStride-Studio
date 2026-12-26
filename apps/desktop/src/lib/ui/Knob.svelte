@@ -33,10 +33,24 @@
     onCancel?: () => void;
   } = $props();
 
+  const uid = $props.id();
+  const WHEEL_COMMIT_DELAY_MS = 200;
+
+  let dialEl: HTMLDivElement | undefined;
   let dragging = $state(false);
-  let dragStartY = 0;
-  let dragStartValue = 0;
+  let wheelActive = $state(false);
+  let fineMode = $state(false);
   let draft = $state<number | null>(null);
+  let readoutPos = $state<{ left: number; top: number; below: boolean } | null>(null);
+
+  // 拖拽增量累计状态，避免中途按放 Shift 触发跳变
+  let lastY = 0;
+  let rawValue = 0;
+  let dragStartValue = 0;
+
+  // 滚轮防抖合并提交状态
+  let wheelTimer: ReturnType<typeof setTimeout> | undefined;
+  let wheelStartValue: number | null = null;
 
   const shown = $derived(draft ?? value);
   const clamped = $derived(Math.min(max, Math.max(min, shown)));
@@ -47,7 +61,7 @@
   const SWEEP_DEG = 270;
   const angleDeg = $derived(START_DEG + ratio * SWEEP_DEG);
 
-  // SVG 弧线计算（半径 15，圆心 20,20）
+  // SVG 弧线计算（半径 15.2，圆心 20,20）
   const CX = 20;
   const CY = 20;
   const R = 15.2;
@@ -72,27 +86,71 @@
   const trackPath = $derived(arcPath(0, 1));
   const activePath = $derived(bipolar ? arcPath(zeroRatio, ratio) : arcPath(0, ratio));
   const valueText = $derived(format ? format(clamped) : String(Math.round(clamped)));
+  const showReadout = $derived((dragging || wheelActive) && readoutPos !== null);
 
   function quantize(raw: number) {
     const q = Math.round((raw - min) / step) * step + min;
     return Math.min(max, Math.max(min, Number(q.toFixed(4))));
   }
 
+  function updateReadoutPosition() {
+    if (!dialEl || typeof window === 'undefined') {
+      readoutPos = null;
+      return;
+    }
+    const rect = dialEl.getBoundingClientRect();
+    const margin = 12;
+    const gap = 8;
+    const cx = Math.max(margin + 28, Math.min(window.innerWidth - margin - 28, rect.left + rect.width / 2));
+    const below = rect.top < 38;
+    readoutPos = {
+      left: cx,
+      top: below ? rect.bottom + gap : rect.top - gap,
+      below,
+    };
+  }
+
+  function clearWheelTimer() {
+    if (wheelTimer !== undefined) {
+      clearTimeout(wheelTimer);
+      wheelTimer = undefined;
+    }
+  }
+
+  function cancelPendingWheel() {
+    clearWheelTimer();
+    wheelActive = false;
+    wheelStartValue = null;
+  }
+
   function down(event: PointerEvent) {
     if (disabled || event.button !== 0) return;
     event.preventDefault();
     (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+    // 若滚轮防抖尚未提交，继承其起始基准以便与本次拖拽合并为单次撤销
+    const origin = wheelStartValue ?? clamped;
+    clearWheelTimer();
+    wheelActive = false;
+    wheelStartValue = null;
     dragging = true;
-    dragStartY = event.clientY;
-    dragStartValue = clamped;
+    fineMode = event.shiftKey;
+    lastY = event.clientY;
+    dragStartValue = origin;
+    rawValue = clamped;
     draft = clamped;
+    updateReadoutPosition();
   }
 
   function move(event: PointerEvent) {
     if (!dragging) return;
+    const dy = lastY - event.clientY;
+    lastY = event.clientY;
+    fineMode = event.shiftKey;
     const span = max - min;
+    if (span === 0 || dy === 0) return;
     const pixels = event.shiftKey ? 360 : 120;
-    const next = quantize(dragStartValue + ((dragStartY - event.clientY) / pixels) * span);
+    rawValue = Math.min(max, Math.max(min, rawValue + (dy / pixels) * span));
+    const next = quantize(rawValue);
     if (next !== draft) {
       draft = next;
       onPreview?.(next);
@@ -102,35 +160,67 @@
   function finish(commitValue: boolean) {
     if (!dragging) return;
     const final = draft;
+    const changed = final !== null && final !== dragStartValue;
     dragging = false;
+    fineMode = false;
     draft = null;
-    if (commitValue && final !== null) onCommit(final);
-    else onCancel?.();
+    readoutPos = null;
+    if (commitValue) {
+      if (changed) onCommit(final);
+    } else {
+      onCancel?.();
+    }
   }
 
   function dblclick() {
     if (disabled) return;
+    const origin = wheelStartValue ?? clamped;
+    cancelPendingWheel();
+    fineMode = false;
+    readoutPos = null;
     const reset = quantize(defaultValue);
     draft = null;
-    onPreview?.(reset);
-    onCommit(reset);
+    if (reset !== origin || reset !== clamped) {
+      onPreview?.(reset);
+      onCommit(reset);
+    }
   }
 
   function wheel(event: WheelEvent) {
-    if (disabled) return;
+    if (disabled || dragging) return;
     event.preventDefault();
+    const current = draft ?? clamped;
+    if (wheelStartValue === null) wheelStartValue = clamped;
+    fineMode = event.shiftKey;
+    wheelActive = true;
+    updateReadoutPosition();
     const delta = (event.deltaY < 0 ? 1 : -1) * (event.shiftKey ? step : Math.max(step, (max - min) / 40));
-    const next = quantize(clamped + delta);
-    if (next !== clamped) {
+    const next = quantize(current + delta);
+    if (next !== current) {
+      draft = next;
       onPreview?.(next);
-      onCommit(next);
     }
+    clearWheelTimer();
+    wheelTimer = setTimeout(() => {
+      wheelTimer = undefined;
+      const final = draft;
+      const origin = wheelStartValue;
+      wheelActive = false;
+      wheelStartValue = null;
+      fineMode = false;
+      draft = null;
+      readoutPos = null;
+      if (final !== null && origin !== null && final !== origin) {
+        onCommit(final);
+      }
+    }, WHEEL_COMMIT_DELAY_MS);
   }
 
   function keydown(event: KeyboardEvent) {
     if (disabled) return;
     if (event.key === 'Escape' && dragging) {
       event.preventDefault();
+      event.stopPropagation();
       finish(false);
       return;
     }
@@ -146,15 +236,56 @@
     if (next === null) return;
     event.preventDefault();
     event.stopPropagation();
-    if (next !== clamped) {
+    const origin = wheelStartValue ?? clamped;
+    cancelPendingWheel();
+    fineMode = false;
+    readoutPos = null;
+    draft = null;
+    if (next !== origin || next !== clamped) {
       onPreview?.(next);
       onCommit(next);
     }
   }
+
+  // 拖拽期间实时响应 Shift 精调状态切换与全局 Escape 取消
+  $effect(() => {
+    if (!dragging || typeof window === 'undefined') return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Shift') {
+        fineMode = true;
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        finish(false);
+      }
+    };
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.key === 'Shift') fineMode = false;
+    };
+    const onBlur = () => {
+      fineMode = false;
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('keyup', onKeyUp, true);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('keyup', onKeyUp, true);
+      window.removeEventListener('blur', onBlur);
+    };
+  });
+
+  // 组件卸载时清理滚轮防抖定时器
+  $effect(() => {
+    return () => {
+      clearWheelTimer();
+    };
+  });
 </script>
 
-<div class="knob-cell" class:disabled class:dragging>
+<div class="knob-cell" class:disabled class:dragging class:active={dragging || wheelActive}>
   <div
+    bind:this={dialEl}
     class="knob-dial"
     role="slider"
     tabindex={disabled ? -1 : 0}
@@ -176,23 +307,47 @@
     onkeydown={keydown}
   >
     <svg viewBox="0 0 40 40" width={size} height={size} aria-hidden="true">
+      <defs>
+        <linearGradient id={`${uid}-cap`} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="var(--knob-cap-top)" />
+          <stop offset="100%" stop-color="var(--knob-cap-bottom)" />
+        </linearGradient>
+      </defs>
       <path d={trackPath} class="arc-bg" />
+      {#if bipolar}
+        <circle cx="20" cy="2.1" r="1" class="zero-dot" />
+      {/if}
       {#if activePath}
         <path d={activePath} class="arc-val" />
       {/if}
-      <circle cx="20" cy="20" r="10.8" class="cap-outer" />
-      <circle cx="20" cy="20" r="9.4" class="cap-inner" />
+      <circle cx="20" cy="20" r="10.8" fill={`url(#${uid}-cap)`} class="cap-outer" />
+      <path d="M 12.6 15.6 A 9.3 9.3 0 0 1 27.4 15.6" class="cap-highlight" />
       <g transform={`rotate(${angleDeg.toFixed(1)} 20 20)`}>
-        <line x1="20" y1="12.2" x2="20" y2="17" class="pointer" />
+        <line x1="20" y1="12" x2="20" y2="17.2" class="pointer" />
       </g>
     </svg>
   </div>
+  {#if showReadout && readoutPos}
+    <div
+      class="knob-readout"
+      class:below={readoutPos.below}
+      style:left={`${Math.round(readoutPos.left)}px`}
+      style:top={`${Math.round(readoutPos.top)}px`}
+      aria-hidden="true"
+    >
+      <span class="mono">{valueText}</span>
+      {#if fineMode}
+        <span class="knob-fine-badge">精调</span>
+      {/if}
+    </div>
+  {/if}
   <span class="knob-label">{label}</span>
   <output class="knob-val mono">{valueText}</output>
 </div>
 
 <style>
   .knob-cell {
+    position: relative;
     display: grid;
     justify-items: center;
     gap: 2px;
@@ -213,9 +368,12 @@
   .knob-cell.disabled .knob-dial { cursor: default; transform: none; }
   .arc-bg {
     fill: none;
-    stroke: var(--line);
+    stroke: var(--knob-track, var(--line));
     stroke-width: 2.6;
     stroke-linecap: round;
+  }
+  .zero-dot {
+    fill: var(--knob-ring, var(--line-strong));
   }
   .arc-val {
     fill: none;
@@ -225,20 +383,65 @@
     filter: drop-shadow(0 0 2px color-mix(in srgb, var(--slider-accent, var(--focus)) 40%, transparent));
   }
   .cap-outer {
-    fill: var(--panel);
-    stroke: var(--line);
-    stroke-width: 1.1;
+    stroke: var(--knob-ring, var(--line-strong));
+    stroke-width: 1.15;
+    filter: drop-shadow(0 1px 1.5px rgb(0 0 0 / 16%));
   }
-  .cap-inner {
-    fill: var(--surface-raised, var(--paper));
+  .knob-dial:hover .cap-outer,
+  .knob-cell.active .cap-outer {
+    stroke: color-mix(in srgb, var(--knob-ring, var(--line-strong)) 65%, var(--focus));
+  }
+  .cap-highlight {
+    fill: none;
+    stroke: var(--knob-highlight);
+    stroke-width: 1;
+    stroke-linecap: round;
   }
   .pointer {
     stroke: var(--ink);
-    stroke-width: 2;
+    stroke-width: 2.1;
     stroke-linecap: round;
   }
-  .knob-cell.dragging .pointer {
+  .knob-cell.active .pointer {
     stroke: var(--brand-text);
+  }
+  .knob-readout {
+    position: fixed;
+    z-index: 9998;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: var(--glass);
+    backdrop-filter: blur(14px) saturate(140%);
+    box-shadow: var(--shadow-popover);
+    color: var(--ink);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.25;
+    white-space: nowrap;
+    pointer-events: none;
+    transform: translate(-50%, -100%);
+    animation: knob-readout-in 110ms var(--ease-out) both;
+  }
+  :global(:root[data-theme="dark"]) .knob-readout {
+    box-shadow: var(--shadow-popover), inset 0 1px 0 rgb(255 255 255 / 7%);
+  }
+  .knob-readout.below {
+    transform: translate(-50%, 0);
+    animation-name: knob-readout-in-below;
+  }
+  .knob-fine-badge {
+    padding: 0 4px;
+    border-radius: 4px;
+    background: var(--selection);
+    border: 1px solid var(--selection-line);
+    color: var(--brand-text);
+    font-size: 9.5px;
+    font-weight: 600;
+    line-height: 1.4;
   }
   .knob-label {
     font-size: 11px;
@@ -253,5 +456,13 @@
     font-size: 10.5px;
     color: var(--ink);
     line-height: 1.1;
+  }
+  @keyframes knob-readout-in {
+    from { opacity: 0; transform: translate(-50%, calc(-100% + 4px)) scale(0.96); }
+    to { opacity: 1; transform: translate(-50%, -100%) scale(1); }
+  }
+  @keyframes knob-readout-in-below {
+    from { opacity: 0; transform: translate(-50%, -4px) scale(0.96); }
+    to { opacity: 1; transform: translate(-50%, 0) scale(1); }
   }
 </style>

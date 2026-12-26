@@ -5,8 +5,9 @@
   import LevelMeter from '../ui/LevelMeter.svelte';
   import { hint } from '../ui/hint.svelte';
 
-  let { track, busy, onAct, onMixPreview, strip = false }: {
+  let { track, peak, busy, onAct, onMixPreview, strip = false }: {
     track: Track;
+    peak?: number;
     busy: boolean;
     onAct: (action: StudioAction) => Promise<boolean>;
     onMixPreview: (track: number, mix: Mix) => void;
@@ -16,11 +17,13 @@
   let write = $state<'read'|'touch'|'latch'>('read');
   let writing = $state<'volume'|'pan'>();
   let held = $state(0);
+  const currentPeak = $derived(peak ?? track.peak);
   $effect(() => {
-    if (strip && track.peak > held) held = track.peak;
+    if (strip && currentPeak > held) held = currentPeak;
   });
   let dbPreview = $state<number | null>(null);
   let panPreview = $state<number | null>(null);
+  let dbCancelled = false;
 
   const shownDb = $derived(dbPreview ?? track.mix.db);
   const shownPan = $derived(panPreview ?? track.mix.pan);
@@ -37,8 +40,10 @@
   }
 
   function preview(parameter: 'db' | 'pan', value: number) {
-    if (parameter === 'db') dbPreview = value;
-    else panPreview = value;
+    if (parameter === 'db') {
+      dbCancelled = false;
+      dbPreview = value;
+    } else panPreview = value;
     if (write === 'read') onMixPreview(track.id, { ...track.mix, [parameter]: value });
     else {
       writing=parameter==='db'?'volume':'pan';
@@ -47,7 +52,12 @@
   }
 
   async function commit(parameter: 'db' | 'pan', value: number) {
+    if (parameter === 'db' && dbCancelled) {
+      dbCancelled = false;
+      return;
+    }
     if (write !== 'read') await onAct({kind:'write_automation',track:track.id,target:{kind:parameter==='db'?'volume':'pan'},mode:write,value,release:true});
+    else if (value === track.mix[parameter]) onMixPreview(track.id, track.mix);
     else if (!await mix({ [parameter]: value })) onMixPreview(track.id, track.mix);
     writing=undefined;
     if (parameter === 'db') dbPreview = null;
@@ -55,10 +65,27 @@
   }
 
   function cancelPreview() {
+    if (dbPreview !== null) dbCancelled = true;
     dbPreview = panPreview = null;
     if (write === 'read') onMixPreview(track.id, track.mix);
     else if (writing) void onAct({kind:'finish_automation',cancel:true,track:track.id,target:{kind:writing}});
     writing=undefined;
+  }
+
+  async function resetDb() {
+    if (busy) return;
+    dbCancelled = false;
+    dbPreview = null;
+    if (write !== 'read') {
+      await commit('db', 0);
+      return;
+    }
+    if (track.mix.db === 0) {
+      onMixPreview(track.id, track.mix);
+      return;
+    }
+    onMixPreview(track.id, { ...track.mix, db: 0 });
+    if (!await mix({ db: 0 })) onMixPreview(track.id, track.mix);
   }
 </script>
 
@@ -91,16 +118,26 @@
           <input type="range" class="fader-range" min="-60" max="6" value={shownDb} disabled={busy}
             style:--fill={dbFill}
             aria-label="音量" aria-valuetext={`${shownDb} dB`} aria-orientation="vertical"
-            use:hint={{ title: '轨道推子', detail: `当前音量 ${shownDb} dB（范围 -60 至 +6 dB）` }}
-            oninput={(event) => preview('db', event.currentTarget.valueAsNumber)} onpointercancel={cancelPreview}
+            use:hint={{ title: '轨道推子', detail: `当前音量 ${shownDb} dB（范围 -60 至 +6 dB · 双击归零）` }}
+            oninput={(event) => preview('db', event.currentTarget.valueAsNumber)}
+            onpointercancel={cancelPreview}
+            onkeydown={(event) => {
+              if (event.key === 'Escape' && dbPreview !== null) {
+                event.preventDefault();
+                event.stopPropagation();
+                cancelPreview();
+                event.currentTarget.blur();
+              }
+            }}
+            ondblclick={() => void resetDb()}
             onchange={(event) => void commit('db', event.currentTarget.valueAsNumber)} />
         </div>
       </div>
-      <PeakMeter peak={track.peak} {held} label="轨道电平" />
+      <PeakMeter peak={currentPeak} {held} label="轨道电平" />
     </div>
     <div class="readings mono">
       <output>{shownDb} dB</output>
-      <button type="button" class="peak plain" class:limit={held >= 1} onclick={() => held = track.peak}
+      <button type="button" class="peak plain" class:limit={held >= 1} onclick={() => held = currentPeak}
         use:hint={{ title: held >= 1 ? '峰值达到满幅' : '峰值保持', detail: '自打开调音台以来的最高读数（dBFS），点击重置' }}
         aria-label="重置轨道峰值保持">{held >= 1 ? '≥0' : held > 0.0000316 ? (20 * Math.log10(held)).toFixed(1) : '−∞'}</button>
     </div>
@@ -120,7 +157,18 @@
           <input type="range" class="fill-range" min="-60" max="6" value={shownDb} disabled={busy}
             style:--fill={dbFill}
             aria-label="音量" aria-valuetext={`${shownDb} dB`}
-            oninput={(event) => preview('db', event.currentTarget.valueAsNumber)} onpointercancel={cancelPreview}
+            use:hint={{ title: '轨道音量', detail: `当前音量 ${shownDb} dB（双击归零 0 dB）` }}
+            oninput={(event) => preview('db', event.currentTarget.valueAsNumber)}
+            onpointercancel={cancelPreview}
+            onkeydown={(event) => {
+              if (event.key === 'Escape' && dbPreview !== null) {
+                event.preventDefault();
+                event.stopPropagation();
+                cancelPreview();
+                event.currentTarget.blur();
+              }
+            }}
+            ondblclick={() => void resetDb()}
             onchange={(event) => void commit('db', event.currentTarget.valueAsNumber)} />
         </span>
         <output class="mono">{shownDb} dB</output>
@@ -134,7 +182,7 @@
           step={1}
           defaultValue={0}
           bipolar
-          size={34}
+          size={30}
           disabled={busy}
           format={formatPan}
           tip={{ title: '声像定位 (Pan)', detail: '调节轨道在左右声场中的位置（双击居中）' }}
@@ -152,7 +200,7 @@
               onclick={() => mix({ solo: !track.mix.solo })}>S</button>
           </div>
           <div class="inspector-meter" use:hint={{ title: '轨道实时电平', detail: '分段 LED 实时显示轨道输出峰值（绿正常 · 黄预警 · 红削波）' }}>
-            <LevelMeter value={track.peak} orientation="horizontal" segments={16} label="轨道电平" />
+            <LevelMeter value={currentPeak} orientation="horizontal" segments={16} label="轨道电平" />
           </div>
         </div>
       </div>
@@ -161,7 +209,7 @@
 </div>
 
 <style>
-  .write-mode { width: 100%; min-height: 22px; font-size: 11px; padding-inline: 3px; }
+  .write-mode { width: 100%; min-height: 22px; font-size: 11px; padding: 1px 22px 1px 6px; background-position: right 10px center, right 6px center; }
   .track-mix { display: grid; gap: 8px; min-width: 0; }
   .inspector-mix-top { display: grid; gap: 10px; min-width: 0; }
   .gain-line { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--subtle); font-size: 12px; }
@@ -178,7 +226,7 @@
     background: var(--canvas);
     border: 1px solid var(--line-soft);
   }
-  .ms-stack { display: grid; gap: 8px; min-width: 0; }
+  .ms-stack { display: grid; align-content: center; gap: 7px; min-width: 0; }
   .ms-row { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
   .ms-btn {
     min-height: 24px;

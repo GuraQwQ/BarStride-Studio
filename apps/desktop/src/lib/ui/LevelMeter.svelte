@@ -17,6 +17,7 @@
   const holdClamped = $derived(Math.min(1, Math.max(0, Number.isFinite(peakHold) ? peakHold : 0)));
   const litCount = $derived(Math.round(clamped * segments));
   const holdIndex = $derived(holdClamped > 0.01 ? Math.min(segments - 1, Math.max(0, Math.round(holdClamped * segments) - 1)) : -1);
+  const idle = $derived(litCount === 0 && holdIndex < 0);
   const items = $derived(Array.from({ length: segments }, (_, i) => i));
 
   function zone(index: number): 'ok' | 'warn' | 'clip' {
@@ -31,6 +32,7 @@
   class="led-meter"
   class:vertical={orientation === 'vertical'}
   class:horizontal={orientation === 'horizontal'}
+  class:idle
   role="meter"
   aria-label={label}
   aria-valuemin={0}
@@ -73,7 +75,10 @@
     flex: 1 1 0;
     border-radius: 1.5px;
     background: color-mix(in srgb, var(--line) 55%, transparent);
-    transition: background-color 60ms linear, box-shadow 80ms linear;
+    transition: background-color 60ms linear;
+  }
+  .led-meter.idle .seg {
+    opacity: 0.35;
   }
   .seg.ok.lit {
     background: var(--meter-ok);

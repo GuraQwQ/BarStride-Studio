@@ -2,6 +2,8 @@
   import { auditionNames, auditionSource, barSpan, beatPosition } from '../studio';
   import type { Candidate, CandidateEdit, CandidateGroup, Conversation, Snapshot, StudioAction, Track, Transport, Timeline } from '../studio';
   import BrandMark from '../ui/BrandMark.svelte';
+  import Icon from '../ui/Icon.svelte';
+  import { hint } from '../ui/hint.svelte';
   import CandidateInstruments from './CandidateInstruments.svelte';
   import ScriptReview from './ScriptReview.svelte';
   import CandidateThumbnail from './CandidateThumbnail.svelte';
@@ -253,19 +255,59 @@
       </details>
     {/if}
   </div>
-  {#if !comparing}<div class="actions">
-    {#if candidate.humming}<button type="button" disabled={busy || !transport.deviceReady} aria-pressed={source === 'reference'} onclick={() => onAct({ kind: 'audition_humming' })}>试听原录音</button>{/if}
-    <button disabled={!canAudition} aria-pressed={source === 'original'} onclick={() => onAct({ kind: 'audition', candidate: false })}>试听原版</button>
-    <button disabled={!canAudition} aria-pressed={source === 'candidate'} onclick={() => onAct({ kind: 'audition', candidate: true })}>试听候选</button>
-    <button type="button" disabled={!canAudition} aria-pressed={source === 'difference' && audition?.differenceMode === 'raw'}
-      title="原电平 B − A，保留真实幅度，注意超满幅峰值" onclick={() => onAct({ kind: 'audition_difference', mode: 'raw' })}>原始差分</button>
-    <button type="button" disabled={!canAudition} aria-pressed={source === 'difference' && audition?.differenceMode === 'enhanced'}
-      title="将 B − A 的峰值调整至约 −1.94 dBFS，便于辨认细节" onclick={() => onAct({ kind: 'audition_difference', mode: 'enhanced' })}>增强差分</button>
-    <button disabled={!canApply} aria-pressed={auditionSolo} aria-label="仅试听受影响轨" title="仅试听受影响轨 (试听时按 S)" onclick={() => onAct({kind: 'set_audition_solo', enabled: !auditionSolo})}>仅听改动轨</button>
-    <button onclick={onCompare}>查看差异</button>
-    <button disabled={busy} onclick={() => onAct({ kind: 'discard' })}>放弃</button>
-    <button class="primary" disabled={!canApply} onclick={() => onAct({ kind: 'accept' })}>应用修改</button>
-  </div>{/if}
+  {#if !comparing}
+    <div class="actions" role="group" aria-label="候选试听与操作">
+      <div class="audition-row">
+        <div class="seg-group ab-group" role="group" aria-label="A/B 与差分试听">
+          {#if candidate.humming}
+            <button type="button" disabled={busy || !transport.deviceReady} aria-pressed={source === 'reference'}
+              use:hint={{ title: '试听原录音', detail: '播放转录前的原始录音以对照音高与节奏' }}
+              onclick={() => onAct({ kind: 'audition_humming' })}>试听原录音</button>
+          {/if}
+          <button type="button" disabled={!canAudition} aria-pressed={source === 'original'}
+            use:hint={{ title: '试听原版 (A)', detail: '播放应用修改前的当前工程片段以做对照', shortcut: 'Alt+A / Tab' }}
+            onclick={() => onAct({ kind: 'audition', candidate: false })}>
+            <span class="ab-tag mono">A</span>原版
+          </button>
+          <button type="button" disabled={!canAudition} aria-pressed={source === 'candidate'}
+            use:hint={{ title: '试听候选 (B)', detail: '无缝试听 Agent 生成的候选修改效果', shortcut: 'Alt+B / Tab' }}
+            onclick={() => onAct({ kind: 'audition', candidate: true })}>
+            <span class="ab-tag mono">B</span>候选
+          </button>
+          <button type="button" disabled={!canAudition} aria-pressed={source === 'difference' && audition?.differenceMode === 'raw'}
+            use:hint={{ title: '原始差分', detail: '以实际幅度播放 B − A，注意超满幅峰值' }}
+            onclick={() => onAct({ kind: 'audition_difference', mode: 'raw' })}>原始差分</button>
+          <button type="button" disabled={!canAudition} aria-pressed={source === 'difference' && audition?.differenceMode === 'enhanced'}
+            use:hint={{ title: '增强差分', detail: '将差分峰值调到 −1.94 dBFS，便于辨认细节' }}
+            onclick={() => onAct({ kind: 'audition_difference', mode: 'enhanced' })}>增强差分</button>
+        </div>
+        <button type="button" class="act-btn solo-btn" disabled={!canApply} aria-pressed={auditionSolo} aria-label="仅试听受影响轨"
+          use:hint={{ title: '仅听改动轨', detail: '试听时独奏有改动的轨道，隔离其余背景轨', shortcut: 'S' }}
+          onclick={() => onAct({ kind: 'set_audition_solo', enabled: !auditionSolo })}>
+          <span class="ab-tag mono">S</span>仅听改动轨
+        </button>
+      </div>
+      <div class="decision-row">
+        <button type="button" class="act-btn"
+          use:hint={{ title: '查看音符差异', detail: '进入双栏原版/候选对比视图逐条检查改动' }}
+          onclick={onCompare}>
+          <Icon name="diff" size={13} />查看差异
+        </button>
+        <div class="decision-primary">
+          <button type="button" class="act-btn discard-btn" disabled={busy}
+            use:hint={{ title: '放弃候选', detail: '丢弃当前待审候选，工程保持原状' }}
+            onclick={() => onAct({ kind: 'discard' })}>
+            <Icon name="close" size={13} />放弃
+          </button>
+          <button type="button" class="primary act-btn" disabled={!canApply}
+            use:hint={{ title: '应用修改', detail: '将勾选的候选改动整体提交到正式工程（可一键撤销）' }}
+            onclick={() => onAct({ kind: 'accept' })}>
+            <Icon name="check" size={13} />应用修改
+          </button>
+        </div>
+      </div>
+    </div>
+  {/if}
   {#if audition && source}
     <div class="review-status" aria-live="polite">
       <BrandMark agent size={20} {audition} {transport} />
@@ -307,8 +349,16 @@
   .change-row { width: 100%; display: flex; justify-content: space-between; gap: 8px; border: 0; border-radius: 0; padding: 5px 8px; min-height: 26px; font-size: 12px; text-align: left; background: transparent; }
   .change-row:hover:enabled { background: var(--selection); color: var(--brand-text); }
   .changes li + li { border-top: 1px solid var(--line-soft); }
-  .actions { display: flex; flex-wrap: wrap; gap: 6px; }
-  .actions button { flex: 1 1 auto; }
+  .actions { display: grid; gap: 8px; padding-top: 4px; }
+  .audition-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .ab-group { flex-wrap: wrap; }
+  .ab-group > button { min-height: 24px; padding: 2px 8px; }
+  .ab-tag { font-size: 10.5px; font-weight: 700; opacity: 0.78; }
+  .act-btn { display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-height: 26px; padding: 2px 9px; font-size: 12px; white-space: nowrap; }
+  .decision-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; padding-top: 8px; border-top: 1px solid var(--line-soft); }
+  .decision-primary { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
+  .discard-btn { color: var(--subtle); }
+  .discard-btn:hover:enabled { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 42%, transparent); background: color-mix(in srgb, var(--danger) 8%, transparent); }
   .review-status { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-height: 24px; color: var(--subtle); font-size: 12px; }
   .model-review { display: grid; gap: 6px; justify-items: start; }
   .model-review small { color: var(--subtle); overflow-wrap: anywhere; }

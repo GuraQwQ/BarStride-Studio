@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte';
-  import { barStart, beatPosition, defaultTimeline, pitchName, TICKS_PER_BEAT } from '../studio';
+  import { barNumber, barStart, beatPosition, defaultTimeline, pitchName, TICKS_PER_BEAT } from '../studio';
   import type { CandidateEdit, Clip, MidiControlPoint, MidiController, Note, NoteOperation, Section, StudioAction, Timeline, Track } from '../studio';
   import { clamp, DragSnap, roundDelta } from './editor-grid';
   import {
@@ -8,7 +8,7 @@
     insertAt, layoutRoll, marqueeNotes, moveNotes, paintRoll, parseChordPitches, pitchAt, referenceNotes, resizeNote, rollZone, tickAt,
     velocityAt, zoomTime,
   } from './piano-roll';
-  import type { ChordSpan, NoteEdge, Point, RollWindow } from './piano-roll';
+  import type { ChordSpan, NoteEdge, Point, RollHover, RollWindow } from './piano-roll';
   import { loopHandle, RulerDrag } from './timeline-ruler';
   import type { LoopRange } from './timeline-ruler';
   import { compareControlPoints, describeControlValue, midiControllerIds, midiControllers, replaceControlPoint, takeControlPoints } from './midi-controls';
@@ -44,6 +44,7 @@
     comparisonController?: MidiController | null;
     comparisonOriginal?: MidiControlPoint[];
     comparisonPoints?: MidiControlPoint[];
+    onCreateClip?: () => void;
   }
 
   type Gesture = {
@@ -57,16 +58,17 @@
     | { kind: 'velocity'; notes: Note[]; mode: 'relative' | 'set' | 'sweep' | 'ramp'; values: Record<number, number> }
     | { kind: 'note'; notes: Note[]; edge: NoteEdge; snap: DragSnap; delta: number; startStep: number }
     | { kind: 'marquee'; extend: boolean }
+    | { kind: 'pan'; startView: RollWindow; startDrumScroll: number }
     | { kind: 'keys' }
   );
   const grids = [['1/4', 960], ['1/8', 480], ['1/16', 240], ['1/32', 120], ['1/8T', 320], ['1/16T', 160], ['自由', 1]] as const;
 
-  type ControlDrag = { pointerId: number; clipId: number; controller: MidiController; previous: number | null; origin: Point; next: MidiControlPoint };
+  type ControlDrag = { pointerId: number; clipId: number; controller: MidiController; previous: number | null; origin: Point; point: Point; next: MidiControlPoint };
 
   let {
     clip, clipLabel = '', tick, edits, focus, selectedIds, onSelect, onEdit, trackId = null, tracks = [], sections = [],
     timeline = defaultTimeline, readOnly = false, comparison, comparisonRole, loopRange = null, onLoopRange, onDock, canVary = false,
-    canEditControls = true, canEditNotes = true, clipboard = [], onCopy, onGhost, drumKeys, comparisonController = null, comparisonOriginal, comparisonPoints,
+    canEditControls = true, canEditNotes = true, clipboard = [], onCopy, onGhost, drumKeys, comparisonController = null, comparisonOriginal, comparisonPoints, onCreateClip,
   }: Props = $props();
   let canvas = $state<HTMLCanvasElement>();
   let size = $state({ width: 0, height: 0, ratio: 1 });
@@ -94,7 +96,10 @@
   let ramp = $state(false);
   let noteStatus = $state('');
   let menu = $state<{ x: number; y: number } | null>(null);
+  let hover = $state<RollHover | null>(null);
   let sounding: { track: number; pitch: number } | null = null;
+  let previewTimer: ReturnType<typeof setTimeout> | undefined;
+  let paintFrame = 0;
   let previousClip: number | null = null;
   let previousFocus: CandidateEdit | null = null;
   let lane = $state<'velocity' | MidiController>('velocity');
@@ -163,10 +168,19 @@
   const describePitch = (pitch: number) => drumMap?.get(pitch) ? `${drumMap.get(pitch)} ${pitch}` : pitchName(pitch);
   const rememberedViews = new Map<number, RollWindow>();
 
-  const layout = $derived(clip && size.width > (drumMap ? 90 : 53) && size.height > 89
+  const activeChords = $derived(!drumMap && showChords && chordSpans.length ? chordSpans : undefined);
+  const selectedMidiTrack = $derived(tracks.find(track => track.id === trackId && track.kind === 'midi'));
+  const canQuickCreate = $derived(!readOnly && canEditNotes && (
+    Boolean(onCreateClip)
+    || (selectedMidiTrack ? !selectedMidiTrack.frozen : tracks.every(track => track.clips.length === 0))
+  ));
+  const layout = $derived(clip && size.width > (drumMap ? 90 : 53) && size.height > (activeChords?.length ? 105 : 89)
     ? layoutRoll(size.width, size.height, comparison
       ? { start: comparison.start, span: comparison.end - comparison.start, bottom: comparison.pitchBottom, rows: comparison.rows ?? VISIBLE_PITCHES }
-      : view, clip.length, timeline, clip.start, drumRows)
+      : view, clip.length, timeline, clip.start, drumRows, {
+        hasChords: Boolean(activeChords?.length),
+        rightPadding: comparison ? 8 : 0,
+      })
     : null);
   const selected = $derived(new Set(selectedIds));
   const selectedNotes = $derived(clip?.notes.filter(note => selected.has(note.id)) ?? []);
@@ -238,6 +252,10 @@
       observer.disconnect();
       window.removeEventListener('resize', measure);
       surface.removeEventListener('wheel', wheel);
+      if (paintFrame) {
+        cancelAnimationFrame(paintFrame);
+        paintFrame = 0;
+      }
       cancelRuler();
       releasePreview();
     };
@@ -251,8 +269,7 @@
     return () => window.removeEventListener('barstride-theme', onTheme);
   });
 
-  $effect(() => {
-    void themeTick;
+  function renderCanvas() {
     if (!canvas || !clip || !layout) return;
     const width = Math.round(layout.width * size.ratio);
     const height = Math.round(layout.height * size.ratio);
@@ -262,12 +279,72 @@
     if (!ctx) return;
     ctx.setTransform(width / layout.width, 0, 0, height / layout.height, 0, 0);
     paintRoll(ctx, layout, {
-      clip, tick, edits, focus, selected, preview, ghosts, scale: scaleTones, chords: showChords ? chordSpans : undefined, step: snap,
+      clip, tick, edits, focus, selected, preview, ghosts, scale: scaleTones, chords: activeChords, step: snap,
       marquee: gesture?.kind === 'marquee' ? gesture : null,
       ramp: gesture?.kind === 'velocity' && gesture.mode === 'ramp' ? gesture : undefined,
-      comparisonRole, loopRange: loopPreview ?? loopRange, drumMap,
+      comparisonRole, loopRange: loopPreview ?? loopRange, drumMap, hover: readOnly ? null : hover,
       controlLane: controller ? { controller, points: paintedPoints, selected: controlDrag?.next.tick ?? controlTick, original: comparisonOriginal } : undefined,
     });
+  }
+
+  function schedulePaint() {
+    if (paintFrame) return;
+    paintFrame = requestAnimationFrame(() => {
+      paintFrame = 0;
+      renderCanvas();
+    });
+  }
+
+  // 使用 requestAnimationFrame 合批高频 pointermove / tick 重绘，避免单帧内重复绘制 Canvas
+  $effect(() => {
+    void themeTick;
+    void size.width;
+    void size.height;
+    void size.ratio;
+    void canvas;
+    void clip;
+    void layout;
+    void tick;
+    void edits;
+    void focus;
+    void selected;
+    void preview;
+    void ghosts;
+    void scaleTones;
+    void activeChords;
+    void snap;
+    void gesture?.kind;
+    void gesture?.point.x;
+    void gesture?.point.y;
+    void comparisonRole;
+    void loopPreview;
+    void loopRange;
+    void drumMap;
+    void hover?.pitch;
+    void hover?.zone;
+    void hover?.noteId;
+    void hover?.edge;
+    void controller;
+    void paintedPoints;
+    void controlDrag?.next.tick;
+    void controlDrag?.next.value;
+    void controlTick;
+    void comparisonOriginal;
+    if (!canvas || !clip || !layout) return;
+    schedulePaint();
+  });
+
+  $effect(() => {
+    return () => {
+      if (paintFrame) {
+        cancelAnimationFrame(paintFrame);
+        paintFrame = 0;
+      }
+      if (previewTimer) {
+        clearTimeout(previewTimer);
+        previewTimer = undefined;
+      }
+    };
   });
 
   function revealDrumRow(pitch: number) {
@@ -316,28 +393,66 @@
     }
   }
 
-  function previewPitch(pitch: number, velocity = 90) {
-    if (trackId === null || readOnly || (sounding?.track === trackId && sounding.pitch === pitch)) return;
-    releasePreview();
-    sounding = { track: trackId, pitch };
-    onEdit({ kind: 'preview_note', track: trackId, pitch, velocity });
+  function previewPitch(pitch: number, velocity = 90, autoReleaseMs?: number) {
+    if (trackId === null || readOnly) return;
+    if (previewTimer) {
+      clearTimeout(previewTimer);
+      previewTimer = undefined;
+    }
+    if (!(sounding?.track === trackId && sounding.pitch === pitch)) {
+      releasePreview();
+      sounding = { track: trackId, pitch };
+      onEdit({ kind: 'preview_note', track: trackId, pitch, velocity });
+    }
+    if (autoReleaseMs) {
+      previewTimer = setTimeout(() => {
+        previewTimer = undefined;
+        releasePreview();
+      }, autoReleaseMs);
+    }
   }
 
   function releasePreview() {
+    if (previewTimer) {
+      clearTimeout(previewTimer);
+      previewTimer = undefined;
+    }
     const held = sounding;
     sounding = null;
     if (held) onEdit({ kind: 'preview_note', ...held, velocity: 0 });
   }
 
   function pointerDown(event: PointerEvent) {
-    if (event.button !== 0 || !canvas || !clip || !layout || gesture || controlDrag || rulerDrag) return;
+    if (!canvas || !clip || !layout || gesture || controlDrag || rulerDrag) return;
     menu = null;
     const origin = eventPoint(event);
+    // 中键拖动画布平移
+    if (event.button === 1 && !readOnly) {
+      event.preventDefault();
+      canvas.parentElement?.focus({ preventScroll: true });
+      canvas.setPointerCapture(event.pointerId);
+      hover = null;
+      gesture = {
+        pointerId: event.pointerId,
+        clipId: clip.id,
+        origin,
+        point: origin,
+        alt: event.altKey,
+        kind: 'pan',
+        startView: { ...view },
+        startDrumScroll: drumOffset,
+      };
+      return;
+    }
+    if (event.button !== 0) return;
     const zone = rollZone(layout, origin);
     if (!zone || (readOnly && (zone !== 'ruler' || !onLoopRange))) return;
     if (!readOnly) canvas.parentElement?.focus({ preventScroll: true });
     if (zone === 'velocity' && controller) {
-      if (canEditControls) startControlDrag(event, origin, controller);
+      if (canEditControls) {
+        hover = null;
+        startControlDrag(event, origin, controller);
+      }
       return;
     }
     if (zone === 'ruler') {
@@ -346,6 +461,7 @@
       const mode = onLoopRange && event.shiftKey ? 'range' : handle ?? 'seek';
       rulerDrag = new RulerDrag(event.pointerId, mode, position, loopRange, { start: clip.start, end: clip.start + clip.length });
       canvas.setPointerCapture(event.pointerId);
+      hover = null;
       cursor = handle && mode !== 'range' ? 'ew-resize' : mode === 'range' ? 'crosshair' : 'pointer';
       loopPreview = rulerDrag.update(position, event.timeStamp, seek);
       return;
@@ -353,6 +469,7 @@
     const base = { pointerId: event.pointerId, clipId: clip.id, origin, point: origin, alt: event.altKey };
     if (zone === 'keys') {
       canvas.setPointerCapture(event.pointerId);
+      hover = null;
       gesture = { ...base, kind: 'keys' };
       previewPitch(pitchAt(layout, origin.y));
       return;
@@ -360,6 +477,7 @@
     if (!canEditNotes) return;
     if (zone === 'velocity' && ramp) {
       canvas.setPointerCapture(event.pointerId);
+      hover = null;
       gesture = { ...base, kind: 'velocity', notes: selectedNotes.length ? [...selectedNotes] : clip.notes, mode: 'ramp', values: {} };
       return;
     }
@@ -374,6 +492,7 @@
     if (!note && zone === 'velocity' && !selectedNotes.length) return;
     if (!note && zone === 'grid' && !extend && tool === 'draw' && hitNote(layout, ghosts, origin)) return;
     canvas.setPointerCapture(event.pointerId);
+    hover = null;
     const retained = note && selected.has(note.id);
     if (note && !retained) onSelect([note.id]);
     const notes = retained || !note ? selectedNotes : [note];
@@ -441,13 +560,14 @@
     const hit = hitControlPoint(layout, origin, change, controlPoints);
     const next = hit ?? controlPointAt(layout, origin, change, clip, event.altKey ? 1 : snap);
     const atTick = hit ?? controlPoints.find(point => point.tick === next.tick);
-    controlDrag = { pointerId: event.pointerId, clipId: clip.id, controller: change, previous: atTick?.tick ?? null, origin, next };
+    controlDrag = { pointerId: event.pointerId, clipId: clip.id, controller: change, previous: atTick?.tick ?? null, origin, point: origin, next };
     selectControlPoint(atTick);
     canvas.setPointerCapture(event.pointerId);
   }
 
   function updateControlDrag(event: PointerEvent, point: Point) {
     if (!controlDrag || !clip || !layout || controlDrag.pointerId !== event.pointerId) return;
+    controlDrag.point = point;
     if (Math.hypot(point.x - controlDrag.origin.x, point.y - controlDrag.origin.y) < 3 && controlDrag.previous === controlDrag.next.tick) return;
     const next = controlPointAt(layout, point, controlDrag.controller, clip, event.altKey ? 1 : snap);
     if (controlPoints.some(item => item.tick === next.tick && item.tick !== controlDrag?.previous)) return;
@@ -486,6 +606,15 @@
     const prior = current.point;
     current.point = point;
     current.alt = alt;
+    if (current.kind === 'pan' && clip) {
+      view.start = clamp(current.startView.start + (current.origin.x - point.x) / layout.tickWidth, 0, Math.max(0, clip.length - current.startView.span));
+      if (drumMap) {
+        drumScroll = clamp(current.startDrumScroll + roundDelta((current.origin.y - point.y) / layout.row), 0, drumScrollLimit);
+      } else {
+        view.bottom = clamp(current.startView.bottom + roundDelta((point.y - current.origin.y) / layout.row), 0, 128 - current.startView.rows);
+      }
+      return;
+    }
     if (current.kind === 'keys') {
       if (rollZone(layout, point) === 'keys') previewPitch(pitchAt(layout, point.y));
       else releasePreview();
@@ -511,6 +640,16 @@
     }
   }
 
+  function updateHover(next: RollHover | null) {
+    if (
+      hover?.pitch === next?.pitch
+      && hover?.zone === next?.zone
+      && hover?.noteId === next?.noteId
+      && hover?.edge === next?.edge
+    ) return;
+    hover = next;
+  }
+
   function pointerMove(event: PointerEvent) {
     if (!clip || !layout) return;
     const point = eventPoint(event);
@@ -528,26 +667,81 @@
     }
     const zone = rollZone(layout, point);
     if (zone === 'ruler' && (!readOnly || onLoopRange)) {
+      updateHover(null);
       cursor = onLoopRange && event.shiftKey ? 'crosshair'
         : onLoopRange && hitLoop(clip.start + tickAt(layout, point.x)) ? 'ew-resize' : 'pointer';
       return;
     }
-    if (readOnly) { cursor = 'default'; return; }
+    if (readOnly) {
+      updateHover(null);
+      cursor = 'default';
+      return;
+    }
     if (zone === 'velocity' && controller) {
+      updateHover(null);
       cursor = !canEditControls ? 'default' : hitControlPoint(layout, point, controller, controlPoints) ? 'grab' : 'crosshair';
       return;
     }
-    const hit = hitNote(layout, clip.notes, point);
-    if (!hit && hitNote(layout, ghosts, point)) { cursor = 'pointer'; return; }
+    const hit = zone === 'grid' ? hitNote(layout, clip.notes, point) : null;
+    const velHit = zone === 'velocity' ? hitVelocity(layout, clip.notes, point) : null;
+    const hoverPitch = zone === 'keys' || zone === 'grid' ? pitchAt(layout, point.y) : null;
+    updateHover(zone ? {
+      zone,
+      pitch: hoverPitch,
+      noteId: hit?.note.id ?? velHit?.id ?? null,
+      edge: hit?.edge ?? null,
+    } : null);
+    if (!hit && zone === 'grid' && hitNote(layout, ghosts, point)) { cursor = 'pointer'; return; }
     if (zone === 'velocity' && ramp) { cursor = 'crosshair'; return; }
     cursor = hit ? (hit.edge === 'body' ? 'grab' : 'ew-resize')
-      : hitVelocity(layout, clip.notes, point) ? 'ns-resize'
+      : velHit ? 'ns-resize'
         : zone === 'keys' ? 'pointer' : zone === 'grid' ? 'crosshair' : 'default';
   }
 
+  function formatNoteLength(ticks: number): string {
+    const beats = ticks / TICKS_PER_BEAT;
+    if (Math.abs(beats - 0.25) < 0.01) return '1/16';
+    if (Math.abs(beats - 0.5) < 0.01) return '1/8';
+    if (Math.abs(beats - 1) < 0.01) return '1 拍';
+    const rounded = Math.round(beats * 100) / 100;
+    return `${Number.isInteger(rounded) ? rounded : rounded} 拍`;
+  }
+
+  const hud = $derived.by(() => {
+    if (readOnly || !clip || !layout) return null;
+    if (controlDrag) {
+      return {
+        x: controlDrag.point.x,
+        y: Math.max(layout.gridBottom, Math.min(layout.height - 24, controlDrag.point.y)),
+        text: `${beatPosition(clip.start + controlDrag.next.tick, timeline)} · ${describeControlValue(controlDrag.controller, controlDrag.next.value)}`,
+      };
+    }
+    if (!gesture || gesture.kind === 'pan' || gesture.kind === 'marquee') return null;
+    if (gesture.kind === 'keys') {
+      if (rollZone(layout, gesture.point) !== 'keys') return null;
+      return { x: gesture.point.x, y: gesture.point.y, text: describePitch(pitchAt(layout, gesture.point.y)) };
+    }
+    if (gesture.kind === 'velocity') {
+      const text = gesture.mode === 'ramp'
+        ? `Vel ${velocityAt(layout, gesture.origin.y)} → ${velocityAt(layout, gesture.point.y)}`
+        : (() => {
+          const val = preview[0]?.velocity ?? velocityAt(layout, gesture.point.y);
+          return preview.length > 1 ? `${preview.length} 音 · Vel ${val}` : `Vel ${val}`;
+        })();
+      return { x: gesture.point.x, y: gesture.point.y, text };
+    }
+    const primary = preview[0];
+    if (!primary) return null;
+    const pos = beatPosition(clip.start + primary.start, timeline);
+    const text = gesture.kind === 'note' && gesture.edge === 'body'
+      ? `${describePitch(primary.pitch)} · ${pos} · Vel ${primary.velocity}`
+      : `${describePitch(primary.pitch)} · ${pos} · ${formatNoteLength(primary.length)} · Vel ${primary.velocity}`;
+    return { x: gesture.point.x, y: gesture.point.y, text };
+  });
+
   function gestureNotes(current: Gesture): Note[] {
     const canvasLayout = layout;
-    if (!clip || !canvasLayout || current.clipId !== clip.id || current.kind === 'keys' || current.kind === 'marquee') return [];
+    if (!clip || !canvasLayout || current.clipId !== clip.id || current.kind === 'keys' || current.kind === 'marquee' || current.kind === 'pan') return [];
     if (current.kind === 'velocity') {
       if (current.mode === 'ramp') {
         const from = tickAt(canvasLayout, current.origin.x);
@@ -636,6 +830,42 @@
 
   function adjustVelocity(delta: number) {
     submitEdits(selectedNotes, selectedNotes.map(note => changeVelocity(note, delta)));
+  }
+
+  function transposeSelected(semitones: number) {
+    if (!clip || !selectedNotes.length || !canEditNotes) return;
+    const moved = moveNotes(selectedNotes, 0, semitones, clip.length, drumPitches);
+    submitEdits(selectedNotes, moved);
+    const primary = moved[0];
+    if (primary && primary.pitch !== selectedNotes[0]?.pitch) {
+      revealDrumRow(primary.pitch);
+      view = { ...view, bottom: focusPitch(view.bottom, { before: selectedNotes[0], after: primary }, view.rows) };
+      previewPitch(primary.pitch, primary.velocity, 180);
+    }
+  }
+
+  function createQuickClip() {
+    if (onCreateClip) {
+      onCreateClip();
+      return;
+    }
+    if (selectedMidiTrack && !selectedMidiTrack.frozen) {
+      let startBar = Math.max(1, barNumber(Math.max(0, tick), timeline));
+      let start = barStart(startBar, timeline);
+      let length = barStart(startBar + 4, timeline) - start;
+      const overlapsExisting = selectedMidiTrack.clips.some(item => start < item.start + item.length && start + length > item.start);
+      if (overlapsExisting) {
+        const latestEnd = selectedMidiTrack.clips.reduce((acc, item) => Math.max(acc, item.start + item.length), 0);
+        startBar = barNumber(Math.max(0, latestEnd - 1), timeline) + 1;
+        start = barStart(startBar, timeline);
+        length = barStart(startBar + 4, timeline) - start;
+      }
+      if (length > 0) onEdit({ kind: 'add_clip', track: selectedMidiTrack.id, start, length });
+      return;
+    }
+    if (tracks.every(track => track.clips.length === 0)) {
+      onEdit({ kind: 'create_first_clip' });
+    }
   }
 
   function submitEdits(beforeNotes: Note[], afterNotes: Note[]) {
@@ -728,16 +958,24 @@
     } else if (event.key === 'Escape' && (gesture || controlDrag || menu)) {
       cancelGesture();
       menu = null;
-    } else if (event.key === 'Delete' && selectedPoint) {
+    } else if ((event.key === 'Delete' || event.key === 'Backspace') && selectedPoint) {
       deleteControlPoint();
-    } else if (event.key === 'Delete' && selectedNotes.length) {
+    } else if ((event.key === 'Delete' || event.key === 'Backspace') && selectedNotes.length) {
       deleteSelected();
     } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a' && clip) {
       onSelect(clip.notes.map(note => note.id));
     } else if (!event.ctrlKey && !event.metaKey && !event.altKey && (event.key === 'b' || event.key === 'v')) {
       tool = event.key === 'b' ? 'draw' : 'select';
     } else if ((event.key === 'ArrowUp' || event.key === 'ArrowDown') && selectedNotes.length) {
-      adjustVelocity(event.key === 'ArrowUp' ? 5 : -5);
+      const direction = event.key === 'ArrowUp' ? 1 : -1;
+      if (event.shiftKey) {
+        const step = event.ctrlKey || event.metaKey ? (drumMap ? 3 : 12) : 1;
+        transposeSelected(direction * step);
+      } else if (!event.ctrlKey && !event.metaKey) {
+        adjustVelocity(direction * 5);
+      } else {
+        return;
+      }
     } else if (clip?.notes.length && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
       const notes = [...clip.notes].sort((a, b) => a.start - b.start || a.pitch - b.pitch);
       const index = notes.findIndex(note => note.id === selectedNote?.id);
@@ -779,10 +1017,11 @@
 
 {#snippet rollCanvas()}
   <canvas bind:this={canvas} aria-hidden="true"
-    style:cursor={controlDrag ? 'grabbing' : gesture?.kind === 'velocity' ? 'ns-resize' : gesture?.kind === 'note' ? (gesture.edge === 'body' ? 'grabbing' : 'ew-resize') : cursor}
+    style:cursor={controlDrag || gesture?.kind === 'pan' ? 'grabbing' : gesture?.kind === 'velocity' ? 'ns-resize' : gesture?.kind === 'note' ? (gesture.edge === 'body' ? 'grabbing' : 'ew-resize') : cursor}
+    onmousedown={event => { if (event.button === 1) event.preventDefault(); }}
     onpointerdown={pointerDown} onpointermove={pointerMove} onpointerup={pointerUp}
     onpointercancel={cancelGesture} onlostpointercapture={cancelGesture}
-    onpointerleave={() => cursor = 'default'} ondblclick={locateGhost} oncontextmenu={contextMenu}>
+    onpointerleave={() => { cursor = 'default'; hover = null; }} ondblclick={locateGhost} oncontextmenu={contextMenu}>
     MIDI 音符与力度
   </canvas>
 {/snippet}
@@ -955,7 +1194,7 @@
     {:else}
       {#if ramp && !controller}<p class="roll-status">在力度泳道拖动，沿直线调整范围内的力度。<button class="plain" type="button" onclick={() => { ramp = false; }}>退出直线力度</button></p>{/if}
       {#if noteStatus}<p class="roll-status" role="status">{noteStatus}</p>{/if}
-      <p id="piano-roll-instructions" class="sr-only">点击空白写音符，拖动设置时值。选择模式可框选，Shift 点击可多选。Alt 临时关闭吸附。左右方向键选择音符，上下方向键调整力度，Delete 删除，Esc 取消。Ctrl+C 复制，Ctrl+V 粘贴到播放头，Ctrl+D 在选区后复制。标尺可拖动定位{onLoopRange ? '，按住 Shift 拖动可设置循环区间' : ''}。</p>
+      <p id="piano-roll-instructions" class="sr-only">点击空白写音符，拖动设置时值，中键拖动画布平移。选择模式可框选，Shift 点击可多选。Alt 临时关闭吸附。左右方向键选择音符，上下方向键调整力度，Shift 加方向键移调半音，Ctrl+Shift 加方向键移调八度，Delete 或 Backspace 删除，Esc 取消。Ctrl+C 复制，Ctrl+V 粘贴到播放头，Ctrl+D 在选区后复制。标尺可拖动定位{onLoopRange ? '，按住 Shift 拖动可设置循环区间' : ''}。</p>
       {#if drumRows}<p id="piano-roll-drum-rows" class="sr-only">鼓件行 {drumRows.map(describePitch).join('、')}</p>{/if}
       <div class="canvas-frame" role="listbox" tabindex="0" aria-orientation="horizontal" aria-multiselectable="true"
         aria-label="MIDI 音符编辑" aria-describedby={drumRows ? 'piano-roll-instructions piano-roll-drum-rows' : 'piano-roll-instructions'}
@@ -966,6 +1205,13 @@
           </span>
         {/if}
         {@render rollCanvas()}
+        {#if hud}
+          <div class="roll-hud mono" aria-hidden="true"
+            style:left={`${clamp(hud.x + 14, 8, Math.max(8, size.width - 184))}px`}
+            style:top={`${clamp(hud.y - 30, 6, Math.max(6, size.height - 28))}px`}>
+            {hud.text}
+          </div>
+        {/if}
       </div>
     {/if}
     {#if !readOnly && orderedCC}
@@ -1006,7 +1252,18 @@
       </div>
     {/if}
   {:else}
-    <p class="empty-roll">选择 MIDI 片段以编辑音符。</p>
+    <div class="empty-roll-state">
+      <div class="empty-roll-card">
+        <p class="empty-roll">
+          {selectedMidiTrack?.frozen ? '当前 MIDI 轨道已冻结，解冻后可新建或编辑音符片段。' : '选择 MIDI 片段以编辑音符，或在当前位置快速新建一段空白乐句。'}
+        </p>
+        {#if canQuickCreate}
+          <button type="button" class="primary quick-clip-btn" onclick={createQuickClip}>
+            <Icon name="clip-add" size={14} /> 新建 4 小节 MIDI 片段
+          </button>
+        {/if}
+      </div>
+    </div>
   {/if}
 </section>
 
@@ -1034,7 +1291,8 @@
   .icon-select { gap: 4px; color: var(--subtle); }
   .danger-icon:hover:enabled { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, transparent); }
   .roll-actions label { font-size: 12px; color: var(--subtle); white-space: nowrap; display: inline-flex; align-items: center; gap: 4px; }
-  .roll-actions button, .roll-actions select { min-height: 25px; padding: 2px 7px; font-size: 12px; }
+  .roll-actions button { min-height: 25px; padding: 2px 7px; font-size: 12px; }
+  .roll-actions select { min-height: 25px; padding: 2px 22px 2px 7px; font-size: 12px; background-position: right 10px center, right 6px center; }
   .roll-actions > button,
   .roll-actions > .view-anchor > button { border-color: transparent; background: transparent; color: var(--ink); }
   .roll-actions > button:hover:enabled,
@@ -1057,20 +1315,27 @@
     .roll-tools { gap: 3px 6px; padding: 3px 6px; }
     .roll-title .roll-legend { display: none; }
     .roll-actions { gap: 3px; }
-    .roll-actions button, .roll-actions select { padding-inline: 4px; }
+    .roll-actions button { padding-inline: 4px; }
+    .roll-actions select { padding-left: 5px; padding-right: 22px; }
   }
   canvas { display: block; position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; }
   .canvas-frame:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
   .control-editor { display: flex; align-items: center; flex: none; flex-wrap: wrap; gap: 4px 8px; padding: 4px 8px; border-top: 1px solid var(--line-soft); background: var(--panel); font-size: 11.5px; }
   .control-editor label { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; color: var(--subtle); }
-  .control-editor select { min-width: 70px; max-width: min(180px, 100%); }
-  .control-editor button, .control-editor input, .control-editor select { min-height: 24px; padding: 1px 5px; font-size: 11.5px; }
+  .control-editor select { min-width: 70px; max-width: min(180px, 100%); min-height: 24px; padding: 1px 22px 1px 6px; font-size: 11.5px; background-position: right 10px center, right 6px center; }
+  .control-editor button, .control-editor input { min-height: 24px; padding: 1px 5px; font-size: 11.5px; }
   .control-editor input { width: 10ch; }
   .control-editor input[aria-label="控制点位置"] { width: 12ch; }
   .piano-roll:not(.drum-roll):has(.control-editor) .canvas-frame { min-height: 100px; }
   .roll-menu { position: fixed; z-index: 30; display: grid; width: 164px; padding: 4px; background: var(--glass); backdrop-filter: blur(14px); border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--shadow-popover); animation: studio-pop-down 120ms var(--ease-out) both; transform-origin: top left; }
   .roll-menu button { text-align: left; border-color: transparent; background: transparent; }
   .roll-menu button:hover:enabled { background: var(--selection); color: var(--brand-text); }
-  .empty-roll { padding: 16px 12px; font-size: 13px; color: var(--subtle); }
+  .roll-hud { position: absolute; z-index: 12; pointer-events: none; padding: 3px 8px; border-radius: 6px; font-size: 11px; font-weight: 600;
+    color: var(--ink); background: var(--glass); backdrop-filter: blur(12px);
+    border: 1px solid var(--selection-line); box-shadow: var(--shadow-popover); white-space: nowrap; }
+  .empty-roll-state { flex: 1 1 auto; display: grid; place-items: center; padding: 18px 14px; }
+  .empty-roll-card { display: grid; justify-items: center; gap: 10px; max-width: 380px; padding: 16px 20px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); text-align: center; }
+  .empty-roll { margin: 0; font-size: 12.5px; color: var(--subtle); }
+  .quick-clip-btn { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 3px 12px; font-size: 12.5px; }
   .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 </style>

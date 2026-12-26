@@ -23,6 +23,7 @@
   import BrandMark from './lib/ui/BrandMark.svelte';
   import LevelMeter from './lib/ui/LevelMeter.svelte';
   import HintOverlay from './lib/ui/HintOverlay.svelte';
+  import ToastStack, { clearToasts, pushToast } from './lib/ui/ToastStack.svelte';
   import { hint, hintStore } from './lib/ui/hint.svelte';
   import { applyAppearance, loadPreferences, motionDuration, savePreferences } from './lib/preferences';
   import type { AppPreferences, ThemePreference } from './lib/preferences';
@@ -115,7 +116,6 @@
   let busy = $state(false);
   let projectSwitching = $state(false);
   let error = $state('');
-  let status = $state('');
   let discarded = $state(false);
   let draft = $state('');
   const threadDrafts = new Map<string, string>();
@@ -155,14 +155,22 @@
   let editorHeight = $state(600);
   let arrangementRatio = $state(0.36);
   let editorLayout = $state<'split' | 'arrangement' | 'roll'>('split');
+  const DEFAULT_SIDEBAR_WIDTHS: Readonly<Record<View, number>> = { agent: 280, editor: 312, mixer: 312, diff: 296 };
+  const DEFAULT_LOWER_MIXER_HEIGHT = 176;
+  const MIN_LOWER_MIXER_HEIGHT = 140;
+  const MAX_LOWER_MIXER_HEIGHT = 280;
   let lowerMixerOpen = $state(false);
+  let lowerMixerSize = $state(DEFAULT_LOWER_MIXER_HEIGHT);
+  let sidebarDragStart: number | null = null;
+  let arrangementDragStart: number | null = null;
+  let lowerMixerDragStart: number | null = null;
   let diffClip = $state<number | null>(null);
-  let sidebarWidths = $state({ agent: 280, editor: 312, mixer: 312, diff: 296 });
+  let sidebarWidths = $state({ ...DEFAULT_SIDEBAR_WIDTHS });
   const visibleSidebar = $derived(mode.view === 'mixer' ? mixerInspectorOpen : mode.view === 'agent' ? agentSidebarOpen : mode.view === 'editor' && windowWidth < 1000 ? compactInspector : sidebarOpen);
   const maxSidebar = $derived(Math.max(232, Math.min(560, windowWidth * 0.42)));
   const sidebarWidth = $derived(Math.min(sidebarWidths[mode.view], maxSidebar, windowWidth < 980 ? 268 : 560));
   const arrangementMinimum = $derived(editorHeight < 500 ? 98 : 124);
-  const lowerMixerHeight = $derived(lowerMixerOpen ? 170 : 0);
+  const lowerMixerHeight = $derived(lowerMixerOpen ? lowerMixerSize + 8 : 0);
   const arrangementLimit = $derived(Math.max(arrangementMinimum, editorHeight - lowerMixerHeight - (snapshot?.candidate ? 290 : 254)));
   const arrangementHeight = $derived(Math.max(arrangementMinimum, Math.min(arrangementLimit, Math.round((editorHeight - lowerMixerHeight) * arrangementRatio))));
 
@@ -186,12 +194,13 @@
     }
   });
 
-  const tracksWithPeaks = $derived.by(() => {
-    const tracks = snapshot?.project.tracks ?? [];
-    const peaks = new Map((transport.trackPeaks ?? []).map(item => [item.id, item.peak]));
-    return peaks.size ? tracks.map(track => ({ ...track, peak: peaks.get(track.id) ?? 0 })) : tracks;
+  const projectTracks = $derived(snapshot?.project.tracks ?? []);
+  const trackPeaks = $derived.by((): Record<number, number> => {
+    const map: Record<number, number> = {};
+    for (const item of transport.trackPeaks ?? []) map[item.id] = item.peak;
+    return map;
   });
-  const activeTrack = $derived(tracksWithPeaks.find((track) => track.id === selection.track) ?? null);
+  const activeTrack = $derived(projectTracks.find((track) => track.id === selection.track) ?? null);
   const activeClip = $derived(activeTrack?.clips.find((clip) => clip.id === selection.clip) ?? null);
   const stretchClipId = $derived(activeClip?.audio ? activeClip.id : null);
   const currentStretchBeats = $derived(activeClip?.audio?.stretchBeats ?? undefined);
@@ -343,6 +352,13 @@
     mode = { view: 'editor', editorPanel: panel };
   }
 
+  function selectMixTrack(trackId: number) {
+    const track = projectTracks.find((item) => item.id === trackId);
+    if (!track) return;
+    sectionId = null;
+    if (selection.track !== track.id) select(track.id, track.clips[0]?.id ?? null);
+  }
+
   function inspectMixTrack(track: Track) {
     sectionId = null;
     if (selection.track !== track.id) select(track.id, track.clips[0]?.id ?? null);
@@ -412,7 +428,7 @@
     sectionId = null;
     const track = snapshot?.project.tracks.find(item => item.clips.some(clip => clip.id === anchor.clip));
     const clip = track?.clips.find(clip => clip.id === anchor.clip);
-    if (!track || !clip) { error = '该片段已不在当前工程中。'; return; }
+    if (!track || !clip) { pushToast('该片段已不在当前工程中。', { tone: 'warning', dedupeKey: 'anchor-missing' }); return; }
     select(track.id, clip.id);
     const start = Math.max(0, Math.min(clip.length - 1, anchor.start - clip.start));
     const anchored = clip.notes.filter(note => anchor.noteIds?.includes(note.id));
@@ -473,7 +489,14 @@
     const notification = preferences.notifications && agentEvent(snapshot, next, action);
     if (notification) {
       void invoke('studio_notify', {event: notification, english: preferences.language === 'en'})
-        .catch(cause => { status = '系统通知未发送' + ' · ' + String(cause); });
+        .catch(cause => { pushToast('系统通知未发送', { tone: 'warning', detail: String(cause), dedupeKey: 'notify-fail' }); });
+    }
+    if (previous?.exportJob?.running && next.exportJob && !next.exportJob.running) {
+      if (next.exportJob.error) {
+        pushToast('导出失败', { tone: 'error', detail: next.exportJob.error, dedupeKey: 'export' });
+      } else if (next.exportJob.progress >= 1) {
+        pushToast(`已导出 ${next.exportJob.path}`, { tone: 'success', dedupeKey: 'export' });
+      }
     }
     snapshot = next;
     transport = next.transport;
@@ -510,10 +533,12 @@
       if (preferences.followAgent && !follow.paused && !follow.current) {
         const latest = next.candidate?.groups.at(-1);
         const live = next.agentPreview;
-        if (live && live.token !== previous?.agentPreview?.token) status = live.title;
-        else if (latest && latest.enabled && latest.fresh && next.candidate?.reviewId !== previous?.candidate?.reviewId) {
-          status = latest.mixBefore && latest.mixAfter
+        if (live && live.token !== previous?.agentPreview?.token) {
+          pushToast(live.title, { tone: 'info', dedupeKey: 'follow-live' });
+        } else if (latest && latest.enabled && latest.fresh && next.candidate?.reviewId !== previous?.candidate?.reviewId) {
+          const message = latest.mixBefore && latest.mixAfter
             ? `${latest.title} · ${latest.mixBefore.db} → ${latest.mixAfter.db} dB` : latest.title;
+          pushToast(message, { tone: 'info', dedupeKey: 'follow-candidate' });
         }
       }
     }
@@ -636,7 +661,7 @@
         drawerNarrowOpen = false;
         agentSidebarOpen = false;
         mixerInspectorOpen = false;
-        status = '';
+        clearToasts();
         snapshot = null;
       }
       error = '';
@@ -716,7 +741,8 @@
 
   async function dispatch(action: StudioAction, reviewId?: string | null): Promise<boolean> {
     error = '';
-    status = '';
+    const prevUndoLabel = snapshot?.undoLabel;
+    const prevRedoLabel = snapshot?.redoLabel;
     try {
       const midi = action.kind === 'import_midi' ? await studio.importMidi(action.path, action.start) : null;
       const next = midi ? { snapshot: await studio.snapshot(), created: midi.first_clip }
@@ -724,10 +750,17 @@
         : await studio.dispatch(action, reviewId, snapshot);
       const hadCandidate = !!snapshot?.candidate;
       showSnapshot(next.snapshot, action, next.created);
-      if (action.kind === 'save') status = `已保存 ${next.snapshot.project.name}`;
-      if (action.kind === 'export_wav' || action.kind === 'export_midi') status = `已导出 ${action.path}`;
-      if (action.kind === 'import_wav' || action.kind === 'import_audio') status = '已导入音频';
-      if (midi) status = `已导入 MIDI · ${midi.tracks.length} 条轨道${midi.ignored_events ? ` · 跳过 ${midi.ignored_events} 个事件` : ''}`;
+      if (action.kind === 'save') pushToast(`已保存 ${next.snapshot.project.name}`, { tone: 'success', dedupeKey: 'save' });
+      if (action.kind === 'export_wav' || action.kind === 'export_midi') pushToast(`已导出 ${action.path}`, { tone: 'success', dedupeKey: 'export' });
+      if (action.kind === 'import_wav' || action.kind === 'import_audio') pushToast('已导入音频', { tone: 'success', dedupeKey: 'import' });
+      if (midi) pushToast(`已导入 MIDI · ${midi.tracks.length} 条轨道${midi.ignored_events ? ` · 跳过 ${midi.ignored_events} 个事件` : ''}`, { tone: 'success', dedupeKey: 'import-midi' });
+      if (action.kind === 'undo') pushToast(prevUndoLabel ? `已撤销${prevUndoLabel}` : '已撤销上一步操作', { tone: 'info', dedupeKey: 'history' });
+      if (action.kind === 'redo') pushToast(prevRedoLabel ? `已重做${prevRedoLabel}` : '已重做操作', { tone: 'info', dedupeKey: 'history' });
+      if (action.kind === 'accept' || action.kind === 'deliver_goal') pushToast('已应用候选修改', { tone: 'success', dedupeKey: 'candidate-decision' });
+      if (action.kind === 'discard' && hadCandidate) pushToast('已放弃当前候选', { tone: 'info', dedupeKey: 'candidate-decision' });
+      if (action.kind === 'restore_candidate') pushToast('已恢复候选', { tone: 'info', dedupeKey: 'candidate-decision' });
+      if (action.kind === 'add_effect') pushToast('已添加效果器', { tone: 'success', dedupeKey: 'effect-edit' });
+      if (action.kind === 'remove_effect') pushToast('已移除效果器', { tone: 'info', dedupeKey: 'effect-edit' });
       if (action.kind === 'discard') discarded = hadCandidate;
       if (next.snapshot.candidate || action.kind==='deliver_goal' || action.kind === 'accept' || action.kind === 'restore_candidate') discarded = false;
       return true;
@@ -735,7 +768,9 @@
       if (reviewId || ['preflight_export','verify_package','restore_folder','deliver_goal','measure_loopback','write_automation','finish_automation','set_track_inputs','record_armed','configure_audio','reopen_device','stop_recording','cancel_recording','stop'].includes(action.kind)) {
         try { showSnapshot(await studio.snapshot()); } catch { /* 保留原操作的错误信息 */ }
       }
-      error = String(cause);
+      const message = String(cause);
+      error = message;
+      pushToast(message, { tone: 'error', dedupeKey: 'action-error' });
       return false;
     } finally {
       queuedActions -= 1;
@@ -751,7 +786,9 @@
     try {
       path = await (format === 'midi' ? studio.chooseMidi() : studio.chooseAudio());
     } catch (cause) {
-      error = String(cause);
+      const message = String(cause);
+      error = message;
+      pushToast(message, { tone: 'error', dedupeKey: 'import-error' });
       return;
     } finally {
       busy = false;
@@ -913,19 +950,29 @@
       void closeNarrowThreads();
       return;
     }
-    const input = target?.closest('input, textarea, select, [contenteditable]');
+    const input = target?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])');
     if (key === 'escape' && mode.view === 'diff' && !input) { showEditor(); return; }
     if (!snapshot) {
       if (keys.settings && chord(event) === keys.settings) { event.preventDefault(); openAppSettings(); }
       return;
     }
-    if (key === 'tab' && target === document.body && !event.shiftKey && candidate && snapshot.audition && transport.playing) {
+    const inMenu = Boolean(target?.closest('[role="menu"], [role="listbox"], .app-menu, .record-popover, .picker-popover'));
+    const inAuditionZone = !target || target === document.body || target === document.documentElement
+      || Boolean(target.closest('.review-bar, .piano-roll, .roll-panel, .arrangement-dock, .diff-main, canvas'));
+    if (key === 'tab' && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey
+      && candidate && snapshot.audition && !recording && !input && !inMenu && inAuditionZone) {
       event.preventDefault();
       if (!busy) void act({ kind: 'audition', candidate: auditionMode === 'original' });
       return;
     }
     const value = chord(event);
     if (!value) return;
+    if (!input && !recording && candidate && (value === 'Alt+A' || value === 'Alt+B')) {
+      event.preventDefault();
+      const canAudition = candidate.fresh && candidate.groups.some(group => group.enabled) && transport.deviceReady;
+      if (!busy && canAudition) void act({ kind: 'audition', candidate: value === 'Alt+B' });
+      return;
+    }
     const id = commandIds.find(k => keys[k] === value);
     if (!id) {
       if (!input && mode.view === 'editor' && !recording) {
@@ -1024,9 +1071,11 @@
     error = '';
     try {
       const path = await studio.openDataDirectory();
-      status = `已打开数据目录 ${path}`;
+      pushToast(`已打开数据目录 ${path}`, { tone: 'info', dedupeKey: 'data-dir' });
     } catch (cause) {
-      error = String(cause);
+      const message = String(cause);
+      error = message;
+      pushToast(message, { tone: 'error', dedupeKey: 'data-dir-error' });
       throw cause;
     }
   }
@@ -1052,6 +1101,10 @@
 
   function resize(value: number) {
     sidebarWidths[mode.view] = Math.min(maxSidebar, Math.max(232, value));
+  }
+
+  function resizeLowerMixer(value: number) {
+    lowerMixerSize = Math.max(MIN_LOWER_MIXER_HEIGHT, Math.min(MAX_LOWER_MIXER_HEIGHT, Math.round(value)));
   }
 
   const paletteCommands = $derived.by((): PaletteCommand[] => {
@@ -1383,14 +1436,14 @@
           {/key}
         </main>
       {:else if mode.view === 'mixer'}
-        <Mixer plugins={snapshot.plugins} pluginInfo={snapshot.pluginInfo} tracks={tracksWithPeaks} trackId={selection.track} {transport} masterEffects={snapshot.project.masterEffects}
-          masterMixAutomation={snapshot.project.masterMixAutomation} masterDb={snapshot.project.masterDb} parameters={snapshot.pluginParameters} busy={busy || recording} onAct={act} onMixPreview={previewMix} onInspect={inspectMixTrack} />
+        <Mixer plugins={snapshot.plugins} pluginInfo={snapshot.pluginInfo} tracks={projectTracks} peaks={trackPeaks} trackId={selection.track} {transport} masterEffects={snapshot.project.masterEffects}
+          masterMixAutomation={snapshot.project.masterMixAutomation} masterDb={snapshot.project.masterDb} parameters={snapshot.pluginParameters} busy={busy || recording} onAct={act} onMixPreview={previewMix} onSelect={selectMixTrack} onInspect={inspectMixTrack} />
       {:else}
         <main class="editor-main" class:layout-arrangement={editorLayout === 'arrangement'} class:layout-roll={editorLayout === 'roll'} class:with-lower-mixer={lowerMixerOpen}
-          bind:clientHeight={editorHeight} style:--arrangement-height={`${arrangementHeight}px`}>
+          bind:clientHeight={editorHeight} style:--arrangement-height={`${arrangementHeight}px`} style:--lower-mixer-height={`${lowerMixerSize}px`}>
           {#if editorLayout !== 'roll'}
             <div class="panel arrangement-dock">
-              <Arrangement playing={transport.playing} loopback={snapshot.loopback} assets={snapshot.assets} project={snapshot.project} tracks={tracksWithPeaks} end={snapshot.project.end} timelineLimit={snapshot.project.timelineEnd} tick={transport.tick} trackId={selection.track} {loopRange} onLoopRange={changeLoopRange}
+              <Arrangement playing={transport.playing} loopback={snapshot.loopback} assets={snapshot.assets} project={snapshot.project} tracks={projectTracks} peaks={trackPeaks} end={snapshot.project.end} timelineLimit={snapshot.project.timelineEnd} tick={transport.tick} trackId={selection.track} {loopRange} onLoopRange={changeLoopRange}
                 {sections} {sectionId} onSection={selectSection} clipId={selection.clip} busy={busy || recording} pluginParameters={snapshot.pluginParameters}
                 {timeline}
                 onSelect={(track, clip) => { sectionId = null; select(track, clip); }} onAct={act} onMixPreview={previewMix} onImport={importMedia}
@@ -1398,11 +1451,16 @@
             </div>
           {/if}
           {#if editorLayout === 'split'}
-            <SplitHandle axis="y" label="调整编排区高度（双击切换专注布局）" onReset={cycleEditorLayout} onDelta={(delta) => {
-              const usable = Math.max(1, editorHeight - lowerMixerHeight);
-              const next = Math.max(arrangementMinimum, Math.min(arrangementLimit, arrangementHeight + delta));
-              arrangementRatio = next / usable;
-            }} />
+            <SplitHandle axis="y" label="调整编排区高度（双击切换专注布局）"
+              onDragStart={() => { arrangementDragStart = arrangementRatio; }}
+              onCancel={() => { if (arrangementDragStart !== null) { arrangementRatio = arrangementDragStart; arrangementDragStart = null; } }}
+              onDragEnd={() => { arrangementDragStart = null; }}
+              onReset={cycleEditorLayout}
+              onDelta={(delta) => {
+                const usable = Math.max(1, editorHeight - lowerMixerHeight);
+                const next = Math.max(arrangementMinimum, Math.min(arrangementLimit, arrangementHeight + delta));
+                arrangementRatio = next / usable;
+              }} />
           {/if}
           {#if editorLayout !== 'arrangement'}
           <div class="roll-panel panel">
@@ -1536,7 +1594,13 @@
           </div>
           {/if}
           {#if lowerMixerOpen}
-            <QuickMixer tracks={tracksWithPeaks} trackId={selection.track} {transport} masterDb={snapshot.project.masterDb}
+            <SplitHandle axis="y" label="调整底部混音与设备链高度"
+              onDragStart={() => { lowerMixerDragStart = lowerMixerSize; }}
+              onCancel={() => { if (lowerMixerDragStart !== null) { lowerMixerSize = lowerMixerDragStart; lowerMixerDragStart = null; } }}
+              onDragEnd={() => { lowerMixerDragStart = null; }}
+              onReset={() => { lowerMixerSize = DEFAULT_LOWER_MIXER_HEIGHT; }}
+              onDelta={(delta) => resizeLowerMixer(lowerMixerSize - delta)} />
+            <QuickMixer tracks={projectTracks} peaks={trackPeaks} trackId={selection.track} {transport} masterDb={snapshot.project.masterDb}
               revision={snapshot.project.revision} plugins={snapshot.plugins} pluginInfo={snapshot.pluginInfo} parameters={snapshot.pluginParameters}
               busy={busy || recording}
               onSelect={(track) => { sectionId = null; select(track.id, track.clips[0]?.id ?? null); }}
@@ -1549,7 +1613,12 @@
       {/if}
 
       {#if visibleSidebar}
-        <SplitHandle axis="x" label="调整右栏宽度" onDelta={(delta) => resize(sidebarWidth - delta)} />
+        <SplitHandle axis="x" label="调整右栏宽度"
+          onDragStart={() => { sidebarDragStart = sidebarWidths[mode.view]; }}
+          onCancel={() => { if (sidebarDragStart !== null) { sidebarWidths[mode.view] = sidebarDragStart; sidebarDragStart = null; } }}
+          onDragEnd={() => { sidebarDragStart = null; }}
+          onReset={() => { sidebarWidths[mode.view] = DEFAULT_SIDEBAR_WIDTHS[mode.view]; }}
+          onDelta={(delta) => resize(sidebarWidth - delta)} />
         <aside class="sidebar panel" aria-label="工作区右栏">
           {#if mode.view === 'agent'}
             <div class="project-context">
@@ -1589,7 +1658,7 @@
           {:else if mode.view === 'mixer'}
             <div class="inspector-scroll">
               {#key activeTrack?.id}
-                <TrackInspector onResources={() => openAppSettings('resources')} track={activeTrack} tracks={snapshot.project.tracks} {trackNumber} plugins={snapshot.plugins} pluginInfo={snapshot.pluginInfo} scanFailures={snapshot.scanFailures} instrumentProfiles={snapshot.instrumentProfiles} parameters={snapshot.pluginParameters}
+                <TrackInspector onResources={() => openAppSettings('resources')} track={activeTrack} tracks={projectTracks} peaks={trackPeaks} {trackNumber} plugins={snapshot.plugins} pluginInfo={snapshot.pluginInfo} scanFailures={snapshot.scanFailures} instrumentProfiles={snapshot.instrumentProfiles} parameters={snapshot.pluginParameters}
                   tick={transport.tick} {timeline} masterDb={snapshot.project.masterDb}
                   showMix={false} busy={busy || recording} {transport} onAct={act} onMixPreview={previewMix} onInstrumentPreview={controlInstrumentPreview} />
               {/key}
@@ -1629,7 +1698,7 @@
                   {/key}
                 {:else}
                   {#key activeTrack?.id}
-                    <TrackInspector onResources={() => openAppSettings('resources')} track={activeTrack} tracks={snapshot.project.tracks} {trackNumber} plugins={snapshot.plugins} pluginInfo={snapshot.pluginInfo} scanFailures={snapshot.scanFailures} instrumentProfiles={snapshot.instrumentProfiles} parameters={snapshot.pluginParameters}
+                    <TrackInspector onResources={() => openAppSettings('resources')} track={activeTrack} tracks={projectTracks} peaks={trackPeaks} {trackNumber} plugins={snapshot.plugins} pluginInfo={snapshot.pluginInfo} scanFailures={snapshot.scanFailures} instrumentProfiles={snapshot.instrumentProfiles} parameters={snapshot.pluginParameters}
                       tick={transport.tick} {timeline} masterDb={snapshot.project.masterDb} busy={busy || recording} {transport}
                       onAct={act} onMixPreview={previewMix} onInstrumentPreview={controlInstrumentPreview} />
                   {/key}
@@ -1673,7 +1742,7 @@
     {:else}<p>本工程没有跳过的插件。</p>{/each}
     {#if error}<p role="alert">{error}</p>{/if}
   </dialog>
-  <footer class="statusbar" role="status" title={error || snapshot?.hummingError || status || snapshot?.syncError || undefined}>
+  <footer class="statusbar" role="status" title={snapshot?.hummingError || snapshot?.syncError || undefined}>
     {#if snapshot}
       {#if snapshot.automationWrite}
         <span>写入 #{snapshot.automationWrite.track} · {snapshot.automationWrite.mode}</span>
@@ -1688,13 +1757,17 @@
       {#if follow.paused && !follow.current && preferences.followAgent}
         <button class="plain" onclick={resumeFollow}>继续跟随</button>
       {/if}
+      <span class="tool-sep" aria-hidden="true"></span>
       <span>工程修订 {snapshot.project.revision} · {snapshot.project.autosave ? '自动保存' : '手动保存'}</span>
       {#if snapshot.project.dirty}<span class="unsaved">* 未保存</span>{/if}
       <span class:sync-warning={Boolean(snapshot.syncError) || !transport.deviceReady} class="sync-state">
         <i></i>{!transport.deviceReady ? '音频设备未就绪' : auditionMode ? `${transport.playing ? '正在试听' : '已暂停试听'}${auditionNames[auditionMode]}` : snapshot.syncError ? '播放同步失败' : snapshot.playbackRevision === snapshot.project.revision ? '播放已同步' : '播放待同步'}
       </span>
       {#if !transport.deviceReady}<button class="plain reconnect" disabled={busy} onclick={() => void act({kind: 'reopen_device'})}>重连设备</button>{/if}
-      {#if (discarded || snapshot?.recoverableCandidate) && !candidate}<span>{discarded ? '已放弃候选' : `待审候选 · ${snapshot?.recoverableCandidate?.groups} 组`}</span><button class="plain reconnect" disabled={busy} onclick={() => void act({kind: 'restore_candidate'})}>恢复候选</button>
+      {#if (discarded || snapshot?.recoverableCandidate) && !candidate}
+        <span class="tool-sep" aria-hidden="true"></span>
+        <span>{discarded ? '已放弃候选' : `待审候选 · ${snapshot?.recoverableCandidate?.groups} 组`}</span>
+        <button class="plain reconnect" disabled={busy} onclick={() => void act({kind: 'restore_candidate'})}>恢复候选</button>
         {#if snapshot?.recoverableCandidate}<button class="plain" disabled={busy} onclick={() => void act({kind: 'discard'})}>放弃存档</button>{/if}
       {/if}
       {#if mode.view !== 'mixer'}<div class="stereo" aria-label="主输出电平" use:hint={{ title: '主输出立体声电平', detail: '实时显示左/右声道总总线输出电平' }}>
@@ -1734,20 +1807,21 @@
         <button class="plain" disabled={busy} onclick={() => void act({kind: 'retry_projection'})}>重试同步</button>
       {/if}
       {#if snapshot.stretchError}<span class="status-message error-text status-enter" role="alert">{snapshot.stretchError}</span>{/if}
-      {#if error || snapshot.hummingError || status || snapshot.syncError}
-        {@const msg = error || snapshot.hummingError || status || snapshot.syncError}
-        {#key msg}
-          <span class:error-text={Boolean(error || snapshot.hummingError || snapshot.syncError)} class="status-message status-enter">{msg}</span>
-        {/key}
-      {:else if hintStore.active}
+      {#if hintStore.active}
         <span class="hint-corner" aria-live="polite">
           <strong>{hintStore.active.title}</strong>
           {#if hintStore.active.detail}<span>{hintStore.active.detail}</span>{/if}
           {#if hintStore.active.shortcut}<kbd class="mono">{hintStore.active.shortcut}</kbd>{/if}
         </span>
+      {:else if snapshot.hummingError || snapshot.syncError}
+        {@const msg = snapshot.hummingError || snapshot.syncError}
+        {#key msg}
+          <span class="status-message error-text status-enter" role="alert">{msg}</span>
+        {/key}
       {/if}
       {#if mode.view === 'editor'}
         <div class="status-editor-controls" role="group" aria-label="编辑器布局">
+          <span class="tool-sep" aria-hidden="true"></span>
           <div class="seg-group status-layout-seg">
             <button type="button" aria-pressed={editorLayout === 'split'}
               use:hint={{ title: '双栏视图', detail: '同时显示编排区与钢琴卷帘', shortcut: 'Alt+1' }}
@@ -1764,6 +1838,7 @@
             onclick={() => { lowerMixerOpen = !lowerMixerOpen; }}>
             <Icon name="sliders" size={12} /><span>混音 / 设备</span>
           </button>
+          <span class="tool-sep" aria-hidden="true"></span>
         </div>
       {/if}
       <span class="status-right mono">
@@ -1776,6 +1851,7 @@
 </div>
 
 <HintOverlay />
+<ToastStack />
 
 <style>
   .desktop-shell { height: 100dvh; display: grid; grid-template-columns: minmax(0,1fr); grid-template-rows: auto minmax(0, 1fr) auto; }
@@ -1888,7 +1964,8 @@
   .record-cluster { display: inline-flex; align-items: center; gap: 0; }
   .record-menu-anchor { position: relative; }
   .record-options-btn { position: relative; min-width: 20px; padding-inline: 3px; }
-  .record-options-btn.has-active::after { content: ''; position: absolute; top: 4px; right: 3px; width: 5px; height: 5px; border-radius: 50%; background: var(--focus); }
+  .record-options-btn.has-active { background: var(--selection); color: var(--brand-text); }
+  .record-options-btn.has-active:hover:enabled { background: color-mix(in srgb, var(--selection) 84%, var(--brand) 16%); color: var(--brand-text); }
   .record-popover { position: absolute; top: calc(100% + 6px); left: 0; z-index: 40; display: grid; gap: 10px; width: 248px; padding: 12px; background: var(--glass); backdrop-filter: blur(16px); border: 1px solid var(--line); border-radius: 9px; box-shadow: var(--shadow-popover); font-size: 12.5px; }
   .record-check { display: flex; align-items: center; gap: 7px; cursor: pointer; color: var(--ink); }
   .record-field { display: grid; gap: 4px; color: var(--subtle); font-size: 12px; }
@@ -1995,9 +2072,9 @@
   .thread-drawer-overlay > :global(.thread-drawer) { box-shadow: var(--shadow-popover); }
   .agent-main, .editor-main, .sidebar, .roll-panel { min-width: 0; min-height: 0; }
   .editor-main { display: grid; grid-template-rows: var(--arrangement-height) 8px minmax(0,1fr); overflow: hidden; }
-  .editor-main.with-lower-mixer { grid-template-rows: var(--arrangement-height) 8px minmax(0,1fr) 168px; }
+  .editor-main.with-lower-mixer { grid-template-rows: var(--arrangement-height) 8px minmax(0,1fr) 8px var(--lower-mixer-height, 176px); }
   .editor-main.layout-arrangement, .editor-main.layout-roll { grid-template-rows: minmax(0, 1fr); }
-  .editor-main.layout-arrangement.with-lower-mixer, .editor-main.layout-roll.with-lower-mixer { grid-template-rows: minmax(0, 1fr) 168px; }
+  .editor-main.layout-arrangement.with-lower-mixer, .editor-main.layout-roll.with-lower-mixer { grid-template-rows: minmax(0, 1fr) 8px var(--lower-mixer-height, 176px); }
   .follow-inline { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 5px; padding-left: 8px; border-left: 1px solid var(--selection-line); font-size: 11.5px; min-width: 0; }
   .follow-tag { padding: 1px 6px; border-radius: 4px; background: var(--selection); color: var(--brand-text); font-weight: 600; white-space: nowrap; }
   .follow-inline select { max-width: 150px; min-height: 22px; padding: 1px 22px 1px 6px; font-size: 11.5px; }

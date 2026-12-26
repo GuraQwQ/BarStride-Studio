@@ -1,5 +1,6 @@
 <script lang="ts">
   import type {Snapshot, StudioAction} from '../studio';
+  import { hint } from '../ui/hint.svelte';
   let {project, loopback, tick, trackId, clipId, loop, busy, onAct, picked=$bindable([])}: {
     loopback:Snapshot['loopback'];picked?:number[];
     project:Snapshot['project']; tick:number; trackId:number|null; clipId:number|null;
@@ -40,10 +41,11 @@
   }
 </script>
 
-<button type="button" class="plain" onclick={open}>整理{picked.length ? ` · ${picked.length}` : ''}</button>
-{#if picked.length}<button class="plain" onclick={()=>picked=[]}>清除多选</button>{/if}
+<button type="button" class="toolbar-ghost" use:hint={{ title: '工程整理', detail: '管理文件夹分组、轨道重排、批量命名、轨道模板与时间线标记' }} onclick={open}>整理{picked.length ? ` · ${picked.length}` : ''}</button>
+{#if picked.length}<button type="button" class="toolbar-ghost" onclick={()=>picked=[]}>清除多选</button>{/if}
 {#each project.layout.folders as f (f.id)}
-  <button type="button" class="plain folder" disabled={busy} aria-expanded={!f.collapsed}
+  <button type="button" class="folder-pill" disabled={busy} aria-expanded={!f.collapsed}
+    use:hint={{ title: `文件夹：${f.name}`, detail: f.collapsed ? '点击展开该文件夹内的轨道' : '点击折叠该文件夹内的轨道' }}
     onclick={()=>onAct({kind:'arrange',edit:{op:'fold',id:f.id,collapsed:!f.collapsed}})}>
     {f.collapsed?'▸':'▾'} {f.name} · {f.tracks.length}
   </button>
@@ -152,5 +154,9 @@
   .choices {max-height:38vh;overflow:auto;background:var(--panel);padding-inline:9px}
   .choices label:first-child {min-width:160px;font-weight:600}
   input[type=number]{width:90px}
-  .folder {max-width:135px;overflow:hidden;text-overflow:ellipsis}
+  .toolbar-ghost { min-height:25px; padding:2px 7px; font-size:12px; border-color:transparent; background:transparent; color:var(--subtle); border-radius:5px; }
+  .toolbar-ghost:hover:enabled { color:var(--ink); background:var(--recessed); border-color:transparent; }
+  .folder-pill { min-height:23px; max-width:152px; padding:1px 9px; font-size:11.5px; border-radius:999px; background:var(--selection); border-color:var(--selection-line); color:var(--brand-text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .folder-pill:hover:enabled { background:color-mix(in srgb, var(--brand) 16%, var(--paper)); border-color:var(--focus); color:var(--brand-text); }
+  .folder-pill[aria-expanded="false"] { opacity:.82; }
 </style>

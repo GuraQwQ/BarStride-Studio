@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { builtinEffects, pluginValue, studio, type BuiltinEffect, type EffectSource, type Mix, type PluginParameter, type Snapshot, type StudioAction, type Track, type TrackEffect, type Transport } from '../studio';
+  import { onDestroy } from 'svelte';
+  import { builtinEffects, createThrottledPreview, pluginValue, studio, type BuiltinEffect, type EffectSource, type Mix, type PluginParameter, type Snapshot, type StudioAction, type Track, type TrackEffect, type Transport } from '../studio';
   import { t } from '../i18n.svelte';
   import Icon from '../ui/Icon.svelte';
   import Knob from '../ui/Knob.svelte';
@@ -7,7 +8,7 @@
   import InstrumentMacroControl from './InstrumentMacroControl.svelte';
   import { hint } from '../ui/hint.svelte';
 
-  let { tracks, trackId, transport, masterDb, revision = 0, plugins = [], pluginInfo = [], parameters = null, busy, onSelect, onInspect, onAct, onMixPreview, onOpenMixer, onClose }: {
+  let { tracks, trackId, transport, masterDb, revision = 0, plugins = [], pluginInfo = [], parameters = null, peaks, busy, onSelect, onInspect, onAct, onMixPreview, onOpenMixer, onClose }: {
     tracks: Track[];
     trackId: number | null;
     transport: Transport;
@@ -16,6 +17,7 @@
     plugins?: Snapshot['plugins'];
     pluginInfo?: Snapshot['pluginInfo'];
     parameters?: Snapshot['pluginParameters'];
+    peaks?: Record<number, number>;
     busy: boolean;
     onSelect: (track: Track) => void;
     onInspect?: (track: Track) => void;
@@ -24,6 +26,13 @@
     onOpenMixer: () => void;
     onClose: () => void;
   } = $props();
+
+  const QUICK_EFFECTS: readonly { effect: BuiltinEffect; label: string }[] = [
+    { effect: 'equaliser', label: 'EQ' },
+    { effect: 'compressor', label: '压缩' },
+    { effect: 'reverb', label: '混响' },
+    { effect: 'delay', label: '延迟' },
+  ];
 
   const CORE_EFFECT_PARAMS: Record<BuiltinEffect, readonly string[]> = {
     low_pass: ['frequency'],
@@ -49,8 +58,23 @@
   let effectChoice = $state('equaliser');
   let effectParams = $state.raw<Record<string, NonNullable<Snapshot['pluginParameters']>>>({});
   let previewDb = $state<Record<number, number>>({});
+  const trackCancelled = new Set<number>();
   let masterPreview = $state<number | null>(null);
+  let masterCancelled = false;
+  let dragDevice = $state<{ effectId: number; index: number } | null>(null);
+  let dropDevice = $state<{ index: number; after: boolean } | null>(null);
+  let activeFxPreview: { track: number; effectId: number; parameter: number } | null = null;
   const shownMaster = $derived(masterPreview ?? masterDb);
+  const trackPeak = (track: Track) => peaks ? (peaks[track.id] ?? 0) : track.peak;
+
+  const masterPreviewer = createThrottledPreview<number | null>(
+    db => studio.previewMaster(db),
+    32,
+  );
+  const fxPreviewer = createThrottledPreview<{ track: number; effectId: number; parameter: number; value: number | null }>(
+    next => studio.previewPluginParameter(next.track, false, next.effectId, next.parameter, next.value),
+    32,
+  );
   const activeTrack = $derived(tracks.find(item => item.id === trackId) ?? tracks[0] ?? null);
   const activeTrackIndex = $derived(activeTrack ? tracks.findIndex(item => item.id === activeTrack.id) : -1);
   const activeTrackLabel = $derived(activeTrack
@@ -125,10 +149,34 @@
     return text.replace(/\s+/g, '');
   }
 
-  function commitEffectParam(track: Track, effectId: number, item: PluginParameter, nextRatio: number) {
+  function previewEffectParam(track: Track, effectId: number, item: PluginParameter, nextRatio: number) {
     const clamped = Math.min(1, Math.max(0, nextRatio));
-    if (Math.abs(clamped - item.value) < 0.0005) return;
-    void onAct({
+    activeFxPreview = { track: track.id, effectId, parameter: item.index };
+    if (transport.deviceReady) {
+      fxPreviewer.preview({ track: track.id, effectId, parameter: item.index, value: clamped });
+    }
+  }
+
+  function cancelEffectParam(track: Track, effectId: number, item: PluginParameter) {
+    activeFxPreview = null;
+    if (transport.deviceReady) {
+      fxPreviewer.immediate({ track: track.id, effectId, parameter: item.index, value: null });
+    } else {
+      fxPreviewer.clear();
+    }
+  }
+
+  async function commitEffectParam(track: Track, effectId: number, item: PluginParameter, nextRatio: number) {
+    fxPreviewer.clear();
+    activeFxPreview = null;
+    const clamped = Math.min(1, Math.max(0, nextRatio));
+    if (Math.abs(clamped - item.value) < 0.0005) {
+      if (transport.deviceReady) {
+        fxPreviewer.immediate({ track: track.id, effectId, parameter: item.index, value: null });
+      }
+      return;
+    }
+    const ok = await onAct({
       kind: 'set_plugin_parameter',
       track: track.id,
       instrument: false,
@@ -136,6 +184,21 @@
       parameter: item.index,
       value: clamped,
     });
+    if (ok) {
+      const key = String(effectId);
+      const view = effectParams[key];
+      if (view) {
+        effectParams = {
+          ...effectParams,
+          [key]: {
+            ...view,
+            items: view.items.map(entry => entry.index === item.index ? { ...entry, value: clamped } : entry),
+          },
+        };
+      }
+    } else if (transport.deviceReady) {
+      fxPreviewer.immediate({ track: track.id, effectId, parameter: item.index, value: null });
+    }
   }
 
   function effectLabel(track: Track, effect: TrackEffect): string {
@@ -173,19 +236,36 @@
     onInspect?.(track);
   }
 
+  function dropDeviceEffect(track: Track, slotIndex: number, after: boolean) {
+    const source = dragDevice;
+    dragDevice = null;
+    dropDevice = null;
+    if (!source || busy) return;
+    const rawInsert = after ? slotIndex + 1 : slotIndex;
+    const targetIndex = source.index < rawInsert ? rawInsert - 1 : rawInsert;
+    if (targetIndex === source.index) return;
+    void onAct({ kind: 'move_effect', track: track.id, effectId: source.effectId, index: targetIndex });
+  }
+
   function shownDb(track: Track) {
     return previewDb[track.id] ?? track.mix.db;
   }
 
   function updateTrackDb(track: Track, db: number) {
+    trackCancelled.delete(track.id);
     previewDb = { ...previewDb, [track.id]: db };
     onMixPreview(track.id, { ...track.mix, db });
   }
 
   async function commitTrackDb(track: Track, db: number) {
+    if (trackCancelled.delete(track.id)) return;
     const next = { ...previewDb };
     delete next[track.id];
     previewDb = next;
+    if (db === track.mix.db) {
+      onMixPreview(track.id, track.mix);
+      return;
+    }
     if (!await onAct({ kind: 'mix', track: track.id, mix: { ...track.mix, db } })) {
       onMixPreview(track.id, track.mix);
     }
@@ -193,11 +273,83 @@
 
   function cancelTrackDb(track: Track) {
     if (!(track.id in previewDb)) return;
+    trackCancelled.add(track.id);
     const next = { ...previewDb };
     delete next[track.id];
     previewDb = next;
     onMixPreview(track.id, track.mix);
   }
+
+  async function resetTrackDb(track: Track) {
+    if (busy) return;
+    trackCancelled.delete(track.id);
+    const next = { ...previewDb };
+    delete next[track.id];
+    previewDb = next;
+    if (track.mix.db === 0) {
+      onMixPreview(track.id, track.mix);
+      return;
+    }
+    onMixPreview(track.id, { ...track.mix, db: 0 });
+    if (!await onAct({ kind: 'mix', track: track.id, mix: { ...track.mix, db: 0 } })) {
+      onMixPreview(track.id, track.mix);
+    }
+  }
+
+  function previewMasterDb(db: number) {
+    masterCancelled = false;
+    masterPreview = db;
+    if (transport.deviceReady) masterPreviewer.preview(db);
+  }
+
+  function cancelMasterDb() {
+    if (masterPreview === null) return;
+    masterCancelled = true;
+    masterPreview = null;
+    if (transport.deviceReady) masterPreviewer.immediate(null);
+    else masterPreviewer.clear();
+  }
+
+  async function commitMasterDb(db: number) {
+    if (masterCancelled) {
+      masterCancelled = false;
+      return;
+    }
+    masterPreviewer.clear();
+    masterPreview = null;
+    if (db === masterDb) {
+      if (transport.deviceReady) masterPreviewer.immediate(null);
+      return;
+    }
+    if (!await onAct({ kind: 'set_master', db }) && transport.deviceReady) {
+      masterPreviewer.immediate(null);
+    }
+  }
+
+  async function resetMasterDb() {
+    if (busy) return;
+    masterCancelled = false;
+    masterPreviewer.clear();
+    masterPreview = null;
+    if (masterDb === 0) {
+      if (transport.deviceReady) masterPreviewer.immediate(null);
+      return;
+    }
+    if (transport.deviceReady) masterPreviewer.immediate(0);
+    if (!await onAct({ kind: 'set_master', db: 0 }) && transport.deviceReady) {
+      masterPreviewer.immediate(null);
+    }
+  }
+
+  onDestroy(() => {
+    if (masterPreview !== null && transport.deviceReady) masterPreviewer.immediate(null);
+    else masterPreviewer.clear();
+    if (activeFxPreview && transport.deviceReady) {
+      fxPreviewer.immediate({ ...activeFxPreview, value: null });
+    } else {
+      fxPreviewer.clear();
+    }
+  });
 </script>
 
 <section class="quick-mixer panel" aria-label="底部快捷面板">
@@ -243,12 +395,22 @@
             <div class="qm-fader-row">
               <input type="range" class="fill-range" min="-60" max="6" value={db} disabled={busy}
                 style:--fill={fillOf(db)} aria-label={`${label} 音量`} aria-valuetext={`${db} dB`}
+                use:hint={{ title: `${label} 音量`, detail: `当前音量 ${db} dB（双击归零 0 dB）` }}
                 oninput={(event) => updateTrackDb(track, event.currentTarget.valueAsNumber)}
                 onpointercancel={() => cancelTrackDb(track)}
+                onkeydown={(event) => {
+                  if (event.key === 'Escape' && track.id in previewDb) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    cancelTrackDb(track);
+                    event.currentTarget.blur();
+                  }
+                }}
+                ondblclick={() => void resetTrackDb(track)}
                 onchange={(event) => void commitTrackDb(track, event.currentTarget.valueAsNumber)} />
               <output class="mono">{db} dB</output>
             </div>
-            <LevelMeter value={track.peak} orientation="horizontal" segments={12} label={`${label} 电平`} />
+            <LevelMeter value={trackPeak(track)} orientation="horizontal" segments={12} label={`${label} 电平`} />
             <div class="qm-controls">
               <button type="button" class="qm-ms mute" disabled={busy} aria-label={`${label} 静音`} aria-pressed={track.mix.muted}
                 onclick={() => void onAct({ kind: 'mix', track: track.id, mix: { ...track.mix, muted: !track.mix.muted } })}>M</button>
@@ -261,21 +423,35 @@
           </div>
         {/each}
       </div>
-      <div class="qm-master" aria-label="主输出快捷控制">
-        <div class="qm-master-head">
-          <strong>主输出</strong>
-          <span class="mono">{formatLufs(transport.masterLufs)} LUFS</span>
-        </div>
-        <div class="qm-fader-row">
-          <input type="range" class="fill-range" min="-60" max="6" value={shownMaster} disabled={busy}
-            style:--fill={fillOf(shownMaster)} aria-label="主输出音量" aria-valuetext={`${shownMaster} dB`}
-            oninput={(event) => { masterPreview = event.currentTarget.valueAsNumber; }}
-            onchange={(event) => { masterPreview = null; void onAct({ kind: 'set_master', db: event.currentTarget.valueAsNumber }); }} />
-          <output class="mono">{shownMaster} dB</output>
-        </div>
-        <div class="qm-stereo">
-          <LevelMeter value={transport.peakLeft} orientation="horizontal" segments={12} label="左声道" />
-          <LevelMeter value={transport.peakRight} orientation="horizontal" segments={12} label="右声道" />
+      <div class="qm-master-wrap">
+        <div class="qm-master" aria-label="主输出快捷控制">
+          <div class="qm-master-accent" aria-hidden="true"></div>
+          <div class="qm-master-head">
+            <strong>主输出</strong>
+            <span class="mono">{formatLufs(transport.masterLufs)} LUFS</span>
+          </div>
+          <div class="qm-fader-row">
+            <input type="range" class="fill-range" min="-60" max="6" value={shownMaster} disabled={busy}
+              style:--fill={fillOf(shownMaster)} aria-label="主输出音量" aria-valuetext={`${shownMaster} dB`}
+              use:hint={{ title: '主输出音量', detail: `总总线输出电平 ${shownMaster} dB（双击归零 0 dB）` }}
+              oninput={(event) => previewMasterDb(event.currentTarget.valueAsNumber)}
+              onpointercancel={cancelMasterDb}
+              onkeydown={(event) => {
+                if (event.key === 'Escape' && masterPreview !== null) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  cancelMasterDb();
+                  event.currentTarget.blur();
+                }
+              }}
+              ondblclick={() => void resetMasterDb()}
+              onchange={(event) => void commitMasterDb(event.currentTarget.valueAsNumber)} />
+            <output class="mono">{shownMaster} dB</output>
+          </div>
+          <div class="qm-stereo">
+            <LevelMeter value={transport.peakLeft} orientation="horizontal" segments={12} label="左声道" />
+            <LevelMeter value={transport.peakRight} orientation="horizontal" segments={12} label="右声道" />
+          </div>
         </div>
       </div>
     </div>
@@ -308,7 +484,7 @@
                 {#if macros.length}
                   <div class="device-macros">
                     {#each macros as macro (macro.id)}
-                      <InstrumentMacroControl track={activeTrack.id} {macro} value={activeTrack.instrumentMacros[macro.id] ?? macro.default} disabled={busy || activeTrack.frozen} {onAct} />
+                      <InstrumentMacroControl track={activeTrack.id} {macro} value={activeTrack.instrumentMacros[macro.id] ?? macro.default} size={34} disabled={busy || activeTrack.frozen} {onAct} />
                     {/each}
                   </div>
                 {:else if activeTrack.instrument}
@@ -334,14 +510,48 @@
             {@const missing = effect.type === 'vst3' && !!info?.missing}
             {@const bypassed = isEffectBypassed(activeTrack, effect.id)}
             {@const knobs = missing ? [] : coreParams(effect)}
-            <article class="device-card device-fx" class:bypassed aria-label={`效果器 ${label}`}>
+            <article class="device-card device-fx" class:bypassed
+              class:dragging={dragDevice?.effectId === effect.id}
+              class:drop-before={dropDevice?.index === index && !dropDevice.after && dragDevice?.effectId !== effect.id}
+              class:drop-after={dropDevice?.index === index && dropDevice.after && dragDevice?.effectId !== effect.id}
+              aria-label={`效果器 ${label}`}
+              draggable={!busy}
+              ondragstart={(event) => {
+                if ((event.target as HTMLElement | null)?.closest('button, input, select, [role="slider"]')) {
+                  event.preventDefault();
+                  return;
+                }
+                dragDevice = { effectId: effect.id, index };
+                event.dataTransfer?.setData('text/plain', String(effect.id));
+              }}
+              ondragend={() => { dragDevice = null; dropDevice = null; }}
+              ondragover={(event) => {
+                if (!dragDevice || busy) return;
+                event.preventDefault();
+                const rect = event.currentTarget.getBoundingClientRect();
+                const after = event.clientX >= rect.left + rect.width / 2;
+                if (dropDevice?.index !== index || dropDevice.after !== after) {
+                  dropDevice = { index, after };
+                }
+              }}
+              ondragleave={(event) => {
+                if (!event.currentTarget.contains(event.relatedTarget as Node | null) && dropDevice?.index === index) {
+                  dropDevice = null;
+                }
+              }}
+              ondrop={(event) => {
+                if (!dragDevice) return;
+                event.preventDefault();
+                const rect = event.currentTarget.getBoundingClientRect();
+                dropDeviceEffect(activeTrack, index, event.clientX >= rect.left + rect.width / 2);
+              }}>
               <header class="device-head">
                 <button type="button" class="dev-power" disabled={busy || missing} aria-label={bypassed ? '启用效果' : '旁路效果'} aria-pressed={!bypassed}
                   use:hint={{ title: bypassed ? '已旁路（点击启用）' : '点击旁路效果', detail: '就地开关当前效果器处理' }}
                   onclick={() => toggleBypass(activeTrack, effect.id)}>
                   <i class="dev-led" class:warn={missing} class:off={bypassed} aria-hidden="true"></i>
                 </button>
-                <strong title={label}>{label}</strong>
+                <strong title={`${label}（拖拽标题可调整顺序）`}>{label}</strong>
                 <div class="device-head-tools">
                   {#if effect.type === 'vst3'}
                     <button type="button" class="dev-mini" disabled={busy || activeTrack.frozen || missing} aria-label={`打开 ${label} 界面`}
@@ -389,7 +599,9 @@
                           disabled={busy || activeTrack.frozen}
                           format={val => formatParamShort(item, bipolar ? (val - minVal) / (maxVal - minVal) : val)}
                           tip={{ title: `${label} · ${shortName}`, detail: `${pluginValue(item, item.value)} · 上下拖拽调节（Shift 微调 · 双击恢复默认）` }}
-                          onCommit={val => commitEffectParam(activeTrack, effect.id, item, bipolar ? (val - minVal) / (maxVal - minVal) : val)}
+                          onPreview={val => previewEffectParam(activeTrack, effect.id, item, bipolar ? (val - minVal) / (maxVal - minVal) : val)}
+                          onCommit={val => void commitEffectParam(activeTrack, effect.id, item, bipolar ? (val - minVal) / (maxVal - minVal) : val)}
+                          onCancel={() => cancelEffectParam(activeTrack, effect.id, item)}
                         />
                       </div>
                     {/each}
@@ -411,14 +623,26 @@
 
           <div class="device-add-card">
             <span class="device-add-title">插入效果</span>
-            <select aria-label="选择要添加的效果" bind:value={effectChoice} disabled={busy}>
-              {#each Object.entries(builtinEffects) as [effect, label] (effect)}<option value={effect}>{label}</option>{/each}
-              {#each plugins.filter(plugin => !plugin.instrument) as plugin (plugin.class_uid)}<option value={plugin.class_uid}>{plugin.name}</option>{/each}
-            </select>
-            <button type="button" class="dev-add-btn" disabled={busy || !effectChoice}
-              onclick={() => void addDeviceEffect(activeTrack)}>
-              <Icon name="plus" size={12} />添加效果
-            </button>
+            <div class="quick-fx-chips" role="group" aria-label="常用内置效果快选">
+              {#each QUICK_EFFECTS as chip (chip.effect)}
+                <button type="button" class="quick-fx-chip" disabled={busy}
+                  use:hint={{ title: `快速插入 ${builtinEffects[chip.effect]}`, detail: '一键添加到当前轨道设备链末端' }}
+                  onclick={() => void onAct({ kind: 'add_effect', track: activeTrack.id, type: 'builtin', effect: chip.effect })}>
+                  +{chip.label}
+                </button>
+              {/each}
+            </div>
+            <div class="device-add-more">
+              <select aria-label="选择更多效果" bind:value={effectChoice} disabled={busy}>
+                {#each Object.entries(builtinEffects) as [effect, label] (effect)}<option value={effect}>{label}</option>{/each}
+                {#each plugins.filter(plugin => !plugin.instrument) as plugin (plugin.class_uid)}<option value={plugin.class_uid}>{plugin.name}</option>{/each}
+              </select>
+              <button type="button" class="dev-add-btn" disabled={busy || !effectChoice} aria-label="添加所选效果"
+                use:hint={{ title: '添加所选效果', detail: '将下拉框中选中的内置效果或 VST3 插入设备链末端' }}
+                onclick={() => void addDeviceEffect(activeTrack)}>
+                <Icon name="plus" size={12} />
+              </button>
+            </div>
           </div>
         </div>
       {:else}
@@ -429,14 +653,14 @@
 </section>
 
 <style>
-  .quick-mixer { display: grid; grid-template-rows: auto minmax(0, 1fr); min-height: 0; overflow: hidden; margin-top: 6px; }
+  .quick-mixer { display: grid; grid-template-rows: auto minmax(0, 1fr); min-height: 0; overflow: hidden; }
   .qm-head { display: flex; align-items: center; gap: 8px; padding: 3px 10px; border-bottom: 1px solid var(--line-soft); background: var(--panel); font-size: 12px; }
   .qm-tabs > button { display: inline-flex; align-items: center; gap: 4px; min-height: 22px; padding: 1px 8px; font-size: 11.5px; }
   .qm-count { color: var(--subtle); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .qm-actions { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
   .qm-actions button { min-height: 22px; padding: 1px 7px; font-size: 11.5px; }
   .qm-close { min-width: 22px; padding-inline: 4px; border-color: transparent; background: transparent; color: var(--subtle); }
-  .qm-body { display: grid; grid-template-columns: minmax(0, 1fr) 172px; min-height: 0; }
+  .qm-body { display: grid; grid-template-columns: minmax(0, 1fr) 184px; min-height: 0; }
   .qm-strips { display: flex; align-items: stretch; gap: 6px; padding: 6px 8px; overflow-x: auto; overflow-y: hidden; }
   .qm-strip { position: relative; flex: 0 0 144px; display: grid; gap: 5px; padding: 7px 8px 6px; border: 1px solid var(--line-soft); border-radius: 6px; background: var(--panel); align-content: start; }
   .qm-strip.bus { background: var(--canvas); }
@@ -453,17 +677,24 @@
   .qm-ms.mute[aria-pressed="true"] { background: color-mix(in srgb, var(--warning) 20%, transparent); border-color: var(--warning); color: var(--warning); }
   .qm-ms.solo[aria-pressed="true"] { background: var(--selection); border-color: var(--focus); color: var(--brand-text); }
   .qm-fx { margin-left: auto; min-height: 21px; padding: 0 6px; font-size: 11px; color: var(--subtle); }
-  .qm-master { display: grid; align-content: center; gap: 6px; padding: 6px 10px; border-left: 1px solid var(--line); background: var(--panel); }
+  .qm-master-wrap { display: flex; align-items: stretch; padding: 6px 8px; border-left: 1px solid var(--line); background: var(--canvas); }
+  .qm-master { position: relative; flex: 1; display: grid; align-content: center; gap: 6px; padding: 7px 9px 6px; border: 1px solid var(--line-soft); border-radius: 6px; background: var(--panel); }
+  .qm-master-accent { position: absolute; inset: 0 0 auto 0; height: 2.5px; border-radius: 6px 6px 0 0; background: linear-gradient(90deg, color-mix(in srgb, var(--brand) 78%, #9cb6d4), color-mix(in srgb, var(--subtle) 58%, #9cb6d4)); opacity: 0.9; }
   .qm-master-head { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; font-size: 12px; }
   .qm-master-head span { font-size: 10.5px; color: var(--subtle); }
   .qm-stereo { display: grid; gap: 3px; }
   .qm-strip :global(.led-meter.horizontal), .qm-stereo :global(.led-meter.horizontal) { height: 5px; padding: 1px; gap: 1px; }
 
-  .device-chain-wrap { min-height: 0; overflow-x: auto; overflow-y: hidden; display: flex; align-items: stretch; padding: 6px 10px; background: var(--canvas); }
+  .device-chain-wrap { min-height: 0; overflow-x: auto; overflow-y: hidden; display: flex; align-items: stretch; padding: 7px 10px 10px; background: var(--canvas); }
   .device-chain { display: flex; align-items: stretch; gap: 6px; min-height: 0; }
   .chain-arrow { align-self: center; color: var(--subtle); font-size: 12px; opacity: 0.65; user-select: none; }
   .device-card { flex: 0 0 auto; min-width: 172px; display: grid; grid-template-rows: auto minmax(0, 1fr); border: 1px solid var(--line); border-radius: 6px; background: var(--panel); overflow: hidden; }
   .device-card.device-instrument { min-width: 178px; border-top: 2px solid var(--track-accent, var(--brand)); }
+  .device-card.device-fx .device-head { cursor: grab; }
+  .device-card.device-fx .device-head:active { cursor: grabbing; }
+  .device-card.dragging { opacity: 0.45; }
+  .device-card.drop-before { box-shadow: -3px 0 0 var(--focus); }
+  .device-card.drop-after { box-shadow: 3px 0 0 var(--focus); }
   .device-card.bypassed { opacity: 0.62; border-style: dashed; }
   .device-card.bypassed .device-head strong { text-decoration: line-through; color: var(--subtle); }
   .device-head { display: flex; align-items: center; gap: 4px; padding: 3px 6px; border-bottom: 1px solid var(--line-soft); background: var(--surface-subtle, var(--canvas)); font-size: 11.5px; }
@@ -477,16 +708,21 @@
   .dev-del { border-color: transparent; background: transparent; padding: 0 2px; }
   .dev-del:hover:enabled { color: var(--danger); }
   .device-body { padding: 5px 8px; display: flex; align-items: center; min-height: 0; }
-  .device-macros { display: flex; align-items: center; gap: 8px; }
+  .device-macros { display: flex; align-items: center; gap: 7px; }
+  .device-macros > :global(*) { width: 52px; min-width: 52px; }
   .device-knobs { display: flex; align-items: center; gap: 7px; }
-  .fx-knob-wrap { width: 48px; min-width: 48px; }
+  .fx-knob-wrap { width: 52px; min-width: 52px; }
   .device-meta { display: flex; flex-direction: column; gap: 6px; width: 100%; font-size: 11.5px; color: var(--subtle); }
   .device-fx-fallback { display: flex; flex-direction: column; justify-content: space-between; gap: 6px; width: 100%; height: 100%; }
   .device-status { display: flex; align-items: center; justify-content: space-between; font-size: 10.5px; color: var(--subtle); }
   .dev-btn { min-height: 22px; padding: 1px 7px; font-size: 11px; align-self: flex-start; }
-  .device-add-card { flex: 0 0 144px; display: grid; align-content: center; gap: 5px; padding: 7px 8px; border: 1px dashed var(--line); border-radius: 6px; background: color-mix(in srgb, var(--panel) 65%, transparent); }
+  .device-add-card { flex: 0 0 176px; display: grid; align-content: center; gap: 5px; padding: 6px 8px; border: 1px dashed var(--line); border-radius: 6px; background: color-mix(in srgb, var(--panel) 65%, transparent); }
   .device-add-title { font-size: 11px; color: var(--subtle); font-weight: 600; }
-  .device-add-card select { width: 100%; min-height: 24px; font-size: 11px; padding: 1px 6px; }
-  .dev-add-btn { display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-height: 24px; font-size: 11px; }
+  .quick-fx-chips { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; }
+  .quick-fx-chip { min-height: 22px; padding: 1px 5px; font-size: 11px; color: var(--ink); background: var(--canvas); border-color: var(--line-soft); }
+  .quick-fx-chip:hover:enabled { color: var(--brand-text); border-color: var(--selection-line); background: var(--selection); }
+  .device-add-more { display: flex; align-items: center; gap: 4px; min-width: 0; }
+  .device-add-card select { flex: 1; min-width: 0; min-height: 24px; font-size: 11px; padding: 1px 22px 1px 6px; background-position: right 10px center, right 6px center; }
+  .dev-add-btn { flex: none; display: inline-flex; align-items: center; justify-content: center; min-width: 24px; min-height: 24px; padding: 0 5px; font-size: 11px; }
   .device-empty { margin: auto; color: var(--subtle); font-size: 12px; }
 </style>

@@ -340,6 +340,30 @@ fn studio_preview_mix(track: u32, mix: Mix) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn studio_preview_master(db: Option<i32>) -> Result<(), String> {
+    with_session(|session| {
+        session
+            .preview_master(db)
+            .map_err(|error| error.to_string())
+    })
+}
+
+#[tauri::command]
+fn studio_preview_plugin_parameter(
+    track: u32,
+    instrument: bool,
+    effect_id: Option<u32>,
+    parameter: u32,
+    value: Option<f32>,
+) -> Result<(), String> {
+    with_session(|session| {
+        session
+            .preview_plugin_parameter(track, instrument, effect_id, parameter, value)
+            .map_err(|error| error.to_string())
+    })
+}
+
+#[tauri::command]
 fn studio_surge_patches(search: String, offset: usize) -> Result<Value, String> {
     use barstride_studio::studio::surge;
     surge::list(surge::Query { search: Some(search), offset: Some(offset), limit: Some(32) })
@@ -462,6 +486,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             studio_choose_stems_directory,
             studio_automation_sample,
             studio_preview_mix,
+            studio_preview_master,
+            studio_preview_plugin_parameter,
             studio_surge_patches,
             studio_instrument_preview,
             studio_stop_instrument_preview,

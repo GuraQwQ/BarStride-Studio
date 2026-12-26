@@ -4,11 +4,12 @@
   import type { InstrumentMacro, StudioAction } from '../studio';
   import Knob from '../ui/Knob.svelte';
 
-  let { track, macro, value, disabled, onAct }: {
+  let { track, macro, value, disabled, size = 40, onAct }: {
     track: number;
     macro: InstrumentMacro;
     value: number;
     disabled: boolean;
+    size?: number;
     onAct: (action: StudioAction) => Promise<boolean>;
   } = $props();
 
@@ -78,7 +79,7 @@
     max={macro.max}
     step={1}
     defaultValue={macro.default}
-    size={40}
+    {size}
     disabled={disabled || committing}
     tip={{ title: `音色宏 · ${macro.label}`, detail: `上下拖拽调节（Shift 微调 · 双击恢复默认 ${macro.default}）` }}
     onPreview={preview}

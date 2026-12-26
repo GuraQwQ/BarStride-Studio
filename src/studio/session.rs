@@ -1159,6 +1159,22 @@ impl StudioSession {
         self.workbench.preview_mix(track, mix)
     }
 
+    pub fn preview_master(&self, db: Option<i32>) -> Result<()> {
+        self.workbench.preview_master(db)
+    }
+
+    pub fn preview_plugin_parameter(
+        &mut self,
+        track: u32,
+        instrument: bool,
+        effect_id: Option<u32>,
+        parameter: u32,
+        value: Option<f32>,
+    ) -> Result<()> {
+        self.workbench
+            .preview_plugin_parameter(track, instrument, effect_id, parameter, value)
+    }
+
     pub fn computer_midi_note(&self, track: u32, pitch: u32, velocity: u32) -> Result<()> {
         if velocity != 0 {
             ensure(self.workbench.project.tracks.iter().any(|item| {

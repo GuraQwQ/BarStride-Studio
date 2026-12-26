@@ -9,6 +9,17 @@
   --surface-hover: #f5f4f3;
   --surface-active: #edebe9;
   --surface-raised: #ffffff;
+  --surface-subtle: #f5f4f2;
+  --knob-track: #d2d0ce;
+  --knob-cap-top: #f4f3f1;
+  --knob-cap-bottom: #e5e3df;
+  --knob-ring: #c8c6c4;
+  --knob-highlight: rgb(255 255 255 / 72%);
+  --doc-bg: #f5fbff;
+  --doc-fold: #86cbff;
+  --doc-border: #8cb7df;
+  --doc-ink-upper: #1295e4;
+  --doc-ink-lower: #034c9c;
   --ink: #201f1e;
   --subtle: #555351;
   --line: #e1dfdd;
@@ -74,6 +85,17 @@
   --surface-hover: #262b34;
   --surface-active: #16191f;
   --surface-raised: #242934;
+  --surface-subtle: #1b1f27;
+  --knob-track: #3a4150;
+  --knob-cap-top: #2d3340;
+  --knob-cap-bottom: #1f242d;
+  --knob-ring: #474f5e;
+  --knob-highlight: rgb(255 255 255 / 12%);
+  --doc-bg: #1c2737;
+  --doc-fold: #324e70;
+  --doc-border: #4e78a8;
+  --doc-ink-upper: #c8eeff;
+  --doc-ink-lower: #62b6ff;
   --ink: #eef0f4;
   --subtle: #9ea5b2;
   --line: #2d313a;
@@ -321,6 +343,13 @@ input[type="range"].fader-range:hover:not(:disabled)::-webkit-slider-thumb {
 :root[data-theme="dark"] .workspace .thread-scrim,
 :root[data-theme="dark"] .workspace .thread-scrim:hover:enabled,
 :root[data-theme="dark"] .workspace .thread-scrim:active:enabled { background: var(--scrim); }
+
+/* 深色亚克力浮层顶边微高光 */
+:root[data-theme="dark"] .studio-dialog,
+:root[data-theme="dark"] .app-menu,
+:root[data-theme="dark"] .picker-popover {
+  box-shadow: var(--shadow-popover), inset 0 1px 0 rgb(255 255 255 / 7%);
+}
 
 .studio-dialog {
   width: min(600px, calc(100vw - 40px));

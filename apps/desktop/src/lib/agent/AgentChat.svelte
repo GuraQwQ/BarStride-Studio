@@ -3,7 +3,7 @@
   import { cubicOut } from 'svelte/easing';
   import { fly } from 'svelte/transition';
   import type { Snippet } from 'svelte';
-  import { motionDuration } from '../preferences';
+  import { isMotionReduced, motionDuration } from '../preferences';
   import { barNumber, barSpan, barStart, clipBarCount } from '../studio';
   import type { Clip, Conversation, ConversationSummary, Entry, Section, StudioAction, Timeline, Track } from '../studio';
   import ScriptReview from './ScriptReview.svelte';
@@ -70,7 +70,8 @@
     onPalette?: () => void;
   } = $props();
 
-  const starterCards = $derived(language === 'en'
+  type StarterCard = { tag: string; title: string; prompt: string; mode?: AgentSelection['mode'] };
+  const existingStarterCards = $derived<StarterCard[]>(language === 'en'
     ? [
         { tag: 'Draft', title: 'Write an 8-bar sketch', prompt: 'Write an 8-bar verse groove with drums, bass, chords, and a simple lead hook with clear dynamics.' },
         { tag: 'Variation', title: 'Develop bars 5–8', prompt: 'Keep the core motif and harmony, and write a brighter second-half variation with a clean turnaround.' },
@@ -83,6 +84,21 @@
         { tag: '混音诊断', title: '实测响度与频段平衡', prompt: '测量当前工程各轨响度与中频掩蔽情况，给出均衡的推子与基础效果校准候选。' },
         { tag: '选区修补', title: '细化律动与力度层次', prompt: '优化当前选区的音符时值、重音与力度层次，让律动更自然且不盖过主奏。' },
       ]);
+  const emptyStarterCards = $derived<StarterCard[]>(language === 'en'
+    ? [
+        { tag: 'Draft', title: 'Write an 8-bar sketch', prompt: 'Write an 8-bar verse groove with drums, bass, chords, and a simple lead hook with clear dynamics.' },
+        { tag: 'Chords', title: 'Lay down an 8-bar chord progression', prompt: 'Create a piano or electric piano track with an 8-bar warm chord progression with smooth voice leading and space for a melody.' },
+        { tag: 'Groove', title: 'Build a drum & bass groove', prompt: 'Create drum and bass tracks with a tight 4-bar groove leaving clean rhythmic space between kick and bass.' },
+        { tag: 'Plan', title: 'Plan song structure & arrangement', prompt: 'Plan the song sections, tempo, key, and core instrumentation for this new track, mapping the energy arc across sections.', mode: 'plan' },
+      ]
+    : [
+        { tag: '起稿', title: '生成 8 小节编曲骨架', prompt: '写一段 8 小节编曲骨架，包含鼓组、贝斯、和弦与简洁主旋律，前后四小节有层次递进。' },
+        { tag: '和声', title: '铺设 8 小节和弦进行', prompt: '新建钢琴或电钢轨，写一段 8 小节温暖流畅的和弦进行，声部连接自然并留出旋律空间。' },
+        { tag: '律动', title: '搭建鼓组与贝斯律动', prompt: '新建鼓组与贝斯轨，写一段 4 小节扎实有律动的节奏骨架，底鼓与贝斯互相留白。' },
+        { tag: '规划', title: '规划整曲结构与配器', prompt: '先为这首新歌规划段落结构、速度调性与主要配器分配，标出每段的能量变化。', mode: 'plan' },
+      ]);
+  const isEmptyProject = $derived(tracks.length === 0);
+  const starterCards = $derived(isEmptyProject ? emptyStarterCards : existingStarterCards);
 
   type Turn = { id: number; request: Entry | null; entries: Entry[] };
   const turns = $derived.by(() => {
@@ -160,6 +176,8 @@
   let history: HTMLDivElement;
   let composer: HTMLTextAreaElement;
   let menuSearchInput = $state<HTMLInputElement>();
+  let slashList = $state<HTMLDivElement>();
+  let mentionList = $state<HTMLDivElement>();
   let modeTrigger = $state<HTMLButtonElement>();
   let modelTrigger = $state<HTMLButtonElement>();
   let modeList = $state<HTMLDivElement>();
@@ -178,6 +196,44 @@
   let caretPos = $state(0);
   let mentionDismissed = $state(false);
   let activeMentionIndex = $state(0);
+  let smoothScrollingToBottom = false;
+  let lastScrollTop = 0;
+
+  const isEmptyLaunchpad = $derived(
+    !docked
+    && turns.length === 0
+    && !pending
+    && !running
+    && !recoverable
+    && !conversation.question
+    && !conversation.goal
+    && !conversation.plan
+    && !conversation.recovery
+    && !(conversation.scripts?.length),
+  );
+
+  function firstEnabledIndex<T extends { disabled?: boolean }>(items: T[]): number {
+    return items.findIndex(item => !item.disabled);
+  }
+
+  function nextEnabledIndex<T extends { disabled?: boolean }>(items: T[], current: number, delta: 1 | -1): number {
+    if (!items.length) return -1;
+    const total = items.length;
+    const start = current >= 0 && current < total ? current : (delta === 1 ? -1 : 0);
+    for (let step = 1; step <= total; step++) {
+      const idx = (start + delta * step + total * 2) % total;
+      if (!items[idx]?.disabled) return idx;
+    }
+    return -1;
+  }
+
+  function scrollActiveOption(container: HTMLElement | undefined, index: number) {
+    if (!container || index < 0) return;
+    void afterUpdate().then(() => {
+      const options = container.querySelectorAll<HTMLElement>('[role="option"]');
+      options[index]?.scrollIntoView({ block: 'nearest' });
+    });
+  }
 
   onDestroy(() => {
     clearTimeout(thinkingPulseTimer);
@@ -221,7 +277,7 @@
     } catch {}
   }
 
-  type MentionOption = { id: string; group: string; label: string; meta: string; target: ScopeTarget };
+  type MentionOption = { id: string; group: string; label: string; meta: string; target: ScopeTarget; disabled?: boolean };
   const mentionMatch = $derived.by(() => {
     const head = draft.slice(0, Math.min(caretPos, draft.length));
     const match = head.match(/(?:^|\s)@([^\s@]*)$/);
@@ -270,7 +326,11 @@
   });
 
   $effect(() => {
-    if (activeMentionIndex >= filteredMentions.length) activeMentionIndex = 0;
+    if (!filteredMentions.length) {
+      activeMentionIndex = -1;
+    } else if (activeMentionIndex < 0 || activeMentionIndex >= filteredMentions.length || filteredMentions[activeMentionIndex]?.disabled) {
+      activeMentionIndex = firstEnabledIndex(filteredMentions);
+    }
   });
 
   function selectMention(option: MentionOption) {
@@ -422,7 +482,11 @@
   });
 
   $effect(() => {
-    if (activeMenuIndex >= filteredCommands.length) activeMenuIndex = 0;
+    if (!filteredCommands.length) {
+      activeMenuIndex = -1;
+    } else if (activeMenuIndex < 0 || activeMenuIndex >= filteredCommands.length || filteredCommands[activeMenuIndex]?.disabled) {
+      activeMenuIndex = firstEnabledIndex(filteredCommands);
+    }
   });
 
   function describe(anchor: Anchor) {
@@ -444,14 +508,39 @@
     return anchor.clip === 0 ? !canCreate : knownClips.has(anchor.clip);
   }
 
-  function newest() {
-    if (history) history.scrollTop = history.scrollHeight;
+  function newest(smooth = false) {
+    if (history) {
+      const remaining = history.scrollHeight - history.clientHeight - history.scrollTop;
+      if (smooth && !isMotionReduced() && typeof history.scrollTo === 'function' && remaining >= 48) {
+        smoothScrollingToBottom = true;
+        lastScrollTop = history.scrollTop;
+        history.scrollTo({ top: history.scrollHeight, behavior: 'smooth' });
+      } else {
+        smoothScrollingToBottom = false;
+        history.scrollTop = history.scrollHeight;
+        lastScrollTop = history.scrollTop;
+      }
+    }
     atBottom = true;
+  }
+
+  function handleHistoryScroll(currentTarget: HTMLDivElement) {
+    const remaining = currentTarget.scrollHeight - currentTarget.clientHeight - currentTarget.scrollTop;
+    if (smoothScrollingToBottom) {
+      if (remaining < 48 || currentTarget.scrollTop < lastScrollTop - 2) {
+        smoothScrollingToBottom = false;
+      } else {
+        lastScrollTop = currentTarget.scrollTop;
+        return;
+      }
+    }
+    lastScrollTop = currentTarget.scrollTop;
+    atBottom = remaining < 48;
   }
 
   $effect(() => {
     if ((conversation.entries.length > 0 || pending || conversation.question || conversation.goal || conversation.plan) && atBottom) {
-      void afterUpdate().then(newest);
+      void afterUpdate().then(() => newest(false));
     }
   });
 
@@ -481,8 +570,13 @@
     modelMenuOpen = false;
     menuOpen = !menuOpen;
     menuSearch = '';
-    activeMenuIndex = 0;
-    if (menuOpen) void afterUpdate().then(() => menuSearchInput?.focus());
+    activeMenuIndex = firstEnabledIndex(filteredCommands);
+    if (menuOpen) {
+      void afterUpdate().then(() => {
+        menuSearchInput?.focus();
+        scrollActiveOption(slashList, activeMenuIndex);
+      });
+    }
   }
 
   function toggleModeMenu() {
@@ -618,12 +712,20 @@
     if (!commandMenuVisible) return false;
     if (event.key === 'ArrowDown') {
       event.preventDefault();
-      if (filteredCommands.length) activeMenuIndex = (activeMenuIndex + 1) % filteredCommands.length;
+      const next = nextEnabledIndex(filteredCommands, activeMenuIndex, 1);
+      if (next >= 0) {
+        activeMenuIndex = next;
+        scrollActiveOption(slashList, next);
+      }
       return true;
     }
     if (event.key === 'ArrowUp') {
       event.preventDefault();
-      if (filteredCommands.length) activeMenuIndex = (activeMenuIndex - 1 + filteredCommands.length) % filteredCommands.length;
+      const next = nextEnabledIndex(filteredCommands, activeMenuIndex, -1);
+      if (next >= 0) {
+        activeMenuIndex = next;
+        scrollActiveOption(slashList, next);
+      }
       return true;
     }
     if (event.key === 'Escape') {
@@ -633,7 +735,7 @@
       return true;
     }
     if ((event.key === 'Enter' && !event.shiftKey) || event.key === 'Tab') {
-      const picked = filteredCommands[activeMenuIndex];
+      const picked = activeMenuIndex >= 0 ? filteredCommands[activeMenuIndex] : undefined;
       if (picked && !picked.disabled) {
         event.preventDefault();
         executeCommand(picked);
@@ -668,12 +770,20 @@
     if (!mentionMenuVisible) return false;
     if (event.key === 'ArrowDown') {
       event.preventDefault();
-      if (filteredMentions.length) activeMentionIndex = (activeMentionIndex + 1) % filteredMentions.length;
+      const next = nextEnabledIndex(filteredMentions, activeMentionIndex, 1);
+      if (next >= 0) {
+        activeMentionIndex = next;
+        scrollActiveOption(mentionList, next);
+      }
       return true;
     }
     if (event.key === 'ArrowUp') {
       event.preventDefault();
-      if (filteredMentions.length) activeMentionIndex = (activeMentionIndex - 1 + filteredMentions.length) % filteredMentions.length;
+      const next = nextEnabledIndex(filteredMentions, activeMentionIndex, -1);
+      if (next >= 0) {
+        activeMentionIndex = next;
+        scrollActiveOption(mentionList, next);
+      }
       return true;
     }
     if (event.key === 'Escape') {
@@ -682,8 +792,8 @@
       return true;
     }
     if ((event.key === 'Enter' && !event.shiftKey && !event.ctrlKey && !event.metaKey) || event.key === 'Tab') {
-      const picked = filteredMentions[activeMentionIndex];
-      if (picked) {
+      const picked = activeMentionIndex >= 0 ? filteredMentions[activeMentionIndex] : undefined;
+      if (picked && !picked.disabled) {
         event.preventDefault();
         selectMention(picked);
         return true;
@@ -745,7 +855,7 @@
   {/each}
 {/snippet}
 
-<section class:docked class="agent-chat" aria-label="制作对话">
+<section class:docked class:empty-stage={isEmptyLaunchpad} class:with-starters={isEmptyLaunchpad && showStarterPrompts} class="agent-chat" aria-label="制作对话">
   {#if !docked}
     <header class="chat-heading section-heading">
       <div class="heading-left">
@@ -771,9 +881,9 @@
     </header>
   {/if}
   <div class="conversation-region">
-    <div class="conversation-scroll" bind:this={history} onscroll={({ currentTarget }) => {
-      atBottom = currentTarget.scrollHeight - currentTarget.clientHeight - currentTarget.scrollTop < 48;
-    }}>
+    <div class="conversation-scroll" bind:this={history}
+      onwheel={() => { smoothScrollingToBottom = false; }}
+      onscroll={({ currentTarget }) => handleHistoryScroll(currentTarget)}>
       <div class="chat-column" class:empty-column={turns.length === 0 && !pending && !docked}>
         {#if turns.length === 0 && !pending}
           {#if docked}
@@ -786,11 +896,13 @@
                 {#if clip}
                   <button type="button" onclick={example}>{clip.notes.length ? '试试移调变奏' : '写 D 小调旋律'}</button>
                 {:else if canCreate}
-                  <button type="button" onclick={() => fill(starterCards[0].prompt, 'edit')}>起草 8 小节骨架</button>
+                  <button type="button" onclick={() => fill(starterCards[0].prompt, starterCards[0].mode ?? 'edit')}>起草 8 小节骨架</button>
                   <button type="button" disabled={busy} onclick={() => void onAct({ kind: 'create_first_clip' })}>新建 MIDI 片段</button>
                 {/if}
-                <button type="button" onclick={() => fill(starterCards[2].prompt, 'edit')}>混音诊断</button>
-                <button type="button" onclick={() => fill(starterCards[3].prompt, 'edit')}>细化力度</button>
+                {#if !isEmptyProject}
+                  <button type="button" onclick={() => fill(existingStarterCards[2].prompt, 'edit')}>混音诊断</button>
+                  <button type="button" onclick={() => fill(existingStarterCards[3].prompt, 'edit')}>细化力度</button>
+                {/if}
               </div>
             </div>
           {:else}
@@ -806,7 +918,7 @@
                   <span class="mono">{tracks.length} 条轨道</span>
                   <span class="ctx-sep" aria-hidden="true">·</span>
                   <span class="mono">{projectSummary.bpm} BPM {projectSummary.meter}</span>
-                  {#if onTogglePlay}
+                  {#if onTogglePlay && (!isEmptyProject || projectSummary.playing)}
                     <button type="button" class="pill-btn" disabled={busy || (!projectSummary.playing && !projectSummary.canPlay)} onclick={onTogglePlay}>
                       <Icon name={projectSummary.playing ? 'stop' : 'play'} size={11} />
                       <span>{projectSummary.playing ? '停止' : '试听'}</span>
@@ -818,7 +930,7 @@
               {#if showStarterPrompts}
                 <div class="starter-grid" aria-label="快速起手模板">
                   {#each starterCards as card (card.tag)}
-                    <button type="button" class="starter-card" disabled={busy} onclick={() => fill(card.prompt, 'edit')}>
+                    <button type="button" class="starter-card" disabled={busy} onclick={() => fill(card.prompt, card.mode ?? 'edit')}>
                       <span class="starter-tag">{card.tag}</span>
                       <strong>{card.title}</strong>
                     </button>
@@ -945,7 +1057,7 @@
       </div>
     </div>
     {#if !atBottom}
-      <button class="newest" transition:fly={{ y: 8, duration: motionDuration(150), easing: cubicOut }} onclick={newest}>回到最新</button>
+      <button type="button" class="newest" transition:fly={{ y: 8, duration: motionDuration(150), easing: cubicOut }} onclick={() => newest(true)}>回到最新</button>
     {/if}
   </div>
 
@@ -957,12 +1069,12 @@
             <input class="slash-search" bind:this={menuSearchInput} bind:value={menuSearch} placeholder="搜索命令（如 /plan、/compact）"
               onkeydown={(event) => { handleMenuKey(event); }} />
           {/if}
-          <div class="slash-list">
+          <div class="slash-list" bind:this={slashList}>
             {#if filteredCommands.length}
               {#each filteredCommands as command, index (command.id)}
                 <button type="button" role="option" aria-selected={index === activeMenuIndex} class="slash-item"
                   class:active={index === activeMenuIndex} class:selected={command.active} disabled={command.disabled}
-                  onmouseenter={() => { activeMenuIndex = index; }}
+                  onmouseenter={() => { if (!command.disabled) activeMenuIndex = index; }}
                   onclick={() => executeCommand(command)}>
                   <span class="slash-main">
                     <span class="slash-label">{command.label}</span>
@@ -981,12 +1093,12 @@
 
       {#if mentionMenuVisible}
         <div class="slash-popover mention-popover popover-up" role="listbox" aria-label="引用工程上下文">
-          <div class="slash-list">
+          <div class="slash-list" bind:this={mentionList}>
             {#if filteredMentions.length}
               {#each filteredMentions as option, index (option.id)}
                 <button type="button" role="option" aria-selected={index === activeMentionIndex} class="slash-item"
-                  class:active={index === activeMentionIndex}
-                  onmouseenter={() => { activeMentionIndex = index; }}
+                  class:active={index === activeMentionIndex} disabled={option.disabled}
+                  onmouseenter={() => { if (!option.disabled) activeMentionIndex = index; }}
                   onclick={() => selectMention(option)}>
                   <span class="slash-main">
                     <span class="mention-group">{option.group}</span>
@@ -1078,6 +1190,7 @@
                 {#if agentConnections.connections.length && agentSelection.thinking && !docked}
                   <span class="think-badge">{thinkingLabel}</span>
                 {/if}
+                <span class="pill-divider" aria-hidden="true"></span>
                 <span class="assist-badge">{queuedAssist ? `下次 · ${assistLabels[assist]}` : docked ? assistLabels[assist] : `音频辅助感知 · ${assistLabel}`}</span>
                 <svg class="chevron" width="10" height="10" viewBox="0 0 12 12" fill="none" aria-hidden="true">
                   <path d="M3 4.5L6 7.5l3-3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
@@ -1265,6 +1378,15 @@
   .conversation-scroll { height: 100%; overflow: auto; padding: 16px 18px; overscroll-behavior: contain; }
   .chat-column { width: min(100%, 720px); margin-inline: auto; }
   .empty-column { min-height: 100%; display: grid; align-content: center; }
+  /* 空态启动台与底部输入框收紧为居中视觉整体，消除大屏纵向撕裂感 */
+  .empty-stage .empty-column { align-content: end; }
+  .empty-stage .conversation-scroll { padding-bottom: 14px; }
+  .empty-stage .composer-region { padding-bottom: clamp(16px, 22vh, 210px); }
+  .empty-stage.with-starters .composer-region { padding-bottom: clamp(14px, 14vh, 152px); }
+  @media (max-height: 600px) {
+    .empty-stage .composer-region,
+    .empty-stage.with-starters .composer-region { padding-bottom: 12px; }
+  }
 
   /* 居中极简启动台 */
   .launchpad { display: grid; justify-items: center; text-align: center; gap: 12px; padding: 12px 12px 6px; }
@@ -1352,8 +1474,10 @@
   .mode-pill { font-weight: 600; color: var(--brand-text); background: var(--selection); }
   .mode-pill:hover:enabled, .mode-pill[aria-expanded="true"] { background: color-mix(in srgb, var(--selection), var(--focus) 10%); color: var(--brand-text); }
   .assist-badge { flex: none; color: var(--subtle); font-size: 11px; }
-  .model-pill { max-width: min(100%, 38ch); color: var(--ink); }
-  .model-pill[aria-expanded="true"] { background: var(--canvas); color: var(--ink); }
+  .model-pill { max-width: min(100%, 40ch); padding: 2px 9px; color: var(--ink); background: var(--panel); border-color: var(--line-soft); }
+  .model-pill:hover:enabled { background: var(--surface-hover); border-color: var(--line-strong); color: var(--ink); }
+  .model-pill[aria-expanded="true"] { background: var(--surface-hover); border-color: var(--selection-line); color: var(--ink); }
+  .pill-divider { flex: none; width: 1px; height: 11px; margin-inline: 1px; background: var(--line-strong); opacity: 0.72; }
   .model-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .think-badge { flex-shrink: 0; padding: 0 5px; border-radius: 4px; background: var(--selection); color: var(--brand-text); font-size: 11px; font-weight: 600; line-height: 1.55; }
   .slash-anchor, .mode-anchor, .model-anchor { position: relative; }
@@ -1473,6 +1597,6 @@
   .docked .send-btn { display: grid; place-items: center; width: 30px; height: 30px; padding: 0; border-radius: 50%; }
   .command-hint { color: var(--subtle); font-size: 11.5px; margin-right: auto; white-space: nowrap; }
   @container (width < 270px) {
-    .command-hint, .docked .assist-badge { display: none; }
+    .command-hint, .docked .assist-badge, .docked .pill-divider { display: none; }
   }
 </style>
