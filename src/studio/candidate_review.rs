@@ -68,6 +68,7 @@ pub(super) fn inspect(workbench: &Workbench) -> Result<(ReviewTarget, Value)> {
         row
     }).collect::<Vec<_>>();
     let report = json!({"target":target,"variant":workbench.variant,"projectable":preview.is_ok(),
+        "variants":workbench.variants.iter().enumerate().map(|(id,(title,_))|json!({"id":id,"title":title})).collect::<Vec<_>>(),
         "review_windows":windows(workbench, true),"rules":project.creative_rules,"key_signature":project.key_signature,"bar_ticks":project.bar_ticks(), "timing_points": project.timing_points,
         "issue":preview.err().map(|error| error.to_string()), "groups":group_rows});
     Ok((target, report))

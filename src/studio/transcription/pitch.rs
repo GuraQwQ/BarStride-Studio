@@ -15,7 +15,8 @@ pub(crate) struct DetectedNote {
 }
 
 const PERIOD: f64 = 0.02;
-const PITCHES: usize = 97;
+const PITCHES: usize = 109; // 钢琴最高音 C8
+const UPPER_OCTAVE: usize = 97;
 const FIRST: usize = 28;
 
 #[derive(Default, Clone, Copy)]
@@ -31,6 +32,7 @@ struct Tone {
     overtones: f32,
     brightness: f32,
     series: u8,
+    harmonic_parent: u8,
 }
 
 type Frame = [Tone; PITCHES];
@@ -103,6 +105,9 @@ fn spectrum(
                 continue;
             }
             let f = frequency(p);
+            if f >= rate * 0.5 {
+                break;
+            }
             tone.amplitude = mag.get((f / bin).round() as usize).copied().unwrap_or(0.);
             let mut h = [0.; 11];
             let mut series = 0;
@@ -155,8 +160,12 @@ fn spectrum(
             tone.brightness = (h[1] + h[2]) / (h[0] + h[1] + h[2]);
             tone.overtones = h[2..].iter().sum();
             tone.partials = power.iter().filter(|&&v| v > 0.14).count() as u8;
-            tone.salience = base + 0.12 * upper;
             tone.upper = upper;
+            // 高音区常有金属打击乐的非整数泛音。非主峰交给跨帧起音复核。
+            if p >= UPPER_OCTAVE && h[0] < max * 0.5 && series < 3 {
+                continue;
+            }
+            tone.salience = base + 0.12 * upper;
             if p <= 55 && h[0] > max * 0.17 {
                 tone.bass = power[0] + 0.52 * power[1] + 0.29 * power[2] + (55 - p) as f32 * 0.012;
             }
@@ -197,6 +206,10 @@ fn suppress_harmonics(frame: &mut Frame) {
                 && (t.hz / (parent.hz * harmonic as f32) - 1.).abs() < 0.004
             {
                 t.salience *= 0.25;
+                // 低音连续谐波列无法解释上声部的全部分音时，只降权，不否决整音。
+                if t.partials <= parent.series / harmonic {
+                    t.harmonic_parent = (p - offset) as u8;
+                }
             }
             if offset == 12 || parent.level > t.level * 1.5 {
                 t.bass *= 0.44;
@@ -231,10 +244,17 @@ fn smooth(frames: &[Frame], i: usize, p: usize, role: &str) -> f32 {
 fn attack(frames: &[Frame], p: usize, start: usize, end: usize, previous_end: usize) -> usize {
     // 起音附近基频幅值的上升沿可以校正平滑偏移。取门限前的幅值，避免把门限开关当成起音。
     let rise = |i: usize| frames[i + 1][p].amplitude - frames[i - 1][p].amplitude;
-    let first = start.saturating_sub(2).max(previous_end).max(1);
+    let first = start.saturating_sub(5).max(previous_end).max(1);
     (first..(start + 6).min(end - 3))
+        .filter(|&i| {
+            let level = frames[i + 1][p].amplitude;
+            rise(i) > level * 0.4
+                && (i + 2 >= start
+                    || frames[i + 1..=start]
+                        .iter()
+                        .all(|f| f[p].amplitude > level * 0.5))
+        })
         .max_by(|&a, &b| rise(a).total_cmp(&rise(b)))
-        .filter(|&i| rise(i) > frames[i + 1][p].amplitude * 0.4)
         .unwrap_or(start)
 }
 
@@ -260,6 +280,17 @@ fn emit(
     if count < 3 || (role == "accompaniment" && count < 5 && t.partials < 5) {
         return;
     }
+    // 短暂共享泛音不能截断主线，需同起音且大部分有效帧都跟随同一低音。
+    let parent = t.harmonic_parent as usize;
+    if role == "lead"
+        && parent != 0
+        && span[..3].iter().any(|f| f[parent].level > 0.)
+        && (start < 3
+            || frames[start - 3][parent].amplitude < frames[start + 1][parent].amplitude * 0.5)
+        && span.iter().filter(|f| f[p].harmonic_parent == t.harmonic_parent).count() * 4 >= count * 3
+    {
+        return;
+    }
     // 同时起音的高八度只有单一弱峰且持续锁定低音的二次谐波时，避免再造一个伴奏音。
     if role == "accompaniment" && p >= FIRST + 12 && t.partials <= 2
         && (start < 3 || frames[start-3][p-12].amplitude < frames[start+1][p-12].amplitude * 0.5) {
@@ -269,6 +300,31 @@ fn emit(
                 && f[p].level > 0. && (f[p].hz / (2. * low.hz) - 1.).abs() < 0.005
         }).count();
         if locked * 4 >= count * 3 {return;}
+    }
+    // 平滑窗被其他声部打断后，仍在衰减的尾音不应投影为新的音头。
+    if start >= 6
+        && t.bass == 0.
+        && notes.last().is_some_and(|n| {
+            n.pitch == p as u32
+                && n.end_s >= (start - 6) as f64 * PERIOD
+                && n.start_s < start as f64 * PERIOD
+        })
+    {
+        let before = &frames[start - 6..start - 1];
+        let peak = span
+            .iter()
+            .take(6)
+            .map(|f| f[p].amplitude)
+            .fold(0f32, f32::max);
+        if peak > 0.
+            && before.iter().all(|f| f[p].amplitude >= peak * 0.85)
+            && before.iter().all(|f| f[p].overtones >= t.overtones * 0.75)
+            && before
+                .iter()
+                .any(|f| f[p].level > 0. && (f[p].hz / t.hz - 1.).abs() < 0.012)
+        {
+            return;
+        }
     }
     let upper = span.iter().map(|f| f[p].upper).sum::<f32>() / count as f32;
     let confidence = (0.25
@@ -548,6 +604,89 @@ fn continued(frames: &[Frame], p: usize, stop: usize, start: usize) -> bool {
             .all(|f| f[p].level >= peak * 0.55 && (f[p].hz / seam[0][p].hz - 1.).abs() < 0.014)
 }
 
+// 平滑选声部会漏掉被掩盖的窄带音。仅补回有上升沿且连续稳定、无法用低音泛音解释的峰。
+fn recover_attacks(frames: &[Frame], roles: &mut [[&'static str; PITCHES]]) {
+    for p in 62..PITCHES {
+        let hz = frequency(p);
+        for (i, body) in frames.windows(6).enumerate() {
+            let first = body[0][p];
+            if first.level == 0.
+                || (first.hz / hz - 1.).abs() > 0.009
+                || roles[i..i + 6].iter().any(|r| !r[p].is_empty())
+            {
+                continue;
+            }
+            let peak = body.iter().map(|f| f[p].level).fold(0f32, f32::max);
+            if i > 1
+                && frames[i.saturating_sub(6)..i]
+                    .iter()
+                    .all(|f| f[p].amplitude.max(f[p].level) > peak * 0.18)
+            {
+                continue;
+            }
+            let stable = body
+                .iter()
+                .filter(|f| {
+                    let t = f[p];
+                    t.level > peak * 0.45
+                        && (t.hz / first.hz - 1.).abs() < 0.006
+                        && (t.partials <= 2 || t.series >= 3)
+                })
+                .count();
+            if stable < 5
+                || body
+                    .iter()
+                    .filter(|f| f.iter().all(|t| t.level * 0.08 < f[p].level))
+                    .count()
+                    < 4
+            {
+                continue;
+            }
+            let shared = body
+                .iter()
+                .filter(|f| {
+                    (FIRST..p).any(|j| {
+                        let base = f[j];
+                        if base.level <= peak * 0.45 {
+                            return false;
+                        }
+                        let ratio = f[p].hz / base.hz;
+                        let order = ratio.round();
+                        if !(2.0..=11.0).contains(&order) || (ratio / order - 1.).abs() >= 0.016 {
+                            return false;
+                        }
+                        // 高阶倍频密集，需有强基频和谐波列共同支持。
+                        if order > 8. {
+                            return base.level > peak * 2. && base.series >= 2;
+                        }
+                        // 低音已稳定、上方频带此前安静时，允许独立进入的八度叠奏。
+                        order != 2.
+                            || i < 4
+                            || !frames[i - 4..i - 1].iter().all(|old| {
+                                old[j].level > base.level * 0.5 && old[p].amplitude < peak * 0.1
+                            })
+                    })
+                })
+                .count();
+            if shared >= 3 {
+                continue;
+            }
+            for r in &mut roles[i..i + 6] {
+                r[p] = "accompaniment";
+            }
+            for (f, r) in frames[i + 6..].iter().zip(&mut roles[i + 6..]) {
+                if !r[p].is_empty()
+                    || f[p].level < peak * 0.2
+                    || (f[p].hz / first.hz - 1.).abs() > 0.013
+                {
+                    break;
+                }
+                r[p] = "accompaniment";
+            }
+        }
+    }
+}
+
 pub(super) fn analyze(samples: &[f32], side: &[f32], rate: u32) -> Vec<DetectedNote> {
     if samples.is_empty() || rate < 1000 {
         return Vec::new();
@@ -617,6 +756,7 @@ pub(super) fn analyze(samples: &[f32], side: &[f32], rate: u32) -> Vec<DetectedN
             }
         }
     }
+    recover_attacks(&frames, &mut roles);
     // 能量暂时被掩盖时保留相同基频。连续弱帧不延长，遇到独立起音仍由后续重击判断拆分。
     for p in FIRST..PITCHES {
         let mut last: Option<usize> = None;
@@ -801,6 +941,18 @@ pub(super) fn connect_voices(notes: &mut [DetectedNote]) {
                 let voice = &voices[id];
                 let old = &notes[voice.last];
                 let gap = n.start_s - old.end_s;
+                // 松键后的短余响可以和下一音重叠，持续和弦仍按并行声部处理。
+                let tail = gap < -PERIOD
+                    && gap >= -4. * PERIOD - 1e-6
+                    && old.pitch != n.pitch
+                    && duration(old) >= 0.20
+                    && n.evidence["brightness"].is_number()
+                    && old.evidence["brightness"].is_number()
+                    && old.evidence["release_s"]
+                        .as_f64()
+                        .is_some_and(|at| at <= n.start_s + 1e-6)
+                    && (brightness(n) - voice.brightness).abs() < 0.12;
+                let gap = if tail { 0. } else { gap };
                 let step = n.pitch as f64 - old.pitch as f64;
                 let melodic = |role: &str| matches!(role, "lead" | "accompaniment");
                 if stereo_lines && melodic(&n.role) && melodic(&old.role)
@@ -1007,6 +1159,64 @@ mod tests {
                     .sum()
             })
             .collect()
+    }
+
+    #[test]
+    fn high_attacks_need_an_independent_peak() {
+        for (low, high, independent) in [(61, 108, true), (87, 99, false)] {
+            let notes = analyze(&chord_audio(&[(low, 0.45), (high, 0.07)]), &[], 12000);
+            assert_eq!(
+                notes
+                    .iter()
+                    .any(|n| n.pitch == high as u32 && n.role != "drums"),
+                independent,
+                "{notes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_harmonic_can_become_a_note_and_high_notes_can_repeat() {
+        let mut handoff = chord_audio(&[(57, 0.25), (69, 0.125)]);
+        handoff[6000..].copy_from_slice(&chord_audio(&[(69, 0.1)])[6000..]);
+        let notes = analyze(&handoff, &[], 12000);
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.pitch == 69 && n.start_s >= 0.45 && n.end_s > 0.9)
+        );
+        let mut twice = chord_audio(&[(100, 0.25)]);
+        twice[5400..6120].fill(0.);
+        assert_eq!(
+            analyze(&twice, &[], 12000)
+                .iter()
+                .filter(|n| n.pitch == 100 && n.role == "lead")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn later_bass_does_not_erase_a_lead_at_the_window_start() {
+        let mut samples = chord_audio(&[(55, 0.13)]);
+        for (i, s) in samples.iter_mut().enumerate().skip(2160) {
+            let phase = frequency(43) * std::f32::consts::TAU * i as f32 / 12000.;
+            for (k, gain) in [0.37, 0.12, 0.08, 0.07, 0.065, 0.04].iter().enumerate() {
+                *s += gain * (phase * (k + 1) as f32).sin();
+            }
+        }
+        assert!(analyze(&samples, &[], 12000).iter().any(|n| n.pitch == 55 && n.start_s < 0.05));
+    }
+
+    #[test]
+    fn an_octave_with_its_own_partials_survives() {
+        for (partials, parent) in [(3, 60), (4, 0)] {
+            let mut frame = [Tone::default(); PITCHES];
+            frame[60] = Tone { hz: 260., level: 1., series: 6, ..Tone::default() };
+            frame[72] = Tone { hz: 520., level: 0.6, partials, ..Tone::default() };
+            suppress_harmonics(&mut frame);
+            assert_eq!(frame[72].harmonic_parent, parent);
+        }
     }
 
     #[test]
@@ -1272,6 +1482,16 @@ mod tests {
         let mut notes = analyze(&samples, &[], 12000);
         notes.retain(|n| n.pitch == 69);
         assert_eq!(notes.len(), 2);
+        connect_voices(&mut notes);
+        assert_eq!(notes[1].evidence["previous_index"], 0);
+        // 短重叠只有明确的松键证据才能连线。
+        notes[1].start_s = notes[0].end_s - 0.06;
+        notes[1].pitch += 1;
+        notes[1].evidence["peak_dbfs"] = notes[0].evidence["peak_dbfs"].clone();
+        notes[0].evidence["decay_db"] = json!(6.);
+        connect_voices(&mut notes);
+        assert!(notes[1].evidence.get("previous_index").is_none());
+        notes[0].evidence["release_s"] = json!(notes[1].start_s);
         connect_voices(&mut notes);
         assert_eq!(notes[1].evidence["previous_index"], 0);
         notes[1].evidence["brightness"] = json!(0.85);

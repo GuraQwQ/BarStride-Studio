@@ -1,8 +1,9 @@
 import { modelProfile } from "./model-profiles.mjs";
-import { audioPart } from "./audio-transport.mjs";
+import { attachBlind } from "./audio-transport.mjs";
 
 const guidance = {
-  light: "先独立判断，主线与和弦分开核对，只补查有疑问的局部。",
+  off: "用户关闭了听音辅助，不自动分析或使用专属扒谱工具。",
+  light: "至少结合随附电平与时间范围，主线与和弦分开核对，只补查有疑问的局部。",
   standard: "结合相关 MIDI 摘要、起音和电平变化，指出差异时间窗。",
   enhanced: "按问题先查小节和声部的 MIDI 事件、起音与实测变化，再按需展开和声、分轨或对照。",
 };
@@ -23,6 +24,7 @@ export function perception(binding, request, isolated, report) {
   const delivered = new Set();
   let reason = isolated ? "isolated" : !audioAuthorized || (review && !review.listen) ? "disabled" : !scope ? "no_clip"
     : !available ? "unsupported" : profile.recommended === "light" ? "music_input" : "audio_input";
+  const off = request.perception_assist === "off";
   const manual = Object.hasOwn(guidance, request.perception_assist);
   const choose = minimum => manual ? request.perception_assist
     : !available || profile.recommended === "enhanced" || minimum === "enhanced" ? "enhanced"
@@ -76,9 +78,11 @@ export function perception(binding, request, isolated, report) {
   publish();
   return {
     audioByCall,
+    off,
     get available() { return available; },
-    get verifyDifference() { return effective() === "enhanced" || (!manual && precision.measure === true); },
+    get verifyDifference() { return !off && (effective() === "enhanced" || (!manual && precision.measure === true)); },
     async collect(name, args, call) {
+      if (off) return call();
       const route = {
         listen_excerpt: ["listening", args.role ? "enhanced" : "light"],
         analyze_transcription: [args.focus ?? "transcription", args.focus === "full" || precision.minimum === "enhanced" ? "enhanced" : "standard"],
@@ -120,11 +124,11 @@ export function perception(binding, request, isolated, report) {
     },
     // 仅在来源与范围明确时主动取证。多轨、时间指令与选区由模型按工程坐标请求对应工具。
     preflight() {
-      if (isolated || review || request.compact || request.anchor || request.section ||
+      if (off || isolated || review || request.compact || request.anchor || request.section ||
           /\d+\s*(秒|小节|分|:|s\b)|第.+段/.test(request.prompt)) return;
       const kind = precision.kind;
       const exact = kind === "transcription" || precision.measure;
-      if (effective() === "light" && !precision.measure && !(request.clip && exact)) return;
+      if (effective() === "light" && !precision.measure && !exact) return;
       if (request.clip) {
         if (precision.measure) return ["analyze_rendered_audio", {clip:request.clip.clip, first_bar:1, last_bar:1, source:"original"}];
         if (kind === "harmony") return ["analyze_harmony_and_scale", { clip:request.clip.clip, first_bar:1, last_bar:Math.min(4,request.clip.bar_count ?? 1) }];
@@ -134,6 +138,9 @@ export function perception(binding, request, isolated, report) {
       if (kind === "measurement" && request.project?.end) return ["analyze_mix",{first_bar:1,last_bar:1,source:"original"}];
       if (request.project?.tracks?.some(t => t.clips?.length) || audioClips.length !== 1 || !["transcription","rhythm","harmony","spectrum"].includes(kind)) return;
       const clip = audioClips[0];
+      if (kind === "transcription" && !precision.rhythm && !precision.spectrum && effective() === "light") {
+        return ["analyze_transcription",{clip:clip.id,start_s:0,end_s:Math.min(clip.duration_s,16),focus:"guide",limit:32}];
+      }
       const focus = ["rhythm","spectrum"].includes(kind) ? kind
         : precision.rhythm || precision.spectrum || (manual && effective() === "enhanced") ? "full" : "notes";
       const role = lead ? "lead" : precision.bass ? "bass" : "accompaniment";
@@ -143,12 +150,13 @@ export function perception(binding, request, isolated, report) {
     protocol,
     get heardPair() { return [...audioByCall.keys()].some(id => delivered.has(id)); },
     guidance() {
+      if (off) return guidance.off + (available ? "授权只允许直接听原声，未收到时须说明。" : "当前没有音频输入，不得声称听过。");
       const instruction = available
         ? "只在用户需要听感或听音比较时调用 listen_excerpt，主观评价须指明实际收到的音频版本。比较时对同一范围做原版与候选 A/B。"
         : "当前仅有本地证据。涉及听感时说明依据和待试听项。";
-      const direct = available && effective() === "light" ? "听辨录音或判断音色、风格和编曲听感时先听原音短段。" : "";
+      const direct = available && effective() === "light" ? "听辨录音或判断音色、风格和编曲听感时结合本地测量听原音短段。" : "";
       const task = precision.kind === "transcription" || precision.kind === "harmony"
-        ? "按任务区分主奏身份、音高、起音和和弦。主副声部交叉时按同窗 voice_id 复听前后多拍，比较音色、声像与备选。和弦根音和实测低音分列，核对转位。稀疏段和密集段分别复查。可听音时先听原混音，先写主线走向、停顿和音色假设，再用默认 DSP、左右声道、重复乐句核对。无听音权限注明仅有测量。声部冲突且已安装模型时再选 stem；分离与神经转录可选。持续音不要按谱峰重弹。主奏角色不决定乐器。保留用户指定音源，疑似击弦先用原声钢琴。已有 MIDI 时用 match_timbre 的 track、first_bar、last_bar 配合 family=piano 或 profiles 同乐句试奏，检查 coverage。用 optimize 试内置宏、sample_key 包络或 Surge 可写参数，复听后再暂存。先单音色重放，再检查 unison_layers 和 octave_layers。单凭泛音勿复制一整条旋律。过渡处检查 accent_gaps，逐拍核对鼓、低音与高频起音。任意暂存 MIDI 都用 compare_transcription 检查，并按 repair_windows 定位修订后复测。verify_transcription 的检测一致性不代表准确率。"
+        ? "按任务区分主奏身份、音高、起音和和弦。主副声部交叉时按同窗 voice_id 复听前后多拍，比较音色、声像与备选。和弦根音和实测低音分列，核对转位。稀疏段和密集段分别复查。用 analyze_transcription 的 guide 获取同窗拍位、备选音高和疑点，结合本地证据与已授权的原声判断。针对短段按需用 crosscheck 追加混音神经结果和目标分轨，分轨独听用 listen_excerpt。无听音权限注明仅有测量。声部冲突且已安装模型时再选 stem；分离与神经转录可选。持续音不要按谱峰重弹。主奏角色不决定乐器。保留用户指定音源，疑似击弦先用原声钢琴。已有 MIDI 时用 match_timbre 的 track、first_bar、last_bar 配合 family=piano 或 profiles 同乐句试奏，检查 coverage。用 optimize 试内置宏、sample_key 包络或 Surge 可写参数，复听后再暂存。先单音色重放，再检查 unison_layers 和 octave_layers。单凭泛音勿复制一整条旋律。过渡处检查 accent_gaps，逐拍核对鼓、低音与高频起音。任意暂存 MIDI 都用 compare_transcription 检查，并按 repair_windows 定位修订后复测。verify_transcription 的检测一致性不代表准确率。"
         : precision.kind === "rhythm" ? "核对拍点与半倍速候选，工程 BPM 不代表原始音频。" : "";
       const meter = precision.measure ? "使用 analyze_mix 或 analyze_rendered_audio 实测请求的窗口，未测到的指标不能推断。" : "";
       const check = "从原录音听辨具体音名或和弦时，先保留初稿，再用 check_audio_hypotheses 分项核对。claims 核对逐点音高和起音，chords 单独核对和弦。只修正有证据的字段，核和弦时沿用原旋律。retain 或未标记的点有新增证据时才改。争议点按 issue_kind 和 action 查看已有 recheck，强峰可能是泛音或伴奏。"
@@ -215,23 +223,4 @@ function audioRejected(error) {
   const message = error?.errorMessage ?? "";
   return error?.stopReason === "error" && !/\b(401|403|404|429|5\d\d)\b|timeout|timed out|abort/i.test(message)
     && /\b(400|413|415)\b|audio|modality|音频|request_schema_invalid/i.test(message);
-}
-
-
-// 匿名试听作为独立用户输入，没有工具回执、工程路径或版本名。
-function attachBlind(payload, protocol, parts, encoding) {
-  if (protocol === "responses" && Array.isArray(payload.input)) {
-    payload.input.push({ role: "user", content: parts.flatMap(({ label, data }) => [
-      { type: "input_text", text: label }, audioPart(data, encoding),
-    ]) });
-  } else if (protocol === "chat-completions" && Array.isArray(payload.messages)) {
-    payload.messages.push({ role: "user", content: parts.flatMap(({ label, data }) => [
-      { type: "text", text: label }, { type: "input_audio", input_audio: { data, format: "wav" } },
-    ]) });
-  } else if (Array.isArray(payload.contents)) {
-    payload.contents.push({ role: "user", parts: parts.flatMap(({ label, data }) => [
-      { text: label }, { inlineData: { mimeType: "audio/wav", data } },
-    ]) });
-  } else return false;
-  return true;
 }

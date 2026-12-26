@@ -1,5 +1,5 @@
 import { randomUUID, createHash } from "node:crypto";
-import { reviewJudgment } from "./audio-transport.mjs";
+import { reviewJudgment, attachmentLevel } from "./audio-transport.mjs";
 import { readFile } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { Agent } from "@earendil-works/pi-agent-core";
@@ -12,21 +12,6 @@ import { requestDiagnostics } from "./request-diagnostics.mjs";
 const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
 let active;
 const emit = (task, event, fields = {}) => process.stdout.write(JSON.stringify({ task_id: task.id, event, ...fields }) + "\n");
-
-// 两条试听渲染路径均写入固定 44 字节头的 PCM16，按实际发送的增益测整段电平。
-function attachmentLevel(wav, source) {
-  const size = wav.length - 44;
-  if (!source || size <= 0 || size % 2 || wav.toString("ascii", 12, 16) !== "fmt " ||
-      wav.readUInt32LE(16) !== 16 || wav.readUInt16LE(20) !== 1 || wav.readUInt16LE(34) !== 16 ||
-      wav.toString("ascii", 36, 40) !== "data" || wav.readUInt32LE(40) !== size) return;
-  let peak = 0, sum = 0;
-  for (let i = 44; i < wav.length; i += 2) {
-    const value = wav.readInt16LE(i) / 32768;
-    peak = Math.max(peak, Math.abs(value));
-    sum += value * value;
-  }
-  return { source, rms: Math.sqrt(sum / (size / 2)), peak };
-}
 
 function turnError(message) {
   if (/\b(?:429|RESOURCE_EXHAUSTED)\b/.test(message)) return "模型限流或配额不足，请稍后重试。";
@@ -52,7 +37,10 @@ const seconds = { type: "number", minimum: 0 };
 const voice = choice("lead", "bass", "accompaniment", "drums");
 const stem = choice("drums","bass","other","vocals","guitar","piano");
 const backend = choice("dsp","basic_pitch");
-const sourceWindow = { stem, follow_at_s: seconds, start_s: seconds, end_s: seconds, role: voice };
+// 严格结构化调用可能要求全部字段都有值。未指定分轨、角色或锚点时显式传空。
+const optional = schema => ({ anyOf: [schema, { type: "null" }] });
+const sourceWindow = { stem: optional(stem), follow_at_s: optional(seconds),
+  start_s: optional(seconds), end_s: optional(seconds), role: optional(voice) };
 const scoreRange = { type: "number", minimum: 0, maximum: 1 };
 const notePage = { ...barRange, offset: integer, limit: { ...optionalId, maximum: 128 } };
 const mixRange = { track: integer, first_bar: integer, last_bar: integer };
@@ -183,15 +171,15 @@ function toolsFor(task, mode, listening, project) {
       claims: { ...list(object({ at_s: seconds, pitch: optionalIndex, confidence: scoreRange, onset_s: seconds, octave_base: optionalIndex, repeat_of: optionalIndex }, ["at_s", "confidence"]), 64), minItems: 1 },
       chords: { ...list(object({ start_s: seconds, end_s: seconds, chord: text }, ["start_s", "end_s", "chord"]), 64), minItems: 1 },
     }, ["clip"])),
-    audioTool("analyze_transcription", "分析原音频声部", "对音频 clip 的原始采样做局部分析。可先选 stem 分离，backend=basic_pitch 用于有音高声部，鼓选 stem=drums 和 dsp。检查 models 可用性，乐器标签待试听。start_s/end_s 为从片段起点算起的秒数，默认 30 秒，显式分析上限 180 秒。整段最长 1800 秒用 backend=dsp_long、focus=notes，不传起止、stem 或跟随点，每次新算最多六块，重复到 complete=true。结果时间相对窗口起点。notes 读复音、角色和和弦，rhythm 查节奏，spectrum 查频谱，full 合并。step_s 是和弦窗口。主副旋律交叉时可用 follow_at_s 标记窗口内清晰的主线时刻，转录时传相同值。voices 按同时起音、音高走向、音色与声像联合分配。按 voice_id、role 或 below_confidence 筛选后翻页。相同窗口可用 index 修正。", object({
-      clip:integer,backend:choice("dsp","basic_pitch","dsp_long"),...sourceWindow, voice_id:optionalId, focus:choice("notes","rhythm","spectrum","full"), step_s:seconds, below_confidence:scoreRange, offset:optionalIndex,limit:optionalId
+    audioTool("analyze_transcription", "分析原音频声部", "对音频 clip 的原始采样做局部分析。可先选 stem 分离，backend=basic_pitch 用于有音高声部，鼓选 stem=drums 和 dsp。检查 models 可用性，乐器标签待试听。start_s/end_s 为从片段起点算起的秒数，默认 30 秒，显式分析上限 180 秒。整段最长 1800 秒用 backend=dsp_long、focus=notes，不传起止、stem 或跟随点，每次新算最多六块，重复到 complete=true。结果时间相对窗口起点。guide 仅传 clip、起止秒、分页和可选 crosscheck，其余参数留空。用于最多16秒的未筛选逐音证据，按 columns 读原序号、工程 tick、疑点及音高备选，实测拍点以 rhythm.beats 为准。可选 crosscheck 最多三个不同来源，mix 用 Basic Pitch，分轨名先分离再扒谱，drums 检查瞬态。各自按 source_id 和 index 回查，交叉印证不是真值。notes 读复音、角色和和弦，rhythm 查节奏，spectrum 查频谱，full 合并。step_s 是和弦窗口。主副旋律交叉时可用 follow_at_s 标记窗口内清晰的主线时刻，转录时传相同值。voices 按同时起音、音高走向、音色与声像联合分配。按 voice_id、role 或 below_confidence 筛选后翻页。相同窗口可用 index 修正。", object({
+      clip:integer,backend:optional(choice("dsp","basic_pitch","dsp_long")),...sourceWindow, voice_id:optionalId, focus:optional(choice("guide","notes","rhythm","spectrum","full")),crosscheck:optional(list(choice("mix",...stem.enum),3)), step_s:optional(seconds), below_confidence:optional(scoreRange), offset:optionalIndex,limit:optionalId
     }, ["clip"])),
     onDemand("propose_audio_transcription", "暂存音频转 MIDI", "按原素材窗口生成一个声部的 MIDI 候选。沿用分析的 stem、backend 和窗口。默认提取全部有音高事件。需要多轨按 role 分组或按同窗 voice_id 和 expected_source 提取单线，单线保留原始检测时间。新轨用 instrument 选已安装的内置音色，默认用原声钢琴试奏旋律与和声。已有 track 保留原音源，不可同时指定 instrument。mono 用于哼唱。复音主线默认按可靠拍点校正起音，align_to_beats=false 保留原检测时间。长素材明确给出窗口边界。dsp_long 省略窗口秒数，传完成分析的 expected_source。局部修订传 region_frames 为相对片段的起止帧，含起点不含终点，修订秒数仍相对整个片段。corrections 用返回的 source_id 作为 expected_source，index 为检测序号，省略 index 则按窗口秒数补音。", object({
       clip:integer,backend:choice("dsp","basic_pitch","dsp_long"),...sourceWindow,voice_id:optionalId,track:optionalId,instrument:text,mode:choice("mono","polyphonic"),align_to_beats:boolean,min_confidence:scoreRange,expected_source:text,rationale:text,depends_on:group.depends_on,
       region_frames:{...list({type:"integer",minimum:0},2),minItems:2},
       corrections:list(object({index:optionalIndex,delete:boolean,pitch:integer,velocity:integer,start_s:seconds,end_s:seconds}),128)
     }, ["clip","rationale"])),
-    audioTool("compare_transcription","参考音频与 MIDI 分段核对","对齐工程小节比较参考 clip 与正式或已暂存 MIDI，自动排除音频轨。看 summary、voices（unison_layers、octave_layers 提示同音和八度跟奏）和 repair_windows。按 bars[].accent_gaps 和 impact_gaps 核对重拍电平与低频起音、鼓身和衰减，先查音头和声部电平再补音。local_recheck 为高风险小节重新检测的原音证据，按需通过 propose_note_batch 局部修订，随后用 retest 参数复测，报告失配与未知项。含预卷最多30秒。分轨实测较慢，预算有限传 measure_tracks=false。",object({clip:integer,...mixRange,source,measure_tracks:boolean,recheck:boolean},["clip","first_bar","last_bar"])),
+    audioTool("compare_transcription","参考音频与 MIDI 分段核对","对齐工程小节比较参考 clip 与正式或已暂存 MIDI，自动排除音频轨。看 summary、voices（unison_layers、octave_layers 提示同音和八度跟奏）和 repair_windows。按 bars[].accent_gaps 和 impact_gaps 核对重拍电平与低频起音、鼓身和衰减，先查音头和声部电平再补音。local_recheck 为高风险小节重新检测的原音证据，按需通过 propose_note_batch 局部修订，随后用 retest 参数复测，比对 first_pass 首稿与当前版本的重音、tail_delta_db 和音色，保留可回退的首稿，报告失配与未知项。含预卷最多30秒。分轨实测较慢，预算有限传 measure_tracks=false。",object({clip:integer,...mixRange,source,measure_tracks:boolean,recheck:boolean},["clip","first_bar","last_bar"])),
     audioTool("match_timbre","按参考试听匹配音色","实际试奏的有效交集至少 400 毫秒。先看 coverage.comparison 和 near_tie。无充分对照时不能断言乐器身份。render_budget 限制本次试奏渲染总次数。采用 optimization.groups 时原样传入每组 tone_evidence 并完整暂存。参考 clip 按片段秒数选不超过12秒，无需分离。family 选 list_instruments 的 category 或 piano（原声钢琴），不可同时给 profiles 或 surge_search。检查 coverage 的范围和缺失对照。可选 stem 单独匹配声部。用 profiles 给出1–12个已安装 ID 或 surge_search 匹配预设。已有 MIDI 时优先用 track、first_bar、last_bar 代替秒数，指定 family、profiles 或采样轨 sample_key，在原版或暂存轨上同窗单独试奏。核对 phrase、matches。optimize 按同乐句试奏内置宏、采样包络或 Surge XT 参数。仅在确认适合时用 optimization.groups 暂存。未指定 track 时用固定触键标定。",object({clip:integer,...mixRange,source,start_s:seconds,end_s:seconds,stem,sample_key:optionalId,family:text,profiles:list(text,12),surge_search:text,limit:optionalId,optimize:boolean,render_budget:{...integer,minimum:1,maximum:54}},["clip"])),
     audioTool("verify_transcription","核对转录候选","核对暂存组的音高、起音与持续时长。reference_clip 为已对齐的 MIDI 真值片段，省略只能检查检测器与候选的一致性。需修正时读取 candidate_clip，用 propose_note_batch 指定 depends_on 原转录组，修正后再次核对。",object({group:integer,reference_clip:optionalId},["group"])),
     tool("lint_candidate", "检查已暂存的候选", "检查已暂存改动的音域和低音区重叠。候选写入回执已包含 MIDI 检查。交付混音前用 measure_audio=true 渲染主输出，检查 −1 dBTP 余量与削波。多个方案时用从 1 开始的 variant 指定单个渲染方案。可用全曲小节 first_bar/last_bar 限定渲染。", object({ variant: optionalId, measure_audio: boolean, first_bar: optionalId, last_bar: optionalId })),
@@ -260,16 +248,19 @@ function toolsFor(task, mode, listening, project) {
       variants: args.variants.map(variant => ({ ...variant, groups: variant.groups.map(item => ({ ...item, changes: item.changes.map(change => change.note ? { ...change, note: note(change.note) } : change) })) })),
     })))),
   ];
-  if (listening.available) tools.push(tool("listen_excerpt", "听指定片段", "每轮最多两段，每段最多 30 秒。选中 MIDI 时用 first_bar、last_bar、source。原音频传 audio_clip 与片段内 start_s/end_s，可选 stem 听 HTDemucs 分轨或 role 听 DSP 估计声部，二者择一，省略听原音。弱声部可设 boost_weak 或 gain_db 手动补偿。", object({ boost_weak:boolean, gain_db:{type:"number",minimum:-30,maximum:30}, first_bar: optionalId, last_bar: optionalId, source, audio_clip:optionalId, ...sourceWindow }), async (id, args) => {
+  if (listening.available) tools.push(tool("listen_excerpt", "听指定片段", "每轮最多两段，每段最多 30 秒。选中 MIDI 时用 first_bar、last_bar、source。原音频传 audio_clip 与片段内 start_s/end_s，可选 stem 听 HTDemucs 分轨或 role 听 DSP 估计声部，二者择一，听原声时 stem、role 和 follow_at_s 都留空。弱声部可设 boost_weak 或 gain_db 手动补偿。", object({ boost_weak:boolean, gain_db:optional({type:"number",minimum:-30,maximum:30}), first_bar: optionalId, last_bar: optionalId, source, audio_clip:optionalId, ...sourceWindow }), async (id, args) => {
     if (!listening.available) throw new Error("本轮请使用本地分析。");
+    if (listening.off && (args.role || args.stem || args.follow_at_s != null || args.boost_weak)) {
+      throw new Error("辅助已关闭，仅可直接听原声。");
+    }
     const data = await fetchEvidence(id, "listen_excerpt", args);
     const audio = await readFile(data.path).catch(() => null);
     if (!audio || audio.toString("ascii", 0, 4) !== "RIFF" || audio.toString("ascii", 8, 12) !== "WAVE") {
       throw new Error("无法读取试听 WAV，请改用本地测量。");
     }
-    listening.audioByCall.set(id, { toolCallId: id, mimeType: "audio/wav", data: audio.toString("base64"),
-      level: attachmentLevel(audio, data.excerpt?.source) });
-    return result(`试听范围，audio_start 是含预卷的起点，只评价 start 到 end：${JSON.stringify(data.excerpt)}`);
+    const level = attachmentLevel(audio, data.excerpt?.source);
+    listening.audioByCall.set(id, { toolCallId: id, mimeType: "audio/wav", data: audio.toString("base64"), level });
+    return result(`试听范围，audio_start 是含预卷的起点，只评价 start 到 end：${JSON.stringify(data.excerpt)}${listening.off ? "" : `。本地轻度辅助（全段及四等分线性电平）${JSON.stringify(level)}`}。未收到附件时须说明。`);
   }));
   tools.push(tool("ask_user", "询问制作意图", "需要用户明确目标、段落、风格或创作取舍时调用。可附 1–4 个简短备选项，用户也可自由回复。" +
     (task.asyncQuestions ? "返回 pending 表示暂未回答，可继续无关的只读分析。不可假设同意或重复询问。需回答时结束当前分析并等待，答复将作为用户消息送达。" : "等待回复后继续。"), object({
@@ -303,6 +294,13 @@ function toolsFor(task, mode, listening, project) {
     }, ["title", "milestones"]), async (id, args) => ({
       ...result(JSON.stringify(await ask(task, id, "submit_plan", args))), terminate: true,
     })));
+  }
+  if (listening.off) {
+    const disabled = new Set(["analyze_excerpt", "analyze_rendered_audio", "analyze_audio_clip",
+      "compare_reference", "check_audio_hypotheses", "analyze_transcription", "propose_audio_transcription",
+      "compare_transcription", "match_timbre", "verify_transcription", "analyze_mix",
+      "propose_mix_calibration", "refine_mix_gain"]);
+    for (let i = tools.length - 1; i >= 0; i--) if (disabled.has(tools[i].name)) tools.splice(i, 1);
   }
   if (mode === "goal") return tools.filter(item => ["time_map", "inspect_song_overview", "read_clip_notes", "analyze_section_harmony",
     "analyze_harmony_and_scale","analyze_mix"].includes(item.name));
@@ -388,7 +386,7 @@ async function run(task, request) {
   if (!isolated && request.language === "en") basePrompt = basePrompt.replace("使用中文。", "Use English for all replies, questions, options and suggested user input.");
   const systemPrompt = reviewing ? basePrompt : basePrompt + listening.guidance();
   const state = loadContext(isolated ? {} : request);
-  const profile = [mode, binding.connection, model.provider, model.api, model.id, model.baseUrl, thinking];
+  const profile = [mode, listening.off, binding.connection, model.provider, model.api, model.id, model.baseUrl, thinking];
   const attachment = () => reviewing ? undefined : projectContext({ ...request, context_window:model.contextWindow }, isolated || binding.customProvider ? undefined : state, profile);
   const modelPrompt = project => {
     if (reviewing) return request.prompt;
@@ -446,6 +444,11 @@ async function run(task, request) {
           onProviderStreamEvent: measurement.onProviderStreamEvent,
           onPayload: async payload => {
             const configured = await configurePayload?.(payload) ?? payload;
+            if (listening.protocol === "responses" && Array.isArray(configured.tools)) {
+              for (const tool of configured.tools) {
+                if (tool.type === "function" && ["listen_excerpt","analyze_transcription"].includes(tool.name)) tool.strict = false;
+              }
+            }
             attached = listening.attach(configured, messages);
             measurement.onPayload(configured);
             if (attached.length) {
@@ -588,7 +591,7 @@ async function run(task, request) {
           blind = true;
           const timing = evidence.playback;
           const mono = listening.protocol === "responses" && binding.audioTransport === "pcm16";
-          await agent.prompt(userMessage(`盲听 A、B。文件开头为 0 秒，只评价 [${timing.evaluation_start_s}, ${timing.evaluation_end_s}) 秒，之前为预卷。电平模式 ${evidence.level_mode}。${mono ? "单声道，不判断左右声像。" : ""}
+          await agent.prompt(userMessage(`匿名比较 A、B。${listening.off ? "" : `本地轻度辅助（全段及四等分线性电平）${JSON.stringify(pair.map(p => p.level))}。`}未收到附件时不得猜答。文件开头为 0 秒，只评价 [${timing.evaluation_start_s}, ${timing.evaluation_end_s}) 秒，之前为预卷。电平模式 ${evidence.level_mode}。${mono ? "单声道，不判断左右声像。" : ""}
 仅返回 JSON，status 选 not_received（未收到完整附件）、indistinguishable（听不出差别）、distinguishable（听出具体差异）、insufficient_evidence（证据不足）。judgment 写实际听到的现象。可选 at_s 为从文件开始计算的秒数。不得猜测版本。`, timestamp));
           task.abort.signal.throwIfAborted();
           if (lastError || agent.state.errorMessage) throw new Error(lastError || agent.state.errorMessage);

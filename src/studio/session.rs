@@ -755,6 +755,27 @@ impl StudioSession {
         query.page(&self.workbench.project, |track, id| self.workbench.engine.plugin_parameters(track, id))
     }
 
+    pub fn effect_parameters(&self, track: u32) -> Result<Value> {
+        let effects = if track == 0 {
+            self.workbench.project.master_effects.as_slice()
+        } else {
+            self.workbench
+                .project
+                .tracks
+                .iter()
+                .find(|item| item.id == track)
+                .map(|item| item.effects.as_slice())
+                .unwrap_or(&[])
+        };
+        let mut map = serde_json::Map::new();
+        for effect in effects {
+            if let Ok(view) = parameter_view(&self.workbench, track, effect.id) {
+                map.insert(effect.id.to_string(), view);
+            }
+        }
+        Ok(Value::Object(map))
+    }
+
     pub fn inspect_assets(&self, offset: Option<usize>, limit: Option<usize>) -> Value {
         let assets = &self.workbench.project.assets;
         let total = assets.len();
@@ -1322,7 +1343,7 @@ impl StudioSession {
                     self.check_proposal_ready()?;
                     let mut sandbox = super::agent_tools::Sandbox::from_candidate(&self.workbench, None)?;
                     sandbox.edit_preview(&self.workbench, clip, group, operations)?;
-                    sandbox.publish(self)?;
+                    sandbox.publish(self, true)?;
                 }
                 return Ok(None);
             }

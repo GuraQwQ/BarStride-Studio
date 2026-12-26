@@ -71,7 +71,9 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
       status 选 not_received、insufficient_evidence、indistinguishable 或 distinguishable，后两种才揭晓。自由文本未指定状态时按证据不足处理。cancel_blind_review 取消，15 分钟后过期。不会自动上传或采纳。
       插件 profile 提供类、版本、单位、枚举与映射。物理值或 choice 需 expected_profile 与 parameter_id。
       {"op":"dispatch","action":{"kind":"agent_control","operation":{"op":"set_perception_assist","thread_id":"t1","value":"auto"}}}
-      value 可取 auto、light、standard、enhanced，下次任务生效，直接听音仍需启用 audioListening。
+      value 可取 auto、off、light、standard、enhanced。off 停用自动取证与专属分析工具；听音仍需 audioListening。
+      用 agent_control.connection 的 request={"op":"test_audio","id":"连接ID"} 校验已授权连接，最多两次模型请求，使用合成音。
+      propose_batch 追加时可用 keep_first:true 保留单一首稿，inspect_candidate.variants 列出可用方案，select_variant 从 0 起切换。
 候选：propose_batch（expected_revision、expected_candidate，无候选传 null，groups 为 tool、args 和可选 depends_on）
       可选 scope:{track?,clip?,note_ids?,first_bar?,last_bar?} 限定编辑，追加继承授权，impact 返回实际影响范围。
       compare_render（scope:{basis:"project_bars",first_bar,last_bar,track?}，可选 expected_revision、expected_candidate、
@@ -105,7 +107,8 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
 分析：analyze_harmony（clip、start、end）、analyze_excerpt（clip、first_bar、last_bar、source，可选 measure_audio）
       analyze_section_harmony（section；读取段落 MIDI，提供逐小节和弦建议）
       find_motif（clip、start、end、section；源片段内的半开 tick 范围，在指定段落查找动机）
-      analyze_transcription（clip、可选 start_s/end_s、follow_at_s 指定主线锚点、prompt 自动按任务取证、focus 选 full/notes/spectrum/rhythm/summary、
+      analyze_transcription（clip、可选 start_s/end_s、follow_at_s 指定主线锚点、prompt 自动按任务取证、focus 选 full/notes/guide/spectrum/rhythm/summary、
+      guide 限原声 16 秒，每页 1–128，可选 crosscheck 数组（mix 或分轨名，最多 3 个），各来源独立分页，按 columns 解释 events。
       role 选 lead/bass/accompaniment/drums、voice_id 选同一窗口内联合追踪的声部、step_s、below_confidence、offset、limit，默认 30 秒，显式复音分析可到 180 秒）
       check_audio_hypotheses（clip、可选 stem、start_s/end_s、claims:[{at_s,pitch,confidence,onset_s?,octave_base?,repeat_of?}] 或 chords:[{start_s,end_s,chord}]，可分项核对主线、和弦与转位）
       dispatch.separate_audio（clip）后台生成六条估计分轨、重建差值和静音总线。保持 CLI 运行，snapshot 的 separation.state 为 ready 后可切换，dispatch.cancel_separation 取消。

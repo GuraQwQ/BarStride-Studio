@@ -1537,7 +1537,7 @@
           {/if}
           {#if lowerMixerOpen}
             <QuickMixer tracks={tracksWithPeaks} trackId={selection.track} {transport} masterDb={snapshot.project.masterDb}
-              plugins={snapshot.plugins} pluginInfo={snapshot.pluginInfo} parameters={snapshot.pluginParameters}
+              revision={snapshot.project.revision} plugins={snapshot.plugins} pluginInfo={snapshot.pluginInfo} parameters={snapshot.pluginParameters}
               busy={busy || recording}
               onSelect={(track) => { sectionId = null; select(track.id, track.clips[0]?.id ?? null); }}
               onInspect={(track) => { sectionId = null; select(track.id, track.clips[0]?.id ?? null); showEditor('inspector'); }}

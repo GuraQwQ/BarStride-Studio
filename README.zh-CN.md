@@ -49,7 +49,7 @@ node .\examples\demo-project\create.mjs
 | 候选审查 | 分组开关、作用域和依赖检查、原版与候选试听、原始与增强差分、局部重做、一次撤销 |
 | 交付 | MIDI、WAV、FLAC、总混与分轨，32 位浮点请使用 WAV |
 
-![编排、鼓组卷帘、力度和轨道检查器](docs/screenshots/editor.png)
+![编排、钢琴卷帘和弦参考、底部横向设备链与轨道检查器](docs/screenshots/editor.png)
 
 ## 如何与 Agent 合作
 

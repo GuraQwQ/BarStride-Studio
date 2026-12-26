@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Check a saved connection with a silent control request and a randomized audio challenge. Add an explicit Off position to listening assistance and include local level measurements when assistance is active.
+- Compare DSP, Basic Pitch and separated stems on the same short recording. Revisit a first draft after local edits and compare end-of-window energy, accents and timbre.
+
+- Extend DSP transcription through C8, recover masked attacks and check for sustained harmonics and note releases when following voices. Run analysis again before reusing note indices or selecting a voice.
+
 ## 0.1.0-alpha.3 · Windows x64
 
 - Start maximized on first launch while preserving the title bar and taskbar, and remember window position, size and maximized state across restarts with multi-monitor bounds checks.

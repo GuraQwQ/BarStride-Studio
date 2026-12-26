@@ -441,7 +441,7 @@ export type NoteOperation =
   | { kind: 'edit'; before: Note; after: Note };
 
 export type StudioAction =
-  | { kind: 'propose_batch'; expected_revision: number; expected_candidate: string | null; groups: ({ tool: 'propose_track_instrument'; args: { track: number; instrument: string } } |
+  | { kind: 'propose_batch'; keep_first?:boolean; expected_revision: number; expected_candidate: string | null; groups: ({ tool: 'propose_track_instrument'; args: { track: number; instrument: string } } |
     {tool:'propose_audio_transcription';args:{clip:number;backend:'dsp_long';region_frames:[number,number];expected_source:string;min_confidence:number;role?:'drums';corrections:NoteCorrection[]}})[] }
   | {kind:'preflight_export';spec:RenderSpec;stems:boolean}
   | {kind:'start_candidate_preview';path:string;revision:number;review_id:string;spec:RenderSpec}
@@ -647,6 +647,7 @@ export const studio = {
   sampleSlices: (track: number, key: number, count: number, transient: boolean) =>
     invoke<{wave: AudioWaveform; cuts: number[]} | null>('studio_sample_slices', {track, key, count, transient}),
   audioWaveform: (clip: number) => invoke<AudioWaveform | null>('studio_audio_waveform', { clip }),
+  effectParameters: (track: number) => invoke<Record<string, NonNullable<Snapshot['pluginParameters']>>>('studio_effect_parameters', { track }),
   analyzeSectionHarmony: (section: number) => invoke<SectionHarmony>('studio_analyze_section_harmony', { section }),
   transport: () => invoke<Transport>('studio_transport'),
   dispatch: async (action: StudioAction, reviewId?: string | null, previous?: Snapshot | null) => {

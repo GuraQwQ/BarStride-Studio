@@ -52,6 +52,9 @@ fn tool_schema(generator: &mut SchemaGenerator) -> Schema {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct BatchRequest {
+    /// 首次追加修订时保留可切换的原稿。
+    #[serde(default)]
+    pub keep_first: bool,
     #[serde(default)]
     #[schemars(length(max = 32))]
     pub read_set: Vec<crate::studio::resource::EvidenceRef>,
@@ -176,6 +179,9 @@ impl BatchRequest {
             .as_ref()
             .map_or(&[][..], |c| c.groups.as_slice());
         let prior_count = prior.len();
+        if self.keep_first {
+            ensure(prior_count > 0 && workbench.variants.len() <= 1, "保留首稿需要正在审查的单一候选")?;
+        }
         ensure(!self.groups.is_empty(), "请提供至少一组改动")?;
         budget(
             "batch_groups",
@@ -232,8 +238,13 @@ impl BatchRequest {
             groups: sandbox.groups,
         };
         let version = workbench.version_for_candidate(&candidate)?;
+        let first = workbench.candidate.as_ref().filter(|_| self.keep_first).cloned();
         workbench.stage_batch(candidate)?;
+        if let Some(first) = first {
+            workbench.keep_first(first);
+        }
         Ok(json!({
+            "first_preserved":self.keep_first,
             "revision": workbench.project.revision,
             "candidate_version": version,
             "preview_only": true,

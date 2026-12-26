@@ -101,6 +101,7 @@ impl Settings {
                     | "delete"
                     | "discover"
                     | "test"
+                    | "test_audio"
                     | "login"
                     | "logout"
                     | "set_default"

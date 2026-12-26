@@ -41,6 +41,7 @@ pub struct ModelSelection {
 #[derive(schemars::JsonSchema, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PerceptionAssist {
+    Off,
     #[default]
     Auto,
     Light,

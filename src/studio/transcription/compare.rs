@@ -238,6 +238,17 @@ fn voice(a: &[DetectedNote], b: &[DetectedNote], role: &str, span: Range<f64>) -
         "extra_frames":extra,"wrong_frames":active-matched-absent-extra,"examples":examples})
 }
 
+// 末 150 ms 相对于同窗平均能量的变化。静音、短窗和接近噪声底的两端不作判断。
+fn tail_delta(x: &[[f64; 8]], y: &[[f64; 8]]) -> Option<f64> {
+    let level = |frames: &[[f64; 8]]| db(beat_power(frames).iter().sum());
+    if x.len() < 30 || y.len() < 30 { return None; }
+    let (a, b) = (level(x), level(y));
+    let end_a = level(&x[x.len()-15..]);
+    let end_b = level(&y[y.len()-15..]);
+    (a.min(b) > -90. && end_a.max(end_b) > -90.)
+        .then(|| rounded((end_b - b) - (end_a - a)))
+}
+
 fn assess(a: &Sound, b: &Sound, span: Range<f64>) -> Value {
     let index = |s: f64| ((s * 100.).ceil() as usize).min(a.bands.len() - HISTORY);
     let range = index(span.start)..index(span.end);
@@ -246,6 +257,7 @@ fn assess(a: &Sound, b: &Sound, span: Range<f64>) -> Value {
     let y = &b.bands[context.clone()][HISTORY..];
     let mut result = json!({"lead":voice(&a.notes,&b.notes,"lead",span.clone()),
         "bass":voice(&a.notes,&b.notes,"bass",span),
+        "tail_delta_db":tail_delta(x,y),
         "dynamics_r":correlation(&envelope(x,0..8),&envelope(y,0..8))});
     for (key, band) in [("low", 0..1), ("mid", 1..6), ("high", 7..8)] {
         result[key] = transients(
@@ -263,6 +275,9 @@ fn assess(a: &Sound, b: &Sound, span: Range<f64>) -> Value {
 
 fn advice(data: &Value) -> Vec<&'static str> {
     let mut todo = Vec::new();
+    if data["tail_delta_db"].as_f64().is_some_and(|db| db.abs() >= 4.) {
+        todo.push("复听窗口末尾的延音、停顿与下一拍起音，不要直接据此改变音长");
+    }
     for (key, text) in [
         ("lead", "分离主奏，核对争议音的八度、音长和跨拍重触发"),
         ("bass", "复听低音分轨，检查漏小节及底鼓谐波串入"),
@@ -776,7 +791,7 @@ fn compare(wb: &Workbench, q: Compare, draft: Option<&Song>) -> Result<Value> {
                 "recheck":unchanged.then(||json!({"clip":q.clip,"start_s":clip_time(left),"end_s":clip_time(right),"prompt":"逐音扒谱，复查声部、音色和鼓点"}))}));
         }
         bars.push(json!({"bar":bar,"accent_gaps":accents,"impact_gaps":impacts,"harmony":harmony,"lead":report["lead"]["pitch_agreement"],
-            "bass":report["bass"]["pitch_agreement"],"shape_mae_db":report["timbre"]["shape_mae_db"],
+            "bass":report["bass"]["pitch_agreement"],"shape_mae_db":report["timbre"]["shape_mae_db"],"tail_delta_db":report["tail_delta_db"],
             "onset_f1":[report["low"]["f1"],report["mid"]["f1"],report["high"]["f1"]]}));
     }
     summary["harmony"] = json!({"unambiguous":known,"agreement":ratio(matched,known)});
@@ -819,7 +834,7 @@ fn compare(wb: &Workbench, q: Compare, draft: Option<&Song>) -> Result<Value> {
         "start":start,"end":end,"band_edges_hz":EDGES,"summary":summary,"bars":bars,
         "voices":voices,"repair_windows":repairs,"local_recheck":local,
         "retest":{"clip":q.clip,"first_bar":q.first_bar,"last_bar":q.last_bar,"track":q.track,"measure_tracks":q.measure_tracks},
-        "limitations":["impact_gaps 按鼓轨 MIDI 36 的实际起音对比 30–130 Hz 的 0–40、40–100、100–180 ms 相对电平。peak_ms 为前 120 ms 参考与目标的低频峰位。混音含低音，不能据此认定鼓件。","accent_gaps 按整窗能量对齐，列出参考较强但目标偏弱的拍。at_s 为窗内秒，low/mid/high 为 30–130、130–4000、4000–16000 Hz 的相对差值，单位 dB。","unison_layers 同音，octave_layers 相差八度，semitones 是另一轨相对本轨的半音数。均为非鼓轨、起音相差不超过 12ms 的一对一重叠。疑似叠层先逐轨独听，保留有原音依据的加层。","旋律与低音按两版听觉检测每40毫秒比较，examples 为[窗内秒,参考音高,目标音高]。混音检测可能串声，不能充当真值。",
+        "limitations":["tail_delta_db 为末 150 ms 相对同窗平均能量的偏差，正值代表目标较强，可能含新起音，不能单独推断松键。","impact_gaps 按鼓轨 MIDI 36 的实际起音对比 30–130 Hz 的 0–40、40–100、100–180 ms 相对电平。peak_ms 为前 120 ms 参考与目标的低频峰位。混音含低音，不能据此认定鼓件。","accent_gaps 按整窗能量对齐，列出参考较强但目标偏弱的拍。at_s 为窗内秒，low/mid/high 为 30–130、130–4000、4000–16000 Hz 的相对差值，单位 dB。","unison_layers 同音，octave_layers 相差八度，semitones 是另一轨相对本轨的半音数。均为非鼓轨、起音相差不超过 12ms 的一对一重叠。疑似叠层先逐轨独听，保留有原音依据的加层。","旋律与低音按两版听觉检测每40毫秒比较，examples 为[窗内秒,参考音高,目标音高]。混音检测可能串声，不能充当真值。",
         "起音按低、中、高频能量突增配对，容差30毫秒，missing_ms 与 extra_ms 为窗内位置。频带不唯一对应鼓件。",
         "音色为归一化频谱形状偏差，动态为能量包络相关。unsupported 为缺少参考同音证据的 MIDI 起音，删除前须复听。",
         "独奏响度仅在同时有起音的2–8条可路由 MIDI 轨上默认测量。人工核对和弦歧义、音色和演奏法。"]}),
@@ -847,6 +862,16 @@ mod tests {
         assert!(impact_gap(&x[..17], &y, [-10., -10.]).is_none());
         assert!(accent_gap(beat_power(&x), beat_power(&y), [-10., -10.]).is_none());
         assert_eq!(impact_gap(&x, &y, [-10., -10.]).unwrap()["tail_db"], -10.);
+    }
+
+    #[test]
+    fn end_energy_is_relative_to_the_window() {
+        let x = [[0.1; 8]; 40];
+        let mut y = [[0.02; 8]; 40];
+        assert_eq!(tail_delta(&x, &y), Some(0.));
+        y[25..].fill([0.001; 8]);
+        assert!(tail_delta(&x, &y).unwrap() < -6.);
+        assert!(tail_delta(&x, &y[..15]).is_none());
     }
 
     #[test]

@@ -216,6 +216,15 @@ fn studio_audio_waveform(clip: u32) -> Result<Value, String> {
 }
 
 #[tauri::command]
+fn studio_effect_parameters(track: u32) -> Result<Value, String> {
+    with_session(|session| {
+        session
+            .effect_parameters(track)
+            .map_err(|error| error.to_string())
+    })
+}
+
+#[tauri::command]
 fn studio_dispatch(action: Action, review_id: Option<String>, pattern_base: Option<u64>) -> Result<Value, String> {
     with_session(|session| {
         let created = session
@@ -437,6 +446,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             studio_transport,
             studio_analyze_section_harmony,
             studio_audio_waveform,
+            studio_effect_parameters,
             studio_sample_slices,
             studio_dispatch,
             studio_drop_drum_pad,

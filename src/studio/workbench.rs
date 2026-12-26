@@ -831,6 +831,13 @@ impl Workbench {
         Ok(())
     }
 
+    // 修订稿保持当前槽位和候选摘要，首稿使用已有多方案审查与会话持久化。
+    pub(super) fn keep_first(&mut self, first: Candidate) {
+        if self.variants.len() <= 1 && let Some(current) = &self.candidate {
+            self.variants = vec![("修订稿".into(), current.clone()), ("首稿".into(), first)];
+        }
+    }
+
     pub fn install_variants(
         &mut self,
         variants: Vec<(String, Candidate)>,
@@ -857,6 +864,8 @@ impl Workbench {
             .ok_or("未找到该候选方案")?
             .1
             .clone();
+        self.check_candidate_sources(&next)?;
+        self.candidate_preview(&next)?;
         std::mem::swap(self.candidate.as_mut().ok_or("没有候选")?, &mut next);
         self.variants[self.variant].1 = next;
         self.variant = variant;
@@ -1672,7 +1681,8 @@ impl Workbench {
         group.charge(previous_cost);
         self.group_limits.check(&candidate.groups,0,[0,0])?;
         self.candidate_preview(&candidate)?;
-        self.candidate = Some(candidate);
+        let first = self.candidate.replace(candidate).expect("已检查候选");
+        self.keep_first(first);
         self.refresh_candidate_audition()
     }
 

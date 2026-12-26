@@ -2,7 +2,7 @@
   import { assistLabels, type PerceptionAssist, type PerceptionState } from './controls';
   import type { StudioAction } from '../studio';
 
-  let { state, assist, running, busy, threadId, audioAllowed, onAct }: {
+  let { state: perception, assist, running, busy, threadId, audioAllowed, onAct }: {
     state: PerceptionState;
     assist: PerceptionAssist;
     running: boolean;
@@ -14,8 +14,9 @@
 
   const levels = Object.keys(assistLabels) as PerceptionAssist[];
   const hints = {
+    off: '不自动取证，停用听音分析专属工具。原声输入仍需连接授权。',
     auto: '按子任务选档，冲突片段单独复查，结束后恢复。',
-    light: '先听选段，分开核对主线和和弦，优先提示争议位置。',
+    light: '用本地时间、电平辅助试听，扒谱时先查逐音证据。',
     standard: '结合主旋律、低音和和弦估计，按需查拍点。',
     enhanced: '细查声部、备选音高和节奏变化，定位需要复听的区间。',
   };
@@ -41,12 +42,22 @@
     compare_transcription: '参考与 MIDI 复核', match_timbre: '音色匹配与标定',
     compare_reference: '参考曲对比', inspect_plugin_parameters: '插件参数',
   };
-  const task = $derived(state.last_task ?? state);
+  const task = $derived(perception.last_task ?? perception);
   const evidence = $derived([...new Set(task.sources?.map(key => sources[key]).filter(Boolean))]);
 
-  function choose(value: PerceptionAssist) {
+  let warning = $state(false);
+  $effect(() => {
+    if (!warning) return;
+    const timer = setTimeout(() => warning = false, 6500);
+    return () => clearTimeout(timer);
+  });
+
+  async function choose(value: PerceptionAssist) {
     if (busy || value === assist) return;
-    void onAct({ kind: 'agent_control', operation: { op: 'set_perception_assist', thread_id: threadId, value } });
+    const target = threadId;
+    if (await onAct({ kind: 'agent_control', operation: { op: 'set_perception_assist', thread_id: target, value } })) {
+      warning = target === threadId && value === 'off';
+    }
   }
 </script>
 
@@ -58,12 +69,15 @@
         onclick={() => choose(level)}>{assistLabels[level]}</button>
     {/each}
   </div>
+  {#if warning && assist === 'off'}
+    <p class="assist-tip" role="status">放弃已经专门对agent优化做好的听音和专属工具可能会导致效果很差</p>
+  {/if}
   <p>{hints[assist]}</p>
   {#if task.effective}
     <div class="evidence" aria-live="polite">
-      <strong>{state.last_task ? '上次' : '本次'} · {assistLabels[task.effective]}</strong>
+      <strong>{perception.last_task ? '上次' : '本次'} · {assistLabels[task.effective]}</strong>
       <span>{task.model}</span>
-      <p>{reasons[task.reason ?? ''] ?? '本地分析'}{#if task.audio_delivered} · 已送达{#each task.delivered ?? [] as item}
+      <p>{reasons[task.reason ?? ''] ?? '本地分析'}{#if task.audio_delivered} · 音频请求完成，听辨结果另验{#each task.delivered ?? [] as item}
           <span title={`片段 ${item.excerpt.clip} · ${item.excerpt.start}–${item.excerpt.end} tick`}>{item.excerpt.source === 'reference' ? (item.excerpt.role ? '分离试听' : '原素材') : item.excerpt.source === 'original' ? '原版' : '候选'}</span>{/each}
         {:else if task.can_listen} · 尚未发送音频{/if}</p>
       {#if task.precision && tasks[task.precision.kind]}
@@ -94,7 +108,12 @@
   section { display: grid; gap: 6px; min-width: 0; font-size: 11px; color: var(--subtle); }
   header { display: flex; justify-content: space-between; padding-inline: 4px; font-weight: 600; }
   header span { font-weight: 400; }
-  .levels { display: grid; grid-template-columns: repeat(4, 1fr); gap: 2px; padding: 2px; background: var(--canvas); border-radius: 8px; }
+  .levels { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 2px; padding: 2px; background: var(--canvas); border-radius: 8px; }
+  .assist-tip { padding: 8px 10px; background: var(--surface-hover); color: var(--ink); border-radius: 6px; border-inline-start: 3px solid var(--brand-text); box-shadow: 0 3px 9px #0002; }
+  @media (prefers-reduced-motion: no-preference) {
+    .assist-tip { animation: show-tip .16s ease-out; }
+    @keyframes show-tip { from { opacity: 0; transform: translateY(4px); } }
+  }
   button { border: 1px solid transparent; background: transparent; color: var(--subtle); min-height: 26px; padding: 2px; font-size: 12px; border-radius: 6px; }
   button:hover:enabled:not([aria-pressed="true"]):not([aria-disabled="true"]) { background: var(--surface-hover); color: var(--ink); }
   button[aria-disabled="true"] { opacity: 0.48; cursor: default; }

@@ -45,9 +45,11 @@ pub enum Focus {
     Rhythm,
     Spectrum,
     Summary,
+    Guide,
 }
 #[derive(Deserialize, JsonSchema)]
 pub struct Query {
+    pub crosscheck: Option<Vec<String>>,
     pub voice_id: Option<u64>,
     pub backend: Option<String>,
     pub stem: Option<String>,
@@ -109,6 +111,7 @@ pub(crate) struct Evidence {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_track_sound: Option<(BuiltinInstrument, Option<BuiltinPreset>)>,
 }
+#[derive(Clone)]
 struct Input<'a> {
     clip: &'a AudioClip,
     start: u64,
@@ -117,7 +120,7 @@ struct Input<'a> {
     core: std::ops::Range<usize>,
     id: String,
 }
-const ALGORITHM: &str = "polyphonic-v9";
+const ALGORITHM: &str = "polyphonic-v10";
 pub(crate) fn tone_source(
     wb: &Workbench,
     clip: u32,
@@ -443,6 +446,62 @@ fn spectrum_keeps_out_of_phase_notes() {
     assert_eq!(spectrum(&silence, &[], 32768), json!([]));
 }
 impl Query {
+    // 各检测器共用一次读取的 PCM，各自保留原始序号、来源摘要与分页。
+    fn guide(&self, x: Input<'_>, song: &Song, checks: &[String]) -> Result<Value> {
+        let limit = self.limit.unwrap_or(64);
+        let offset = self.offset.unwrap_or(0);
+        ensure(x.duration() <= 16. && (1..=128).contains(&limit), "逐音指南最长 16 秒，每页 1–128 个事件")?;
+        ensure(self.backend.as_deref().is_none_or(|v| v == "dsp") && self.stem.is_none()
+            && self.follow_at_s.is_none() && self.role.is_none() && self.voice_id.is_none()
+            && self.below_confidence.is_none() && self.step_s.is_none(),
+            "guide 使用完整原声和原始时间，按需用 crosscheck 指定交叉核对来源")?;
+        ensure(checks.len() <= 3 && checks.iter().enumerate().all(|(i, s)| {
+            !checks[..i].contains(s) && (s == "mix" || neural::STEMS.contains(&s.as_str()))
+        }), "crosscheck 最多选三个不同来源，使用 mix 或分轨名")?;
+        let timing = song.timing();
+        let base = timing.seconds(x.clip.start) + x.start as f64 / x.clip.sample_rate as f64;
+        let models = neural::available();
+        let page = |input: &Input<'_>, notes: &[DetectedNote], algorithm: &str, stem: Option<&str>| {
+            let events = notes.iter().enumerate().skip(offset).take(limit).map(|(i,n)| {
+                let tick = timing.tick_at_seconds(base + n.start_s);
+                let end = timing.tick_at_seconds(base + n.end_s);
+                json!([i,n.start_s,n.end_s,n.pitch,n.velocity,n.role,n.evidence["voice"],tick,end,
+                    n.alternatives,n.evidence["alternative_voice"],n.evidence["instrument_risk"],n.confidence])
+            }).collect::<Vec<_>>();
+            json!({"algorithm":algorithm,"stem":stem,"source":input.info(),"total":notes.len(),
+                "next_offset":offset.checked_add(limit).filter(|i| *i<notes.len()),"events":events})
+        };
+        let mut dsp = x.clone();
+        prepare(&mut dsp, None, ALGORITHM)?;
+        let notes = detect(&dsp, None, None, false, None)?;
+        let mut result = page(&dsp, &notes, ALGORITHM, None);
+        let beat = x.rhythm();
+        result["rhythm"] = json!({"bpm":beat["bpm"],"confidence":beat["confidence"],
+            "tempo_candidates":beat["tempo_candidates"],"beats":beat["beats"]});
+        result["ticks_per_quarter"] = json!(crate::project::TICKS_PER_BEAT);
+        result["columns"] = json!(["index","start_s","end_s","pitch","velocity","role","voice_id",
+            "project_tick","project_end_tick","alternative_pitches","alternative_voice","risk","confidence"]);
+        let mut other = Vec::new();
+        for name in checks {
+            let stem = (name != "mix").then_some(name.as_str());
+            let backend = if name == "drums" { "dsp" } else { "basic_pitch" };
+            let algorithm = neural::algorithm(Some(backend), stem, None)?;
+            let compare = || -> Result<Value> {
+                let mut input = x.clone();
+                prepare(&mut input, stem, &algorithm)?;
+                let hits = detect(&input, Some(backend), stem, false, None)?;
+                Ok(page(&input, &hits, &algorithm, stem))
+            };
+            other.push(match compare() {
+                Ok(data) => data,
+                Err(e) => json!({"algorithm":algorithm,"stem":stem,"issue":e.to_string()}),
+            });
+        }
+        result["crosscheck"] = Value::Array(other);
+        result["models"] = models;
+        Ok(result)
+    }
+
     pub(crate) fn analyze(
         self,
         wb: &Workbench,
@@ -450,6 +509,10 @@ impl Query {
         requested: &str,
         auto: bool,
     ) -> Result<Value> {
+        if self.focus == Some(Focus::Guide) {
+            return self.guide(self.window.load(wb, song, true)?, song, self.crosscheck.as_deref().unwrap_or_default());
+        }
+        ensure(self.crosscheck.is_none(), "crosscheck 仅用于 focus=guide")?;
         if self.backend.as_deref() == Some("dsp_long") {
             return self.analyze_long(wb, song);
         }

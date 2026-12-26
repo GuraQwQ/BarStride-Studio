@@ -1,5 +1,25 @@
 # JSONL CLI
 
+## 校验听音与局部对照
+
+- 当前会话的 `set_perception_assist` 有 `auto`、`off`、`light`、`standard`、`enhanced` 五档，下个任务生效。自动档最低为轻度。关闭会停用模型的自动取证和专属听音分析工具。显式授权后的原声输入仍可用，直接调用本地 CLI 检测不受影响。轻度及以上附带时间与电平测量。模型自报听到与服务完成请求分开判断。
+- 在设置中保存支持音频输入的连接并开启听音，选择“校验音频输入”。也可用下面的请求，再轮询 `snapshot.conversation.settings`。最多两次模型请求，可能产生费用。先要求无附件时明确回答，再用合成的四个音检查实际音序，不读取工程。查看 `data.control`、`attached`、`accepted`、`reported_received`、`correct` 和逐请求 `requests`。只有 `status=verified` 表示本次通过，不能证明其他模型、其他协议或以后每次都能听到。
+
+```json
+{"op":"dispatch","action":{"kind":"agent_control","operation":{"op":"connection","request":{"op":"test_audio","id":"default"}}}}
+{"op":"analyze_transcription","clip":2,"focus":"guide","start_s":0,"end_s":8,"limit":32,"crosscheck":["mix","piano"]}
+```
+
+`guide` 在同一原声窗口返回 DSP 事件、音高与声部备选、乐器风险、实测拍点和工程 tick。按各页 `columns` 解释 `events`，起止秒相对窗口。实测速度可能为空或存在半倍速歧义。片段须在 16 秒以内，每页 1–128 项。使用原声和默认 DSP，不叠加其他筛选。省略 `crosscheck` 不运行神经模型。可选至多三个不同来源，`mix` 用 Basic Pitch，`bass`、`piano`、`vocals`、`guitar`、`other` 先分离再用 Basic Pitch，`drums` 分离后检测瞬态。每个来源有自己的 `algorithm`、`source.source_id`、`index` 和 `next_offset`，使用共同的 offset 推进直到所有来源读完。子项失败仅返回该项的 `issue`。不同来源的检测索引不可互换。分轨试听仍用 `render_source`。
+
+`compare_transcription` 的 `summary` 和各小节 `tail_delta_db` 给出末 150 ms 相对同窗平均能量的差异，正值表示目标更强。短窗或信号不足时为空。它也会受到新起音影响。模型在同一制作任务首次对照暂存稿后继续追加修改，会保留首稿。按相同参考、目标轨和范围复测可读 `first_pass`。直接追加 `propose_batch` 时传 `keep_first:true` 和当前版本，要求已有单一候选。用 `inspect_candidate.variants` 取得方案编号，再用 `dispatch` 的 `select_variant` 切换。改动均在候选内，最终仍需用户试听确认。
+
+## 复音与声部
+
+默认 `dsp` 的检测版本为 `polyphonic-v10`。音高搜索至 MIDI 108，受素材采样率限制。主线可跨入高音区，弱音补检和短余响接线仍可能误判。钟琴等音色的发声与谱面可能相差八度，慢起音也会偏离按键时间。先核对独立分轨或局部原声。用 `verify_transcription` 核对参考 MIDI 时仍按原音高和原起音评分。
+
+单窗与 `dsp_long` 的来源随检测版本改变，长曲会重新计算旧块。升级后先重新分析，再用同次结果的 `source_id`、`voice_id` 和检测序号提案。
+
 ## 选区修订、试听与本机预检
 
 - 在 `analyze_long` 或 `analyze_transcription` 的 `dsp_long` 分析完成后，用完整的 `source_id` 与原始检测序号提交 `propose_audio_transcription`。可选 `region_frames` 为相对片段的两个整数采样帧，含起点、不含终点。仅取选区内起音，持续至右界的音符在此截断。修订的 `start_s`、`end_s` 以片段开头为零，跨 30 秒分块时也不重置。使用 `corrections` 的 index 修改或删除检测事件，省略 index 补音。引用失效或越界时整组拒绝。结果进入候选。单组新轨默认按选区独听原声与修订轨。

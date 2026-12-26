@@ -498,7 +498,7 @@ impl Client {
         };
         if name == "inspect_song_overview" { result = super::agent::memory_view(result, memory); }
         if sandbox.pending().0.len() != before || (writing && sandbox.has_variants()) {
-            if let Err(error) = sandbox.publish(session) {
+            if let Err(error) = sandbox.publish(session, false) {
                 self.tools = None;
                 return Err(error);
             }
@@ -526,7 +526,7 @@ impl Client {
                 let count = sandbox.pending().0.len();
                 data = sandbox.finish_mix(&session.workbench, &job, data)?;
                 if sandbox.pending().0.len() != count {
-                    if let Err(error) = sandbox.publish(session) {
+                    if let Err(error) = sandbox.publish(session, false) {
                         self.tools = None;
                         return Err(error);
                     }

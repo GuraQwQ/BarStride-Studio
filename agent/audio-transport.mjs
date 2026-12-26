@@ -57,3 +57,41 @@ export function reviewJudgment(text, encoding) {
   if (encoding === "pcm16" && /声像|左[右侧声]|右[侧声]|立体声|\b(left|right|pan|stereo)\b/i.test(judgment)) return uncertain;
   return { status, judgment: judgment.trim(), at_s };
 }
+
+// 两条试听渲染路径均写入固定 44 字节头的 PCM16，按实际发送的增益测整段电平。
+export function attachmentLevel(wav, source) {
+  const size = wav.length - 44;
+  if (!source || size <= 0 || size % 2 || wav.toString("ascii", 0, 4) !== "RIFF" ||
+      wav.toString("ascii", 8, 12) !== "WAVE" || wav.toString("ascii", 12, 16) !== "fmt " ||
+      wav.readUInt32LE(16) !== 16 || wav.readUInt16LE(20) !== 1 || wav.readUInt16LE(34) !== 16 ||
+      wav.toString("ascii", 36, 40) !== "data" || wav.readUInt32LE(40) !== size) throw new Error("缺少有效的 PCM16 测量，已停止发送音频。");
+  const bins = [0, 0, 0, 0];
+  let peak = 0, sum = 0;
+  for (let i = 44; i < wav.length; i += 2) {
+    const value = wav.readInt16LE(i) / 32768;
+    peak = Math.max(peak, Math.abs(value));
+    sum += value * value;
+    bins[Math.floor((i - 44) * 4 / size)] += value * value;
+  }
+  const level = power => +Math.sqrt(power).toFixed(6);
+  return { source, rms: level(sum / (size / 2)), peak: +peak.toFixed(6),
+    quarter_rms: bins.map(x => level(x * 8 / size)) };
+}
+
+// 匿名试听作为独立用户输入，没有工具回执、工程路径或版本名。
+export function attachBlind(payload, protocol, parts, encoding) {
+  if (protocol === "responses" && Array.isArray(payload.input)) {
+    payload.input.push({ role: "user", content: parts.flatMap(({ label, data }) => [
+      { type: "input_text", text: label }, audioPart(data, encoding),
+    ]) });
+  } else if (protocol === "chat-completions" && Array.isArray(payload.messages)) {
+    payload.messages.push({ role: "user", content: parts.flatMap(({ label, data }) => [
+      { type: "text", text: label }, { type: "input_audio", input_audio: { data, format: "wav" } },
+    ]) });
+  } else if (Array.isArray(payload.contents)) {
+    payload.contents.push({ role: "user", parts: parts.flatMap(({ label, data }) => [
+      { text: label }, { inlineData: { mimeType: "audio/wav", data } },
+    ]) });
+  } else return false;
+  return true;
+}

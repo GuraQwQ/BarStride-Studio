@@ -42,7 +42,13 @@
   const canDiscover = $derived(Boolean((form.provider.trim() || form.providerModule?.trim()) && (form.provider !== 'openai-compatible' || form.baseUrl?.trim())));
   const canSave = $derived(Boolean(form.name.trim() && canDiscover && form.model.trim()));
   const requiresAnswer = $derived(Boolean(authPrompt?.id));
-  const operationLabels: Record<string, string> = { list: '正在读取模型连接', save: '正在保存连接', delete: '正在删除连接', test: '正在测试连接', discover: '正在读取模型目录', login: '等待授权', logout: '正在退出授权', set_default: '正在修改默认连接' };
+  const operationLabels: Record<string, string> = { list: '正在读取模型连接', save: '正在保存连接', delete: '正在删除连接', test: '正在测试连接', test_audio: '正在校验无附件对照与随机提示音', discover: '正在读取模型目录', login: '等待授权', logout: '正在退出授权', set_default: '正在修改默认连接' };
+  const audioResult: Record<string, string> = {
+    verified: '本次四音顺序正确', disabled: '请先保存听音授权', unsupported: '当前连接不支持此校验',
+    invalid_control: '无附件时模型仍作答，无法验证', control_failed: '无附件请求失败',
+    audio_failed: '音频请求未正常完成', not_received: '模型报告未收到音频',
+    permission_changed: '听音授权已变更', unverified: '未正确识别音序',
+  };
   const perform = (operation: AgentControl) => onAct({ kind: 'agent_control', operation });
   const request = (value: AgentConnectionRequest) => perform({ op: 'connection', request: value });
 
@@ -219,6 +225,11 @@
       }}>发现模型</button>
       {#if selected}
         <button type="button" disabled={disabled} onclick={() => request({ op: 'test', id: selected.id, model: form.model.trim() || undefined })}>测试已保存连接</button>
+        {#if selected.audioListening}
+          <button type="button" disabled={disabled || !form.audioListening}
+            title="最多两次模型请求，只使用合成提示音，不发送工程"
+            onclick={() => request({ op: 'test_audio', id: selected.id, model: form.model.trim() || undefined })}>校验音频输入</button>
+        {/if}
       {/if}
     </div>
   </form>
@@ -274,6 +285,10 @@
 
   {#if status?.running}<p class="message" role="status">{operationLabels[status.operation ?? ''] ?? '正在处理连接'}</p>
   {:else if status?.error || (error && open)}<p class="message error-text" role="alert">{status?.error || error}</p>
+  {:else if status?.operation === 'test_audio' && status.data?.id === form.id}
+    <p class="message" role="status">{status.data.model} · {audioResult[status.data.status ?? ''] ?? '未验证'}
+      <small>本地轻度辅助 · {status.data.accepted ? '音频请求完成' : status.data.attached ? '已装配音频' : '未附音频'}{status.data.ok ? '' : '。请使用本地分析'}</small>
+    </p>
   {:else if status?.operation === 'test' && status.data?.ok && status.data.id === form.id}
     <p class="message" role="status">连接测试通过 · {status.data.model || form.model}
       {#if status.data.usage?.input != null && status.data.usage.output != null}

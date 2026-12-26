@@ -1125,7 +1125,7 @@ impl Conversation {
                     if let Some(sandbox)=run.sandbox.as_mut() {
                         use super::agent_workflow::PerceptionAssist::*;
                         sandbox.assist = match effective {
-                            Some(Light) => "light", Some(Standard) => "standard", Some(Enhanced) => "enhanced", _ => "auto",
+                            Some(Off) => "off", Some(Light) => "light", Some(Standard) => "standard", Some(Enhanced) => "enhanced", _ => "auto",
                         };
                     }
                     for evidence in &mut run.review_evidence { evidence.delivered(&delivered_calls); }

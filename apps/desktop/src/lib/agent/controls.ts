@@ -9,7 +9,7 @@ export type AgentModel = {
 };
 
 export type PerceptionProfile = {
-  protocol: string; recommended: Exclude<PerceptionAssist, 'auto'>;
+  protocol: string; recommended: Exclude<PerceptionAssist, 'auto' | 'off'>;
   benchmark?: { suite: string; correct: number; total: number };
 };
 export type AgentConnection = {
@@ -37,7 +37,7 @@ export type AgentConnectionRequest =
   | { op: 'save'; connection: ConnectionDraft; makeDefault?: boolean }
   | { op: 'discover'; connection: ConnectionDraft }
   | { op: 'delete' | 'login' | 'logout' | 'set_default'; id: string }
-  | { op: 'test'; id: string; model?: string };
+  | { op: 'test' | 'test_audio'; id: string; model?: string };
 
 export type AgentUsage = {
   task_id?: number | null; request_id?: string | number | null;
@@ -108,11 +108,11 @@ export type AgentGoal = {
 
 export type AgentSettingsState = {
   running: boolean; operation?: string | null; error?: string | null;
-  data?: (Partial<AgentConnections> & {id?: string | null; models?: AgentModel[]; ok?: boolean; model?: string; usage?: AgentUsage}) | null;
+  data?: (Partial<AgentConnections> & {id?: string | null; models?: AgentModel[]; ok?: boolean; model?: string; usage?: AgentUsage; status?: string; attached?: boolean; accepted?: boolean; control?: boolean | null; correct?: boolean | null; reported_received?: boolean | null; requests?: AgentUsage[]}) | null;
   auth_prompt?: AuthPrompt | null;
 };
 
-export const assistLabels = { auto: '自动', light: '轻度', standard: '标准', enhanced: '增强' };
+export const assistLabels = { auto: '自动', off: '关闭', light: '轻度', standard: '标准', enhanced: '增强' };
 export type PerceptionAssist = keyof typeof assistLabels;
 export type PerceptionTask = {
   requested: PerceptionAssist;

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomInt, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -6,6 +6,7 @@ import { createModels } from "@earendil-works/pi-ai";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import { registerLazyOAuthFlows } from "@earendil-works/pi-ai/lazy-oauth";
 import { ConfigError, connectionFields, credentialStore, protectedCredential, readConnections, updateConnections } from "./connections.mjs";
+import { attachBlind, attachmentLevel } from "./audio-transport.mjs";
 import { observeUsage } from "./conversation.mjs";
 
 export { ConfigError };
@@ -146,6 +147,88 @@ async function discover(config, signal, enteredKey) {
   return (models.length ? models : catalog.getModels(provider.id)).map(modelFields);
 }
 
+// 合成校验不读取工程。每个音持续半秒，随后留半秒空白，等响避免电平泄露顺序。
+function calibration() {
+  const order = [1, 2, 3, 4];
+  for (let i = order.length - 1; i > 0; i--) {
+    const j = randomInt(i + 1);
+    [order[i], order[j]] = [order[j], order[i]];
+  }
+  const rate = 16000;
+  const size = 4 * rate * 2;
+  const wav = Buffer.alloc(44 + size);
+  wav.write("RIFF");
+  wav.writeUInt32LE(size + 36, 4);
+  wav.write("WAVEfmt ", 8);
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(rate, 24);
+  wav.writeUInt32LE(rate * 2, 28);
+  wav.writeUInt16LE(2, 32);
+  wav.writeUInt16LE(16, 34);
+  wav.write("data", 36);
+  wav.writeUInt32LE(size, 40);
+  order.forEach((rank, i) => {
+    const hz = 160 * 2 ** (rank - 1);
+    for (let j = 0; j < rate / 2; j++) {
+      wav.writeInt16LE(Math.round(12000 * Math.sin(2 * Math.PI * hz * j / rate)), 44 + (i * rate + j) * 2);
+    }
+  });
+  return { wav, answer: order.join("") };
+}
+
+async function testAudio(binding, signal) {
+  const { model, models, options, configurePayload, audioTransport } = binding;
+  const protocol = model.api === "openai-responses" ? "responses"
+    : model.api === "openai-completions" ? "chat-completions" : model.api;
+  const result = { id: binding.connection, model: model.id, protocol, assist: "light", ok: false,
+    attached: false, accepted: false, reported_received: null, control: null, correct: null, requests: [] };
+  if (!binding.audioAuthorized) return { ...result, status: "disabled" };
+  if (!binding.attachAudio || binding.customProvider) return { ...result, status: "unsupported" };
+  const { wav, answer } = calibration();
+  const level = attachmentLevel(wav, "calibration");
+  const content = `仅在实际收到音频时按先后写出四个音的高低排名，1 最低，4 最高。只答四位数字。未收到只答 NONE。本地提示：每秒一个音，峰值 ${level.peak.toFixed(2)}，RMS ${level.rms.toFixed(2)}，电平无法确定音高。`;
+  for (const listen of [false, true]) {
+    if (!await binding.audioAllowed()) return { ...result, status: "permission_changed" };
+    const context = { messages: [{ role: "user", content, timestamp: Date.now() }] };
+    const measurement = observeUsage(model, context, "connection_test", value => result.requests.push(value));
+    const timeout = AbortSignal.timeout(30000);
+    const request = models.completeSimple(model, context, {
+      ...options, signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      maxTokens: Math.min(model.maxTokens, 512), timeoutMs: 30000, maxRetries: 0,
+      onProviderStreamEvent: measurement.onProviderStreamEvent,
+      onPayload: async payload => {
+        const body = await configurePayload?.(payload) ?? payload;
+        if (listen) {
+          if (!await binding.audioAllowed()) throw new ConfigError("听音授权已变更");
+          result.attached = attachBlind(body, protocol, [{ label: "校验音", data: wav.toString("base64") }], audioTransport);
+          if (!result.attached) throw new ConfigError("当前连接无法装配音频");
+        }
+        return body;
+      },
+    });
+    // 部分兼容接口在流中断后仍等待终止帧，超时须能退出设置操作。
+    const reply = await Promise.race([request, new Promise(resolve =>
+      timeout.addEventListener("abort", () => resolve(null), { once: true }))]);
+    signal?.throwIfAborted();
+    if (!reply) return { ...result, status: listen ? "audio_failed" : "control_failed" };
+    measurement.finish(reply);
+    if (reply.stopReason !== "stop") return { ...result, status: listen ? "audio_failed" : "control_failed" };
+    const text = reply.content.filter(p => p.type === "text").map(p => p.text).join("").trim();
+    if (!listen) {
+      result.control = text === "NONE";
+      if (!result.control) return { ...result, status: "invalid_control" };
+    } else {
+      result.accepted = result.attached;
+      result.reported_received = text === "NONE" ? false : /^(?!.*(.).*\1)[1-4]{4}$/.test(text) ? true : null;
+      result.correct = text === answer;
+      result.ok = result.accepted && result.correct;
+    }
+  }
+  return { ...result, status: result.ok ? "verified" : result.reported_received === false ? "not_received" : "unverified" };
+}
+
 export async function manageConnection(operation, interaction) {
   const { signal } = interaction;
   const store = await readConnections();
@@ -208,6 +291,10 @@ export async function manageConnection(operation, interaction) {
         model: typed.model || previous?.model || "models" }, previous?.id ?? "discovery") : previous;
       const enteredKey = typeof typed?.apiKey === "string" && typed.apiKey.trim() ? typed.apiKey.trim() : undefined;
       return { id: previous?.id ?? null, models: await discover(source, signal, enteredKey) };
+    }
+    case "test_audio": {
+      if (!config) throw new ConfigError("未找到模型连接。");
+      return testAudio(await loadModel({ connection: config.id, model: operation.model, signal }), signal);
     }
     case "test": {
       if (!config) throw new ConfigError("未找到模型连接。");

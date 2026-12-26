@@ -49,7 +49,7 @@ Press **Ctrl+,** and select **English** in the first language menu. Click **Rest
 | Review | Inspect grouped changes and their scope, audition A/B and raw or enhanced differences, reject individual groups, or request a local revision. |
 | Deliver | Export MIDI, WAV, FLAC, mixdowns and stems. Choose WAV for 32-bit floating point. |
 
-![Drum pattern, velocities and channel inspector in the editor](docs/screenshots/editor-en.png)
+![Arrangement, piano roll with chord-tone guide, horizontal device chain and track inspector](docs/screenshots/editor-en.png)
 
 ## Work with an Agent
 

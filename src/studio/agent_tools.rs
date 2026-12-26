@@ -209,6 +209,7 @@ pub(super) struct Sandbox {
     song: Song,
     groups: Vec<CandidateGroup>,
     alternatives: Vec<(String, Candidate)>,
+    first_comparison: Option<(usize, Value)>,
     clip: Option<u32>,
     anchor: Option<Range<u32>>,
     section: Option<u32>,
@@ -243,6 +244,7 @@ impl Sandbox {
             song: song.clone(),
             groups: Vec::new(),
             alternatives: Vec::new(),
+            first_comparison: None,
             clip,
             anchor: range,
             section,
@@ -269,18 +271,21 @@ impl Sandbox {
         if self.groups.is_empty() {
             return Vec::new();
         }
-        vec![(
-            "主方案".into(),
-            Candidate {
-                groups: self.groups,
-            },
-        )]
+        if let Some((count, _)) = self.first_comparison && count < self.groups.len() {
+            let first = Candidate { groups: self.groups[..count].to_vec() };
+            return vec![("修订稿".into(), Candidate { groups: self.groups }), ("首稿".into(), first)];
+        }
+        vec![("主方案".into(), Candidate { groups: self.groups })]
     }
 
-    pub(super) fn publish(&mut self, session: &mut super::session::StudioSession) -> Result<()> {
+    pub(super) fn publish(&mut self, session: &mut super::session::StudioSession, manual_revision: bool) -> Result<()> {
         let wb = &mut session.workbench;
         if self.alternatives.is_empty() {
+            let preserve = manual_revision || self.first_comparison.as_ref()
+                .is_some_and(|(count, _)| *count < self.groups.len());
+            let first = wb.candidate.as_ref().filter(|_| preserve && wb.variants.len() <= 1).cloned();
             wb.stage_batch(Candidate { groups: self.groups.clone() })?;
+            if let Some(first) = first { wb.keep_first(first); }
         } else {
             wb.install_variants(self.alternatives.clone(), false)?;
         }
@@ -911,7 +916,22 @@ impl Sandbox {
                 ensure(workbench.project.revision==self.base.revision,"工程已修改，请重新核对")?;
                 let q:super::transcription::Compare=read(args)?;
                 if let Some(song)=self.staged_song(){
-                    super::transcription::compare_staged(workbench,q,song)
+                    let mut report = super::transcription::compare_staged(workbench,q,song)?;
+                    if report["staged"] == true {
+                        // 仅复用同一首稿、参考片段、时间范围和目标轨的测量。
+                        let key = ["clip", "track", "start", "end"];
+                        if let Some((count, first)) = &self.first_comparison {
+                            if key.iter().all(|&k| first[k] == report[k]) && *count < self.groups.len() {
+                                report["first_pass"] = first.clone();
+                            }
+                        } else {
+                            let mut view = json!({"summary":report["summary"],"bars":report["bars"]});
+                            for k in key { view[k] = report[k].clone(); }
+                            self.first_comparison = Some((self.groups.len(), view));
+                            report["first_saved"] = json!(true);
+                        }
+                    }
+                    Ok(report)
                 }else{
                     super::transcription::compare_project(workbench,q)
                 }
