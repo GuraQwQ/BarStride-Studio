@@ -916,7 +916,7 @@ impl ExportJob {
         let result = (|| -> Result<()> {
             super::project_assets::AssetScan::new(&wb.engine, &wb.path).update(&mut song, false);
             super::audio_plan::hash(&song, &self.files[0].file)?;
-            wb.commit(song, super::workbench::History::New("选区渲染回轨".into()), false)
+            wb.commit(song, super::workbench::History::New("将选区并轨".into()), false)
         })();
         if let Err(error) = result {
             let _ = fs::remove_file(&self.path);
@@ -959,8 +959,14 @@ impl StudioSession {
         let draft = wb.candidate.as_ref().ok_or("请先恢复候选")?;
         ensure(draft.groups.iter().any(|g|g.enabled), "请启用要试听的改动")?;
         wb.check_candidate_sources(draft)?;
-        let preview = wb.candidate_preview(draft)?;
+        let mut preview = wb.candidate_preview(draft)?;
+        let isolated = wb.audition_solo && wb.transcription_reference(draft).is_some();
+        if isolated {
+            let tracks = preview.tracks.iter().filter(|t| t.id >= wb.project.next_id).map(|t| t.id).collect();
+            Workbench::isolate_tracks(&mut preview, &tracks);
+        }
         let mut job = ExportJob::start(wb,path,spec,false,false,None,Some((&preview,review_id)))?;
+        if isolated { job.warnings.push("仅导出复刻声部，未叠加原录音。".into()); }
         job.warnings.push("此文件为待审候选试听，尚未采纳到正式工程。".into());
         self.export_job=Some(job);
         Ok(())

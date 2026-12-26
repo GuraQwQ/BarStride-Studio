@@ -933,7 +933,7 @@ impl Engine {
             let name = file.file_name();
             let Some(name) = name.to_str() else { continue; };
             if file.file_type()?.is_file() && (name.strip_suffix(".wav").is_some_and(|stem| stem.len() == 16 && stem.bytes().all(|byte| byte.is_ascii_hexdigit()))
-                || name.strip_suffix(".notes").is_some_and(|stem| stem.len()==64 && stem.bytes().all(|byte|byte.is_ascii_hexdigit()))) {
+                || name.strip_suffix(".notes").or_else(||name.strip_suffix(".sections")).is_some_and(|stem| stem.len()==64 && stem.bytes().all(|byte|byte.is_ascii_hexdigit()))) {
                 paths.push(file.path());
             }
         }

@@ -105,6 +105,7 @@ pub enum Action {
     SetProjectMemory { revision: u32, memory: Vec<String> },
     AuditionDifference { #[serde(default)] mode: super::analysis::DifferenceMode },
     CancelDifference,
+    RevertTranscriptionRegion { group: u32, start: u32, end: u32 },
     EditHummingCandidate { group: u32, operations: Vec<NoteOperation> },
     CleanStretchCache,
     CleanProjectAssets,
@@ -1197,7 +1198,7 @@ impl StudioSession {
         if matches!(&action,
             Action::EditCandidateNotes { .. } | Action::Accept | Action::DeliverGoal{..} | Action::Discard | Action::RegenerateCandidate | Action::ToggleCandidateGroup {..}
             | Action::ToggleCandidateSection {..} | Action::SelectVariant {..}
-            | Action::RedoCandidateArrangement {..} | Action::EditHummingCandidate {..}
+            | Action::RedoCandidateArrangement {..} | Action::EditHummingCandidate {..} | Action::RevertTranscriptionRegion {..}
             | Action::Audition {..} | Action::AuditionDifference {..} | Action::AuditionHumming {..} | Action::InspectTranscriptionNote {..}
             | Action::SetAuditionRange {..} | Action::SetAuditionSolo {..} | Action::ToggleAuditionPlayback
             | Action::ReviewCandidate {..} | Action::Send {replace:true,..}
@@ -1439,7 +1440,15 @@ impl StudioSession {
                 ensure(!self.conversations.busy(), "请先结束当前制作任务")?;
                 return workbench.transcribe_audio(clip, track).map(|()| None);
             }
-            Action::EditHummingCandidate { group, operations } => return workbench.edit_humming_candidate(group, operations).map(|()| None),
+            edit @ (Action::EditHummingCandidate { .. } | Action::RevertTranscriptionRegion { .. }) => {
+                match edit {
+                    Action::EditHummingCandidate { group, operations } => workbench.edit_humming_candidate(group, operations)?,
+                    Action::RevertTranscriptionRegion { group, start, end } => workbench.revert_transcription_region(group, start..end)?,
+                    _ => unreachable!(),
+                }
+                self.conversations.candidate_owner_mut(workbench).save_draft(workbench)?;
+                return Ok(None);
+            }
             Action::AuditionHumming { group } => return workbench.audition_humming(group).map(|()| None),
             Action::InspectTranscriptionNote { group, note, listen } => return workbench.inspect_transcription_note(group,note,listen).map(|()| None),
             Action::ImportUserSfz { track, path } => return workbench.import_user_sfz(track, &path).map(|()| Some(track)),

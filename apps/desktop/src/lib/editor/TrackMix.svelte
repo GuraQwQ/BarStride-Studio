@@ -91,7 +91,7 @@
 
 <div class="track-mix" class:strip>
   {#if strip}
-    <select class="write-mode" aria-label="自动化录制模式" title="非循环播放时写入。Touch 松手回读，Latch 持续至停止" bind:value={write} disabled={busy}>
+    <select class="write-mode" aria-label="自动化录制模式" use:hint={{ title: '自动化录制模式', detail: 'Read 读取 · Touch 触控写入 · Latch 保持写入' }} bind:value={write} disabled={busy}>
       <option value="read">Read</option><option value="touch">Touch</option><option value="latch">Latch</option>
     </select>
     <div class="strip-pan">

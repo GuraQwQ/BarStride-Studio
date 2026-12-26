@@ -328,7 +328,7 @@ pub(super) const PROFILES: &[InstrumentProfile] = &[
     },
     InstrumentProfile {
         timbre_tags: &["electronic", "fm", "bell"],
-        ..sampled("builtin:keyboard/fm_keys", "FM电钢琴", BuiltinInstrument::FmKeys,
+        ..sampled("builtin:keyboard/fm_keys", "FM 电钢琴", BuiltinInstrument::FmKeys,
             "keyboard", [12, 96], [40, 84], "percussive", "natural_decay")
     },
     InstrumentProfile {

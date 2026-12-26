@@ -143,6 +143,8 @@ pub(super) struct Milestone {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     audio_plan: Option<super::audio_plan::AudioPlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    reconstruction: Option<super::transcription::Reconstruction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     audio_sources: Option<String>,
     pub criterion: String,
 }
@@ -177,11 +179,13 @@ pub(super) enum MilestoneAction {
     TrackMix,
     MidiExpression,
     AudioPlan,
+    Reconstruction,
 }
 
 impl Milestone {
     fn normalize(&mut self) {
         self.audio_sources = None;
+        if !matches!(self.action, MilestoneAction::Reconstruction) { self.reconstruction = None; }
         if !matches!(self.action, MilestoneAction::AudioPlan) { self.audio_plan = None; }
         // 兼容接口可能填充未使用的可选字段，计划只记录所选动作的参数。
         if !matches!(self.action, MilestoneAction::DrumFill | MilestoneAction::BassTransition | MilestoneAction::VoiceLeading) {
@@ -225,7 +229,7 @@ impl Milestone {
             (MilestoneAction::Arrangement, _, _) => Err("编曲步骤须指定一个段落".into()),
             (MilestoneAction::MidiExpression, Some(section), None) => Ok(vec![section]),
             (MilestoneAction::MidiExpression, _, _) => Err("MIDI 表情步骤须指定一个段落".into()),
-            (MilestoneAction::TrackInstrument | MilestoneAction::TrackMix | MilestoneAction::AudioPlan, None, None) => Ok(Vec::new()),
+            (MilestoneAction::TrackInstrument | MilestoneAction::TrackMix | MilestoneAction::AudioPlan | MilestoneAction::Reconstruction, None, None) => Ok(Vec::new()),
             (_, None, Some([first, second])) if first != second && self.parts.is_none() => {
                 Ok(vec![first, second])
             }
@@ -274,6 +278,12 @@ impl Milestone {
     fn groups(&self, workbench: &Workbench, song: &Song, style: ArrangementStyle) -> Result<Candidate> {
         let targets = self.targets()?;
         let kind = match self.action {
+            MilestoneAction::Reconstruction => {
+                let request = self.reconstruction.as_ref().ok_or("复刻步骤需要 reconstruction")?;
+                ensure(self.audio_sources.as_deref() == Some(request.sources(song)?.as_str()),
+                    "复刻素材或时间图已变化，请重新拟定步骤")?;
+                return request.build(workbench, song);
+            }
             MilestoneAction::AudioPlan => {
                 let plan = self.audio_plan.as_ref().ok_or("音频步骤需要 audio_plan")?;
                 ensure(self.audio_sources.as_deref() == Some(plan.sources(&workbench.project)?.as_str()),
@@ -398,6 +408,10 @@ impl Plan {
             )?;
             let targets = milestone.targets()?;
             match milestone.action {
+                MilestoneAction::Reconstruction => {
+                    ensure(selected_clip.is_none(), "请从整个工程或小节范围拟定复刻计划")?;
+                    milestone.audio_sources = Some(milestone.reconstruction.as_ref().ok_or("复刻步骤需要 reconstruction")?.sources(song)?);
+                }
                 MilestoneAction::AudioPlan => {
                     ensure(selected_clip.is_none(), "请从整个工程或小节范围拟定音频编排")?;
                     let plan = milestone.audio_plan.as_ref().ok_or("音频步骤需要 audio_plan")?;
@@ -446,7 +460,7 @@ impl Plan {
             meter: (song.time_sig_num, song.time_sig_den),
             timing_points: song.timing_points.clone(),
         };
-        if plan.spec.milestones.iter().any(|m| m.audio_plan.is_some()) {
+        if plan.spec.milestones.iter().any(|m| m.audio_plan.is_some() || m.reconstruction.is_some()) {
             let mut preview = Candidate { groups: Vec::new() };
             for index in 0..plan.spec.milestones.len() {
                 preview = plan.advance(workbench, &preview, index, None)?;
@@ -486,7 +500,7 @@ impl Plan {
             .unwrap_or(0);
         let style = style.or(milestone.arrangement_style).unwrap_or_default();
         for mut group in milestone.groups(workbench, &projected, style)?.groups {
-            if matches!(milestone.action,MilestoneAction::AudioPlan) && let Some(range)=&self.audio_range {
+            if matches!(milestone.action,MilestoneAction::AudioPlan | MilestoneAction::Reconstruction) && let Some(range)=&self.audio_range {
                 group.write_scope=Some(super::candidate::WriteScope{track:None,clip:None,range:Some(range.clone()),notes:vec![]});
                 group.check_initial_scope(&projected)?;
             }

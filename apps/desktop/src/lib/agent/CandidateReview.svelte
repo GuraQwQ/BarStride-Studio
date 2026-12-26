@@ -125,6 +125,13 @@
           {#if group.issue && group.enabled}<p class="group-issue" role="status">{group.issue}</p>{/if}
           {#if group.transcriptionEvidence}
             {@const e = group.transcriptionEvidence}
+            {#if e.instrument}<p>{e.instrument}{e.performance?.pedal?' · 踏板':''}{e.performance?.bend?' · 弯音':''}{e.performance?.dynamics?' · 表情':''}</p>{/if}
+            {#if candidate.variant===0 && candidate.variants[1]?.title==='首稿' && group.enabled}
+              {@const start=Math.max(group.start,auditionConfig?.start ?? group.start)}
+              {@const end=Math.min(group.end,auditionConfig?.end ?? group.end)}
+              <button class="plain" disabled={busy || !candidate.fresh || start>=end}
+                onclick={()=>onAct({kind:'revert_transcription_region',group:group.id,start,end})}>{start===group.start && end===group.end?'按首稿恢复此声部':'按首稿恢复试听区间'}</button>
+            {/if}
             <p>原素材 {((e.start_frame+(e.region_frames?.[0]??0))/e.sample_rate).toFixed(2)}–{((e.region_frames?e.start_frame+e.region_frames[1]:e.end_frame)/e.sample_rate).toFixed(2)} 秒{#if e.low_confidence && e.algorithm !== 'yin-v1'} · {e.low_confidence} 个低置信检测{/if}</p>
           {/if}
           {#if group.rationale}<p>{group.rationale}</p>{/if}
@@ -281,7 +288,7 @@
             use:hint={{ title: '增强差分', detail: '将差分峰值调到 −1.94 dBFS，便于辨认细节' }}
             onclick={() => onAct({ kind: 'audition_difference', mode: 'enhanced' })}>增强差分</button>
         </div>
-        <button type="button" class="act-btn solo-btn" disabled={!canApply} aria-pressed={auditionSolo} aria-label="仅试听受影响轨"
+        <button type="button" class="act-btn solo-btn" disabled={!canApply} aria-pressed={auditionSolo} aria-label="仅听改动轨"
           use:hint={{ title: '仅听改动轨', detail: '试听时独奏有改动的轨道，隔离其余背景轨', shortcut: 'S' }}
           onclick={() => onAct({ kind: 'set_audition_solo', enabled: !auditionSolo })}>
           <span class="ab-tag mono">S</span>仅听改动轨
@@ -295,7 +302,7 @@
         </button>
         <div class="decision-primary">
           <button type="button" class="act-btn discard-btn" disabled={busy}
-            use:hint={{ title: '放弃候选', detail: '丢弃当前待审候选，工程保持原状' }}
+            use:hint={{ title: '放弃候选', detail: '放弃当前待审候选，工程保持原状' }}
             onclick={() => onAct({ kind: 'discard' })}>
             <Icon name="close" size={13} />放弃
           </button>

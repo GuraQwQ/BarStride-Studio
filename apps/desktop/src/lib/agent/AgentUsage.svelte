@@ -111,7 +111,7 @@
         <div><dt>输出</dt><dd>{@render measurement(totals.output)}</dd></div>
         <div><dt>缓存读取</dt><dd>{@render measurement(totals.read)}</dd></div>
         <div><dt>缓存写入</dt><dd>{@render measurement(totals.write)}</dd></div>
-        <div><dt>缓存命中率</dt><dd>{rate(cache.value)} <small class="coverage">{cache.count}/{records.length} 次输入字段齐全</small></dd></div>
+        <div><dt>缓存命中率</dt><dd>{rate(cache.value)} <small class="coverage">{cache.count}/{records.length} 次含完整输入统计</small></dd></div>
         <div><dt>费用估算</dt><dd>{@render measurement(totals.cost, true)}</dd></div>
       </dl>
       <details>

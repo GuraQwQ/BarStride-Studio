@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { t, assistText } from '../i18n.svelte';
   import { onDestroy, tick as afterUpdate } from 'svelte';
   import { cubicOut } from 'svelte/easing';
   import { fly } from 'svelte/transition';
@@ -130,7 +131,7 @@
   const hasUsage = $derived(telemetry.totalTokens != null || telemetry.contextTokens != null);
   const assist = $derived(conversation.perception.next_requested ?? conversation.perception.requested);
   const assistLabel = $derived(assist === 'auto' && conversation.perception.effective && conversation.perception.requested === 'auto'
-    ? `自动 · ${assistLabels[conversation.perception.effective]}` : assistLabels[assist]);
+    ? `${t("自动")} · ${assistText(assistLabels[conversation.perception.effective])}` : assistText(assistLabels[assist]));
   const queuedAssist = $derived(running && assist !== conversation.perception.requested);
   const thinkingLabel = $derived(thinkingLevels.find(item => item.value === agentSelection.thinking)?.label ?? '随连接');
   const tips = [
@@ -459,7 +460,7 @@
     if (conversation.plan?.status === 'approved' && !goalActive && !pending && !foreignCandidate) {
       const version = conversation.plan.version;
       items.push({
-        id: 'goal-start', group: '工作流', label: '按里程碑执行计划', slash: '/goal',
+        id: 'goal-start', group: '工作流', label: '按阶段执行计划', slash: '/goal',
         description: `启动计划 V${version} 的多阶段里程碑执行`,
         keywords: 'goal 里程碑 目标 执行', disabled: busy || running || Boolean(otherRunning),
         run: () => { void onAct({ kind: 'agent_control', operation: { op: 'goal_start', version } }); },
@@ -1134,7 +1135,7 @@
 
         <textarea id={docked ? 'dock-prompt' : 'agent-prompt'} aria-label="制作指令" bind:this={composer} bind:value={draft} rows="1" maxlength="4000"
           oninput={syncCaret} onclick={syncCaret} onkeyup={syncCaret}
-          onkeydown={composerKey} placeholder={suggestion || (docked ? promptHint : `${promptHint}（/ 命令 · @ 引用上下文）`)}></textarea>
+          onkeydown={composerKey} placeholder={suggestion || (docked ? promptHint : `${t(promptHint)}${t('（/ 命令 · @ 引用上下文）')}`)}></textarea>
 
         {#if suggestion}
           <button type="button" class="suggestion" aria-label="接受预测输入" onclick={() => fill(suggestion!)}>Tab 填入</button>
@@ -1184,14 +1185,14 @@
             <div class="model-anchor">
               <button type="button" class="ghost-tool model-pill" bind:this={modelTrigger}
                 aria-label="模型、思考与音频辅助感知" aria-haspopup="dialog" aria-expanded={modelMenuOpen}
-                title={`${currentModelLabel} · 思考${thinkingLabel} · 音频辅助感知${assistLabel}`}
+                title={`${currentModelLabel} · 思考 ${t(thinkingLabel)} · 音频辅助感知 ${assistLabel}`}
                 disabled={busy} onclick={toggleModelMenu}>
                 <span class="model-name">{currentModelLabel}</span>
                 {#if agentConnections.connections.length && agentSelection.thinking && !docked}
                   <span class="think-badge">{thinkingLabel}</span>
                 {/if}
                 <span class="pill-divider" aria-hidden="true"></span>
-                <span class="assist-badge">{queuedAssist ? `下次 · ${assistLabels[assist]}` : docked ? assistLabels[assist] : `音频辅助感知 · ${assistLabel}`}</span>
+                <span class="assist-badge">{queuedAssist ? `${t("下次 ·")} ${assistText(assistLabels[assist])}` : docked ? assistText(assistLabels[assist]) : `音频辅助感知 · ${assistLabel}`}</span>
                 <svg class="chevron" width="10" height="10" viewBox="0 0 12 12" fill="none" aria-hidden="true">
                   <path d="M3 4.5L6 7.5l3-3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
                 </svg>
@@ -1297,7 +1298,7 @@
                 {#if docked}<span class="command-hint">/ 命令 · @ 引用</span>{/if}
                 <button type="button" class="replace-btn" disabled={!canSend} onclick={() => void send(true)}>替换候选</button>
               {/if}
-              <button class="primary send-btn" type="submit" aria-label="发送" title="发送 (Enter · Shift/Ctrl+Enter 换行)" disabled={!canSend || replacingForeign}>
+              <button class="primary send-btn" type="submit" aria-label="发送" title="发送（Enter 发送 · Shift+Enter 或 Ctrl+Enter 换行）" disabled={!canSend || replacingForeign}>
                 <svg width="13" height="13" viewBox="0 0 14 14" fill="none" aria-hidden="true">
                   <path d="M7 11.2V2.8M3.4 6.4L7 2.8l3.6 3.6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
                 </svg>
@@ -1327,12 +1328,12 @@
                 <span class="mono">剩余 {formatCompactCount(telemetry.remaining)}</span>
               </span>
             {:else if telemetry.remaining != null}
-              <span class="ctx-compact mono" title="最近请求剩余上下文">剩 {formatCompactCount(telemetry.remaining)}</span>
+              <span class="ctx-compact mono" title="最近请求剩余上下文">剩余 {formatCompactCount(telemetry.remaining)}</span>
             {/if}
           {/if}
           {#if hasContext && !running && !busy && !docked}
             <button type="button" class="plain telemetry-compact-btn" class:urgent={(telemetry.contextRatio ?? 0) >= 0.75}
-              title="压缩会话上下文 (/compact)" onclick={() => void onAct({ kind: 'agent_control', operation: { op: 'compact' } })}>压缩</button>
+              title="压缩会话上下文（/compact）" onclick={() => void onAct({ kind: 'agent_control', operation: { op: 'compact' } })}>压缩会话</button>
           {/if}
         </div>
         <button type="button" class="telemetry-usage-btn" aria-label="用量与上下文" title="查看用量、缓存命中与请求诊断 (/stats)" onclick={onUsage}>

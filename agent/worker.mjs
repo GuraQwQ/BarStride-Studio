@@ -122,6 +122,14 @@ function toolsFor(task, mode, listening, project) {
   });
   const onDemand = (...args) => ({ ...tool(...args), onDemand: true });
   const audioTool = project?.tracks?.some(track => track.audio_clips?.length) ? tool : onDemand;
+  const reconstruction = object({
+    clip:integer, expected_source:text, region_frames:{...list({type:"integer",minimum:0},2),minItems:2},
+    min_confidence:scoreRange, parts:{...list(object({
+      role:choice("lead","accompaniment","bass","drums"), instrument:text,
+      performance:object({velocity_percent:{...integer,minimum:25,maximum:175},
+        gate_percent:{...integer,minimum:25,maximum:125},pedal:boolean,bend:boolean,dynamics:boolean},[]),
+    },["role"]),4),minItems:1},
+  },["clip","expected_source","parts"]);
   const audioPlan = object({
       lanes:list(object({title:text,track:integer,new_track:text,operations:list(object({
         kind:choice("place","edit","split","crossfade","comp","curve"),segments:list(object({clip:integer,start:integer,end:integer},["clip","start","end"]),63),target:object({kind:choice("volume","pan","send"),bus:integer},["kind"]),points:automationPoints,clip:integer,start:integer,length:integer,warp:list({...list(integer,2),minItems:2},128),from_frame:integer,to_frame:integer,cuts:list(integer,3072),slices:integer,repeat:integer,interval:integer,semitones:integer,gain_db:{type:"number"},fade_in_ms:{type:"number"},fade_out_ms:{type:"number"},crossfade_previous:{type:"boolean"},sha256:text,at:list(integer,3072),left:integer,right:integer
@@ -171,9 +179,10 @@ function toolsFor(task, mode, listening, project) {
       claims: { ...list(object({ at_s: seconds, pitch: optionalIndex, confidence: scoreRange, onset_s: seconds, octave_base: optionalIndex, repeat_of: optionalIndex }, ["at_s", "confidence"]), 64), minItems: 1 },
       chords: { ...list(object({ start_s: seconds, end_s: seconds, chord: text }, ["start_s", "end_s", "chord"]), 64), minItems: 1 },
     }, ["clip"])),
-    audioTool("analyze_transcription", "分析原音频声部", "对音频 clip 的原始采样做局部分析。可先选 stem 分离，backend=basic_pitch 用于有音高声部，鼓选 stem=drums 和 dsp。检查 models 可用性，乐器标签待试听。start_s/end_s 为从片段起点算起的秒数，默认 30 秒，显式分析上限 180 秒。整段最长 1800 秒用 backend=dsp_long、focus=notes，不传起止、stem 或跟随点，每次新算最多六块，重复到 complete=true。结果时间相对窗口起点。guide 仅传 clip、起止秒、分页和可选 crosscheck，其余参数留空。用于最多16秒的未筛选逐音证据，按 columns 读原序号、工程 tick、疑点及音高备选，实测拍点以 rhythm.beats 为准。可选 crosscheck 最多三个不同来源，mix 用 Basic Pitch，分轨名先分离再扒谱，drums 检查瞬态。各自按 source_id 和 index 回查，交叉印证不是真值。notes 读复音、角色和和弦，rhythm 查节奏，spectrum 查频谱，full 合并。step_s 是和弦窗口。主副旋律交叉时可用 follow_at_s 标记窗口内清晰的主线时刻，转录时传相同值。voices 按同时起音、音高走向、音色与声像联合分配。按 voice_id、role 或 below_confidence 筛选后翻页。相同窗口可用 index 修正。", object({
-      clip:integer,backend:optional(choice("dsp","basic_pitch","dsp_long")),...sourceWindow, voice_id:optionalId, focus:optional(choice("guide","notes","rhythm","spectrum","full")),crosscheck:optional(list(choice("mix",...stem.enum),3)), step_s:optional(seconds), below_confidence:optional(scoreRange), offset:optionalIndex,limit:optionalId
+    audioTool("analyze_transcription", "分析原音频声部", "对音频 clip 的原始采样做局部分析。可先选 stem 分离，backend=basic_pitch 用于有音高声部，鼓选 stem=drums 和 dsp。检查 models 可用性，乐器标签待试听。start_s/end_s 为从片段起点算起的秒数，默认 30 秒，显式分析上限 180 秒。整段最长 1800 秒用 backend=dsp_long、focus=structure 看段落、调性、速度与角色推测，offset 按段分页，crosscheck 传 [\"auto\"] 时只复查该段，limit=1。整曲逐音用 focus=notes，不传起止、stem 或跟随点，每次新算最多六块，重复到 complete=true。结果时间相对窗口起点。guide 仅传 clip、起止秒、分页和可选 crosscheck，其余参数留空。用于最多16秒的未筛选逐音证据，按 columns 读原序号、工程 tick、疑点及音高备选，实测拍点以 rhythm.beats 为准。可选 crosscheck 最多三个不同来源，mix 用 Basic Pitch，分轨名先分离再扒谱，drums 检查瞬态。各自按 source_id 和 index 回查，交叉印证不是真值。notes 读复音、角色和和弦，rhythm 查节奏，spectrum 查频谱，full 合并。step_s 是和弦窗口。主副旋律交叉时可用 follow_at_s 标记窗口内清晰的主线时刻，转录时传相同值。voices 按同时起音、音高走向、音色与声像联合分配。按 voice_id、role 或 below_confidence 筛选后翻页。相同窗口可用 index 修正。", object({
+      clip:integer,backend:optional(choice("dsp","basic_pitch","dsp_long")),...sourceWindow, voice_id:optionalId, focus:optional(choice("structure","guide","notes","rhythm","spectrum","full")),crosscheck:optional(list(choice("auto","mix",...stem.enum),3)), step_s:optional(seconds), below_confidence:optional(scoreRange), offset:optionalIndex,limit:optionalId
     }, ["clip"])),
+    onDemand("propose_reconstruction","暂存多轨复刻","先查 structure 至 complete=true，传 source_id 为 expected_source。region_frames 可选整曲内连续区间，parts 每角色一次。按检测选择乐器，或指定已安装内置音色。按需设置 performance 力度与时值百分比、钢琴和弦踏板、独奏偏音弯音和表情。演奏法仅为推测。按 review_groups 分轨核对，保留原音频作参照。",reconstruction),
     onDemand("propose_audio_transcription", "暂存音频转 MIDI", "按原素材窗口生成一个声部的 MIDI 候选。沿用分析的 stem、backend 和窗口。默认提取全部有音高事件。需要多轨按 role 分组或按同窗 voice_id 和 expected_source 提取单线，单线保留原始检测时间。新轨用 instrument 选已安装的内置音色，默认用原声钢琴试奏旋律与和声。已有 track 保留原音源，不可同时指定 instrument。mono 用于哼唱。复音主线默认按可靠拍点校正起音，align_to_beats=false 保留原检测时间。长素材明确给出窗口边界。dsp_long 省略窗口秒数，传完成分析的 expected_source。局部修订传 region_frames 为相对片段的起止帧，含起点不含终点，修订秒数仍相对整个片段。corrections 用返回的 source_id 作为 expected_source，index 为检测序号，省略 index 则按窗口秒数补音。", object({
       clip:integer,backend:choice("dsp","basic_pitch","dsp_long"),...sourceWindow,voice_id:optionalId,track:optionalId,instrument:text,mode:choice("mono","polyphonic"),align_to_beats:boolean,min_confidence:scoreRange,expected_source:text,rationale:text,depends_on:group.depends_on,
       region_frames:{...list({type:"integer",minimum:0},2),minItems:2},
@@ -278,15 +287,15 @@ function toolsFor(task, mode, listening, project) {
       object({preview_id:text},["preview_id"])));
   }
   if (mode === "plan") {
-    tools.push(tool("submit_plan", "提交制作计划", "读取目标段落、轨道和片段的稳定 ID 后提交计划，等待用户批准。arrangement 使用 section，可指定 parts 和 arrangement_style，风格为长音铺底 sustained、切分 syncopated 或琶音 arpeggiated。衔接使用相邻的 sections。midi_expression 使用 section 和同名参数对象，仅调整目标片段段落内完整音符的力度。整个工程的计划可用 track_instrument 和 track_mix 调整现有整轨，分别填写同名参数对象，从 list_instruments 选择音色 ID 或路径，推子和声像填绝对值。audio_plan 用于整工程或授权小节，局部计划限已有轨道。place 放置、split 拆分、edit 调整、crossfade 淡化、comp 连续选段、curve 参数曲线。criterion 说明可验收的音乐结果。", object({
+    tools.push(tool("submit_plan", "提交制作计划", "读取目标段落、轨道和片段的稳定 ID 后提交计划，等待用户批准。arrangement 使用 section，可指定 parts 和 arrangement_style，风格为长音铺底 sustained、切分 syncopated 或琶音 arpeggiated。衔接使用相邻的 sections。midi_expression 使用 section 和同名参数对象，仅调整目标片段段落内完整音符的力度。整个工程的计划可用 track_instrument 和 track_mix 调整现有整轨，分别填写同名参数对象，从 list_instruments 选择音色 ID 或路径，推子和声像填绝对值。reconstruction 以已完成的整曲证据复刻声部，传同名对象。audio_plan 用于整工程或授权小节，局部计划限已有轨道。place 放置、split 拆分、edit 调整、crossfade 淡化、comp 连续选段、curve 参数曲线。criterion 说明可验收的音乐结果。", object({
       title: text,
       milestones: { ...list(object({
-        title: { ...text, maxLength: 120 }, action: choice("arrangement", "drum_fill", "bass_transition", "voice_leading", "track_instrument", "track_mix", "midi_expression", "audio_plan"),
+        title: { ...text, maxLength: 120 }, action: choice("arrangement", "drum_fill", "bass_transition", "voice_leading", "track_instrument", "track_mix", "midi_expression", "audio_plan", ...listening.off ? [] : ["reconstruction"]),
         section: integer, sections: { ...list(integer, 2), minItems: 2 },
         parts: list(choice("chords", "bass", "drums"), 3), arrangement_style: choice("sustained", "syncopated", "arpeggiated"),
         track_instrument: object({ track: { ...integer, minimum: 1 }, instrument: text }, ["track", "instrument"]),
         track_mix: object({ track: { ...integer, minimum: 1 }, db: { ...integer, minimum: -60, maximum: 6 }, pan: { ...integer, minimum: -100, maximum: 100 } }, ["track"]),
-        audio_plan: audioPlan,
+        audio_plan: audioPlan, ...listening.off ? {} : {reconstruction},
         midi_expression: object({ clip: { ...integer, minimum: 1 }, velocity_delta: { ...integer, minimum: -24, maximum: 24 } }, ["clip", "velocity_delta"]),
         criterion: { ...text, maxLength: 400 },
       }, ["title", "action", "criterion"]), 4), minItems: 1 },
@@ -297,13 +306,13 @@ function toolsFor(task, mode, listening, project) {
   }
   if (listening.off) {
     const disabled = new Set(["analyze_excerpt", "analyze_rendered_audio", "analyze_audio_clip",
-      "compare_reference", "check_audio_hypotheses", "analyze_transcription", "propose_audio_transcription",
+      "compare_reference", "check_audio_hypotheses", "analyze_transcription", "propose_audio_transcription", "propose_reconstruction",
       "compare_transcription", "match_timbre", "verify_transcription", "analyze_mix",
       "propose_mix_calibration", "refine_mix_gain"]);
     for (let i = tools.length - 1; i >= 0; i--) if (disabled.has(tools[i].name)) tools.splice(i, 1);
   }
   if (mode === "goal") return tools.filter(item => ["time_map", "inspect_song_overview", "read_clip_notes", "analyze_section_harmony",
-    "analyze_harmony_and_scale","analyze_mix"].includes(item.name));
+    "analyze_harmony_and_scale","analyze_mix","compare_transcription"].includes(item.name));
   return mode === "edit" ? tools : tools.filter(item => !item.name.startsWith("propose_") &&
     !["generate_accompaniment", "refine_mix_gain"].includes(item.name));
 }
@@ -446,7 +455,7 @@ async function run(task, request) {
             const configured = await configurePayload?.(payload) ?? payload;
             if (listening.protocol === "responses" && Array.isArray(configured.tools)) {
               for (const tool of configured.tools) {
-                if (tool.type === "function" && ["listen_excerpt","analyze_transcription"].includes(tool.name)) tool.strict = false;
+                if (tool.type === "function" && ["listen_excerpt","analyze_transcription","propose_reconstruction","submit_plan"].includes(tool.name)) tool.strict = false;
               }
             }
             attached = listening.attach(configured, messages);

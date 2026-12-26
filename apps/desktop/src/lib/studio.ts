@@ -158,7 +158,7 @@ export interface CandidateGroup {
   memorySuggestion?: boolean;
   transcription?: boolean;
   doubtfulNotes?: [number, number][] | null;
-  transcriptionEvidence?: { region_frames?: [number,number] | null; low_confidence: number; start_frame: number; end_frame: number; sample_rate: number; algorithm: string } | null;
+  transcriptionEvidence?: { role?:string|null;instrument?:string|null;performance?:{pedal:boolean;bend:boolean;dynamics:boolean}|null;region_frames?: [number,number] | null; low_confidence: number; start_frame: number; end_frame: number; sample_rate: number; algorithm: string } | null;
   id: number;
   section?: number;
   sectionName?: string;
@@ -345,7 +345,7 @@ export interface Snapshot {
   separation?: { state: 'running'; clip: number; frames: number; completed: number }
     | { state: 'ready'; clip: number; revision: number; bus: number; tracks: {stem: string; track: number; clip: number}[] }
     | { state: 'cancelled'; clip: number } | { state: 'failed'; clip: number; error: string } | null;
-  longAnalysis: {state:string;clip:number;done?:number;blocks?:number;total?:number;computed?:number;reused?:number;error?:string;source_id?:string;risk_count?:number;risk_offset?:number;previous_offset?:number|null;next_offset?:number|null;risks?:{index:number;pitch:number;drums:boolean;start_s:number;end_s:number;voice:number|null;confidence:number;reason:"voice"|"drum_overlap"|"confidence"}[]}|null;
+  longAnalysis: {segments?: {segment:number;region_frames:[number,number];start_s:number;end_s:number;index_range:[number,number];roles:Record<string,number>;risks:number;key:string|null;tempo:{bpm:number|null};repeat_of:number|null}[];state:string;clip:number;done?:number;blocks?:number;total?:number;computed?:number;reused?:number;error?:string;source_id?:string;risk_count?:number;risk_offset?:number;previous_offset?:number|null;next_offset?:number|null;risks?:{index:number;pitch:number;drums:boolean;start_s:number;end_s:number;voice:number|null;confidence:number;reason:"voice"|"drum_overlap"|"confidence"}[]}|null;
   portablePlugins:boolean;
   preflight: {review_id?:string;revision:number; ready:boolean; frozen_tracks:number[];rebuild_frozen:boolean;stem_count:number;
     issues:{name:string; track?:number;slot?:number;history:boolean;blocking:boolean;unfreeze?:boolean;action:string;pack?:string}[];
@@ -442,6 +442,7 @@ export type NoteOperation =
 
 export type StudioAction =
   | { kind: 'propose_batch'; keep_first?:boolean; expected_revision: number; expected_candidate: string | null; groups: ({ tool: 'propose_track_instrument'; args: { track: number; instrument: string } } |
+    {tool:'propose_reconstruction';args:{clip:number;expected_source:string;region_frames:[number,number];parts:{role:string;performance?:{dynamics:boolean}}[]}} |
     {tool:'propose_audio_transcription';args:{clip:number;backend:'dsp_long';region_frames:[number,number];expected_source:string;min_confidence:number;role?:'drums';corrections:NoteCorrection[]}})[] }
   | {kind:'preflight_export';spec:RenderSpec;stems:boolean}
   | {kind:'start_candidate_preview';path:string;revision:number;review_id:string;spec:RenderSpec}
@@ -506,6 +507,7 @@ export type StudioAction =
   | { kind: 'transcribe_humming'; clip: number }
   | { kind: 'audition_humming'; group?: number }
   | { kind: 'inspect_transcription_note'; group: number; note: number; listen: boolean }
+  | { kind: 'revert_transcription_region'; group:number;start:number;end:number }
   | { kind: 'edit_humming_candidate'; group: number; operations: NoteOperation[] }
   | { kind: 'import_wav'; track: number; start: number; path: string }
   | { kind: 'trim_audio_clip'; clip: number; start: number; end: number }

@@ -1101,12 +1101,12 @@
           <div class="tool-seg">
             {#if !drumMap}
               <button type="button" class="roll-icon-btn" aria-label="低八度" disabled={view.bottom === 0}
-                use:hint={{ title: '下移八度', detail: '将卷帘音域视图向下滚动一个八度 (−12 半音)' }}
+                use:hint={{ title: '下移八度', detail: '音域下移一个八度（−12 半音）' }}
                 onclick={() => shiftPitch(-12)}>
                 <Icon name="octave-down" size={13} />
               </button>
               <button type="button" class="roll-icon-btn" aria-label="高八度" disabled={view.bottom + view.rows >= 128}
-                use:hint={{ title: '上移八度', detail: '将卷帘音域视图向上滚动一个八度 (+12 半音)' }}
+                use:hint={{ title: '上移八度', detail: '音域上移一个八度（+12 半音）' }}
                 onclick={() => shiftPitch(12)}>
                 <Icon name="octave-up" size={13} />
               </button>
@@ -1178,7 +1178,7 @@
         {/if}
         {#if onDock}
           <span class="tool-sep" aria-hidden="true"></span>
-          <button type="button" class="roll-icon-btn dock-inline" aria-label="在编辑器中停靠对话"
+          <button type="button" class="roll-icon-btn dock-inline" aria-label="右侧停靠对话"
             use:hint={{ title: '停靠制作对话', detail: '在右侧边栏打开 Agent 制作对话，边看钢琴卷帘边协作编曲' }}
             onclick={onDock}>
             <Icon name="chat-dock" size={13} />
@@ -1194,7 +1194,7 @@
     {:else}
       {#if ramp && !controller}<p class="roll-status">在力度泳道拖动，沿直线调整范围内的力度。<button class="plain" type="button" onclick={() => { ramp = false; }}>退出直线力度</button></p>{/if}
       {#if noteStatus}<p class="roll-status" role="status">{noteStatus}</p>{/if}
-      <p id="piano-roll-instructions" class="sr-only">点击空白写音符，拖动设置时值，中键拖动画布平移。选择模式可框选，Shift 点击可多选。Alt 临时关闭吸附。左右方向键选择音符，上下方向键调整力度，Shift 加方向键移调半音，Ctrl+Shift 加方向键移调八度，Delete 或 Backspace 删除，Esc 取消。Ctrl+C 复制，Ctrl+V 粘贴到播放头，Ctrl+D 在选区后复制。标尺可拖动定位{onLoopRange ? '，按住 Shift 拖动可设置循环区间' : ''}。</p>
+      <p id="piano-roll-instructions" class="sr-only">点击空白处写入音符，拖动调整时值。框选或按住 Shift 点击可多选。按 Shift+↑/↓ 移调半音，按 Ctrl+Shift+↑/↓ 移调八度（鼓图移 3 行）。按 Delete 删除。</p>
       {#if drumRows}<p id="piano-roll-drum-rows" class="sr-only">鼓件行 {drumRows.map(describePitch).join('、')}</p>{/if}
       <div class="canvas-frame" role="listbox" tabindex="0" aria-orientation="horizontal" aria-multiselectable="true"
         aria-label="MIDI 音符编辑" aria-describedby={drumRows ? 'piano-roll-instructions piano-roll-drum-rows' : 'piano-roll-instructions'}

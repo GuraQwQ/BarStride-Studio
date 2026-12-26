@@ -1253,6 +1253,10 @@ impl Conversation {
                         Err("用户尚未回复，只可继续与问题无关的只读工作".into())
                     } else if budget_exhausted {
                         Err("已达到 Goal 渲染预算，请提高预算后继续。".into())
+                    } else if goal_run && name == "compare_transcription" {
+                        let draft = run.sandbox.as_ref().expect("已载入工作副本").pending().1;
+                        serde_json::from_value(args).map_err(Into::into)
+                            .and_then(|q| super::transcription::compare_staged(workbench, q, draft))
                     } else if name == "analyze_mix" || calibration {
                         let sandbox = run.sandbox.as_mut().expect("已载入工作副本");
                         // 后台任务可能在回执前中断，先持久化一次预占。启动失败不计费。
@@ -1751,6 +1755,7 @@ fn tool_label(name: &str) -> &'static str {
         "match_timbre" => "试奏乐句并与参考音色对照",
         "compare_transcription" => "逐段核对参考与 MIDI",
         "verify_transcription" => "核对转录事件",
+        "propose_reconstruction" => "按声部复刻多轨候选",
         "propose_audio_transcription" => "暂存音频转录",
         "search_audio" => "检索音频素材",
         "analyze_mix" => "测量选区混音",

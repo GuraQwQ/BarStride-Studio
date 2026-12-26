@@ -29,7 +29,7 @@
 
   const QUICK_EFFECTS: readonly { effect: BuiltinEffect; label: string }[] = [
     { effect: 'equaliser', label: 'EQ' },
-    { effect: 'compressor', label: '压缩' },
+    { effect: 'compressor', label: '压缩器' },
     { effect: 'reverb', label: '混响' },
     { effect: 'delay', label: '延迟' },
   ];
@@ -433,7 +433,7 @@
           <div class="qm-fader-row">
             <input type="range" class="fill-range" min="-60" max="6" value={shownMaster} disabled={busy}
               style:--fill={fillOf(shownMaster)} aria-label="主输出音量" aria-valuetext={`${shownMaster} dB`}
-              use:hint={{ title: '主输出音量', detail: `总总线输出电平 ${shownMaster} dB（双击归零 0 dB）` }}
+              use:hint={{ title: '主输出音量', detail: `${t('主输出电平')} ${shownMaster} dB · ${t('双击恢复至 0 dB')}` }}
               oninput={(event) => previewMasterDb(event.currentTarget.valueAsNumber)}
               onpointercancel={cancelMasterDb}
               onkeydown={(event) => {
@@ -566,9 +566,9 @@
                     onclick={() => openEffectParameters(activeTrack, effect.id)}>
                     <Icon name="sliders" size={11} />
                   </button>
-                  <button type="button" class="dev-mini" disabled={busy || index === 0} aria-label={`左移 ${label}`}
+                  <button type="button" class="dev-mini" disabled={busy || index === 0} aria-label={`向左移动 ${label}`}
                     onclick={() => void onAct({ kind: 'move_effect', track: activeTrack.id, effectId: effect.id, index: index - 1 })}>◀</button>
-                  <button type="button" class="dev-mini" disabled={busy || index === activeTrack.effects.length - 1} aria-label={`右移 ${label}`}
+                  <button type="button" class="dev-mini" disabled={busy || index === activeTrack.effects.length - 1} aria-label={`向右移动 ${label}`}
                     onclick={() => void onAct({ kind: 'move_effect', track: activeTrack.id, effectId: effect.id, index: index + 1 })}>▶</button>
                   <button type="button" class="dev-mini dev-del" disabled={busy} aria-label={`移除 ${label}`}
                     onclick={() => void onAct({ kind: 'remove_effect', track: activeTrack.id, effectId: effect.id })}>
@@ -598,7 +598,7 @@
                           size={34}
                           disabled={busy || activeTrack.frozen}
                           format={val => formatParamShort(item, bipolar ? (val - minVal) / (maxVal - minVal) : val)}
-                          tip={{ title: `${label} · ${shortName}`, detail: `${pluginValue(item, item.value)} · 上下拖拽调节（Shift 微调 · 双击恢复默认）` }}
+                          tip={{ title: `${label} · ${shortName}`, detail: `${pluginValue(item, item.value)} · ${t('上下拖拽调节（Shift 微调 · 双击恢复默认）')}` }}
                           onPreview={val => previewEffectParam(activeTrack, effect.id, item, bipolar ? (val - minVal) / (maxVal - minVal) : val)}
                           onCommit={val => void commitEffectParam(activeTrack, effect.id, item, bipolar ? (val - minVal) / (maxVal - minVal) : val)}
                           onCancel={() => cancelEffectParam(activeTrack, effect.id, item)}
@@ -628,7 +628,7 @@
                 <button type="button" class="quick-fx-chip" disabled={busy}
                   use:hint={{ title: `快速插入 ${builtinEffects[chip.effect]}`, detail: '一键添加到当前轨道设备链末端' }}
                   onclick={() => void onAct({ kind: 'add_effect', track: activeTrack.id, type: 'builtin', effect: chip.effect })}>
-                  +{chip.label}
+                  {'+' + chip.label}
                 </button>
               {/each}
             </div>

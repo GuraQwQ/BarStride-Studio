@@ -760,7 +760,7 @@
     <ArrangementTools {loopback} bind:picked {project} {tick} {trackId} {clipId} loop={loopRange} {busy} {onAct}/>{/key}
     <div class="add-clip-anchor add-track-anchor">
       <button type="button" class="tool-icon-btn accent-add" disabled={busy} aria-label="添加轨道" aria-expanded={addTrackOpen}
-        use:hint={{ title: '添加轨道', detail: '新建 MIDI 乐器轨、音频录音轨或 Bus 编组总线' }}
+        use:hint={{ title: '添加轨道', detail: '新建 MIDI 乐器轨、音频录音轨或 Bus 总线' }}
         onclick={event => { anchorPopover(event, 210); addTrackOpen = !addTrackOpen; mediaOpen = templateOpen = addClipOpen = false; }}>
         <Icon name="plus" size={14} />
         <Icon name="chevron-down" size={10} />
@@ -781,7 +781,7 @@
             <span class="menu-copy"><strong>音频轨</strong><small>录音与波形剪辑</small></span>
           </button>
           <button type="button" role="menuitem" disabled={busy}
-            use:hint={{ title: 'Bus 总线轨', detail: '汇聚多条轨道做编组音量控制与公共效果器处理' }}
+            use:hint={{ title: 'Bus 总线', detail: '汇聚多条轨道做编组音量控制与公共效果器处理' }}
             onclick={() => { addTrackOpen = false; onAct({ kind: 'add_bus' }); }}>
             <Icon name="bus" size={15} />
             <span class="menu-copy"><strong>Bus 总线</strong><small>编组混音与公共效果</small></span>
@@ -887,7 +887,7 @@
 
     <button type="button" class="tool-icon-btn" disabled={busy || !tracks.length}
       aria-label="主输出自动化" aria-expanded={automationTrack === 0}
-      use:hint={{ title: '主输出自动化', detail: '展开或收起主总线音量与主效果器参数的时间线包络' }}
+      use:hint={{ title: '主输出自动化', detail: '展开或收起主输出音量与主效果器参数的时间线包络' }}
       onclick={() => void toggleAutomation(0)}>
       <Icon name="automation" size={14} />
     </button>
@@ -978,7 +978,7 @@
                 value={tint || rgb(palette[index % palette.length])}
                 onchange={event => updateTrack(track, track.name, parseInt(event.currentTarget.value.slice(1), 16))} disabled={busy} />
               <span class="track-kind-ico" aria-hidden="true"
-                use:hint={{ title: track.kind === 'bus' ? 'Bus 总线轨' : track.kind === 'audio' ? '音频轨道' : 'MIDI 轨道' }}>
+                use:hint={{ title: track.kind === 'bus' ? 'Bus 总线' : track.kind === 'audio' ? '音频轨道' : 'MIDI 轨道' }}>
                 <Icon name={track.kind === 'bus' ? 'bus' : track.kind === 'audio' ? 'audio' : 'midi'} size={11} />
               </span>
               {#if rename?.id === track.id}

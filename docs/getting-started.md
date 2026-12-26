@@ -1,4 +1,4 @@
-# First session · 第一次使用
+# First session
 
 Start with [the build guide](building.md). No provider, payment or plugin is required for the local exercise. The default language is Simplified Chinese. Press Ctrl+, and choose English from the first dropdown. Language changes take effect immediately.
 
@@ -10,7 +10,7 @@ From the checkout root run the [demo generator](../examples/demo-project/create.
 node .\examples\demo-project\create.mjs
 ~~~
 
-The JSON result contains a new `project` path, four clip IDs, the saved revision and a candidate version. Keep the folder open. Each run creates another folder. The eight bars use only internal sounds.
+The JSON result contains a new `project` path, four clip IDs, the saved revision and a proposal version. Keep the folder open. Each run creates another folder. The eight bars use only internal sounds.
 
 1. Start `.\studio.ps1 -Project 'D:\path\to\Night Keys.bar'` with the printed path. Close any CLI holding that project first.
 2. Choose **Editor**. Select a clip in the arrangement. The lower pane shows notes and velocities. Use **Mixer** to inspect the four outputs.

@@ -2,25 +2,17 @@
 
 # BarStride Studio
 
-**An Agent-first digital audio workstation for Windows.** Write music in the piano roll, ask an Agent to change a passage, then audition the original and the proposal before deciding what to keep.
+**An Agent-first digital audio workstation for Windows.** Record a take, edit a melody or ask the Agent to try a different ending. Listen to both versions, choose the changes to keep and apply them in one undoable step.
 
-[简体中文](README.zh-CN.md) · [Quick start](docs/getting-started.md) · [Build from source](docs/building.md) · [CLI](docs/cli.md) · [Roadmap](docs/roadmap.md) · [License](LICENSE)
+[Download the unsigned Windows x64 preview · v0.1.0-alpha.3](https://github.com/GuraQwQ/BarStride-Studio/releases/tag/v0.1.0-alpha.3) · [简体中文](README.zh-CN.md) · [Quick start](docs/getting-started.md) · [Build from source](docs/building.md) · [CLI](docs/cli.md) · [Roadmap](docs/roadmap.md) · [License](LICENSE)
 
-**Developer preview · Windows x64 · English & 简体中文 · AGPL-3.0-only**
+![Dark comparison view with the original Hook melody on the left, a proposed A5 at the end of bar eight on the right and one change group under review.](docs/screenshots/compare-en.png)
 
-[Windows x64 · v0.1.0-alpha.3 · unsigned](https://github.com/GuraQwQ/BarStride-Studio/releases/tag/v0.1.0-alpha.3)
-
-![Original and proposed MIDI side by side. The proposed A5 pickup appears at the end of bar eight.](docs/screenshots/compare-en.png)
-
-In the included **Night Keys** example, a four-track arrangement ends with a proposed A5 pickup. The left pane shows the saved melody. The right pane includes the new note. The same proposal can start in a CLI session, survive a restart and be reviewed in the desktop app.
-
-## Source build
-
-Browse and tag project audio, drag a clip back to the timeline, expand recording takes and save built-in track setups. Warped clips support trimming, splitting and looping. MIDI tracks retain explicit channels and ordered bank and program events. The CLI can resume long-form DSP transcription in 30-second blocks. Saving writes format 11. Back up the project, conversation and media before editing in this build.
+In **Night Keys**, a four-track example, the CLI stages a single A5 pickup. Close the CLI and open the project on the desktop to review that note against the original.
 
 ## Try it without a model account
 
-Use PowerShell 7 on Windows x64. Choose a short writable path on a local drive other than C. Install Git, Rust stable MSVC, Visual Studio 2022 C++ Build Tools with the Windows SDK, CMake 3.22+, Node.js 22.19+ with npm and WebView2. The first build downloads dependencies and factory sounds.
+Use PowerShell 7 in a short, writable path on a local drive other than C. Install Git, Rust stable MSVC, Visual Studio 2022 C++ Build Tools with the Windows SDK, CMake 3.22+, Node.js 22.19+ with npm and WebView2. The first build downloads dependencies and factory sounds.
 
 ~~~powershell
 git clone https://github.com/GuraQwQ/BarStride-Studio.git
@@ -30,56 +22,68 @@ cd BarStride-Studio
 node .\examples\demo-project\create.mjs
 ~~~
 
-The last command creates a **new** eight-bar project in a unique folder under `.barstride`. Copy the printed project path into the command below. The generator exits before the desktop opens the project.
+Each run creates a fresh eight-bar project under `.barstride`. Use the printed `project` path in the following command.
 
 ~~~powershell
-.\studio.ps1 -Project 'D:\path\to\Night Keys.bar'
+.\studio.ps1 -Project 'D:\Music\Night Keys.bar'
 ~~~
 
-Press **Ctrl+,** and select **English** in the first language menu. Click **Restore proposal**, open **Compare**, then choose **Apply** or **Discard**. Accepting the group creates a single undo step. To open the regular workspace, run `.\studio.ps1`. See the [walkthrough](docs/getting-started.md) for project files and keyboard controls.
+Press **Ctrl+,** and choose **English** in the first language menu. Select **Restore proposal**, then **Compare**. Listen to bar eight and choose **Apply** or **Discard**. Launch the regular workspace with `.\studio.ps1`. See the [walkthrough](docs/getting-started.md) for keyboard controls and project files.
 
-## What can I make?
+## From composition to delivery
 
 | Workflow | What you can do |
 | --- | --- |
-| Compose | Edit multitrack MIDI, reusable patterns, notes, velocities and CC data. Arrange sections against tempo and meter changes. |
-| Record and edit | Record audio or MIDI, trim and split clips, stretch, transpose, fade, loop and freeze. Map local WAVs to pads by key, velocity or transient. |
-| Design sounds | Start with built-in instruments and SFZ samples. Install optional banks and Surge XT, select patches, automate parameters and compare variants. |
-| Mix | Route tracks through buses, sends and sidechains. Use built-in effects, VST3, automation, loudness measurements and peak checks. |
-| Review | Inspect grouped changes and their scope, audition A/B and raw or enhanced differences, reject individual groups, or request a local revision. |
-| Deliver | Export MIDI, WAV, FLAC, mixdowns and stems. Choose WAV for 32-bit floating point. |
+| Compose | Arrange sections and reusable MIDI patterns across tempo and meter changes. Edit notes, velocities and controller curves. |
+| Record | Capture audio or MIDI, compare takes and combine sections with crossfades. |
+| Edit audio | Trim, split, stretch, transpose, loop and freeze clips. Slice a WAV onto pads by transient. |
+| Mix | Route tracks through buses, sends and sidechains. Automate built-in effects or VST3 and monitor loudness and peaks. |
+| Review | Check affected clips and dependencies. Compare versions, isolate a difference or request a local revision. |
+| Deliver | Export MIDI, WAV, FLAC, a stereo master or separate stems. Choose WAV for 32-bit float. |
 
-![Arrangement, piano roll with chord-tone guide, horizontal device chain and track inspector](docs/screenshots/editor-en.png)
+![Dark editor showing the arrangement above the Chords piano roll, chord lane, ghost notes, right-hand track inspector and horizontal device chain.](docs/screenshots/editor-en.png)
 
-## Work with an Agent
+## Work with the Agent
 
-![Agent workspace with a draft prompt and a suggestion](docs/screenshots/agent-en.png)
+![Agent workspace with the Night Keys overview, a restore link, a scoped composer and a one-line example below it.](docs/screenshots/agent-en.png)
 
-The composer starts at the bottom of the workspace. Click a gray prompt to fill the draft, then edit it before sending. In **Settings → Agent**, enable asynchronous questions to let the Agent continue independent analysis while waiting for you. Windows notifications are on by default. Optional predictive input offers a next request based on your conversation and available project memory. Press **Tab** to fill it or **Esc** to dismiss it. Change key bindings under **Settings → Shortcuts**.
+A new chat opens with a project overview and one example below the input. Enable starter cards under **Settings → Agent** for more ideas. Asynchronous questions and predictive input are off by default. Notifications are on. When prediction is enabled, press **Tab** to fill the draft or **Esc** to dismiss the suggestion.
 
-Try selecting the hook and asking “Add a pickup at the end of bar eight. Leave the other tracks untouched.” Inspect the affected clips and audition the result. If you change a dependency by hand first, the candidate must pass validation again.
+Select the Hook and ask, “Add a pickup at the end of bar eight. Leave the other tracks untouched.” Review each group. Manual changes to a dependency trigger another validation before acceptance.
 
-- The [Agent guide](docs/agent.md) covers grouped edits, planning, checkpoints and constrained music scripts. The [production skills](agent/skills) are included.
-- The [JSONL CLI](docs/cli.md) lets external tools inspect a project, stage changes and render audio. Query `capabilities` to get the current contract. Only one workbench should hold a project at a time.
-- [Audio assistance](docs/audio-perception.md) combines local analysis with optional direct listening. Configure a [provider](docs/model-providers.md) for model-assisted work. Direct audio transport requires explicit opt-in and a compatible connection.
-- A model request can send text and musical context even when listening is disabled. Read [privacy and data handling](docs/privacy.md) before using a remote service.
+- The [Agent guide](docs/agent.md) covers plans, checkpoints and constrained music scripts. [Production skills](agent/skills) ship with the app.
+- External tools can query `capabilities` over the [JSONL CLI](docs/cli.md) and stage edits. One workbench owns each open project.
+- [Audio assistance](docs/audio-perception.md) uses local measurements. Direct listening requires explicit permission and a compatible [model provider](docs/model-providers.md). Remote requests can still send text and musical context when listening is off. Check [privacy settings](docs/privacy.md) first.
 
-## Instruments and mixing
+## Instruments, Device Chain and Mixer
 
-The core installation includes upright piano, finger bass, classical guitar and acoustic drums. Open **Downloads** for optional packs. Projects store references to audio and plugins. Keep the companion media folder with the project and check plugin availability on the destination computer.
+Start with upright piano, finger bass, classical guitar and acoustic drums. Use **Downloads** for optional sound packs, including additional SFZ instruments and Surge XT. In the source build, adjust device controls directly in the lower panel and drag effects to change their order. Keep the media folder with your project and check plug-ins on the destination computer.
 
-![Mixer with four channels and the master output](docs/screenshots/mixer-en.png)
+![Four mixer strips for Pulse, Bass, Chords and Hook with the Chords signal path and master effects on the right.](docs/screenshots/mixer-en.png)
 
-[Instruments and resource packs](docs/instruments.md) · [Plugins and routing](docs/plugins.md) · [Architecture](docs/architecture.md)
+[Instruments and packs](docs/instruments.md) · [Plug-ins and routing](docs/plugins.md) · [Architecture](docs/architecture.md)
 
-## Preview boundaries
+## Source build and known limits
 
-Keep backups of important sessions. Plugin scanning has isolation, while playback uses in-process plugins. Polyphonic transcription and instrument roles are estimates. The development build adds per-track monitoring, synchronized recording, loop takes, crossfaded comps, CC mapping and source checks for individual transcribed notes. The recording panel now supports waveform selection and linked comps. The editor includes track folders and batch moves, and mixer strips can record volume and pan. The editor can stage note corrections within an audio selection, audition them against the source, and export a candidate preview before acceptance. Use export preflight to locate missing dependencies. The source build supports inline take changes, cancellable transcription, controller reconnection, and transfer of built-in track templates. You can verify collected projects and stems, relink external plugins one slot at a time, and explicitly approve a final Goal checkpoint for export. A two-second virtual playback diagnostic runs in a separate process. Hardware qualification, live plugin isolation and online updates remain open. No independent hardware qualification or signed installer is claimed.
+**Recent work in the source build**
+
+- The dark workspace opens maximized on first launch and remembers your window layout. Playback meters refresh at about 30 Hz independently of project edits.
+- A dedicated chord lane and ghost notes help align parts in the piano roll. Drag tagged audio from the Media Pool to the timeline.
+- Record multiple inputs, switch linked takes and write volume or pan moves. Save built-in track templates and reconnect MIDI controllers.
+- Resume long transcriptions, review flagged notes against the source and export a proposal preview before accepting changes.
+- Check dependencies before export, verify collected projects and stems, and approve a final Goal checkpoint for delivery.
+
+**Before upgrading or sharing**
+
+- Saving writes format 11. Back up the project, conversation and media folder before upgrading if you need to return to an older build.
+- Voice assignments and transcribed pitches are estimates. Check overlaps and octaves against the source.
+- Scanning runs separately. Playback still hosts plug-ins in process. Hardware coverage remains limited.
+- The preview is unsigned. Automatic updates are unavailable.
 
 [Windows build workflow](https://github.com/GuraQwQ/BarStride-Studio/actions/workflows/windows.yml) · [Releases](https://github.com/GuraQwQ/BarStride-Studio/releases) · [Changes](CHANGELOG.md)
 
-## Participate
+## Contributing and license
 
-Start with [contributing](CONTRIBUTING.md), [community guidelines](CODE_OF_CONDUCT.md) and [security reporting](SECURITY.md). Reproduction steps using a small original MIDI project are especially helpful.
+Small original MIDI projects make bug reports easier to reproduce. Read the [contribution guide](CONTRIBUTING.md), [community guidelines](CODE_OF_CONDUCT.md) and [security policy](SECURITY.md).
 
-BarStride Studio's original code and documentation are distributed under [GNU AGPL version 3 only](LICENSE). Third-party software, samples and patches retain their respective terms. See [code attribution](THIRD_PARTY_NOTICES.md) and [distribution notices](packaging/windows/THIRD-PARTY-NOTICES.md). Thanks to Tracktion Engine, JUCE, sfizz, the Rust audio ecosystem, the Pi project and the musicians and maintainers of the sample libraries.
+Original code and documentation use [GNU AGPL version 3 only](LICENSE). Third-party software, patches and samples retain their own terms. See [code attribution](THIRD_PARTY_NOTICES.md) and [distribution notices](packaging/windows/THIRD-PARTY-NOTICES.md). Thanks to Tracktion Engine, JUCE, sfizz, Pi, the Rust audio community and the sample library authors.

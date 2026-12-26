@@ -1,6 +1,6 @@
 # Model connections
 
-Local editing, rendering, analysis and the demo work without model credentials. Use **Agent → 选择模型** to choose or add a connection. Check the endpoint, model identifier and input types with the operator of that service.
+Local editing, rendering, analysis and the demo work without model credentials. Use **Agent → Select model** to choose or add a connection. Check the endpoint, model identifier and input types with the operator of that service.
 
 Source builds read `.barstride/agent.json`. Installed builds use `data/agent.json` under the installation directory. `BARSTRIDE_AGENT_CONFIG` can select another config. Keep it outside source control.
 

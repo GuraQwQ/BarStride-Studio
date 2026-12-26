@@ -279,7 +279,7 @@ fn publish(wb: &mut Workbench, clip: &AudioClip, files: Vec<NamedTempFile>) -> R
             file.persist_noclobber(&path)?;
             published.push(path);
         }
-        wb.commit(song, History::New("音源分离".into()), false)
+        wb.commit(song, History::New("音频分轨".into()), false)
     })();
     if let Err(error) = result {
         for path in published {

@@ -161,6 +161,8 @@ impl AnalysisJob {
                         && crate::studio::project_assets::file_digest(&file)?.0 == expected,
                     "素材已变化，请刷新清单后重新分析",
                 )?;
+                let segments = super::structure::describe(&path,&c,&result,Some(&progress))?;
+                progress.check()?;
                 let mut risks = Vec::new();
                 for (index, n) in result.notes.iter().enumerate() {
                     let reason = if n.evidence["alternative_voice"].is_number() {
@@ -184,7 +186,7 @@ impl AnalysisJob {
                     });
                 }
                 Ok((
-                    json!({"state":"ready","clip":clip,"source_id":result.id,"total":result.notes.len(),
+                    json!({"state":"ready","clip":clip,"source_id":result.id,"total":result.notes.len(),"segments":segments,
                     "blocks":result.total,"computed":result.computed,"reused":result.reused}),
                     risks,
                 ))

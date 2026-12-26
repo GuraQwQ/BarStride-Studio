@@ -198,7 +198,7 @@
                 <label class="field-row">
                   <span class="field-label">
                     <strong>{single ? '单批操作上限' : '单候选累计上限'}</strong>
-                    <small>{single ? '一次提案可提交的改动组数。较小的批次更容易定位错误。' : '同一方案可累计的组数，含停用组。复杂编曲可调高，审查耗时也会增加。'}</small>
+                    <small>{single ? '单次候选可包含的改动组数。组数越少，越容易定位问题。' : '同一方案可累计的组数，含停用组。复杂编曲可调高，审查耗时也会增加。'}</small>
                   </span>
                   <select disabled={busy} value={single ? limits.batch : limits.candidate}
                     onchange={e => limits && setLimits({ ...limits, [key]: Number(e.currentTarget.value) })}>
@@ -267,7 +267,7 @@
               <input type="checkbox" role="switch" checked={preferences.notifications} onchange={e => update({notifications: e.currentTarget.checked})} />
             </label>
             <label class="field-row">
-              <span class="field-label"><strong>跟随智能体</strong><small>在卷帘中逐步显示制作改动。手动编辑时暂停定位。</small></span>
+              <span class="field-label"><strong>跟随 Agent</strong><small>在卷帘中逐步显示制作改动。手动编辑时暂停定位。</small></span>
               <input type="checkbox" role="switch" checked={preferences.followAgent} onchange={e => update({followAgent: e.currentTarget.checked})} />
             </label>
             <label class="field-row">

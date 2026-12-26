@@ -752,10 +752,10 @@ impl Conversation {
             let projected = workbench.candidate_preview(&candidate)?;
             let evidence: Vec<_> = candidate.groups.iter().map(|group| json!({
                 "name":group.title,"range":group.range(),"notes":group.edits.len(),
-                "details":group.details(),"mix":group.mixes(),
+                "details":group.details(),"mix":group.mixes(),"transcription":crate::studio::transcription::summary(group),
             })).collect();
             let prompt = format!(
-                "核对 Goal《{}》的里程碑「{}」。已批准参数：{}。验收标准：{}。用户更新的审查目标：{}。本 Goal 保护的片段：{:?}。已排除的改动组：{:?}。工作副本已通过本地校验，未提交。累计改动组：{}。按验收标准需要可用 analyze_mix 测量工作副本（source=original），记录范围及实际读数。用中文简述新改动和仍需听审的内容，不要改动或声称已经听过。",
+                "核对 Goal《{}》的里程碑「{}」。已批准参数：{}。验收标准：{}。用户更新的审查目标：{}。本 Goal 保护的片段：{:?}。已排除的改动组：{:?}。工作副本已通过本地校验，未提交。累计改动组：{}。按验收标准需要可用 analyze_mix 测量工作副本（source=original），记录范围及实际读数。复刻步骤用 compare_transcription（source=candidate、measure_tracks=false）在 30 秒内对照参考与工作副本，报告差异和待修正小节。用中文简述新改动和仍需听审的内容，不要改动或声称已经听过。",
                 goal.plan.spec.title,
                 milestone.title,
                 serde_json::to_string(milestone)?,

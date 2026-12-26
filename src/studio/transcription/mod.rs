@@ -13,6 +13,9 @@ mod rhythm;
 mod separate;
 mod tracking;
 mod windows;
+mod structure;
+mod reconstruct;
+pub use reconstruct::Reconstruction;
 mod background;
 pub(crate) use background::AnalysisJob;
 use super::{
@@ -30,7 +33,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, io::Write, path::Path};
 
-#[derive(Deserialize, JsonSchema, Clone, Copy)]
+#[derive(Deserialize, JsonSchema, Clone, Copy, Default)]
 pub struct Window {
     pub clip: u32,
     pub start_s: Option<f64>,
@@ -46,8 +49,9 @@ pub enum Focus {
     Spectrum,
     Summary,
     Guide,
+    Structure,
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(Default, Deserialize, JsonSchema)]
 pub struct Query {
     pub crosscheck: Option<Vec<String>>,
     pub voice_id: Option<u64>,
@@ -64,7 +68,7 @@ pub struct Query {
     pub limit: Option<usize>,
     pub prompt: Option<String>,
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(Default, Deserialize, JsonSchema)]
 pub struct Proposal {
     pub voice_id: Option<u64>,
     pub backend: Option<String>,
@@ -110,6 +114,8 @@ pub(crate) struct Evidence {
     pub voice_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_track_sound: Option<(BuiltinInstrument, Option<BuiltinPreset>)>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub performance: Option<reconstruct::Performance>,
 }
 #[derive(Clone)]
 struct Input<'a> {
@@ -459,7 +465,8 @@ impl Query {
             !checks[..i].contains(s) && (s == "mix" || neural::STEMS.contains(&s.as_str()))
         }), "crosscheck 最多选三个不同来源，使用 mix 或分轨名")?;
         let timing = song.timing();
-        let base = timing.seconds(x.clip.start) + x.start as f64 / x.clip.sample_rate as f64;
+        let base = (x.clip.clock_start(&timing) as f64 / timing.frame_units() as f64 + x.start as f64)
+            / x.clip.sample_rate as f64;
         let models = neural::available();
         let page = |input: &Input<'_>, notes: &[DetectedNote], algorithm: &str, stem: Option<&str>| {
             let events = notes.iter().enumerate().skip(offset).take(limit).map(|(i,n)| {
@@ -512,7 +519,12 @@ impl Query {
         if self.focus == Some(Focus::Guide) {
             return self.guide(self.window.load(wb, song, true)?, song, self.crosscheck.as_deref().unwrap_or_default());
         }
-        ensure(self.crosscheck.is_none(), "crosscheck 仅用于 focus=guide")?;
+        if self.focus == Some(Focus::Structure) {
+            ensure(self.backend.as_deref().is_none_or(|v|v=="dsp_long") && self.role.is_none() && self.voice_id.is_none()
+                && self.below_confidence.is_none() && self.step_s.is_none(), "structure 仅分析整段原声，不筛选角色或声部")?;
+            return self.analyze_long(wb,song);
+        }
+        ensure(self.crosscheck.is_none(), "crosscheck 仅用于 focus=guide 或 structure")?;
         if self.backend.as_deref() == Some("dsp_long") {
             return self.analyze_long(wb, song);
         }
@@ -1002,7 +1014,7 @@ pub(crate) fn summary(group: &CandidateGroup) -> Value {
         .and_then(|_| super::instrument::profile(builtin, preset));
     json!({"instrument":profile.map(|p|p.id),"source_id":e.source_id,"algorithm":e.algorithm,"start_frame":e.start_frame,"end_frame":e.end_frame,
         "sample_rate":e.sample_rate,"role":e.role,"voice_id":e.voice_id,"transcribed_notes":group.edits.len(),
-        "region_frames":e.region_frames,"low_confidence":e.notes.iter().filter(|n|e.algorithm != "yin-v1" && n.confidence<0.6).count()})
+        "region_frames":e.region_frames,"performance":e.performance,"low_confidence":e.notes.iter().filter(|n|e.algorithm != "yin-v1" && n.confidence<0.6).count()})
 }
 // 只有多数主奏起音与独立检测出的拍点相符，才校正慢起音造成的整体滞后。
 fn align_lead(notes: &mut [DetectedNote], x: &Input) {
@@ -1051,7 +1063,10 @@ fn align_lead(notes: &mut [DetectedNote], x: &Input) {
     }
 }
 impl Proposal {
-    pub(crate) fn build(mut self, wb: &Workbench, song: &Song) -> Result<CandidateGroup> {
+    pub(crate) fn build(self, wb: &Workbench, song: &Song) -> Result<CandidateGroup> {
+        self.build_cached(wb,song,None)
+    }
+    fn build_cached(mut self, wb: &Workbench, song: &Song, cached:Option<LongRun>) -> Result<CandidateGroup> {
         if self.role.is_none() {
             self.role = match self.stem.as_deref() {
                 Some("drums") => Some("drums".into()),
@@ -1131,7 +1146,10 @@ impl Proposal {
                         && clip.semitones == 0,
                     "长曲需要原始片段、原始时间和已完成分析的 expected_source",
                 )?;
-                let run = self.window.long(wb, clip, Some(0))?;
+                let run = match cached {
+                    Some(run) => run,
+                    None => self.window.long(wb, clip, Some(0))?,
+                };
                 ensure(
                     !run.id.is_empty(),
                     "长曲缓存不完整，请先用 analyze_transcription 续算",
@@ -1327,6 +1345,7 @@ impl Proposal {
             role: self.role,
             voice_id: self.voice_id,
             new_track_sound,
+            performance: None,
         }));
         Ok(g)
     }
@@ -1492,8 +1511,8 @@ impl Query {
                 && self.voice_id != Some(0)
                 && (1..=256).contains(&limit)
                 && (0.0..=1.).contains(&cutoff)
-                && matches!(self.focus, None | Some(Focus::Notes)),
-            "长曲使用原始音频和 notes，每页 1–256 个事件",
+                && matches!(self.focus, None | Some(Focus::Notes | Focus::Structure)),
+            "长曲使用原始音频和 notes 或 structure，每页 1–256 项",
         )?;
         let run = self.window.long(wb, clip, Some(6))?;
         let complete = !run.id.is_empty();
@@ -1506,6 +1525,10 @@ impl Query {
             return Ok(result);
         }
         result["source"]["source_id"] = json!(run.id);
+        if self.focus == Some(Focus::Structure) {
+            self.structure(wb,song,clip,&run,&mut result)?;
+            return Ok(result);
+        }
         let filtered: Vec<_> = run
             .notes
             .iter()

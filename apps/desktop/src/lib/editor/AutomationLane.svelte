@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { hint } from '../ui/hint.svelte';
   import { pluginValue } from '../studio';
   import AutomationClips from './AutomationClips.svelte';
   import { beatPosition, builtinEffects as effectNames, millisecondsAt } from '../studio';
@@ -399,14 +400,14 @@
   {#if target}
     {#if !master && ['volume','pan','send','plugin'].includes(target.kind)}
       <div class="automation-tools">
-        <select aria-label="曲线写入模式" bind:value={mode} disabled={locked}>
+        <select aria-label="曲线写入模式" use:hint={{ title: '曲线写入模式', detail: 'Read 读取 · Touch 触控写入 · Latch 保持写入' }} bind:value={mode} disabled={locked}>
           <option value="read">Read</option><option value="touch">Touch</option><option value="latch">Latch</option>
         </select>
         {#if mode!=='read'}
           <input aria-label="录制当前参数" type="range" min="0" max={scale} value={playedValue} disabled={locked}
             oninput={e=>write(e.currentTarget.valueAsNumber,false)} onchange={e=>write(e.currentTarget.valueAsNumber,true)}
             onpointercancel={()=>target && onAct({kind:'finish_automation',cancel:true,track:track.id,target})}/>
-          <button onclick={()=>onAct({kind:'finish_automation',cancel:false,track:track.id,target:target!})}>结束</button>
+          <button onclick={()=>onAct({kind:'finish_automation',cancel:false,track:track.id,target:target!})}>结束写入</button>
         {/if}
       </div>
       {#if mode==='latch'}

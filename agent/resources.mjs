@@ -51,7 +51,7 @@ function inspect(path, cache) {
     const info = cache?.has(current) ? cache.get(current) : lstatSync(current, { throwIfNoEntry: false });
     cache?.set(current, info);
     if (!info) return;
-    if (info.isSymbolicLink()) throw Error('资源路径包含链接，已停止操作：' + current);
+    if (info.isSymbolicLink()) throw Error('资源路径含符号链接，操作已停止。请改用本地真实路径。\n' + current);
     if (current === path) return info;
   }
 }
@@ -61,7 +61,7 @@ async function replace(tmp, dest) {
   let backup;
   signal.throwIfAborted();
   if (info) {
-    if (!info.isFile()) throw Error('文件路径被占用：' + dest);
+    if (!info.isFile()) throw Error('文件位置已被占用，请移开同名目录后重试。\n' + dest);
     backup = dest + '.local-' + Date.now();
     if (inspect(backup)) throw Error('备份文件已存在');
     await rename(dest, backup);

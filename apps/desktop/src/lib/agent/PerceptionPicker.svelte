@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { assistText, t } from '../i18n.svelte';
   import { assistLabels, type PerceptionAssist, type PerceptionState } from './controls';
   import type { StudioAction } from '../studio';
 
@@ -30,7 +31,7 @@
     pitch: '音高', timing: '起音', weak: '弱信号', uncertain: '证据不足', none: '保留原判',
   };
   const tasks: Record<string, string> = {
-    listening: '听感', rhythm: '节奏', harmony: '旋律与和声', transcription: '精细转录',
+    structure: '整曲结构', guide: '逐音参考', listening: '听感', rhythm: '节奏', harmony: '旋律与和声', transcription: '精细转录',
     check: '音高校验', verify: '局部复核', full: '综合分析', notes: '音符', spectrum: '频谱', measurement: '混音测量', general: '常规任务',
   };
   const sources: Record<string, string> = {
@@ -66,16 +67,16 @@
   <div class="levels" role="group" aria-label="音频辅助感知程度">
     {#each levels as level}
       <button type="button" aria-pressed={assist === level} aria-disabled={busy} title={hints[level]}
-        onclick={() => choose(level)}>{assistLabels[level]}</button>
+        onclick={() => choose(level)}>{assistText(assistLabels[level])}</button>
     {/each}
   </div>
   {#if warning && assist === 'off'}
-    <p class="assist-tip" role="status">放弃已经专门对agent优化做好的听音和专属工具可能会导致效果很差</p>
+    <p class="assist-tip" role="status">关闭后将停用针对 Agent 优化的音频分析与专属扒谱工具，可能明显降低听辨与修改准确度。</p>
   {/if}
   <p>{hints[assist]}</p>
   {#if task.effective}
     <div class="evidence" aria-live="polite">
-      <strong>{perception.last_task ? '上次' : '本次'} · {assistLabels[task.effective]}</strong>
+      <strong>{perception.last_task ? '上次' : '本次'} · {assistText(assistLabels[task.effective])}</strong>
       <span>{task.model}</span>
       <p>{reasons[task.reason ?? ''] ?? '本地分析'}{#if task.audio_delivered} · 音频请求完成，听辨结果另验{#each task.delivered ?? [] as item}
           <span title={`片段 ${item.excerpt.clip} · ${item.excerpt.start}–${item.excerpt.end} tick`}>{item.excerpt.source === 'reference' ? (item.excerpt.role ? '分离试听' : '原素材') : item.excerpt.source === 'original' ? '原版' : '候选'}</span>{/each}
@@ -87,7 +88,7 @@
         <details>
           <summary>分段取证 · 最近 {task.precision.steps.length} 项</summary>
           {#each task.precision.steps as step}
-            <p>{tasks[step.task] ?? step.task} · {assistLabels[step.level]}
+            <p>{tasks[step.task] ?? step.task} · {assistText(assistLabels[step.level])}
               {#if issues[step.why]} · {issues[step.why]}{/if}
               {#if step.start_s != null && step.end_s != null} · {step.start_s.toFixed(2)}–{step.end_s.toFixed(2)} 秒{/if}
             </p>
@@ -95,11 +96,11 @@
         </details>
       {/if}
       {#if task.profile}
-        <p>{({ builtin: '内置档案', connection: '连接档案', default: '默认策略' })[task.profile.source]} · 建议{assistLabels[task.profile.recommended]}
+        <p>{({ builtin: '内置档案', connection: '连接档案', default: '默认策略' })[task.profile.source]} · 建议{assistText(assistLabels[task.profile.recommended])}
           {#if task.profile.benchmark} · {task.profile.benchmark.suite} {task.profile.benchmark.correct}/{task.profile.benchmark.total}{/if}
         </p>
       {/if}
-      {#if evidence.length}<p>已查阅{evidence.join('、')}</p>{/if}
+      {#if evidence.length}<p>已查阅{evidence.map(label=>t(label)).join('、')}</p>{/if}
     </div>
   {/if}
 </section>

@@ -243,11 +243,11 @@
 <section class="inspector" aria-label="轨道检查器" data-track-color={Math.max(0, trackNumber - 1) % 6} style:--track-accent={color}>
   {#if showMix}
     {@const shownMaster = masterPreview ?? masterDb}
-    <label class="gain-line">主音量
+    <label class="gain-line">主输出
       <input type="range" class="fill-range" min="-60" max="6" value={shownMaster} disabled={busy}
         style:--fill={`${Math.min(100, Math.max(0, ((shownMaster + 60) / 66) * 100)).toFixed(1)}%`}
-        aria-label="主音量" aria-valuetext={`${shownMaster} dB`}
-        use:hint={{ title: '主音量', detail: `总总线输出电平 ${shownMaster} dB（双击归零 0 dB）` }}
+        aria-label="主输出" aria-valuetext={`${shownMaster} dB`}
+        use:hint={{ title: '主输出', detail: `主输出电平 ${shownMaster} dB（双击归零 0 dB）` }}
         oninput={(event) => previewMasterDb(event.currentTarget.valueAsNumber)}
         onpointercancel={cancelMasterDb}
         onkeydown={(event) => {
@@ -398,7 +398,7 @@
         {#if !track.instrument && builtinProfile?.macros?.length}
           {#key builtinProfile.id}
             <fieldset class="instrument-macros">
-              <legend>音色 Macro</legend>
+              <legend>音色宏</legend>
               <div class="macro-grid">
                 {#each builtinProfile.macros as macro (macro.id)}
                   <InstrumentMacroControl track={track.id} {macro} value={track.instrumentMacros[macro.id] ?? macro.default} size={34} disabled={busy || track.frozen} {onAct} />

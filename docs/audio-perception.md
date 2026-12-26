@@ -1,15 +1,24 @@
-# Audio assistance · 音频辅助感知
+# Audio assistance
 
 The choice of evidence and the permission to send audio are independent. Switching a session to Enhanced does not authorize a transfer. Check connection settings, selected window and delivery status.
 
 | Session setting | Typical use |
 | --- | --- |
-| 自动 · Auto | Adapt to the subtask and available evidence. Recheck passages with conflicting results. |
-| 轻度 · Light | Focus on the excerpt and disputed notes. Separate lead and harmony decisions. |
-| 标准 · Standard | Combine lead, bass, harmony and beat estimates. |
-| 增强 · Enhanced | Examine alternative pitches, voice assignment and timing in greater detail. |
+| Auto | Use at least Light. Adapt to the subtask and available evidence. Recheck passages with conflicting results. |
+| Off | Disable automatic evidence collection and the Agent’s dedicated listening tools. Authorized direct audio and local CLI queries remain available. |
+| Light | Use local timing, levels and note evidence. Focus on the excerpt and disputed notes. Separate lead and harmony decisions. |
+| Standard | Combine lead, bass, harmony and beat estimates. |
+| Enhanced | Examine alternative pitches, voice assignment and timing in greater detail. |
+
+To test a connection, save the model and grant audio permission, then choose **Check audio input**. The test uses up to two potentially billable requests with synthetic tones and a control without audio. No project audio is sent. A correct response verifies that trial only.
 
 For a timbre judgment, audition the source. For a note ID or start time, inspect MIDI. For clipping, use measured peaks. A generated description alone does not prove the model received the clip.
+
+## Compare models
+
+In Agent settings, save a connection with audio input enabled and at least two compatible models. The comparison runs the first four eligible models at most. The CLI also accepts an explicit `models` list of two to four distinct IDs in the `test_audio` request. Both rounds use a shared synthetic melody within the round, with the model order reversed for round two. A model can make up to four billable requests. Each trial checks a silent control request without an attachment before asking for the pitch order with the audio attached.
+
+Inspect `comparison[].trials`, `correct`, `elapsed_ms`, `input`, `output`, `cache_read` and `cost_usd`. Totals with missing usage stay unknown. Only provider-reported charges count toward actual cost. A failed trial is not proof that audio was received. GPT-6.2 Sol has no audio input. Use local tools with this model. Per-connection audio settings cannot enable an audio input on Sol.
 
 ## Comparing two versions
 

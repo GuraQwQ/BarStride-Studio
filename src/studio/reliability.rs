@@ -741,9 +741,13 @@ fn bs_16_trial_rechecks_final_projection() -> Result<()> {
     assert!(wb.accept().is_err());
     wb.select_variant(1)?;
     wb.candidate_preview(wb.candidate.as_ref().unwrap())?;
-    wb.select_variant(0)?;
-    assert!(wb.accept().is_err());
+    let independent_review = wb.review_id()?;
+    assert!(wb.select_variant(0).is_err());
+    assert_eq!(wb.variant, 1);
+    assert_eq!(wb.review_id()?, independent_review);
+    wb.candidate_preview(wb.candidate.as_ref().unwrap())?;
     wb.dispatch(Command::Undo)?;
+    wb.select_variant(0)?;
     wb.project.track_mut(other)?.name = "伴奏".into();
     wb.accept()?;
     assert_eq!(wb.project.track_mut(other)?.name, "伴奏");

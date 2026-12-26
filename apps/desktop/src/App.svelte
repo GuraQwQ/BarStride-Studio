@@ -4,7 +4,7 @@
   import { Follow, type Take } from './lib/agent/follow.svelte';
   import { agentEvent } from './lib/notifications';
   import { chord, commandIds } from './lib/shortcuts';
-  import { setLanguage } from './lib/i18n.svelte';
+  import { setLanguage, t } from './lib/i18n.svelte';
   import RecordingPanel from './lib/editor/RecordingPanel.svelte';
   import AudioEditor from './lib/editor/AudioEditor.svelte';
   import { onMount, tick } from 'svelte';
@@ -754,8 +754,8 @@
       if (action.kind === 'export_wav' || action.kind === 'export_midi') pushToast(`已导出 ${action.path}`, { tone: 'success', dedupeKey: 'export' });
       if (action.kind === 'import_wav' || action.kind === 'import_audio') pushToast('已导入音频', { tone: 'success', dedupeKey: 'import' });
       if (midi) pushToast(`已导入 MIDI · ${midi.tracks.length} 条轨道${midi.ignored_events ? ` · 跳过 ${midi.ignored_events} 个事件` : ''}`, { tone: 'success', dedupeKey: 'import-midi' });
-      if (action.kind === 'undo') pushToast(prevUndoLabel ? `已撤销${prevUndoLabel}` : '已撤销上一步操作', { tone: 'info', dedupeKey: 'history' });
-      if (action.kind === 'redo') pushToast(prevRedoLabel ? `已重做${prevRedoLabel}` : '已重做操作', { tone: 'info', dedupeKey: 'history' });
+      if (action.kind === 'undo') pushToast(prevUndoLabel ? `已撤销 · ${t(prevUndoLabel)}` : '已撤销上一步操作', { tone: 'info', dedupeKey: 'history' });
+      if (action.kind === 'redo') pushToast(prevRedoLabel ? `已重做 · ${t(prevRedoLabel)}` : '已重做操作', { tone: 'info', dedupeKey: 'history' });
       if (action.kind === 'accept' || action.kind === 'deliver_goal') pushToast('已应用候选修改', { tone: 'success', dedupeKey: 'candidate-decision' });
       if (action.kind === 'discard' && hadCandidate) pushToast('已放弃当前候选', { tone: 'info', dedupeKey: 'candidate-decision' });
       if (action.kind === 'restore_candidate') pushToast('已恢复候选', { tone: 'info', dedupeKey: 'candidate-decision' });
@@ -1137,7 +1137,7 @@
       );
     }
     items.push(
-      { id: 'dock-agent', group: '工作区与走带', label: mode.view === 'editor' && mode.editorPanel === 'agent' && sidebarOpen ? '展开 Agent 主工作区' : '在编辑器中停靠对话', keywords: 'dock agent 停靠 展开', run: () => { if (mode.view === 'editor' && mode.editorPanel === 'agent' && sidebarOpen) mode.view = 'agent'; else dock(); } },
+      { id: 'dock-agent', group: '工作区与走带', label: mode.view === 'editor' && mode.editorPanel === 'agent' && sidebarOpen ? '展开 Agent 主工作区' : '右侧停靠对话', keywords: 'dock agent 停靠 展开', run: () => { if (mode.view === 'editor' && mode.editorPanel === 'agent' && sidebarOpen) mode.view = 'agent'; else dock(); } },
       { id: 'view-editor', group: '工作区与走带', label: '切到编辑器视图', shortcut: keys.editor, keywords: 'editor 钢琴卷帘 编排', active: mode.view === 'editor', run: () => { showEditor(); } },
       { id: 'view-mixer', group: '工作区与走带', label: '切到调音台视图', shortcut: keys.mixer, keywords: 'mixer 调音台 混音', active: mode.view === 'mixer', run: () => { mode.view = 'mixer'; } },
       { id: 'layout-split', group: '工作区与走带', label: '编辑器：双栏视图', shortcut: 'Alt+1', keywords: 'split 双栏 编排 卷帘', active: mode.view === 'editor' && editorLayout === 'split', run: () => { showEditor(); editorLayout = 'split'; } },
@@ -1519,7 +1519,7 @@
                       <small>HTDemucs 6s</small>
                     {:else}
                       <button disabled={busy || recording || transformed || !!candidate || snapshot.conversation.running || snapshot.hummingProcessing || snapshot.stretchProcessing || snapshot.exportJob?.running || snapshot.separation?.state === 'running'}
-                        onclick={() => void act({kind:'separate_audio',clip:clipId})}>分离音轨</button>
+                        onclick={() => void act({kind:'separate_audio',clip:clipId})}>音频分轨</button>
                       {#if transformed}
                         <small>请先关闭拉伸、移调和循环</small>
                       {:else if snapshot.separation?.clip === clipId && snapshot.separation.state === 'ready' && snapshot.separation.revision === snapshot.project.revision}
@@ -1639,7 +1639,7 @@
               {/if}
               <div class="context-actions">
                 {#if candidate}<button onclick={showDiff}>查看候选差异</button>{/if}
-                <button onclick={dock}>在编辑器中停靠对话</button>
+                <button onclick={dock}>右侧停靠对话</button>
               </div>
             </div>
           {:else if mode.view === 'editor'}
@@ -1753,7 +1753,7 @@
         <button onclick={() => document.querySelector<HTMLDialogElement>('#safe-plugins')?.showModal()}>安全模式 · 跳过 {snapshot.skippedPlugins.length}</button>
       {/if}
       <button class="plain follow-switch" aria-pressed={preferences.followAgent}
-        onclick={() => updatePreferences({ ...preferences, followAgent: !preferences.followAgent })}>跟随智能体</button>
+        onclick={() => updatePreferences({ ...preferences, followAgent: !preferences.followAgent })}>跟随 Agent</button>
       {#if follow.paused && !follow.current && preferences.followAgent}
         <button class="plain" onclick={resumeFollow}>继续跟随</button>
       {/if}
@@ -1770,7 +1770,7 @@
         <button class="plain reconnect" disabled={busy} onclick={() => void act({kind: 'restore_candidate'})}>恢复候选</button>
         {#if snapshot?.recoverableCandidate}<button class="plain" disabled={busy} onclick={() => void act({kind: 'discard'})}>放弃存档</button>{/if}
       {/if}
-      {#if mode.view !== 'mixer'}<div class="stereo" aria-label="主输出电平" use:hint={{ title: '主输出立体声电平', detail: '实时显示左/右声道总总线输出电平' }}>
+      {#if mode.view !== 'mixer'}<div class="stereo" aria-label="主输出电平" use:hint={{ title: '主输出立体声电平', detail: '实时显示主输出左右声道电平' }}>
         <LevelMeter value={transport.peakLeft} orientation="horizontal" segments={10} label="左声道" />
         <LevelMeter value={transport.peakRight} orientation="horizontal" segments={10} label="右声道" />
       </div>{/if}
@@ -1796,7 +1796,7 @@
         <button class="plain" disabled={busy} onclick={() => void act({kind: 'cancel_humming'})}>取消分析</button>
       {/if}
       {#if snapshot.separation?.state === 'running'}
-        <span class="status-message live-status" role="status">正在分离音轨… {Math.floor(snapshot.separation.completed * 100 / snapshot.separation.frames)}%</span>
+        <span class="status-message live-status" role="status">正在分轨… {Math.floor(snapshot.separation.completed * 100 / snapshot.separation.frames)}%</span>
         <button class="plain" disabled={busy} onclick={() => void act({kind:'cancel_separation'})}>取消分离</button>
       {/if}
       {#if snapshot.stretchProcessing}

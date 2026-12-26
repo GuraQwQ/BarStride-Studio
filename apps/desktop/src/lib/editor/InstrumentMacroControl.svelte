@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { t } from '../i18n.svelte';
   import { onDestroy } from 'svelte';
   import { studio } from '../studio';
   import type { InstrumentMacro, StudioAction } from '../studio';
@@ -81,7 +82,7 @@
     defaultValue={macro.default}
     {size}
     disabled={disabled || committing}
-    tip={{ title: `音色宏 · ${macro.label}`, detail: `上下拖拽调节（Shift 微调 · 双击恢复默认 ${macro.default}）` }}
+    tip={{ title: `${t('音色宏 ·')} ${t(macro.label)}`, detail: `${t('上下拖拽调节（Shift 微调 · 双击恢复默认）')} · ${macro.default}` }}
     onPreview={preview}
     onCommit={next => void commit(next)}
     onCancel={cancel}

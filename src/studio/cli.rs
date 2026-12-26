@@ -72,7 +72,7 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
       插件 profile 提供类、版本、单位、枚举与映射。物理值或 choice 需 expected_profile 与 parameter_id。
       {"op":"dispatch","action":{"kind":"agent_control","operation":{"op":"set_perception_assist","thread_id":"t1","value":"auto"}}}
       value 可取 auto、off、light、standard、enhanced。off 停用自动取证与专属分析工具；听音仍需 audioListening。
-      用 agent_control.connection 的 request={"op":"test_audio","id":"连接ID"} 校验已授权连接，最多两次模型请求，使用合成音。
+      用 agent_control.connection 的 request={"op":"test_audio","id":"连接ID"} 校验已授权连接，单模型最多两次请求，仅用合成音。传 models 数组可同题正反序对比 2–4 个已配置音频模型，每个最多四次请求。comparison 记录音序、耗时、Token 和实际费用，缺项为 null。
       propose_batch 追加时可用 keep_first:true 保留单一首稿，inspect_candidate.variants 列出可用方案，select_variant 从 0 起切换。
 候选：propose_batch（expected_revision、expected_candidate，无候选传 null，groups 为 tool、args 和可选 depends_on）
       可选 scope:{track?,clip?,note_ids?,first_bar?,last_bar?} 限定编辑，追加继承授权，impact 返回实际影响范围。
@@ -113,6 +113,9 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
       check_audio_hypotheses（clip、可选 stem、start_s/end_s、claims:[{at_s,pitch,confidence,onset_s?,octave_base?,repeat_of?}] 或 chords:[{start_s,end_s,chord}]，可分项核对主线、和弦与转位）
       dispatch.separate_audio（clip）后台生成六条估计分轨、重建差值和静音总线。保持 CLI 运行，snapshot 的 separation.state 为 ready 后可切换，dispatch.cancel_separation 取消。
       render_source（clip、path、可选 start_s/end_s 和 role，最多 30 秒，原音和分离试听均保留声道数。boost_weak 自动补偿或 gain_db 指定增益）
+      analyze_transcription 的 focus=structure 复用整曲分块，complete=false 时续算，offset 按乐段分页。返回 segments 的 region_frames、project_ticks、index_range、tempo、key、repeat_of、roles。crosscheck=["auto"] 和 limit=1 按需复查一段。
+      propose_batch 的 propose_reconstruction 需要 clip、整曲 expected_source 和 parts，region_frames 可选。每声部指定唯一 role（lead、accompaniment、bass、drums），可选 instrument 和 performance（velocity_percent、gate_percent、pedal、bend、dynamics）。返回 review_groups。制作计划可用 reconstruction 步骤。
+      dispatch.revert_transcription_region（group、start、end）在修订稿按工程 tick 半开区间还原首稿起音，传 if_review 校验版本。纯复刻独听时 start_candidate_preview 仅输出新轨。
       propose_batch 支持 propose_audio_transcription，按声部指定 role、expected_source 和 corrections，dsp_long 可传 region_frames 相对起止帧，修订秒数仍相对整个片段。默认复音。按 voice_id 暂存时传同窗 expected_source。新轨可选已安装的内置 instrument，旋律与伴奏默认试奏原声钢琴。已有 track 保留音源。
       compare_transcription（clip 原音频、first_bar、last_bar、可选 track/source/measure_tracks/expected_candidate。逐段比较任意 MIDI，默认优先重扒疑点小节，recheck=false 可关闭。看 bars[].accent_gaps、impact_gaps 与 voices[].octave_layers，按 local_recheck 修订后传 retest 复测）
       match_timbre（clip、start_s/end_s、可选 stem、family、profiles、surge_search、optimize。family=piano 只试原声钢琴，或选 list_instruments 的 category。family 与 profiles/surge_search 互斥。核对 coverage，省略 clip 标定音色。实际 MIDI 试奏用 track、first_bar、last_bar 和 family、profiles 或 sample_key 替代秒数。optimize 支持内置宏、采样包络和 Surge XT，optimization.groups 需完整暂存并原样传入每组 tone_evidence，可选 source、expected_candidate。实际乐句有效交集 0.4–12 秒。render_budget 为 1–54，coverage.comparison 与 near_tie 提示对照不足及近似并列）
@@ -159,7 +162,7 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
   comp_takes（segments 为 2–128 个 {clip,start,end}，绝对 tick，交叠淡化。linked? 多麦联动，track? 重选原合成组时必传 stamp）
   switch_take（group、output、index、stamp、clip，原合成组内替换一段）
   preview_take（clip、start、end，试听原声）
-  start_humming、transcribe_humming、audition_humming（group?）、edit_humming_candidate
+  start_humming、transcribe_humming、audition_humming（group?）、edit_humming_candidate、revert_transcription_region
   inspect_transcription_note（group、note、listen?，使用预览音符 ID，候选快照 noteReview 返回源帧、频谱峰和前两秒单音估计）
   import_wav（track、start、path；将 WAV 复制到工程素材目录）
   trim_audio_clip（clip、start、end；保留范围的全曲 tick）

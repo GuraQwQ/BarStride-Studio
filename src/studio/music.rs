@@ -6,11 +6,11 @@ use crate::project::{Result, TICKS_PER_BEAT, ensure};
 
 use super::song::{Clip, MidiControlPoint, Note, Section, Song, Track, TrackRole};
 
-const PITCHES: [&str; 12] = [
+pub(super) const PITCHES: [&str; 12] = [
     "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B",
 ];
-const MAJOR: &[u32] = &[0, 2, 4, 5, 7, 9, 11];
-const MINOR: &[u32] = &[0, 2, 3, 5, 7, 8, 10];
+pub(super) const MAJOR: &[u32] = &[0, 2, 4, 5, 7, 9, 11];
+pub(super) const MINOR: &[u32] = &[0, 2, 3, 5, 7, 8, 10];
 const CHORDS: [(&str, &[u32]); 9] = [
     ("", &[0, 4, 7]),
     ("m", &[0, 3, 7]),

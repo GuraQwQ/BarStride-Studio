@@ -92,7 +92,7 @@
     {#each fields as [key, label, min, max]}
       <label>{label}<input type="number" required {min} {max} bind:value={draft[key]} /></label>
     {/each}
-    <button type="button" onclick={() => { draft = initial(); }}>还原</button>
+    <button type="button" onclick={() => { draft = initial(); }}>恢复默认</button>
     <button class="primary" type="submit">应用参数</button>
   </fieldset>
 </form>

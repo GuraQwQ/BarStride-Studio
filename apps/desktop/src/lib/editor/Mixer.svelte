@@ -216,7 +216,7 @@
         <button type="button" aria-pressed={density === 'expanded'} onclick={() => density = 'expanded'}>扩展</button>
       </div>
       <button type="button" class="mixer-add-btn" disabled={busy} aria-label="添加 MIDI 轨"
-        use:hint={{ title: '添加 MIDI 轨道', detail: '新建 MIDI 乐器轨并加入混音台通道条' }}
+        use:hint={{ title: '添加 MIDI 轨道', detail: '新建 MIDI 乐器轨并加入调音台' }}
         onclick={() => onAct({ kind: 'add_track' })}>
         <Icon name="midi" size={14} /><Icon name="plus" size={11} />
       </button>
@@ -407,7 +407,7 @@
         <h2 id="master-heading">主输出</h2>
         <button type="button" class="effects" aria-label={`效果链${masterEffects.length ? ' · ' + masterEffects.length : ''}`}
           aria-expanded={showMasterChain}
-          use:hint={{ title: '主输出效果链', detail: '展开或收起总总线限制器、均衡与母带效果链' }}
+          use:hint={{ title: '主输出效果链', detail: '展开或收起主输出限制器、均衡与母带效果链' }}
           onclick={() => showMasterChain = !showMasterChain}>
           <Icon name="sliders" size={12} />
           <span>效果链{masterEffects.length ? ' · ' + masterEffects.length : ''}</span>
@@ -503,7 +503,7 @@
           </div>
         {/if}
         <div class="master-meters">
-          <div class="master-loudness mono" use:hint={{ title: '瞬时响度 (LUFS)', detail: '主总线实时响度读数（低于 -70 LUFS 显示 −∞）' }}>
+          <div class="master-loudness mono" use:hint={{ title: '瞬时响度（LUFS）', detail: '主输出实时响度（低于 −70 LUFS 显示 −∞）' }}>
             {formatLufs(transport.masterLufs)} LUFS<span>瞬时</span>
           </div>
           {#if !showMasterChain && masterEffects.length}
@@ -534,7 +534,7 @@
                 <input type="range" class="fader-range" min="-60" max="6" value={shownMaster} disabled={busy}
                   style:--fill={masterFill}
                   aria-label="主推子" aria-valuetext={`${shownMaster} dB`} aria-orientation="vertical"
-                  use:hint={{ title: '主输出推子', detail: `总总线输出电平 ${shownMaster} dB（双击归零 0 dB）` }}
+                  use:hint={{ title: '主输出推子', detail: `主输出电平 ${shownMaster} dB（双击归零 0 dB）` }}
                   oninput={(event) => previewMasterDb(event.currentTarget.valueAsNumber)}
                   onpointercancel={cancelMasterDb}
                   onkeydown={(event) => {

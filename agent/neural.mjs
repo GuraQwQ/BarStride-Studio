@@ -15,12 +15,12 @@ class Tensor {
 }
 function session() {
   check(pack && Number.isInteger(rate) && rate>=8000 && rate<=384000,'无效模型或采样率');
-  check(!lstatSync(root).isSymbolicLink(),'模型目录不能是链接');
+  check(!lstatSync(root).isSymbolicLink(),'模型目录不支持符号链接，请改用本地真实路径。');
   for (const f of pack.files) {
     const name = path(f);
     check(lstatSync(name).isFile() && statSync(name).size===f.bytes &&
       createHash('sha256').update(readFileSync(name)).digest('hex')===f.sha256,
-      '资源校验失败，请在资源下载中修复 '+pack.name);
+      '资源校验失败，请在「设置 → 资源下载」中修复以下音色或模型。\n'+pack.name);
   }
   const ort = createRequire(import.meta.url)(join(root,'onnxruntime_binding.node'));
   ort.initOrtOnce(3,Tensor);

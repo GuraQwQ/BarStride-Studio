@@ -76,7 +76,7 @@
       <select aria-label="轨道插入位置" bind:value={before}>
         <option value={null}>移至末尾</option>
         {#each project.tracks.filter(t=>!tracks.includes(t.id)) as t (t.id)}
-          <option value={t.id}>移到 {t.name || '#'+t.id} 前</option>
+          <option value={t.id}>移至此轨之前 · {t.name || '#'+t.id}</option>
         {/each}
       </select>
       <button disabled={!tracks.length || (before!=null && tracks.includes(before))} onclick={()=>apply({op:'reorder',tracks,before})}>移动所选轨道</button>

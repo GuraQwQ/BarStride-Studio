@@ -2,19 +2,38 @@
 
 ## Unreleased
 
-- Check a saved connection with a silent control request and a randomized audio challenge. Add an explicit Off position to listening assistance and include local level measurements when assistance is active.
-- Compare DSP, Basic Pitch and separated stems on the same short recording. Revisit a first draft after local edits and compare end-of-window energy, accents and timbre.
+### Interface & Workflow
 
-- Extend DSP transcription through C8, recover masked attacks and check for sustained harmonics and note releases when following voices. Run analysis again before reusing note indices or selecting a voice.
+- Start in a low-glare dark workspace. The first window opens maximized and later sessions remember its size, position and display.
+- See the project overview and a single prompt example in a new Agent chat. Enable starter cards in **Settings → Agent**. Choose **Off** to disable automatic analysis and dedicated listening tools for that chat.
+- Compare the original and proposed notes with a separate chord lane and ghost notes in the editor. Use the revised zoom and scroll controls to keep the playing region in view.
+- Read aligned mixer faders and meters across channels. Undo and redo messages now identify the completed action in both interface languages.
+
+### Audio & Device Chain
+
+- Resume analysis of long clips, select a passage and recreate up to four parts in one proposal. Restore selected note onsets from the first draft.
+- Compare up to four audio models on the same two pitch-order trials. Inspect request usage, elapsed time and reported costs.
+
+- Adjust instrument macros and effect parameters in the horizontal Device Chain while listening. Drag effects to reorder them, hold Shift for finer knob control and double-click to restore a default.
+- Check an audio connection using a request without an attachment and a randomized four-tone clip. Active assistance adds local timing and level measurements.
+- Compare DSP, Basic Pitch and estimated stems in the same passage. Review a first draft after local edits and compare accents, timbre and the energy at phrase endings.
+- Search for pitches through C8, recover masked attacks and check sustained harmonics and releases when following a voice. Analyze again before reusing note indices after a detector upgrade.
+
+### Fixes
+
+- Keep meters responsive while editing parameters by refreshing playback readings separately from project edits.
+- Distinguish **+Comp** from chat compaction and **+Delay** from device latency. Use consistent master, bus and proposal labels throughout the English interface.
+- Show export ranges in bars with exact tick boundaries available on hover. Clarify which frozen tracks need a new render and which dry stems need the original media.
+- Explain how to correct incompatible connection settings and unsafe resource paths without translating file names.
 
 ## 0.1.0-alpha.3 · Windows x64
 
 - Start maximized on first launch while preserving the title bar and taskbar, and remember window position, size and maximized state across restarts with multi-monitor bounds checks.
-- Add editor focus layouts (Split / Arrange / Roll via `Alt+1/2/3` or split-handle double-click), a collapsible lower-zone Quick Mixer drawer (`Alt+M`), and inline follow controls inside the candidate review bar.
+- Add editor focus layouts (Split / Arrange / Roll via `Alt+1/2/3` or split-handle double-click), a collapsible lower-zone Quick Mixer drawer (`Alt+M`), and inline follow controls inside the proposal review bar.
 - Increase mixer strip information density with live FX slots, send bars, a compact selected-track signal card and master FX previews.
 - Add a one-click theme switcher (`System / Light / Dark`) in the app menu, calibrate light and dark piano-roll grid contrast, add a compact project overview bar to the Agent launchpad, and add an opt-in **Show starter prompts in new chats** toggle (off by default) under **Settings → Agent**.
 - Correct, remove and add notes inside an audio selection. Compare the source with the proposed MIDI on the same timeline.
-- Export a full candidate preview without accepting edits. Check local assets, instrument samples, plug-in authorization and frozen-track dependencies before delivery.
+- Export a full proposal preview without accepting edits. Check local assets, instrument samples, plug-in authorization and frozen-track dependencies before delivery.
 - Reuse identical audio-only stems within one export. Preserve unaffected clip identities during linked take changes.
 - Keep manual gain edits when resuming compatible audio tasks. Include usage and retry information in delivery receipts. Unreported costs remain unknown.
 - Refine octave suppression, same-pitch retriggers and note continuity across short dips in level.
@@ -27,7 +46,7 @@
 - Reconnect local Web MIDI mappings, send a CC value on request and transfer built-in templates or articulation maps between projects.
 - Explicitly accept a final Goal checkpoint and start a master and stems export. Retry export separately if publication fails.
 
-- Resume DSP note detection for clips up to 30 minutes. Reuse verified blocks and review corrections as a candidate.
+- Resume DSP note detection for clips up to 30 minutes. Reuse verified blocks and review corrections as a proposal.
 - Trim, split and loop warped audio. Apply gain to a region and split at a nearby transient.
 - Preserve MIDI channels and bank/program sequences. Write send and plugin automation and learn a controller in Latch mode where Web MIDI is available.
 - Tag and audition project clips, save built-in track templates, select multiple clips and expand take lanes.
@@ -50,7 +69,7 @@
 - Attach external Agents to an open Windows project. Follow incoming edits in the piano roll, adjust proposed notes and review the combined changes before applying them.
 - Use stable stereo positions to keep separated piano and guitar voices together when they cross.
 
-- Compare candidate takes at original relative levels or matched loudness. See which part of each file to judge and whether the listener returned a usable answer.
+- Compare proposed takes at original relative levels or matched loudness. See which part of each file to judge and whether the listener returned a usable answer.
 - Limit timbre trial renders, inspect close rankings and try paired brightness and body changes on a MIDI phrase. Rerun older staged tone trials to refresh their evidence.
 - Reduce duplicate note detections near the start of a sustained sound in local transcription.
 
@@ -78,7 +97,7 @@ First unsigned Windows installer. Verify SHA256SUMS before opening it. The Windo
 
 - Multitrack editing, MIDI and audio, mixing, VST3, automation and offline exports.
 - Reviewable Agent proposals, project memory, Goal checkpoints, scoped scripts, provider adapters and production skills.
-- JSONL CLI, explicit draft recovery and paged candidate inspection.
+- JSONL CLI, explicit draft recovery and paged proposal inspection.
 - Key and velocity zones, transient slicing and optional resource packs.
 - Windows installer with manifest-based updates and rollback.
 

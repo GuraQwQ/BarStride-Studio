@@ -104,7 +104,7 @@
     {/if}
     <label><input type="checkbox" disabled={replacing!=null} bind:checked={linked}/>同批多麦联动</label>
     {#if expanded && layers.length}
-      <small>在波形上划选，或单击指定来源后添加选段。相同采集批次可以联动换遍。</small>
+      <small>拖动波形划选，或选中一遍录音后添加选段。同次录制的素材可联动切换。</small>
       {#each layers as l (l.clip)}
         {@const c=l.c}
         <div class="take-row">
@@ -141,7 +141,7 @@
       const end = Math.min(c.end,loop?.end??c.end);
       sections.push({clip:c.id,start:start<end?start:c.start,end:start<end?end:c.end});
     }}>添加选段</button>
-    <small>起止点使用工程 tick。相邻段可相接或交叠，交叠处自动淡化。新轨默认静音。</small>
+    <small>起止位置按工程时间对齐。相邻片段可无缝衔接或交叠淡化，新轨默认静音。</small>
     {#each sections as part,i}
       <div>
         <select aria-label="更换录音来源" bind:value={part.clip}>

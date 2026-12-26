@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { t } from '../i18n.svelte';
   import type { StudioAction } from '../studio';
   import { connectionModels, thinkingLevels } from './controls';
   import type { AgentConnection, AgentConnections, AgentConnectionRequest, AgentControl, AgentModel, AgentSettingsState } from './controls';
@@ -226,7 +227,13 @@
       {#if selected}
         <button type="button" disabled={disabled} onclick={() => request({ op: 'test', id: selected.id, model: form.model.trim() || undefined })}>测试已保存连接</button>
         {#if selected.audioListening}
-          <button type="button" disabled={disabled || !form.audioListening}
+          {@const saved = selected.audioModels ?? []}
+          {#if saved.length >= 2}
+            <button type="button" disabled={disabled || !form.audioListening}
+              title={`${saved.slice(0,4).join('、')} · ${t('两轮同题合成音，每模型最多 4 次请求，可能计费')}`}
+              onclick={() => request({ op:'test_audio', id:selected.id, models:saved.slice(0,4) })}>对比前 {Math.min(4,saved.length)} 个模型（最多 {Math.min(4,saved.length)*4} 次请求）</button>
+          {/if}
+          <button type="button" disabled={disabled || !form.audioListening || !saved.includes(form.model.trim() || selected.model)}
             title="最多两次模型请求，只使用合成提示音，不发送工程"
             onclick={() => request({ op: 'test_audio', id: selected.id, model: form.model.trim() || undefined })}>校验音频输入</button>
         {/if}
@@ -285,9 +292,19 @@
 
   {#if status?.running}<p class="message" role="status">{operationLabels[status.operation ?? ''] ?? '正在处理连接'}</p>
   {:else if status?.error || (error && open)}<p class="message error-text" role="alert">{status?.error || error}</p>
+  {:else if status?.operation === 'test_audio' && status.data?.id === form.id && status.data.comparison}
+    <div class="message" role="status">
+      {#if status.data.status !== 'compared'}听音授权已变更，对比中止。{/if}
+      {#each status.data.comparison as row}
+        <p>{row.model} · 音序验证 {row.correct ?? '—'}/2 · {(row.elapsed_ms/1000).toFixed(1)} 秒
+          <small>输入 {row.input ?? '未知'} · 输出 {row.output ?? '未知'} · 缓存读取 {row.cache_read ?? '未知'} · 实际费用 {row.cost_usd==null?'未知':row.cost_usd+' USD'}</small>
+          <small>{row.trials.map(trial=>t(audioResult[trial.status] ?? '未验证')).join(' / ')}</small>
+        </p>
+      {/each}
+    </div>
   {:else if status?.operation === 'test_audio' && status.data?.id === form.id}
     <p class="message" role="status">{status.data.model} · {audioResult[status.data.status ?? ''] ?? '未验证'}
-      <small>本地轻度辅助 · {status.data.accepted ? '音频请求完成' : status.data.attached ? '已装配音频' : '未附音频'}{status.data.ok ? '' : '。请使用本地分析'}</small>
+      <small>本地轻度辅助 · {status.data.ok ? '音频听辨可用' : status.data.attached ? '已附带音频' : '未附带音频'}{status.data.ok ? '' : '。请使用本地分析'}</small>
     </p>
   {:else if status?.operation === 'test' && status.data?.ok && status.data.id === form.id}
     <p class="message" role="status">连接测试通过 · {status.data.model || form.model}

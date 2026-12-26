@@ -1,10 +1,12 @@
 # Making music with the Agent
 
+New chats show a project overview and one example below the input. To see prompt cards, enable **Show starter prompts in new chats** in **Settings → Agent**.
+
 Choose a connection in **Agent → Select model**. Start with a copy of the [demo](getting-started.md). Select Hook, bars 5–8, and try “Vary the last two bars. Keep the downbeats, avoid the bass register and leave the mix alone.”
 
 ## Questions, notifications and suggested prompts
 
-Open **Settings → Agent** to select how the assistant interacts with you. A question normally pauses the turn. With asynchronous questions enabled, the assistant can continue independent read-only analysis while you decide. Choose an option or write your own response. Return to the original chat to answer. Cancelling the task also cancels its question.
+Open **Settings → Agent** to select how the Agent interacts with you. A question normally pauses the turn. With asynchronous questions enabled, the Agent can continue independent read-only analysis while you decide. Choose an option or write your own response. Return to the original chat to answer. Cancelling the task also cancels its question.
 
 Windows notifications are on by default. They report questions, completed work and proposals ready for review without including chat text. Windows notification preferences can prevent them from appearing.
 
@@ -17,7 +19,7 @@ Predictive input is off by default. When enabled, the current model can suggest 
 3. Compare versions over the same window. Use local measurements when the question concerns clipping, exact timing or gain.
 4. Accept the enabled groups as one change, or discard the proposal. An unrelated hand edit should survive. A changed dependency requires checking again.
 
-**Planning and recovery.** Goal checkpoints track progress, branches, limits and local redos. On interruption reopen the project and continue explicitly. Ordinary staged work uses **恢复候选**. A Goal continues from its own checkpoint. A reported budget is only as complete as the provider's usage data. Stop and inspect unknown cost before continuing paid work.
+**Planning and recovery.** Goal checkpoints track progress, branches, limits and local redos. On interruption reopen the project and continue explicitly. Ordinary staged work uses **Restore proposal**. A Goal continues from its own checkpoint. A reported budget is only as complete as the provider's usage data. Stop and inspect unknown cost before continuing paid work.
 
 **Skills.** The [built-in skills](../agent/skills) cover voicing, phrasing, drums, arrangement, reference matching and mixing. They guide the model. Rust still enforces the allowed operations.
 

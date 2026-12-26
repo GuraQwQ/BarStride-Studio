@@ -944,11 +944,7 @@ impl Workbench {
         }
         self.renew_review();
         // 局部转录按原声选段独听新音轨，不让原录音和修订版叠响。
-        let region = candidate.groups.iter().find_map(|g| {
-            let h = g.humming.as_ref()?;
-            (candidate.groups.len() == 1 && h.track.is_none() && h.transcription.as_ref()?.region_frames.is_some())
-                .then(|| g.range())
-        });
+        let region = self.transcription_reference(&candidate).map(|_| candidate.range());
         self.candidate = Some(candidate);
         self.audition_solo = region.is_some();
         self.audition_window = region;
@@ -1085,9 +1081,28 @@ impl Workbench {
         Ok(())
     }
 
-    pub(super) fn check_candidate_sources(&self, candidate: &Candidate) -> Result<()> {
+    pub(super) fn transcription_reference<'a>(&self, candidate: &'a Candidate) -> Option<&'a AudioClip> {
+        let mut source = None;
         for group in candidate.groups.iter().filter(|g| g.enabled) {
-            super::transcription::check_source(self, group)?;
+            if group.humming.is_none() && group.clip >= self.project.next_id && !group.edits.is_empty()
+                && candidate.groups.iter().any(|other| other.enabled && other.humming.is_some()
+                    && group.depends_on.contains(&other.id)) { continue; }
+            let h = group.humming.as_ref()?;
+            h.transcription.as_ref()?.region_frames?;
+            let audio = h.audio_source.as_ref()?;
+            if h.track.is_some() || source.is_some_and(|s| s != audio) { return None; }
+            source = Some(audio);
+        }
+        source
+    }
+
+    pub(super) fn check_candidate_sources(&self, candidate: &Candidate) -> Result<()> {
+        let mut verified = HashSet::new();
+        for group in candidate.groups.iter().filter(|g| g.enabled) {
+            if let Some(h) = &group.humming && let (Some(clip), Some(e)) = (&h.audio_source, &h.transcription)
+                && verified.insert((clip.id, clip.offset, clip.sample_rate, &e.source_id, &e.algorithm, e.start_frame, e.end_frame)) {
+                super::transcription::check_source(self, group)?;
+            }
             if let Some(tone) = &group.tone { tone.check_preset(self)?; }
         }
         Ok(())
@@ -1095,11 +1110,8 @@ impl Workbench {
 
     fn original_audition(&self, solo: &HashSet<u32>) -> Result<Song> {
         if !solo.is_empty() && let Some(candidate) = &self.candidate
-            && let [group] = candidate.groups.as_slice()
-            && let Some(h) = &group.humming
-            && h.track.is_none() && h.transcription.as_ref().is_some_and(|e| e.region_frames.is_some())
-            && let Some(audio) = &h.audio_source {
-            super::transcription::check_source(self, group)?;
+            && let Some(audio) = self.transcription_reference(candidate) {
+            self.check_candidate_sources(candidate)?;
             return self.reference_song(audio.clone());
         }
         let mut original = self.project.clone();
@@ -1787,23 +1799,85 @@ impl Workbench {
         result
     }
 
+    fn transcription_clip(&self, candidate: &Candidate, id: u32) -> Result<(Song, u32)> {
+        let (statuses, working) = self.project_candidate(candidate);
+        let working = working?;
+        let clip = statuses.into_iter().zip(&candidate.groups)
+            .find(|(_, g)| g.id == id && g.enabled && g.humming.is_some())
+            .and_then(|(status, _)| status.ok().flatten()).ok_or("请启用要修改的转录声部")?.1;
+        ensure(working.clip(clip).is_some(), "转录片段已移除")?;
+        Ok((working, clip))
+    }
+
+    pub(super) fn revert_transcription_region(&mut self, id: u32, range: Range<u32>) -> Result<()> {
+        ensure(self.variant == 0 && self.variants.len() == 2 && self.variants[1].0 == "首稿", "请在修订稿中回退")?;
+        let candidate = self.candidate.as_ref().ok_or("没有候选")?;
+        let base = &self.variants[1].1;
+        let first = base.groups.iter().find(|g| g.id == id).ok_or("首稿中没有这个声部")?;
+        let group = candidate.groups.iter().find(|g| g.id == id).ok_or("请选择转录声部")?;
+        let original = first.humming.as_ref().and_then(|h| h.transcription.as_ref()).ok_or("首稿不是转录")?;
+        let current = group.humming.as_ref().and_then(|h| h.transcription.as_ref()).ok_or("请选择转录声部")?;
+        ensure(first.range() == group.range() && original.source_id == current.source_id
+            && original.role == current.role && original.voice_id == current.voice_id
+            && original.region_frames == current.region_frames && group.clip_start == first.clip_start,
+            "声部来源或范围已变化")?;
+        ensure(!range.is_empty() && range.start >= group.range().start && range.end <= group.range().end,
+            "请选择声部内的回退范围")?;
+        let notes = |draft| -> Result<Vec<Note>> {
+            let (song, clip) = self.transcription_clip(draft, id)?;
+            let item = song.clip(clip).ok_or("找不到转录片段")?.1;
+            ensure(item.start == group.clip_start, "转录片段已移动")?;
+            Ok(song.pattern(item).notes.iter().copied().filter(|n| range.contains(&(item.start + n.start))).collect())
+        };
+        let mut restore = notes(base)?;
+        let mut edits = Vec::new();
+        for note in notes(candidate)? {
+            if let Some(i) = restore.iter().position(|n| *n == Note { id: n.id, ..note }) {
+                restore.swap_remove(i);
+            } else {
+                edits.push(NoteOperation::Delete { note });
+            }
+        }
+        edits.extend(restore.into_iter().map(|n| NoteOperation::Insert { note: Note { id: 0, ..n } }));
+        ensure(!edits.is_empty(), "此区间的音符与首稿一致")?;
+        self.edit_humming_candidate(id, edits)
+    }
+
     pub(super) fn edit_humming_candidate(&mut self, id: u32, operations: Vec<NoteOperation>) -> Result<()> {
         let mut candidate = self.candidate.clone().ok_or("没有候选")?;
-        let group = candidate.groups.iter_mut().find(|group| group.id == id && group.humming.is_some()).ok_or("请选择哼唱候选")?;
-        let (statuses, working) = self.project_candidate(self.candidate.as_ref().expect("候选已存在"));
-        let mut working = working?;
-        let clip = statuses.into_iter().zip(&self.candidate.as_ref().expect("候选已存在").groups)
-            .find(|(_, group)| group.id == id).and_then(|(status, _)| status.ok().flatten())
-            .ok_or("找不到转录候选片段")?.1;
-        apply_notes(&mut working, clip, operations)?;
-        working.validate()?;
-        let notes = working.pattern(working.clip(clip).expect("片段存在").1).notes.clone();
-        ensure(!notes.is_empty(), "请保留至少一个候选音符，或直接放弃候选")?;
-        let previous_cost=group.batch_cost.take().unwrap_or_default();
-        group.edits = notes.into_iter().map(|note| CandidateEdit {
-            before: None, after: Note { id: 0, ..note }, deleted: false,
-        }).collect();
-        group.charge(previous_cost);
+        ensure(self.variant != 1 || self.variants[1].0 != "首稿", "请切回修订稿后再编辑")?;
+        self.check_candidate_sources(&candidate)?;
+        let (mut working, clip) = self.transcription_clip(&candidate, id)?;
+        let index = candidate.groups.iter().position(|g| g.id == id).ok_or("找不到转录组")?;
+        let mut dependencies = vec![id];
+        dependencies.extend(candidate.groups[index+1..].iter()
+            .filter(|g| g.enabled && g.clip == clip && !g.edits.is_empty()).map(|g|g.id));
+        if dependencies.len() > 1 {
+            // 后续改音组已经投影到 working，不能把它们再次写进源声部。
+            for batch in operations.chunks(128) {
+                let changes = batch.iter().cloned().map(|op| op.change(clip)).collect();
+                let mut group = Self::build_group(&working, PlannedGroup {
+                    title: "修订转录音符".into(), rationale: String::new(), depends_on: dependencies.clone(), changes,
+                },candidate.groups.len() as u32 + 1)?;
+                group.write_scope = candidate.groups[index].write_scope.clone();
+                group.check_initial_scope(&working)?;
+                group.mark_staged_references(&self.project);
+                dependencies.push(group.id);
+                Self::append_built_group(&mut working, &mut candidate.groups, group)?;
+            }
+        } else {
+            apply_notes(&mut working, clip, operations)?;
+            working.validate()?;
+            let notes = working.pattern(working.clip(clip).ok_or("找不到转录片段")?.1).notes.clone();
+            let group = &mut candidate.groups[index];
+            let previous_cost=group.batch_cost.take().unwrap_or_default();
+            group.edits = notes.into_iter().map(|note| CandidateEdit {
+                before: None, after: Note { id: 0, ..note }, deleted: false,
+            }).collect();
+            group.charge(previous_cost);
+        }
+        ensure(!working.pattern(working.clip(clip).ok_or("找不到转录片段")?.1).notes.is_empty(),
+            "请保留至少一个候选音符，或直接放弃候选")?;
         self.group_limits.check(&candidate.groups,0,[0,0])?;
         self.candidate_preview(&candidate)?;
         let first = self.candidate.replace(candidate).expect("已检查候选");
@@ -2847,17 +2921,17 @@ fn navigate_history<T, L>(
 fn change_label(change: &Change) -> &'static str {
     match change {
         Change::AddTrack => "新增轨道",
-        Change::AddBus => "新增 Bus",
+        Change::AddBus => "新增 Bus 总线",
         Change::AddAudioTrack => "新增音频轨",
         Change::AddAudioClip { .. } => "添加音频片段",
-        Change::TrimAudioClip { .. } => "剪裁录音",
+        Change::TrimAudioClip { .. } => "裁切音频片段",
         Change::SplitAudioClip { .. } => "拆分音频片段",
         Change::SetAudioWarp { .. } => "编辑局部对拍锚点",
         Change::SetAudioStretch { .. } => "设置音频拉伸与移调",
         Change::SetAudioClipGain { .. } => "设置片段增益",
         Change::SetAudioClipLoop { .. } => "调整音频循环长度",
         Change::SetAudioClipFades { .. } => "设置片段淡化",
-        Change::CrossfadeAudioClips { .. } => "交叉淡化",
+        Change::CrossfadeAudioClips { .. } => "应用交叉淡化",
         Change::SetTrackOutput { .. } => "更改轨道输出",
         Change::SetTrackSend { .. } => "更改轨道发送",
         Change::SetSidechain { .. } => "更改效果器侧链",
@@ -2872,18 +2946,18 @@ fn change_label(change: &Change) -> &'static str {
         Change::EditNote(_) => "编辑音符",
         Change::DeleteNote { .. } => "删除音符",
         Change::Mix { .. } => "调整轨道混音",
-        Change::SetMaster { .. } => "调整主音量",
+        Change::SetMaster { .. } => "调整主输出音量",
         Change::SetTiming { .. } => "调整速度或拍号",
-        Change::SetTimingChange(_) | Change::SetTimingPoints(_) => "调整速度或拍号变点",
+        Change::SetTimingChange(_) | Change::SetTimingPoints(_) => "调整速度与拍号变化点",
         Change::SetTrackInstrument { .. } => "更换内置音色",
         Change::LoadPads { .. } => "载入采样映射",
         Change::ConfigureSample { .. } => "编辑采样参数",
-        Change::SetInstrumentMacro { .. } => "调整乐器宏控制",
+        Change::SetInstrumentMacro { .. } => "调整音色宏",
         Change::Plugin { .. } | Change::SetBuiltinEffect { .. } => "更换插件",
         Change::AddEffect { .. } => "添加效果器",
         Change::MoveEffect { .. } => "移动效果器",
         Change::RemoveEffect { .. } => "移除效果器",
-        Change::PluginState { .. } | Change::PluginParameter { .. } => "编辑插件参数",
+        Change::PluginState { .. } | Change::PluginParameter { .. } => "调整插件参数",
         Change::SetAutomation { .. } | Change::SetMixAutomation { .. } => "编辑自动化",
         Change::SetMidiControls { .. } | Change::ReplaceMidiControlRange { .. } => "编辑 MIDI 控制点",
         Change::SetSectionChords { .. } => "编辑段落和弦",

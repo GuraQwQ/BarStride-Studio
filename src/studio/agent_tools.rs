@@ -17,7 +17,7 @@ use super::{
         analyze_section_harmony,
     },
     candidate::{Variation, indexed},
-    transcription::Proposal as AudioProposal,
+    transcription::{Proposal as AudioProposal, Reconstruction},
     candidate_lint,
     engine::PluginParameter,
     instrument::{self, InstrumentMacro},
@@ -576,6 +576,7 @@ impl Sandbox {
                     name,
                     "propose_section_arrangement"
                         | "propose_audio_transcription"
+                        | "propose_reconstruction"
                         | "propose_sections_arrangement"
                         | "propose_drum_fill"
                         | "propose_bass_transition"
@@ -939,6 +940,24 @@ impl Sandbox {
             "verify_transcription" => {
                 let request:super::transcription::Verify=read(args)?;
                 request.compare(workbench,&Candidate{groups:self.groups.clone()})
+            }
+            "propose_reconstruction" => {
+                ensure(self.clip.is_none() && self.selected_notes.is_empty() && self.alternatives.is_empty(), "请选全曲或音频所在时间范围")?;
+                let request:Reconstruction=read(args)?;
+                let mut rows = Vec::new();
+                for group in request.build(workbench,&self.song)?.groups {
+                    self.check_span(group.clip_start,group.range().len() as u32)?;
+                    let mut row=super::transcription::summary(&group);
+                    let start=self.song.next_id;
+                    Workbench::append_built_group(&mut self.song,&mut self.groups,group)?;
+                    let track=self.song.tracks.iter().find(|t|t.id>=start).ok_or("复刻轨缺失")?;
+                    row["track"]=json!(track.id);
+                    row["clip"]=json!(track.clips[0].id);
+                    row["group"]=json!(self.groups.len());
+                    rows.push(row);
+                }
+                Ok(json!({"preview_only":true,"track":rows[0]["track"],"clip":rows[0]["clip"],
+                    "group":rows[0]["group"],"review_groups":rows}))
             }
             "propose_audio_transcription" => {
                 ensure(self.clip.is_none() && self.selected_notes.is_empty() && self.alternatives.is_empty(), "请选全曲或音频所在时间范围")?;
@@ -1383,8 +1402,8 @@ impl Sandbox {
                 if args.track == 0 {
                     ensure(self.anchor.is_none() && self.clip.is_none() && self.section.is_none(), "请选择整个工程后调整主输出")?;
                     ensure(args.pan.is_none() && args.solo.is_none() && args.muted.is_none(), "主输出支持调整音量")?;
-                    return self.note_group("调整主音量", args.rationale,
-                        vec![Change::SetMaster { db: args.db.ok_or("请指定主音量")? }], args.depends_on);
+                    return self.note_group("调整主输出音量", args.rationale,
+                        vec![Change::SetMaster { db: args.db.ok_or("请指定主输出音量")? }], args.depends_on);
                 }
                 let t = self.song.tracks.iter().find(|t| t.id == args.track).ok_or("未找到目标轨道")?;
                 if args.db.is_some_and(|db| db != t.mix.db) { check_static_gain(t)?; }

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { t } from '../i18n.svelte';
   import { untrack } from 'svelte';
   import CandidateInstruments from './CandidateInstruments.svelte';
   import PianoRoll from '../editor/PianoRoll.svelte';
@@ -232,7 +233,7 @@
           {/each}
           <path d={`M${activeNote.pitch*1.32+1} 0v42`} stroke="var(--brand-text)" stroke-dasharray="3,2" />
         </svg>
-        <span title={`源帧 ${evidence.startFrame}–${evidence.endFrame}，最多取前两秒`}>单音估计 {evidence.pitch ?? '不确定'}</span>
+        <span title={`${t('源帧')} ${evidence.startFrame}–${evidence.endFrame} · ${t('最多取前两秒')}`}>单音估计 {evidence.pitch ?? '不确定'}</span>
         {#if evidence.pitch != null && evidence.pitch !== activeNote.pitch}
           <button type="button" disabled={busy} onclick={() => editHummingNotes({kind:'edit_notes',clip:clipId!,operations:[
             {kind:'edit',before:activeNote,after:{...activeNote,pitch:evidence!.pitch!}}]})}>仅修正此候选音</button>

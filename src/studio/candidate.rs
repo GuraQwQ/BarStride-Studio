@@ -43,22 +43,23 @@ pub(super) fn indexed<T>(index: usize, result: Result<T>) -> Result<T> {
     result.map_err(|cause| OperationError { index: index + 1, cause }.into())
 }
 
+impl NoteOperation {
+    pub(super) fn change(self, clip: u32) -> Change {
+        match self {
+            Self::Insert { note } => Change::InsertNote { clip, note },
+            Self::Edit { before, after } => Change::EditNote(NoteEdit { clip, before, after }),
+            Self::Delete { note } => Change::DeleteNote { clip, note },
+        }
+    }
+}
+
 pub(super) fn apply_notes(
     song: &mut Song,
     clip: u32,
     operations: impl IntoIterator<Item = NoteOperation>,
 ) -> Result<()> {
     for (index, operation) in operations.into_iter().enumerate() {
-        let change = match operation {
-            NoteOperation::Insert { note } => Change::InsertNote { clip, note },
-            NoteOperation::Edit { before, after } => Change::EditNote(NoteEdit {
-                clip,
-                before,
-                after,
-            }),
-            NoteOperation::Delete { note } => Change::DeleteNote { clip, note },
-        };
-        indexed(index, song.apply(change))?;
+        indexed(index, song.apply(operation.change(clip)))?;
     }
     Ok(())
 }
@@ -605,8 +606,9 @@ impl CandidateGroup {
                 song.apply(Change::SetTrack { track: id, name: self.title.clone(), color: 0, role: Some(role) })?;
                 id
             };
+            let controls = humming.transcription.as_ref().map(|e| e.controls(song,self)).unwrap_or_default();
             let clip = song.add_midi_take(track, self.clip_start, self.clip_length,
-                self.edits.iter().map(|edit| edit.after).collect(), Vec::new())?;
+                self.edits.iter().map(|edit| edit.after).collect(), controls)?;
             return Ok(Some((track, clip)));
         }
         if !self.changes.is_empty() {

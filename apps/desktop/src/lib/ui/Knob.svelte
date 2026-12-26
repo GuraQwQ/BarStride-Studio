@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { t } from '../i18n.svelte';
   import { hint, type HintSpec } from './hint.svelte';
 
   let {
@@ -297,7 +298,7 @@
     aria-disabled={disabled}
     style:width={`${size}px`}
     style:height={`${size}px`}
-    use:hint={tip ?? { title: label, detail: `上下拖拽调节（Shift 微调 · 双击恢复默认） · 当前 ${valueText}` }}
+    use:hint={tip ?? { title: label, detail: `${t('上下拖拽调节（Shift 微调 · 双击恢复默认） · 当前')} ${valueText}` }}
     onpointerdown={down}
     onpointermove={move}
     onpointerup={() => finish(true)}

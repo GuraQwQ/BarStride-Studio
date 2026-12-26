@@ -53,7 +53,7 @@
         use:hint={{ title: '增强差分', detail: '将差分峰值调到 −1.94 dBFS，便于辨认细节' }}
         onclick={() => onAct({ kind: 'audition_difference', mode: 'enhanced' })}>增强差分</button>
     </div>
-    <button type="button" class="solo-btn mono" disabled={!canApply} aria-pressed={auditionSolo} aria-label="仅试听受影响轨"
+    <button type="button" class="solo-btn mono" disabled={!canApply} aria-pressed={auditionSolo} aria-label="仅听改动轨"
       use:hint={{ title: '仅听改动轨', detail: '试听时独奏有改动的轨道，隔离其余背景轨', shortcut: 'S' }}
       onclick={() => onAct({ kind: 'set_audition_solo', enabled: !auditionSolo })}>S</button>
     {#if !comparing}
@@ -65,7 +65,7 @@
     {/if}
     <span class="tool-sep" aria-hidden="true"></span>
     <button type="button" class="act-btn discard-btn" disabled={busy}
-      use:hint={{ title: '放弃候选', detail: '丢弃当前待审候选，工程保持原状' }}
+      use:hint={{ title: '放弃候选', detail: '放弃当前待审候选，工程保持原状' }}
       onclick={() => onAct({ kind: 'discard' })}>
       <Icon name="close" size={13} />放弃
     </button>

@@ -18,7 +18,7 @@ export type AgentConnection = {
   id: string; name: string; provider: string; model: string; thinking?: string; audioListening?: boolean;
   baseUrl?: string; protocol?: string; keyEnv?: string; keyFile?: string; providerModule?: string;
   input?: ('text' | 'image' | 'audio')[]; auth?: 'api-key' | 'oauth'; configured?: boolean;
-  models?: (AgentModel | string)[]; storedKey?: boolean;
+  audioModels?: string[]; models?: (AgentModel | string)[]; storedKey?: boolean;
   contextWindow?: number | null; maxTokens?: number | null; reasoning?: boolean | null;
   providerOptions?: { project?: string; location?: string };
 };
@@ -37,7 +37,7 @@ export type AgentConnectionRequest =
   | { op: 'save'; connection: ConnectionDraft; makeDefault?: boolean }
   | { op: 'discover'; connection: ConnectionDraft }
   | { op: 'delete' | 'login' | 'logout' | 'set_default'; id: string }
-  | { op: 'test' | 'test_audio'; id: string; model?: string };
+  | { op: 'test' | 'test_audio'; id: string; model?: string; models?: string[] };
 
 export type AgentUsage = {
   task_id?: number | null; request_id?: string | number | null;
@@ -108,7 +108,7 @@ export type AgentGoal = {
 
 export type AgentSettingsState = {
   running: boolean; operation?: string | null; error?: string | null;
-  data?: (Partial<AgentConnections> & {id?: string | null; models?: AgentModel[]; ok?: boolean; model?: string; usage?: AgentUsage; status?: string; attached?: boolean; accepted?: boolean; control?: boolean | null; correct?: boolean | null; reported_received?: boolean | null; requests?: AgentUsage[]}) | null;
+  data?: (Partial<AgentConnections> & {id?: string | null; models?: AgentModel[]; ok?: boolean; model?: string; usage?: AgentUsage; status?: string; attached?: boolean; accepted?: boolean; control?: boolean | null; correct?: boolean | null; reported_received?: boolean | null; requests?: AgentUsage[]; comparison?: {model:string;correct?:number;elapsed_ms:number;input?:number|null;output?:number|null;cache_read?:number|null;cost_usd?:number|null;trials:{status:string}[]}[]}) | null;
   auth_prompt?: AuthPrompt | null;
 };
 

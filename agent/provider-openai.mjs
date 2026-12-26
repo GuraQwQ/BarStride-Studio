@@ -27,15 +27,15 @@ export function nativeOpenAIBinding(provider) {
 }
 
 export function openAIBinding(config, apiKey) {
-  if (!config.baseUrl || !URL.canParse(config.baseUrl)) throw new ConfigError("兼容接口需要有效的 baseUrl。");
+  if (!config.baseUrl || !URL.canParse(config.baseUrl)) throw new ConfigError("请在 Agent 设置中填写完整的服务地址。");
   const url = new URL(config.baseUrl);
-  if (url.protocol !== "http:" && url.protocol !== "https:") throw new ConfigError("baseUrl 需要使用 HTTP 或 HTTPS。");
+  if (url.protocol !== "http:" && url.protocol !== "https:") throw new ConfigError("服务地址须以 http:// 或 https:// 开头，请检查 Agent 设置。");
   const protocol = config.protocol ?? "chat-completions";
   const api = new Map([
     ["chat-completions", ["openai-completions", openAICompletionsApi]],
     ["responses", ["openai-responses", openAIResponsesApi]],
   ]).get(protocol);
-  if (!api) throw new ConfigError("兼容接口的 protocol 须为 chat-completions 或 responses。");
+  if (!api) throw new ConfigError("兼容接口仅支持 Chat Completions 或 Responses，请在 Agent 设置中切换协议。");
   const [apiId, createApi] = api;
   const id = config.provider;
   const provider = createProvider({

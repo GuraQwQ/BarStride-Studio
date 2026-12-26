@@ -1,6 +1,6 @@
 # Instruments and resource packs
 
-Open **资源下载** from the application menu. The core includes synth voices, a drum kit, upright piano, finger bass, classical guitar and acoustic drums. Optional downloads use the [pack catalog](../assets/instruments/packs.json).
+Open **Downloads** from the application menu. The core includes synth voices, a drum kit, upright piano, finger bass, classical guitar and acoustic drums. Optional downloads use the [pack catalog](../assets/instruments/packs.json).
 
 | Pack ID | Includes |
 | --- | --- |
@@ -13,7 +13,7 @@ Open **资源下载** from the application menu. The core includes synth voices,
 
 Check the displayed download estimate and temporary disk requirement first. A rate limit is shared across downloads. Restart installation to reuse verified files. Repair checks hashes. Installation data stays outside the version directory. The active workbench prevents removal of packs in use. Other projects may need them later.
 
-The project can identify missing managed packs with `resourcePack` on a track. Use **一键补齐** to restore them. Manually locate personal recordings and third-party plugins. Uninstallation preserves user presets, modified files and shared licenses.
+The project can identify missing managed packs with `resourcePack` on a track. Use **Install missing** to restore them. Manually locate personal recordings and third-party plugins. Uninstallation preserves user presets, modified files and shared licenses.
 
 ## Personal sounds
 

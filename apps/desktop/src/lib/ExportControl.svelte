@@ -223,7 +223,7 @@
             {#if loopRange && loopRange.end > loopRange.start}
               <button type="button" onclick={applyLoopRange}>填入循环区间</button>
             {/if}
-            <small class="range-hint mono">{#if invalidRange}范围无效{:else}{exactLoop ? '精确循环' : '小节范围'} · tick [{startTick}, {endTick}){/if}</small>
+            <small class="range-hint mono" title={invalidRange ? undefined : `tick [${startTick}, ${endTick})`}>{#if invalidRange}范围无效{:else}{exactLoop ? '精确循环区间' : '按小节范围'} · {`第 ${firstBar}–${lastBar} 小节`}{/if}</small>
           </div>
         {/if}
         <div>
@@ -240,20 +240,20 @@
               <label><input type="checkbox" value={key} bind:group={taps} /> {title}</label>
             {/each}
           </div>
-          <p>同时导出总混。各分轨绕过主链，含共享处理时分轨相加可能与总混不同。</p>
+          <p>同时导出总混。各分轨不经过主输出效果链，含共享处理时分轨相加可能与总混不同。</p>
         {/if}
       </fieldset>
     {/if}
     {#if !exportingStems}<label class="check"><input type="checkbox" bind:checked={overwrite} disabled={exportJob?.running} /> 允许覆盖同名文件{exportingMidi ? '' : '与清单'}</label>{/if}
     {#if !exportingMidi && !exportJob?.running}
-      <button type="button" disabled={busy || invalidRange || (exportingStems && !taps.length)} onclick={check}>检查当前工程的导出依赖</button>
+      <button type="button" disabled={busy || invalidRange || (exportingStems && !taps.length)} onclick={check}>检查导出依赖</button>
       {#if preflight && (preflight.review_id ? preflight.review_id===review : checked===fingerprint)}
         <div role="status">
           {#if preflight.review_id}<p>本次候选交付预检 · 未采纳</p>{/if}
           <strong>{preflight.ready?'未发现阻断项':'请先处理导出依赖'}</strong>
           · {preflight.stem_count} 分轨 · {preflight.runtime_slots.length} 个插件槽需运行时确认
           {#if preflight.frozen_tracks.length}
-            <p>{preflight.rebuild_frozen?'带尾音，原轨重算':'零尾音，干声分轨仍需原件'} · {preflight.frozen_tracks.join(', ')}</p>
+            <p>{preflight.rebuild_frozen?'含尾音（将重算冻结轨）':'不含尾音（干声分轨需保留原素材）'} · {preflight.frozen_tracks.join(', ')}</p>
           {/if}
           {#each preflight.issues as item}
             <p>{item.history?'仅历史':item.blocking?'阻断':'本次未用'} · {item.unfreeze?'先解冻再操作':''} {remedies[item.action]} {item.pack??''} {item.name} {item.track==null?'':'#'+item.track}{item.slot==null?'':' / '+item.slot}</p>
@@ -270,7 +270,7 @@
         {#if midiExported}<p class="success-text" role="status">已导出 {midiExported}</p>{/if}
       {:else if exportJob?.error}<p class="error-text" role="alert">{exportJob.error}</p>
       {:else if exportJob && exportJob.progress >= 1}
-        <p class="success-text" role="status">{exportJob.bounce_clip ? '已生成静音回轨 · 片段 #' + exportJob.bounce_clip : '已导出 ' + exportJob.path}</p>
+        <p class="success-text" role="status">{exportJob.bounce_clip ? `已并轨到静音新轨 · 片段 #${exportJob.bounce_clip}` : '已导出 ' + exportJob.path}</p>
         {#if exportJob.reused_files}<p>实际渲染 {exportJob.rendered_files} · 同批复用 {exportJob.reused_files}</p>{/if}
         {#if exportJob.manifest}<p>清单 {exportJob.manifest}</p>{/if}
         {#each exportJob.warnings ?? [] as warning}<p>{warning}</p>{/each}
@@ -282,8 +282,8 @@
               format:'wav', bits:depth, sample_rate:rate, dither:depth < 32 && dither, include_master:false,
               tail_ms:tail === 'auto' ? 'auto' : tail === 'fixed' ? duration : 0,
               ...(selection && {start_tick:startTick,end_tick:endTick})
-            }})}>轨道 #{bounceTrack} 渲染回轨</button>
-          <small>按当前范围和尾音生成静音新轨。含轨道效果与推子，绕过发送及主链，保留原轨。</small>
+            }})}>将轨道 #{bounceTrack} 渲染为音频轨</button>
+          <small>按当前范围和尾音生成静音新轨。含轨道效果与推子，不经过发送与主输出效果链，保留原轨。</small>
         </div>
       {/if}
       {#if format === 'wav' && openedReview}

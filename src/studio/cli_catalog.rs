@@ -93,7 +93,7 @@ fn access(command: &str) -> &'static str {
         | "dispatch.select_variant"
         | "dispatch.redo_candidate_arrangement"
         | "dispatch.edit_candidate_notes"
-        | "dispatch.edit_humming_candidate" => "candidate",
+        | "dispatch.edit_humming_candidate" | "dispatch.revert_transcription_region" => "candidate",
         name if name.starts_with("dispatch.propose_") => "candidate",
         "agent_tool" => "agent",
         "dispatch" => "by_action",

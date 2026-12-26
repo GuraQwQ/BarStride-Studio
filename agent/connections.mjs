@@ -20,7 +20,7 @@ export function connectionFields(value, id) {
   }
   const model = value.model.trim();
   if (value.audioTransport != null && !audioTransports.includes(value.audioTransport)) {
-    throw new ConfigError("未知的音频附件格式。");
+    throw new ConfigError("请在 Agent 设置中选择支持的音频附件格式。");
   }
   if (value.input != null && (!Array.isArray(value.input) ||
     value.input.some(type => !["text", "image", "audio"].includes(type)))) {
@@ -28,12 +28,12 @@ export function connectionFields(value, id) {
   }
   if (value.models != null && (!Array.isArray(value.models) || value.models.length > 400 ||
       value.models.some(item => typeof item !== "string" || !item.trim()))) {
-    throw new ConfigError("连接的可选模型列表无效。");
+    throw new ConfigError("请检查模型列表。最多可填写 400 个模型，名称不能为空。");
   }
-  if (value.auth !== undefined && !["api-key", "oauth"].includes(value.auth)) throw new ConfigError("连接认证方式无效。");
+  if (value.auth !== undefined && !["api-key", "oauth"].includes(value.auth)) throw new ConfigError("请在 Agent 设置中选择 API 密钥或授权登录。");
   for (const name of ["contextWindow", "maxTokens"]) {
     if (value[name] != null && (!Number.isSafeInteger(value[name]) || value[name] <= 0)) {
-      throw new ConfigError("模型窗口和输出上限须为正整数。");
+      throw new ConfigError("请为上下文窗口和最大输出填写正整数。");
     }
   }
   const result = {

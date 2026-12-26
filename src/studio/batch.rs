@@ -19,6 +19,7 @@ macro_rules! batch_tools {
 batch_tools! {
     "propose_audio_plan" => AudioPlan,
     "propose_audio_transcription" => AudioProposal,
+    "propose_reconstruction" => Reconstruction,
     "propose_note_batch" => NoteBatch,
     "propose_midi_cc" => MidiCc,
     "propose_midi_transform" => Transform,
@@ -179,6 +180,7 @@ impl BatchRequest {
             .as_ref()
             .map_or(&[][..], |c| c.groups.as_slice());
         let prior_count = prior.len();
+        ensure(workbench.variant != 1 || workbench.variants[1].0 != "首稿", "请切回修订稿再追加改动")?;
         if self.keep_first {
             ensure(prior_count > 0 && workbench.variants.len() <= 1, "保留首稿需要正在审查的单一候选")?;
         }
@@ -342,9 +344,14 @@ impl Sandbox {
         let previous = self.groups.len();
         let mut reply = self.execute(workbench, tool, args)?;
         ensure(
-            self.groups.len() == previous + 1 || tool == "propose_audio_plan" && self.groups.len() > previous,
+            self.groups.len() == previous + 1 || matches!(tool, "propose_audio_plan" | "propose_reconstruction") && self.groups.len() > previous,
             "提案工具产生的候选组数无效",
         )?;
+        if tool == "propose_reconstruction" {
+            for item in &mut self.groups[previous..] {
+                item.depends_on = dependencies.clone();
+            }
+        }
         let group = &mut self.groups[previous];
         group.depends_on = dependencies;
         group.batch_cost = None;
@@ -354,6 +361,7 @@ impl Sandbox {
         if reply.get("created_ids").is_none() {
             reply["created_ids"] = json!((next..self.song.next_id).collect::<Vec<_>>());
         }
+        if tool == "propose_reconstruction" { return Ok(reply); }
         if tool == "propose_audio_plan" {
             reply["track"] = reply["tracks"][0].clone();
             reply["clip"] = reply["clips"][0].clone();

@@ -72,7 +72,7 @@
   <ol class="checkpoints">
     {#each item.checkpoints as entry (entry.id)}
       {@const attempt = item.attempts.find(a => a.task_id === entry.task_id)}
-      <li><strong>{entry.label}</strong><span>修订 {entry.base_revision} · {entry.groups} 组候选{entry.parent != null ? ` · 来自 #${entry.parent}` : ''}{entry.id === item.active_checkpoint ? ' · 制作位置' : ''}</span>
+      <li><strong>{entry.label}</strong><span>修订 {entry.base_revision} · {entry.groups} 组候选{entry.parent != null ? ` · 来自存档 #${entry.parent}` : ''}{entry.id === item.active_checkpoint ? ' · 制作位置' : ''}</span>
         {#if attempt}
           <span>任务 #{attempt.task_id} · {attempt.tokens} tokens · {(attempt.elapsed_ms / 1000).toFixed(2)} 秒 · {money(attempt.known_cost_usd, attempt.cost_unknown)}</span>
         {:else if entry.redo}
@@ -93,7 +93,7 @@
           {#if item.track_instrument}<span>轨道 #{item.track_instrument.track} · 音色 {item.track_instrument.instrument}</span>{/if}
           {#if item.track_mix}<span>轨道 #{item.track_mix.track}{item.track_mix.db == null ? '' : ` · ${item.track_mix.db} dB`}{item.track_mix.pan == null ? '' : ` · 声像 ${item.track_mix.pan}`}</span>{/if}
           {#each item.audio_plan?.lanes ?? [] as lane}
-            <details><summary>音频 · {lane.title} · {lane.new_track ?? (lane.track ? '#' + lane.track : '原轨')} · {lane.operations.length} 项</summary>
+            <details><summary>音频 · {lane.title} · {lane.new_track ?? (lane.track ? '#' + lane.track : '原始轨道')} · {lane.operations.length} 项</summary>
               <code style="overflow-wrap:anywhere">{JSON.stringify(lane.operations)}</code>
             </details>
           {/each}
@@ -119,7 +119,7 @@
           if (plan) void control({ op: 'goal_start', version: plan.version, ...limits });
         }}>
           {@render budgets("可选")}
-          <button type="submit" disabled={busy || running || pending}>按里程碑执行</button>
+          <button type="submit" disabled={busy || running || pending}>按阶段执行</button>
         </form>
       {/if}
       <form class="actions feedback" onsubmit={event => { event.preventDefault(); if (plan) void revise(plan.version); }}>
@@ -136,7 +136,7 @@
     <p class="state">里程碑 {goal.completed} / {goal.total} · {goal.tokens_used.toLocaleString('zh-CN')} tokens{goal.token_budget ? ' / ' + goal.token_budget.toLocaleString('zh-CN') : ''}</p>
     <p class="state">活跃 {(goal.elapsed_ms / 1000).toFixed(2)}{goal.time_budget_ms ? ' / ' + goal.time_budget_ms / 1000 : ''} 秒 · {money(goal.known_cost_usd, goal.cost_unknown)}{goal.cost_budget_usd ? ' / $' + goal.cost_budget_usd : ''}</p>
     {#if goal.status === 'accepted' && goal.delivery}
-      <p class="state">已确认交付 · 修订 #{goal.delivery.revision} · 存档 #{goal.delivery.checkpoint} · {goal.delivery.requests} 次请求</p>
+      <p class="state">已确认交付 · 修订 #{goal.delivery.revision}（存档 #{goal.delivery.checkpoint}，共 {goal.delivery.requests} 次请求）</p>
     {/if}
     {#if goal.attempts.length}
       <details>
@@ -144,7 +144,7 @@
         <ol class="checkpoints">
           {#each goal.attempts as a (a.task_id)}
             <li><strong>任务 #{a.task_id} · 里程碑 {a.milestone} · {a.stop_reason ? stopLabels[a.stop_reason] ?? a.stop_reason : '执行中'}</strong>
-              <span>{a.parent ? '来自 #' + a.parent : '起点'} · {a.requests} 次请求 · {a.tokens} tokens · 渲染 {a.renders} 次 · {(a.elapsed_ms / 1000).toFixed(2)} 秒 · {money(a.known_cost_usd, a.cost_unknown)}</span>
+              <span>{a.parent ? '来自存档 #' + a.parent : '起点'} · {a.requests} 次请求 · {a.tokens} tokens · 渲染 {a.renders} 次 · {(a.elapsed_ms / 1000).toFixed(2)} 秒 · {money(a.known_cost_usd, a.cost_unknown)}</span>
             </li>
           {/each}
         </ol>
@@ -221,7 +221,7 @@
           <label>重做律动 <select bind:value={redoStyle}>
             <option value="sustained">长音铺底</option><option value="syncopated">切分伴奏</option><option value="arpeggiated">琶音伴奏</option>
           </select></label>
-          <button type="submit" disabled={busy || running || !redoTarget}>生成局部重做版</button>
+          <button type="submit" disabled={busy || running || !redoTarget}>局部重做选中项</button>
         </form>
       </details>
     {/if}
