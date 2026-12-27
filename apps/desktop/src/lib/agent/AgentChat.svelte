@@ -1048,8 +1048,9 @@
           <div class="interrupted" role="status">
             <strong>{recovery.kind === 'interrupted' ? '任务已中断' : '上次未确认的候选已过期'}</strong>
             <span>{recovery.text}</span>
-            {#if !recovery.anchorValid}<span>请先选择当前工程中的{recovery.section ? '段落' : '片段'}。</span>{/if}
-            <button disabled={busy || running || Boolean(otherRunning) || (!recovery.anchorValid && !(recovery.section ? section : clip))}
+            {#if recovery.rangeChanged}<span>段落范围已变化，请重新选择后发起制作任务。</span>
+            {:else if !recovery.anchorValid}<span>请先选择当前工程中的{recovery.section ? '段落' : '片段'}。</span>{/if}
+            <button disabled={busy || running || Boolean(otherRunning) || recovery.rangeChanged || (!recovery.anchorValid && !(recovery.section ? section : clip))}
               onclick={() => void onAct({kind: 'resume_agent', clip: recovery.anchorValid || recovery.section ? undefined : clip?.id, section: recovery.anchorValid ? undefined : section?.id})}>
               {recovery.kind === 'interrupted' ? '继续任务' : '基于当前工程重新生成'}
             </button>

@@ -861,6 +861,7 @@ impl StudioSession {
             .audition
             .as_ref()
             .is_none_or(|audition| !audition.candidate)
+            && self.workbench.recording.is_none() && !self.workbench.stretch_processing()
         {
             let mut index = 0;
             while let Some(&(track, slot)) = self.plugin_windows.get(index) {
@@ -1027,6 +1028,7 @@ impl StudioSession {
     }
 
     pub fn end_input(&mut self) -> Result<()> {
+        self.workbench.cancel_stretch();
         // 录音有独立恢复日志，收尾失败时仍要抢救其他未保存修订。
         let recording = if self.workbench.recording.is_some() {
             self.workbench.stop_recording().map(|_| ())
@@ -1039,10 +1041,10 @@ impl StudioSession {
             automation=self.workbench.finish_automation(false);
         }
         let mut plugins = self.persist_windows();
-        if plugins.is_err() && self.workbench.autosave {
+        if plugins.is_err() && self.workbench.audition.is_none() {
             // 管道已断开，保留可读取的插件状态到恢复副本。
             self.workbench.autosave = false;
-            plugins = self.persist_windows();
+            plugins = persist_slots(&mut self.workbench, &self.plugin_windows, true);
         }
         if self.workbench.project.revision != self.workbench.saved_revision {
             let parent=self.workbench.path.parent().ok_or("缺少工程目录")?;
@@ -1065,10 +1067,7 @@ impl StudioSession {
         if !self.plugin_windows.is_empty() && self.workbench.audition.is_some() {
             self.workbench.stop(None)?;
         }
-        for &(track, slot) in &self.plugin_windows {
-            persist_plugin(&mut self.workbench, track, slot)?;
-        }
-        Ok(())
+        persist_slots(&mut self.workbench, &self.plugin_windows, false)
     }
 
     pub fn close(&mut self) {
@@ -1086,9 +1085,7 @@ impl StudioSession {
             if !self.plugin_windows.is_empty() && self.workbench.audition.is_some() {
                 let _ = self.workbench.stop(None);
             }
-            for (track, slot) in std::mem::take(&mut self.plugin_windows) {
-                let _ = persist_plugin(&mut self.workbench, track, slot);
-            }
+            let _ = persist_slots(&mut self.workbench, &self.plugin_windows, true);
         }
     }
 
@@ -1259,6 +1256,11 @@ impl StudioSession {
         if matches!(&action, Action::RestorePlugin{..} | Action::RelinkPlugin{..} | Action::RefreshAssets |
             Action::RelinkAsset{..} | Action::RestoreFolder{..} | Action::DeliverGoal{..}) {
             self.preflight = None;
+        }
+        if matches!(action, Action::Audition {..} | Action::AuditionDifference {..} | Action::SetAuditionSolo {..})
+            && self.workbench.audition.as_ref().is_none_or(|a| !a.candidate && self.workbench.playback_revision.is_some())
+        {
+            persist_slots(&mut self.workbench, &self.plugin_windows, false)?;
         }
         if let Action::StartCandidatePreview { path,spec,revision,review_id }=action {
             return self.preview_candidate_file(path,spec,revision,review_id).map(|_|None);
@@ -1585,11 +1587,11 @@ impl StudioSession {
             Action::SetTrackFrozen { track, frozen } => {
                 if frozen {
                     ensure(!self.export_job.as_ref().is_some_and(|job| job.running), "请等待导出完成或取消导出")?;
+                    persist_slots(workbench, &self.plugin_windows, false)?;
                     while let Some(index) =
                         self.plugin_windows.iter().position(|(id, _)| *id == track)
                     {
                         let (_, slot) = self.plugin_windows[index];
-                        persist_plugin(workbench, track, slot)?;
                         workbench.engine.close_plugin_ui(track, slot)?;
                         self.plugin_windows.remove(index);
                     }
@@ -1837,9 +1839,7 @@ impl StudioSession {
         let previous_owner = workbench.candidate_thread.clone();
         match action {
             Action::Save => {
-                for (track, slot) in self.plugin_windows.clone() {
-                    persist_plugin(workbench, track, slot)?;
-                }
+                persist_slots(workbench, &self.plugin_windows, false)?;
                 workbench.save()
             }
             Action::Play { resume } => {
@@ -1968,7 +1968,7 @@ impl StudioSession {
                     workbench
                         .audition
                         .as_ref()
-                        .is_none_or(|audition| !audition.candidate),
+                        .is_none_or(|audition| !audition.candidate && workbench.playback_revision.is_some()),
                     "请先停止候选试听，再打开插件窗口",
                 )?;
                 let slot = workbench
@@ -2320,20 +2320,59 @@ fn parameter_view(workbench: &Workbench, track: u32, slot: u32) -> Result<Value>
 }
 
 fn persist_plugin(workbench: &mut Workbench, track: u32, slot: u32) -> Result<()> {
-    ensure(
-        workbench
-            .audition
-            .as_ref()
-            .is_none_or(|audition| !audition.candidate),
-        "请先停止候选试听，再保存插件状态",
-    )?;
-    if workbench.project.plugin_slot(track, slot == 0, (slot != 0).then_some(slot)).is_err() {
-        return Ok(());
+    persist_slots(workbench, &[(track, slot)], false)
+}
+
+fn persist_slots(workbench: &mut Workbench, slots: &[(u32, u32)], rescue: bool) -> Result<()> {
+    if slots.is_empty() { return Ok(()); }
+    ensure(workbench.audition.as_ref().is_none_or(|a| !a.candidate), "请先停止候选试听，再保存插件状态")?;
+    ensure(workbench.recording.is_none(), "请先停止录音")?;
+    ensure(!workbench.stretch_processing(), "请等待音频拉伸完成")?;
+    ensure(workbench.playback_revision == Some(workbench.project.revision),
+        "播放修订与工程不一致，请先重新同步，再保存插件状态")?;
+    workbench.restore_preview_plugin_parameters();
+    // 先读完各槽再同步播放图。仅在连接中断时抢救可读取的部分，保留失败原因。
+    let mut pending = workbench.project.clone();
+    let mut result = Ok(());
+    for &(track, slot) in slots {
+        if pending.plugin_slot(track, slot == 0, (slot != 0).then_some(slot)).is_err() {
+            continue;
+        }
+        if let Err(error) = capture_slot(workbench, &mut pending, track, slot) {
+            if !rescue { return Err(error); }
+            result = Err(error);
+        }
     }
+    if pending != workbench.project {
+        workbench.commit(pending, History::New("调整插件参数".into()), false)?;
+    }
+    result
+}
+
+fn capture_slot(workbench: &Workbench, pending: &mut super::song::Song, track: u32, slot: u32) -> Result<()> {
     let state = workbench.engine.plugin_state(track, slot)?;
-    workbench
-        .dispatch(Command::Edit(Change::PluginState { track, slot, state }))
-        .map(|_| ())
+    // 离线实例加载状态后还会应用显式参数。同步那些没有交给自动化控制的旧值。
+    let (values, lanes) = if track == 0 {
+        (&mut pending.master_parameters, &pending.master_automation)
+    } else {
+        let t = pending.track_mut(track)?;
+        (&mut t.plugin_parameters, &t.automation)
+    };
+    let mut explicit = values.iter_mut().filter(|p|p.effect_id.unwrap_or(0)==slot
+        && !lanes.iter().any(|l| l.effect_id==p.effect_id && l.parameter==p.parameter)).peekable();
+    if explicit.peek().is_some() {
+        let live = workbench.engine.plugin_parameters(track,slot)?;
+        let mut updates = Vec::new();
+        for value in explicit {
+            if let Some(p) = live.iter().find(|p| p.index == value.parameter && p.writable) {
+                ensure(p.value.is_finite() && (0.0..=1.).contains(&p.value), "插件返回了无效的参数值")?;
+                updates.push((value, (p.value * super::song::PARAMETER_SCALE as f32).round() as u32));
+            }
+        }
+        for (value, current) in updates { value.value = current; }
+    }
+    pending.apply(Change::PluginState { track, slot, state })?;
+    Ok(())
 }
 
 #[cfg(all(test, windows))]

@@ -115,6 +115,9 @@ pub struct CandidateGroup {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct HummingTarget {
+    // 暂存 ID 仅属于当前投影。恢复候选时从各组实际创建结果重建。
+    #[serde(skip)]
+    pub(super) projected_clip: Option<u32>,
     pub track: Option<u32>,
     #[serde(default)]
     micros_per_quarter: u32,
@@ -306,7 +309,7 @@ impl CandidateGroup {
             edits: notes.into_iter().map(|after| CandidateEdit { before: None, after, deleted: false }).collect(),
             scope: 0..length, before: Vec::new(), clip_start: start, clip_length: length,
             timing: (song.time_sig_num, song.time_sig_den), timing_points: song.timing_points.clone(), changes: Vec::new(),
-            humming: Some(HummingTarget { track: target, micros_per_quarter: song.timing().micros_per_quarter, audio_source: None, transcription: None }), dependency: None, section: None, section_pedal: None, arrangement_progression: None,
+            humming: Some(HummingTarget { projected_clip: None, track: target, micros_per_quarter: song.timing().micros_per_quarter, audio_source: None, transcription: None }), dependency: None, section: None, section_pedal: None, arrangement_progression: None,
             transition_target: None, variation: None, staged_section_target: false, staged_notes: Vec::new(), read_evidence: Vec::new(), tone: None,
         }
     }
@@ -575,10 +578,15 @@ impl CandidateGroup {
         self.changes.iter().flat_map(audio_sources).flatten().any(|id|song.clip_agent_locked(id))
     }
 
-    fn project(&self, song: &Song) -> Result<(Song, Option<(u32, u32)>)> {
+    fn project<'a>(&self, song: &Song, performances: impl Iterator<Item = (&'a CandidateGroup, u32)>) -> Result<(Song, Option<(u32, u32)>)> {
         self.check_scope(song)?;
         let mut pending = song.clone();
         let created = self.apply(&mut pending)?;
+        for (source, clip) in performances {
+            if let Some(e) = source.humming.as_ref().and_then(|h| h.transcription.as_ref()) {
+                e.refresh_controls(song, &mut pending, source, clip)?;
+            }
+        }
         // 同组移动再拉伸时，须检查最终位置和最终音长组成的完整区间。
         if let Some(window)=self.write_scope.as_ref().and_then(|s|s.range.as_ref()) {
             for change in &self.changes {
@@ -1037,7 +1045,11 @@ impl Workbench {
                 .all(|dependency| (1..group.id).contains(dependency)),
             "候选组只能依赖前面的组",
         )?;
-        let (pending, _) = group.project(song)?;
+        let performances = groups.iter().filter_map(|g| Some((g, g.humming.as_ref()?.projected_clip?)));
+        let (pending, created) = group.project(song, performances)?;
+        if let Some(h) = &mut group.humming {
+            h.projected_clip = created.map(|(_, id)| id);
+        }
         pending.validate()?;
         *song = pending;
         groups.push(group);
@@ -1080,10 +1092,12 @@ impl Workbench {
         let mut song = self.project.clone();
         let mut available = Vec::new();
         let mut audio_hashes = BTreeMap::new();
+        let mut performances = Vec::new();
         let mut statuses: Vec<GroupProjection> = candidate
             .groups
             .iter()
             .map(|group| {
+                let source = group;
                 if !group.depends_on.iter().all(|id| available.contains(id)) {
                     return Err("候选依赖的段落、片段、音符或改动组已变化".into());
                 }
@@ -1112,7 +1126,10 @@ impl Workbench {
                         }
                     }
                 }
-                let (pending, created) = group.project(&song).map_err(|error| error.to_string())?;
+                let (pending, created) = group.project(&song, performances.iter().copied()).map_err(|error| error.to_string())?;
+                if source.humming.is_some() && let Some((_, clip)) = created {
+                    performances.push((source, clip));
+                }
                 available.push(group.id);
                 song = pending;
                 Ok(created.or_else(|| (group.staged_section_target && group.clip != 0).then_some((group.track, group.clip))))

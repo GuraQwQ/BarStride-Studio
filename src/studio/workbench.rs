@@ -186,6 +186,7 @@ pub struct Workbench {
     pub playback_anchor: f64,
     excerpt_renders: Cell<(u64, Duration)>,
     pub(super) render_ceiling: Cell<Option<u64>>,
+    pub(super) reference_windows: super::transcription::compare::ReferenceWindows,
     discarded: Option<DiscardedCandidate>,
     preview_param_baselines: HashMap<(u32, u32, u32), f32>,
     undo: Vec<(Song, String)>,
@@ -277,6 +278,7 @@ impl Workbench {
             playback_anchor: 0.0,
             excerpt_renders: Cell::default(),
             render_ceiling: Cell::default(),
+            reference_windows: Default::default(),
             discarded: None,
             preview_param_baselines: HashMap::new(),
             undo: history.undo,
@@ -712,7 +714,7 @@ impl Workbench {
             .map(|item| (f64::from(item.value) / f64::from(super::song::PARAMETER_SCALE)) as f32)
     }
 
-    fn restore_preview_plugin_parameters(&mut self) {
+    pub(super) fn restore_preview_plugin_parameters(&mut self) {
         if self.preview_param_baselines.is_empty() {
             return;
         }
@@ -2535,7 +2537,7 @@ impl Workbench {
         if self
             .audition
             .as_ref()
-            .is_some_and(|audition| audition.candidate || self.audition_solo)
+            .is_some_and(|audition| audition.candidate || self.audition_solo || self.playback_revision.is_none())
         {
             self.sync_committed()?;
         } else if self.audition.take().is_some() {

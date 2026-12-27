@@ -21,6 +21,10 @@ Save an audio-capable connection, grant listening permission and choose **Check 
 `guide` returns DSP events, alternative pitches and voices, instrument caveats, measured beats and project ticks for a single source window. Interpret `events` using the page’s `columns`. Seconds are relative to the window. Tempo can be missing or ambiguous by a factor of two. Use up to 16 seconds, 1–128 rows per page, the original audio and the default DSP with no filters.
 
 Omit `crosscheck` to skip neural inference. Otherwise select up to three distinct sources. `mix` runs Basic Pitch directly. `bass`, `piano`, `vocals`, `guitar` and `other` use Basic Pitch after separation. `drums` uses transient detection after separation. Each source has its own `algorithm`, `source.source_id`, `index` and `next_offset`. Advance a common offset until all pages are complete. An individual failure produces an `issue` for that source. Never exchange event indices across sources. Audition a stem with `render_source`.
+For a guide with `crosscheck`, read each source’s `against_mix` alongside its own events. Matching pairs exact pitches within 50 ms, one to one, with drums kept separate. The counts span the window. The page lists `unmatched`, `octave_layers` and `carry_in`. A row’s `index` belongs to that source. Each `mix_octaves` pair contains the mix event index and pitch. Sustained notes entering the window do not count as attacks. Check possible missing notes and octave layers by ear before editing.
+
+A comparison can set `render_budget` from 1 to 10. Allow two renders for a new reference window. An unchanged window can reuse the measured reference and spend one render on the current MIDI. Check `reference_reused`, `render_budget.used` and per-voice `skipped` entries. The budget covers this call only. A new process starts with an empty reference cache.
+
 In `compare_transcription`, `tail_delta_db` in `summary` and each bar compares the final 150 ms relative to average energy in the same window. A positive value means a stronger target ending. New attacks can affect it. Short or weak signals yield null. Adding edits after the first comparison in the same production task preserves a first draft. Retest the same reference, target track and range to read `first_pass`. Append to a single proposal with `propose_batch`, its current version and `keep_first:true`. Get IDs from `inspect_candidate.variants` and switch with `dispatch` action `select_variant`. Review and confirmation are still required.
 
 ## Recreate a recording as several parts
@@ -56,6 +60,8 @@ Use a dedicated project with just one source recording and no open proposal. Run
 ```powershell
 python examples/cli/reconstruct.py .\.barstride\cli\barstride.exe D:/Music/source.bar D:/Music/preview.wav --instrument builtin:keyboard/grand --follow-dynamics
 ```
+
+With `--instrument builtin:keyboard/grand`, add `--compare-instrument builtin:piano/upright_kw` to audition the same notes on a second installed instrument. Repeat the option for more choices. The report includes distances and coverage. It leaves the choice to the reviewer. Optional `--gate-percent` (25–125) and `--pedal` use the new-track `performance` settings of `propose_audio_transcription`. Pedal events are an acoustic piano arrangement suggestion. Check releases and repeated notes against the recording. Leave pedal off when uncertain.
 
 Omit `--instrument` for the four-part workflow. For a solo recording, pass the installed instrument ID to keep the pitched notes on one track. The example uses Basic Pitch if installed for clips up to 180 seconds, otherwise the cached whole-clip analysis. Optional `--follow-dynamics` tries a separate master curve on an unprocessed master at unity. It uses up to 128 points and at most 3 dB of adjustment. The script disables the group if the envelope correlation fails to improve, the true peak exceeds −1 dBTP, samples hit full scale or integrated loudness changes by more than 1 LU. Review any changes in articulation and balance by ear.
 
@@ -295,6 +301,10 @@ A synchronous question waits for your reply. An asynchronous question permits in
 | Decide | Use `dispatch` with `action.kind` equal to `accept` only after a musician approves. `discard` abandons the proposal. Direct manual commands can write immediately. |
 | Export | Use `dispatch.export_wav`, `dispatch.export_flac` or `dispatch.start_stems` with a chosen path and spec. Poll the export status for asynchronous jobs. |
 | Close | Send `quit` and wait for exit before opening the same file in the desktop. |
+
+In Python, `revise_score` expects absolute project beats. Every onset must fall in the selected bars. A mixed or out-of-range list is rejected before staging any deletion. An empty list intentionally clears onsets in the range.
+
+If a section moves or changes length, select the new range and start a fresh task. An attached script preview yields between groups and checks the project context before returning. If the standalone CLI loses its input or cannot write a reply, it attempts to save outstanding edits to a separate recovery project. Look for the path on stderr. This recovery depends on a writable project directory.
 
 ## Review and exit safely
 

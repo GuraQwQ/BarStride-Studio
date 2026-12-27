@@ -31,6 +31,8 @@ The script vocabulary is limited to supported musical operations. A fixed seed m
 
 ## Audio milestones in development builds
 
+Keep the first proposal available. Check missing attacks against the separated source, then compare the solo render and the mix. Repeated octave disagreements can indicate two parts. Audition an additional layer separately before replacing the lower line. After editing notes, repeat the same-phrase instrument trial if its evidence has expired.
+
 For an identified solo instrument, keep its low notes and harmonies together. For an ensemble, check the proposed parts against the recording. Use `compare_transcription` for aligned bars. The standalone [CLI workflow](cli.md#check-the-rendered-file) can measure a complete stereo preview, including peak overshoot between samples. Inspect timing, expression and sustained notes separately. A closer level envelope does not guarantee the correct pitches.
 
 An approved whole-project plan can contain `audio_plan` steps. The studio checks each step against the preceding preview. Use existing clip and track IDs. Local timing edits use source frames and clip-relative ticks. A stopped measurement still consumes its reserved render. On resume, review the last valid checkpoint and any source conflicts. Final edits remain pending until you approve them.

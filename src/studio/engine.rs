@@ -802,6 +802,9 @@ impl Engine {
         })?;
         match result {
             1 => Ok(()),
+            3 => Err("片段渲染缺少 VST3 插件".into()),
+            4 => Err("片段渲染缺少出厂音色".into()),
+            5 => Err("片段渲染引用的 VST3 参数已不可用，请检查参数和自动化".into()),
             2 => Err("片段渲染无法加载音频素材、轨道乐器、效果或插件参数".into()),
             _ => Err("片段渲染失败，请检查音频图和输出目录".into()),
         }
@@ -1644,6 +1647,8 @@ impl Engine {
             }
             4 => Err(super::tool_contract::fault("MISSING_OBJECT", "list_instruments",
                 &format!("轨道 #{} 的出厂音色缺失或加载失败，请补齐音色资源后重试", missing[0]))),
+            5 => Err(super::tool_contract::fault("MISSING_OBJECT", "inspect_plugin_parameters",
+                &format!("轨道 #{} 槽 #{} 的 VST3 已加载，但工程引用的参数已不可用，请检查参数和自动化", missing[0], missing[1]))),
             2 => Err("无法在渲染副本中加载轨道乐器、效果或插件参数".into()),
             _ => Err("无法开始 WAV 导出，请检查输出目录及当前任务".into()),
         }

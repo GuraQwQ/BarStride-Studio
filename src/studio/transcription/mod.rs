@@ -85,6 +85,7 @@ pub struct Proposal {
     pub mode: Option<String>,
     pub align_to_beats: Option<bool>,
     pub corrections: Option<Vec<Correction>>,
+    pub performance: Option<reconstruct::Performance>,
     pub region_frames: Option<[u64; 2]>,
     pub depends_on: Option<Vec<u32>>,
 }
@@ -497,7 +498,9 @@ impl Query {
                 let mut input = x.clone();
                 prepare(&mut input, stem, &algorithm)?;
                 let hits = detect(&input, Some(backend), stem, false, None)?;
-                Ok(page(&input, &hits, &algorithm, stem))
+                let mut out = page(&input, &hits, &algorithm, stem);
+                out["against_mix"] = verify::against_mix(&notes, &hits, offset, limit);
+                Ok(out)
             };
             other.push(match compare() {
                 Ok(data) => data,
@@ -1080,6 +1083,8 @@ impl Proposal {
             self.track.is_none() || self.instrument.is_none(),
             "写入已有轨道会保留音源，换音请单独用 propose_track_instrument",
         )?;
+        ensure(self.performance.is_none() || self.track.is_none(),
+            "自动演奏控制只用于新轨，已有轨请单独编辑 MIDI 控制器")?;
         let new_track_sound = if self.track.is_none() {
             let role = self.role.as_deref();
             let id = match self.instrument.as_deref() {
@@ -1345,8 +1350,9 @@ impl Proposal {
             role: self.role,
             voice_id: self.voice_id,
             new_track_sound,
-            performance: None,
+            performance: self.performance.clone(),
         }));
+        if let Some(style) = self.performance { style.apply(&mut g)?; }
         Ok(g)
     }
 }

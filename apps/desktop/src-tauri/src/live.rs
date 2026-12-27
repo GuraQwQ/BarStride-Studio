@@ -67,7 +67,7 @@ async fn serve(app: &tauri::AppHandle, pipe: &mut NamedPipeServer, generation: u
                     let client = link.clients[slot].get_or_insert_with(Client::attached);
                     let reply = match line {
                         Some(line) => client.handle(session, line),
-                        None => client.poll_mix(session),
+                        None => client.poll_pending(session),
                     };
                     if client.take_changed() {
                         let _ = d.app.emit("studio-changed", ());

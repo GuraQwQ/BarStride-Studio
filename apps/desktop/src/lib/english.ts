@@ -1,5 +1,6 @@
 // 仅包含界面文案，键名沿用中文源文本。
 export const english: Readonly<Record<string, string>> = {
+  "原段落范围已变化，请重新选择后发起制作任务": "The section range changed. Select it again and start a new task.",
   "修订选区并生成 MIDI 候选": "Edit the selection and propose MIDI",
   "拖动波形两端的手柄选择范围。点击待核对的音符可修改或删除。补音位置从片段开头计时，候选仅包含选区内起音的音符。": "Drag the waveform handles to select a range. Click flagged notes to edit or delete them. Added notes use times from the clip start. Only notes starting in the range enter the proposal.",
   "仅鼓组": "Drums only",
@@ -21,7 +22,8 @@ export const english: Readonly<Record<string, string>> = {
   "未发现阻断项": "No blocking dependencies found",
   "请先处理导出依赖": "Resolve dependencies before export",
   "个插件槽需运行时确认": "plug-in slots need runtime checks",
-  "含尾音（将重算冻结轨）": "With tail (re-renders frozen tracks)",
+  "段落范围已变化，请重新选择后发起制作任务。": "The section range changed. Select it again and start a new task.",
+  "本次将重算冻结轨": "Frozen tracks will be re-rendered",
   "不含尾音（干声分轨需保留原素材）": "No tail (dry stems require source media)",
   "仅历史": "History only",
   "阻断": "Blocking",

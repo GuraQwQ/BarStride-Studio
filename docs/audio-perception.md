@@ -2,6 +2,8 @@
 
 The choice of evidence and the permission to send audio are independent. Switching a session to Enhanced does not authorize a transfer. Check connection settings, selected window and delivery status.
 
+A low peak may belong to a second instrument doubling the bass. Compare the original, a separated estimate and the solo candidate render at several attacks. Keep the MIDI label and observed spectral layers separate. A separated stem can contain leakage. A pitch conflict alone is insufficient evidence to shift a complete part.
+
 | Session setting | Typical use |
 | --- | --- |
 | Auto | Use at least Light. Adapt to the subtask and available evidence. Recheck passages with conflicting results. |

@@ -32,7 +32,7 @@ pub struct Performance {
 }
 
 impl Performance {
-    fn apply(&self, group: &mut CandidateGroup) -> Result<()> {
+    pub(super) fn apply(&self, group: &mut CandidateGroup) -> Result<()> {
         let velocity = self.velocity_percent.unwrap_or(100);
         let gate = self.gate_percent.unwrap_or(100);
         ensure(
@@ -73,31 +73,56 @@ impl Performance {
 }
 
 impl Evidence {
-    // 从当前候选的音符重建控制点，手动删音、改时值或局部回退后不会留下旧踏板和弯音。
+    // 后续组可能改音符。只更新仍与自动生成结果一致的曲线，保留显式编辑。
+    pub(crate) fn refresh_controls(&self, before: &Song, song: &mut Song, group: &CandidateGroup, id: u32) -> Result<()> {
+        let Some(style) = &self.performance else { return Ok(()) };
+        if !style.pedal && !style.bend && !style.dynamics { return Ok(()) }
+        let Some((_, original)) = before.clip(id) else { return Ok(()) };
+        let Some((_, clip)) = song.clip(id) else { return Ok(()) };
+        let previous = before.pattern(original);
+        let pattern = song.pattern(clip);
+        if std::ptr::eq(previous, pattern) || previous.notes == pattern.notes
+            || clip.start != group.clip_start || pattern.length as usize != group.range().len() {
+            return Ok(());
+        }
+        let old = self.perform(before, group, previous.notes.clone());
+        let new = self.perform(song, group, pattern.notes.clone());
+        let controls = pattern.midi_controls.clone();
+        for (enabled, controller) in [(style.pedal, Control::Cc(64)), (style.dynamics, Control::Cc(11)), (style.bend, Control::PitchBend)] {
+            if !enabled { continue; }
+            let curve = |events: &[Event]| events.iter().filter(|e| e.controller == controller)
+                .map(|e| crate::studio::song::MidiControlPoint { tick: e.tick, value: e.value }).collect::<Vec<_>>();
+            let current = curve(&controls);
+            let points = curve(&new);
+            if current == curve(&old) && points != current {
+                song.apply(Change::SetMidiControls { clip: id, controller, points })?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn controls(&self, song: &Song, group: &CandidateGroup) -> Vec<Event> {
+        self.perform(song, group, group.edits.iter().filter(|n| !n.deleted).map(|n| n.after).collect())
+    }
+
+    fn perform(&self, song: &Song, group: &CandidateGroup, mut notes: Vec<Note>) -> Vec<Event> {
         let Some(style) = &self.performance else {
             return vec![];
         };
         if !style.pedal && !style.dynamics && !style.bend {
             return vec![];
         }
-        let mut notes: Vec<_> = group
-            .edits
-            .iter()
-            .filter(|n| !n.deleted)
-            .map(|n| n.after)
-            .collect();
         notes.sort_by_key(|n| n.start);
         let mut result = Vec::new();
         let mut held_until = 0;
+        let mut pedal_until = 0;
         let timing = song.timing();
         let mut bends = BTreeMap::new();
         if style.bend
             && let Some(clip) = group.humming.as_ref().and_then(|h| h.audio_source.as_ref())
         {
-            let origin = clip.clock_start(&timing) as f64
-                / timing.frame_units() as f64
-                / self.sample_rate as f64;
+            let origin = (clip.clock_start(&timing) as f64 / timing.frame_units() as f64
+                + self.start_frame.saturating_sub(clip.offset) as f64) / self.sample_rate as f64;
             for event in &self.notes {
                 let Some(hz) = event.evidence["frequency_hz"].as_f64() else {
                     continue;
@@ -133,21 +158,23 @@ impl Evidence {
                     value: 64 + velocity / 2,
                 });
             }
-            if style.pedal && chord.len() > 1 && next > n.start + 2 {
-                result.push(Event {
-                    tick: n.start + 1,
-                    controller: Control::Cc(64),
-                    value: 127,
-                });
-                result.push(Event {
-                    tick: (end + crate::project::TICKS_PER_BEAT / 4).min(next - 1),
-                    controller: Control::Cc(64),
-                    value: 0,
-                });
+            // 滚奏和弦允许错开 50 ms，下一次独立起音前释放踏板。
+            if style.pedal && n.start >= pedal_until {
+                let limit = timing.tick_at_seconds(timing.seconds(group.clip_start+n.start)+0.05);
+                let count = notes[i..].partition_point(|p| group.clip_start + p.start <= limit);
+                let keys = &notes[i..i+count];
+                let next_start = notes.get(i+count).map_or(group.range().len() as u32, |p|p.start);
+                if keys.iter().any(|p| p.pitch != n.pitch && p.start < n.start + n.length) && next_start > n.start + 2 {
+                    let release = keys.iter().map(|p| p.start + p.length).max().unwrap();
+                    pedal_until = (release + crate::project::TICKS_PER_BEAT / 4).min(next_start - 1);
+                    result.push(Event {tick:n.start + 1, controller:Control::Cc(64), value:127});
+                    result.push(Event {tick:pedal_until, controller:Control::Cc(64), value:0});
+                }
             }
             // Pitch Bend 影响整条通道，只能在无重叠单音上使用。
             if chord.len() == 1
                 && held_until <= n.start
+                && pedal_until <= n.start
                 && end <= next
                 && n.length > 1
                 && let Some(&value) = bends.get(&(group.clip_start + n.start, n.pitch))
@@ -278,20 +305,10 @@ impl Reconstruction {
                 region_frames: Some([from, to]),
                 role: Some(lane.role.clone()),
                 min_confidence: self.min_confidence,
+                performance: lane.performance.clone(),
                 ..Default::default()
             }
             .build_cached(wb, song, Some(data))?;
-            if let Some(style) = &lane.performance {
-                style.apply(&mut group)?;
-            }
-            let evidence = group
-                .humming
-                .as_mut()
-                .unwrap()
-                .transcription
-                .as_mut()
-                .unwrap();
-            std::sync::Arc::make_mut(evidence).performance = lane.performance.clone();
             group.id = groups.len() as u32 + 1;
             groups.push(group);
         }

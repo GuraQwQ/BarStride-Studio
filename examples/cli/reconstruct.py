@@ -43,7 +43,12 @@ def try_dynamics(session, snapshot, before, render):
     return session.snapshot(), False
 
 
-def reconstruct(session, output, *, instrument=None, follow_dynamics=False):
+def reconstruct(session, output, *, instrument=None, follow_dynamics=False, compare=(), pedal=False, gate=100):
+    if (compare or pedal or gate != 100) and not instrument:
+        raise ValueError("独奏试奏和演奏选项需要 --instrument")
+    profiles = list(dict.fromkeys([instrument, *compare]))
+    if not 25 <= gate <= 125 or (compare and not 2 <= len(profiles) <= 12):
+        raise ValueError("时值应为 25–125%，音色对照需要 2–12 个不同 ID")
     call = session.call
     caps = call("capabilities")
     required = {"measure_render", "dispatch.start_candidate_preview"}
@@ -98,6 +103,8 @@ def reconstruct(session, output, *, instrument=None, follow_dynamics=False):
                 evidence = call("analyze_transcription", **query, focus="notes", limit=1)
                 take.update(query, expected_source=evidence["source"]["source_id"], align_to_beats=False)
         take["backend"] = backend
+        if pedal or gate != 100:
+            take["performance"] = dict(pedal=pedal, gate_percent=gate)
         groups = [dict(tool="propose_audio_transcription", args=take)]
     else:
         backend = "dsp_long"
@@ -114,6 +121,7 @@ def reconstruct(session, output, *, instrument=None, follow_dynamics=False):
     end = call("time_map", tick=end_tick)["seconds"]
     last_bar = call("time_map", tick=end_tick-1)["bar"]
     windows = []
+    trial_bars = set()
     for i in (1, 3, 5):
         bar = call("time_map", seconds=start + (end-start)*i/6)["bar"]
         if bar in windows:
@@ -123,6 +131,8 @@ def reconstruct(session, output, *, instrument=None, follow_dynamics=False):
         preroll = call("time_map", bar=max(1, bar-1))["seconds"]
         if right-left >= 0.1 and right-preroll <= 30:
             windows.append(bar)
+            if 0.4 <= right-left <= 12:
+                trial_bars.add(bar)
 
     draft = stage(groups)
     proposal = draft["groups"][0]
@@ -142,10 +152,20 @@ def reconstruct(session, output, *, instrument=None, follow_dynamics=False):
             raise RuntimeError((job or {}).get("error") or "试听导出未完成")
         return call("measure_render", path=str(path), reference_clip=clip["id"])
 
+    checks = []
     def measure(version):
-        return [call("compare_transcription", clip=clip["id"], first_bar=bar, last_bar=bar,
+        rows = [call("compare_transcription", clip=clip["id"], first_bar=bar, last_bar=bar,
                      expected_candidate=version, source="candidate", recheck=False,
-                     measure_tracks=False)["summary"] for bar in windows]
+                     measure_tracks=False, render_budget=2) for bar in windows]
+        checks.extend(dict(bar=bar, reused=row["reference_reused"], renders=row["render_budget"]["used"])
+                      for bar, row in zip(windows, rows))
+        if compare:
+            take = next(t for t in call("snapshot")["candidate"]["previewTracks"] if t["id"] == lanes[0]["track"])
+            for bar, row in zip(windows, rows):
+                if not any(c["start"] + n["start"] < row["end"] and c["start"] + n["start"] + n["length"] > row["start"]
+                           for c in take["clips"] for n in c["notes"]):
+                    trial_bars.discard(bar)
+        return [row["summary"] for row in rows]
 
     def gaps(rows):
         return [row["reference"]["lufs"] - row["actual"]["lufs"] for row in rows
@@ -153,6 +173,19 @@ def reconstruct(session, output, *, instrument=None, follow_dynamics=False):
                        for key in ("actual", "reference"))]
 
     before = measure(draft["candidate_version"])
+    # 同一候选、同一段 MIDI 试奏。相对排序不足以识别原演奏的乐器。
+    trial = None
+    if compare:
+        trial = dict(skipped="未找到含音符且双方有声的 0.4–12 秒对照小节")
+        for bar, row in sorted(zip(windows, before), key=lambda pair: pair[1]["actual"]["lufs"] or -200, reverse=True):
+            if bar not in trial_bars or row["actual"]["lufs"] is None or row["reference"]["lufs"] is None:
+                continue
+            data = call("match_timbre", clip=clip["id"], first_bar=bar, last_bar=bar,
+                        source="candidate", track=lanes[0]["track"], expected_candidate=draft["candidate_version"],
+                        profiles=profiles, limit=len(profiles), render_budget=len(profiles))
+            trial = dict(bar=bar, coverage=data["coverage"], skipped=data["skipped"], budget=data["render_budget"],
+                         distances=[(v["profile_id"], v["distance"]) for v in data["matches"]])
+            break
     differences = gaps(before)
     preview = call("snapshot")["candidate"]["previewTracks"]
     levels = {t["id"]: t["mix"]["db"] for t in preview}
@@ -200,7 +233,7 @@ def reconstruct(session, output, *, instrument=None, follow_dynamics=False):
                 first_render=first, final_render=final, dynamics_applied=followed,
                 peak_ok=(final["true_peak_dbtp"] is not None and final["true_peak_dbtp"] <= -1
                          and not final["full_scale_samples"]),
-                segments=len(segments), bars=windows, before_lu=differences,
+                comparisons=checks, timbre_trial=trial, segments=len(segments), bars=windows, before_lu=differences,
                 after_lu=gaps(after) if after else None,
                 gain_db=applied, sampled_peak_dbtp=[r["actual"]["true_peak_dbtp"] for r in (after if applied else before)])
 
@@ -211,6 +244,9 @@ if __name__ == "__main__":
     parser.add_argument("project", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--instrument", help="独奏录音使用的已安装内置音色 ID")
+    parser.add_argument("--compare-instrument", action="append", default=[], help="在相同独奏乐句上对照另一已安装音色，可重复")
+    parser.add_argument("--pedal", action="store_true", help="为原声钢琴和弦试配 CC64")
+    parser.add_argument("--gate-percent", type=int, default=100, help="调整独奏音符长度，范围 25–125")
     parser.add_argument("--follow-dynamics", action="store_true", help="在独立工程试用有界主输出自动化并复测")
     args = parser.parse_args()
     # 写试听文件需要本地 CLI。只读和提案专用的附加连接没有文件导出权限。
@@ -219,7 +255,8 @@ if __name__ == "__main__":
                           text=True, encoding="utf-8") as process:
         session = Session(process)
         try:
-            print(json.dumps(reconstruct(session, args.output.absolute(), instrument=args.instrument, follow_dynamics=args.follow_dynamics), ensure_ascii=False))
+            print(json.dumps(reconstruct(session, args.output.absolute(), instrument=args.instrument, follow_dynamics=args.follow_dynamics,
+                                         compare=args.compare_instrument, pedal=args.pedal, gate=args.gate_percent), ensure_ascii=False))
         finally:
             if process.poll() is None:
                 session.call("quit")

@@ -141,12 +141,13 @@ class Session:
             query["offset"] = page["next_offset"]
         inserts = []
         for note in map(_note, events):
-            if start <= note["start"] < end:
-                ids = existing.get(_note_key(note))
-                if ids:
-                    ids.pop()
-                else:
-                    inserts.append(dict(kind="insert", note=note))
+            if not start <= note["start"] < end:
+                raise ValueError("请用全曲绝对拍，所有起音须在指定小节内。仅传空列表可清空选区。")
+            ids = existing.get(_note_key(note))
+            if ids:
+                ids.pop()
+            else:
+                inserts.append(dict(kind="insert", note=note))
         deletes = [dict(kind="delete", id=key) for ids in existing.values() for key in ids]
         if not deletes and not inserts:
             return state

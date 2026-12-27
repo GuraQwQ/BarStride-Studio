@@ -187,6 +187,10 @@ fn stem_song(source: &Song, id: u32, tap: Stem) -> Song {
     }
     let track = song.tracks.iter_mut().find(|t| t.id == id).unwrap();
     if matches!(tap, Stem::PreFader | Stem::Dry) {
+        // 冻结的 WAV 可能已写入静音包络。需要跳过包络时从原图直出。
+        if track.mix_automation.iter().any(|lane| matches!(lane.target, ParamTarget::Mute)) {
+            track.frozen = None;
+        }
         track.mix.db = 0;
         track.mix.pan = 0;
         track.mix_automation.retain(|lane| {
@@ -229,6 +233,7 @@ pub(super) fn preflight(wb: &Workbench, song: &Song, spec: &RenderSpec, stems: b
     };
     include_tracks(&source);
     let mut raw = HashSet::new();
+    let mut pre_fader_live = HashSet::new();
     let mut count = 0;
     if stems {
         for tap in spec.stems.iter().copied().collect::<HashSet<_>>() {
@@ -237,6 +242,10 @@ pub(super) fn preflight(wb: &Workbench, song: &Song, spec: &RenderSpec, stems: b
                 include_tracks(&stem);
                 required.extend(stem.render_asset_paths().into_keys().cloned());
                 if tap == Stem::Dry { raw.insert(t.id); }
+                if tap == Stem::PreFader && t.frozen.is_some()
+                    && stem.tracks.iter().any(|x|x.id==t.id && x.frozen.is_none()) {
+                    pre_fader_live.insert(t.id);
+                }
                 count += 1;
             }
         }
@@ -278,7 +287,7 @@ pub(super) fn preflight(wb: &Workbench, song: &Song, spec: &RenderSpec, stems: b
         for (track,slot,path,uid) in s.vst3_slots() {
             if !seen_slots.insert((track,slot,path,uid)) {continue;}
             let active = !history && if track==0 {spec.include_master} else {
-                s.tracks.iter().any(|t| t.id==track && (t.frozen.is_none() || slot==0 && raw.contains(&track)))
+                s.tracks.iter().any(|t| t.id==track && (t.frozen.is_none() || pre_fader_live.contains(&track) || slot==0 && raw.contains(&track)))
             };
             let action = if !Path::new(path).exists() || uid.is_none() { "relink_plugin" }
                 else if skipped.contains(&(track,slot)) { "restore_plugin" }
@@ -298,13 +307,13 @@ pub(super) fn preflight(wb: &Workbench, song: &Song, spec: &RenderSpec, stems: b
                     path.is_file() && wb.engine.check_samples(t, &path)
                 }) {
                 issues.push(json!({"kind":"instrument","name":p.id,"track":t.id,"pack":instrument::resource_pack(t),
-                    "history":history,"blocking":!history && active_tracks.contains(&t.id) && (t.frozen.is_none() || raw.contains(&t.id)),"action":"install"}));
+                    "history":history,"blocking":!history && active_tracks.contains(&t.id) && (t.frozen.is_none() || pre_fader_live.contains(&t.id) || raw.contains(&t.id)),"action":"install"}));
             }
         }
     }
     let ready = !issues.iter().any(|v|v["blocking"]==true);
     Ok((json!({"revision":song.revision,"ready":ready,"issues":issues,"runtime_slots":runtime,
-        "frozen_tracks":frozen,"rebuild_frozen":options.tail_ms!=0,"stem_count":count,"spec":spec}),locks))
+        "frozen_tracks":frozen,"rebuild_frozen":options.tail_ms!=0 || !pre_fader_live.is_empty(),"stem_count":count,"spec":spec}),locks))
 }
 
 #[derive(Serialize)]
@@ -953,6 +962,9 @@ impl StudioSession {
     pub(super) fn preview_candidate_file(&mut self, path:PathBuf, spec:RenderSpec, revision:u32, review_id:String) -> Result<()> {
         ensure(!self.export_job.as_ref().is_some_and(|j| j.running)
             && !self.workbench.recording_pending() && !self.separation.running(), "请先结束当前音频任务")?;
+        self.workbench.check_review(Some(&review_id))?;
+        ensure(revision==self.workbench.project.revision, "工程修订已变化，请重新审查")?;
+        self.persist_windows()?;
         let wb = &self.workbench;
         wb.check_review(Some(&review_id))?;
         ensure(revision==wb.project.revision, "工程修订已变化，请重新审查")?;
@@ -1012,6 +1024,7 @@ impl StudioSession {
             !self.export_job.as_ref().is_some_and(|j| j.running),
             "已有导出任务",
         )?;
+        self.persist_windows()?;
         let include_receipt = stems && spec.include_master;
         let mut job = ExportJob::start(&self.workbench, path, spec, stems, overwrite, None, None)?;
         if include_receipt {

@@ -171,6 +171,9 @@ impl Shape {
 
 pub(super) fn reference(wb: &Workbench, q: &Query, id: u32) -> Result<Shape> {
     let (_, clip) = wb.project.audio_clip(id).ok_or("未找到参考音频片段")?;
+    let mut inputs = Vec::new();
+    wb.project.assets.iter().find(|a| a.path() == clip.file).ok_or("参考音频缺少素材记录")?
+        .hold_for_render(&wb.path.with_extension("barstride-audio"), &mut inputs)?;
     let rate = f64::from(clip.sample_rate);
     let start = q.start_s.unwrap_or(0.);
     let end = q
@@ -435,6 +438,7 @@ fn trial(wb: &Workbench, q: &mut Query, draft: Option<&Song>) -> Result<Option<T
         track: Some(track),
         measure_tracks: None,
         recheck: None,
+        render_budget: None,
     };
     let (mut song, window, version) = compare::aligned(wb, &range, draft)?;
     let (_, clip) = wb

@@ -274,7 +274,7 @@ fn contract(name: &str, access: &str) -> Value {
         "dispatch.separate_audio" | "dispatch.cancel_separation" => vec!["separation","revision"],
         "search_audio" => vec!["matches","cuts","cache_hits","total","next_offset","algorithm","context_id"],
         "match_timbre" => vec!["phrase","render_budget","coverage","matches","personal","optimization","cache_hits","skipped","context_id"],
-        "compare_transcription" => vec!["summary","voices","bars","repair_windows","local_recheck","retest","context_id"],
+        "compare_transcription" => vec!["summary","voices","bars","repair_windows","local_recheck","reference_reused","render_budget","retest","context_id"],
         "analyze_transcription" => vec!["source","algorithm","context_id"],
         "measure_render" => vec!["algorithm","sample_rate","channels","frames","integrated_lufs",
             "true_peak_dbtp","peak_dbfs","rms_dbfs","clipped_samples","full_scale_samples"],

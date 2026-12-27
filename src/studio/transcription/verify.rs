@@ -27,6 +27,48 @@ fn pair(edges: &[Vec<usize>], i: usize, used: &mut [bool], owners: &mut [Option<
     }
     false
 }
+// 先在完整窗口一一匹配，再分页。不同来源的检测索引不能直接互换。
+pub(super) fn against_mix(mix:&[DetectedNote], other:&[DetectedNote], offset:usize, limit:usize)->Value {
+    let carried = |n:&DetectedNote| n.evidence["carry_in"] == true;
+    let near = |a:&DetectedNote,b:&DetectedNote| !carried(a) && !carried(b)
+        && (a.role=="drums") == (b.role=="drums")
+        && (a.start_s-b.start_s).abs()<=0.05;
+    let edges:Vec<Vec<usize>>=other.iter().map(|n| {
+        let mut hits:Vec<_>=mix.iter().enumerate().filter(|(_,m)|n.pitch==m.pitch && near(n,m)).map(|(i,_)|i).collect();
+        hits.sort_by(|&a,&b|(mix[a].start_s-n.start_s).abs().total_cmp(&(mix[b].start_s-n.start_s).abs()));
+        hits
+    }).collect();
+    let mut owners=vec![None;mix.len()];
+    let mut used=vec![false;mix.len()];
+    for i in 0..other.len() {
+        used.fill(false);
+        pair(&edges,i,&mut used,&mut owners);
+    }
+    let mut matched=vec![None;other.len()];
+    for (i,owner) in owners.iter().enumerate() {
+        if let Some(j)=*owner {matched[j]=Some(i);}
+    }
+    let mut gaps=Vec::new();
+    let mut layers=Vec::new();
+    let mut sustained=Vec::new();
+    for (i,n) in other.iter().enumerate().skip(offset).take(limit) {
+        if carried(n) {
+            sustained.push(i);
+            continue;
+        }
+        let octaves = mix.iter().enumerate().filter(|(_,m)|n.role!="drums" && near(n,m)
+            && matches!(m.pitch.abs_diff(n.pitch),12|24)).map(|(i,m)|[i as u32,m.pitch]).collect::<Vec<_>>();
+        if !octaves.is_empty() {
+            layers.push(json!({"index":i,"mix_unison":matched[i],"mix_octaves":octaves}));
+        }
+        if matched[i].is_none() {
+            gaps.push(json!({"index":i,"check_release":n.end_s-n.start_s>=0.5}));
+        }
+    }
+    json!({"matched":owners.iter().flatten().count(),"unmatched":gaps,"octave_layers":layers,
+        "carry_in":sustained,"unmatched_total":matched.iter().zip(other).filter(|(m,n)|m.is_none() && !carried(n)).count()})
+}
+
 fn evaluate(expected: &[Event], actual: &[Event], offset: bool) -> Value {
     let mut by_pitch: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
     for (i, n) in actual.iter().enumerate() {

@@ -22,6 +22,8 @@ pub struct Compare {
     pub track: Option<u32>,
     pub expected_candidate: Option<String>,
     pub measure_tracks: Option<bool>,
+    #[schemars(range(min = 1, max = 10))]
+    pub render_budget: Option<u64>,
     pub recheck: Option<bool>,
 }
 
@@ -55,6 +57,35 @@ pub(in crate::studio) fn correlation(a: &[f64], b: &[f64]) -> Option<f64> {
         yy += (y - mb).powi(2);
     }
     (xx > 1e-6 && yy > 1e-6).then(|| rounded(xy / (xx * yy).sqrt()))
+}
+
+// 仅复用同一工作台中已剥离处理链的参考窗口，不复用 MIDI、插件或正式导出的结果。
+#[derive(Default)]
+pub(in crate::studio) struct ReferenceWindows(std::cell::RefCell<std::collections::VecDeque<([u8; 32], std::rc::Rc<Sound>)>>);
+
+impl ReferenceWindows {
+    fn measure(&self, wb:&Workbench, song:&Song, e:&Excerpt) -> Result<(std::rc::Rc<Sound>,bool)> {
+        use sha2::{Digest,Sha256};
+        let track = &song.tracks[0];
+        let clip = &track.audio_clips[0];
+        let _inputs = wb.engine.render_inputs(song)?;
+        // render_inputs 已锁定原件并逐一核对内容摘要。
+        let digest = song.assets.iter().find_map(|a| a.audio_hash(&clip.file)).ok_or("缺少参考素材摘要")?;
+        let key:[u8;32] = Sha256::digest(serde_json::to_vec(&(
+            track, &digest, song.timing().micros_per_quarter, &song.timing_points,
+            song.time_sig_num,song.time_sig_den,e.audio_start,e.start,e.end,
+        ))?).into();
+        if let Some((_,sound))=self.0.borrow().iter().find(|(id,_)|*id==key) {
+            return Ok((sound.clone(),true));
+        }
+        ensure(wb.render_ceiling.get().is_none_or(|end| end.saturating_sub(wb.excerpt_render_stats().0) >= 2),
+            "首次核对当前参考窗口至少需要两次渲染预算")?;
+        let measured=std::rc::Rc::new(Sound::render(wb,song,e)?);
+        let mut cache=self.0.borrow_mut();
+        cache.push_front((key, measured.clone()));
+        cache.truncate(8);
+        Ok((measured,false))
+    }
 }
 
 struct Sound {
@@ -500,6 +531,10 @@ fn voices(
     }
     if q.measure_tracks != Some(false) && q.track.is_none() && (2..=8).contains(&active.len()) {
         for (idx, id) in active {
+            if wb.render_ceiling.get().is_some_and(|limit| wb.excerpt_render_stats().0 >= limit) {
+                report[idx]["skipped"] = json!("render_budget_exhausted");
+                continue;
+            }
             let mut isolated = song.clone();
             Workbench::isolate_tracks(&mut isolated, &HashSet::from([id]));
             let levels = analysis::measure(&wb.render_measurement(e, &isolated)?, e)?;
@@ -557,12 +592,12 @@ pub(crate) fn aligned(
     let mix = match (source, draft) {
         (ExcerptSource::Original, _) => original.clone(),
         (ExcerptSource::Candidate, Some(song)) => song.clone(),
-        (ExcerptSource::Candidate, None) => wb.candidate_preview(
-            wb.candidate
-                .as_ref()
-                .filter(|c| c.groups.iter().any(|g| g.enabled))
-                .ok_or("没有已启用的候选")?,
-        )?,
+        (ExcerptSource::Candidate, None) => {
+            let candidate = wb.candidate.as_ref().filter(|c| c.groups.iter().any(|g| g.enabled))
+                .ok_or("没有已启用的候选")?;
+            wb.check_candidate_sources(candidate)?;
+            wb.candidate_preview(candidate)?
+        }
     };
     let timing = original.timing();
     ensure(timing == mix.timing(), "候选时间图已变化，请先对齐参考音频")?;
@@ -633,6 +668,21 @@ pub(crate) fn clip_time(e: &Excerpt, item: &super::AudioClip, tick: u32) -> f64 
 }
 
 fn compare(wb: &Workbench, q: Compare, draft: Option<&Song>) -> Result<Value> {
+    let budget = q.render_budget.unwrap_or(10);
+    ensure((1..=10).contains(&budget), "核对渲染预算为 1–10 次")?;
+    let prior = wb.render_ceiling.get();
+    let count = wb.excerpt_render_stats().0;
+    let end = count.saturating_add(budget).min(prior.unwrap_or(u64::MAX));
+    wb.render_ceiling.set(Some(end));
+    let result = compare_window(wb,q,draft);
+    wb.render_ceiling.set(prior);
+    let mut result=result?;
+    let done=wb.excerpt_render_stats().0;
+    result["render_budget"]=json!({"limit":end.saturating_sub(count),"used":done-count,"exhausted":done>=end});
+    Ok(result)
+}
+
+fn compare_window(wb: &Workbench, q: Compare, draft: Option<&Song>) -> Result<Value> {
     let original = &wb.project;
     let (mut mix, e, version) = aligned(wb, &q, draft)?;
     let (source, start, end) = (e.source, e.start, e.end);
@@ -661,10 +711,11 @@ fn compare(wb: &Workbench, q: Compare, draft: Option<&Song>) -> Result<Value> {
     if let Some(id) = q.track {
         Workbench::isolate_tracks(&mut mix, &HashSet::from([id]));
     }
-    let a = Sound::render(wb, &reference, &e)?;
+    let (cached, reference_reused) = wb.reference_windows.measure(wb,&reference,&e)?;
+    let a = cached.as_ref();
     let b = Sound::render(wb, &mix, &e)?;
     let base = e.timing.seconds(start);
-    let mut summary = assess(&a, &b, 0.0..e.timing.seconds(end) - base);
+    let mut summary = assess(a, &b, 0.0..e.timing.seconds(end) - base);
     summary["reference"] = a.meters();
     summary["actual"] = b.meters();
     let mut bars = Vec::new();
@@ -695,7 +746,7 @@ fn compare(wb: &Workbench, q: Compare, draft: Option<&Song>) -> Result<Value> {
     }
     kicks.sort_unstable();
     kicks.dedup_by(|a, b| e.timing.seconds(*a) - e.timing.seconds(*b) < 0.012);
-    let powers = [&a, &b].map(|s| db(beat_power(&s.bands[HISTORY..]).iter().sum()));
+    let powers = [a, &b].map(|s| db(beat_power(&s.bands[HISTORY..]).iter().sum()));
     for bar in first..=last {
         let limits = e.timing.bars(bar, bar);
         let (left, right) = (limits.start.max(start), limits.end.min(end));
@@ -760,7 +811,7 @@ fn compare(wb: &Workbench, q: Compare, draft: Option<&Song>) -> Result<Value> {
             }
             let (t0, t1) = (e.timing.seconds(l) - base, e.timing.seconds(r) - base);
             let chord = |s: &Sound| pitch::chord_at(&s.notes, t0, t1, t1 - t0);
-            let (u, v) = (chord(&a), chord(&b));
+            let (u, v) = (chord(a), chord(&b));
             let uncertain = u["ambiguous"] == true || v["ambiguous"] == true;
             if !uncertain {
                 known += 1;
@@ -827,13 +878,16 @@ fn compare(wb: &Workbench, q: Compare, draft: Option<&Song>) -> Result<Value> {
             };
         }
     }
+    let mut retest = json!({"clip":q.clip,"first_bar":q.first_bar,"last_bar":q.last_bar,
+        "track":q.track,"measure_tracks":q.measure_tracks,"render_budget":q.render_budget,"recheck":q.recheck});
+    retest.as_object_mut().unwrap().retain(|_, v| !v.is_null());
     Ok(
         json!({"algorithm":"score-audio-v1","revision":e.revision,"candidate_version":version,
         "clip":q.clip,"source":source,"staged":source==ExcerptSource::Candidate && draft.is_some(),
-        "track":q.track,"excluded_audio_tracks":excluded,
+        "track":q.track,"excluded_audio_tracks":excluded,"reference_reused":reference_reused,
         "start":start,"end":end,"band_edges_hz":EDGES,"summary":summary,"bars":bars,
         "voices":voices,"repair_windows":repairs,"local_recheck":local,
-        "retest":{"clip":q.clip,"first_bar":q.first_bar,"last_bar":q.last_bar,"track":q.track,"measure_tracks":q.measure_tracks},
+        "retest":retest,
         "limitations":["tail_delta_db 为末 150 ms 相对同窗平均能量的偏差，正值代表目标较强，可能含新起音，不能单独推断松键。","impact_gaps 按鼓轨 MIDI 36 的实际起音对比 30–130 Hz 的 0–40、40–100、100–180 ms 相对电平。peak_ms 为前 120 ms 参考与目标的低频峰位。混音含低音，不能据此认定鼓件。","accent_gaps 按整窗能量对齐，列出参考较强但目标偏弱的拍。at_s 为窗内秒，low/mid/high 为 30–130、130–4000、4000–16000 Hz 的相对差值，单位 dB。","unison_layers 同音，octave_layers 相差八度，semitones 是另一轨相对本轨的半音数。均为非鼓轨、起音相差不超过 12ms 的一对一重叠。疑似叠层先逐轨独听，保留有原音依据的加层。","旋律与低音按两版听觉检测每40毫秒比较，examples 为[窗内秒,参考音高,目标音高]。混音检测可能串声，不能充当真值。",
         "起音按低、中、高频能量突增配对，容差30毫秒，missing_ms 与 extra_ms 为窗内位置。频带不唯一对应鼓件。",
         "音色为归一化频谱形状偏差，动态为能量包络相关。unsupported 为缺少参考同音证据的 MIDI 起音，删除前须复听。",

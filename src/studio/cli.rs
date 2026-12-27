@@ -117,8 +117,9 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
       analyze_transcription 的 focus=structure 复用整曲分块，complete=false 时续算，offset 按乐段分页。返回 segments 的 region_frames、project_ticks、index_range、tempo、key、repeat_of、roles。crosscheck=["auto"] 和 limit=1 按需复查一段。
       propose_batch 的 propose_reconstruction 需要 clip、整曲 expected_source 和 parts，region_frames 可选。每声部指定唯一 role（lead、accompaniment、bass、drums），可选 instrument 和 performance（velocity_percent、gate_percent、pedal、bend、dynamics）。返回 review_groups。制作计划可用 reconstruction 步骤。
       dispatch.revert_transcription_region（group、start、end）在修订稿按工程 tick 半开区间还原首稿起音，传 if_review 校验版本。纯复刻独听时 start_candidate_preview 仅输出新轨。
-      propose_batch 支持 propose_audio_transcription，按声部指定 role、expected_source 和 corrections，dsp_long 可传 region_frames 相对起止帧，修订秒数仍相对整个片段。默认复音。按 voice_id 暂存时传同窗 expected_source。新轨可选已安装的内置 instrument，旋律与伴奏默认试奏原声钢琴。已有 track 保留音源。
-      compare_transcription（clip 原音频、first_bar、last_bar、可选 track/source/measure_tracks/expected_candidate。逐段比较任意 MIDI，默认优先重扒疑点小节，recheck=false 可关闭。看 bars[].accent_gaps、impact_gaps 与 voices[].octave_layers，按 local_recheck 修订后传 retest 复测）
+      guide 的 crosscheck[].against_mix 含一一配对计数、未配对起音与同时八度层，均需复听。
+      propose_batch 支持 propose_audio_transcription，新轨可选 performance（gate_percent、velocity_percent、pedal、bend、dynamics），按声部指定 role、expected_source 和 corrections，dsp_long 可传 region_frames 相对起止帧，修订秒数仍相对整个片段。默认复音。按 voice_id 暂存时传同窗 expected_source。新轨可选已安装的内置 instrument，旋律与伴奏默认试奏原声钢琴。已有 track 保留音源。
+      compare_transcription（clip 原音频、first_bar、last_bar、可选 track/source/measure_tracks/expected_candidate/render_budget。预算 1–10 次，参考同窗命中可只渲染 1 次，查看 reference_reused。逐段比较任意 MIDI，默认优先重扒疑点小节，recheck=false 可关闭。看 bars[].accent_gaps、impact_gaps 与 voices[].octave_layers，按 local_recheck 修订后传 retest 复测）
       match_timbre（clip、start_s/end_s、可选 stem、family、profiles、surge_search、optimize。family=piano 只试原声钢琴，或选 list_instruments 的 category。family 与 profiles/surge_search 互斥。核对 coverage，省略 clip 标定音色。实际 MIDI 试奏用 track、first_bar、last_bar 和 family、profiles 或 sample_key 替代秒数。optimize 支持内置宏、采样包络和 Surge XT，optimization.groups 需完整暂存并原样传入每组 tone_evidence，可选 source、expected_candidate。实际乐句有效交集 0.4–12 秒。render_budget 为 1–54，coverage.comparison 与 near_tie 提示对照不足及近似并列）
       扒谱先独听原音，先写旋律走向、节奏、乐器假设，再按起音、泛音、左右声道和重复句核验。默认 dsp 无需模型。先用单音色重放实际乐句，检查 voices[].unison_layers 后再叠层。
       backend=dsp_long 时选 focus=notes，完整原片段最多 1800 秒，每次新算至多 6 个 30 秒块。重复到 complete=true，再用 source.source_id 作 expected_source 提案。
@@ -278,7 +279,21 @@ fn serve(mut session: StudioSession,restricted:bool) -> Result<()> {
             }
         }
     });
-    let mut output = io::stdout().lock();
+    // 客户端可能在编辑已生效、回执尚未送达时离开。任意读写失败均走同一抢救路径。
+    match serve_lines(&mut session, restricted, lines, io::stdout().lock()) {
+        Ok(true) => Ok(()),
+        Ok(false) => session.end_input(),
+        Err(error) => {
+            if let Err(recovery) = session.end_input() {
+                return Err(format!("{error}；工程抢救失败：{recovery}").into());
+            }
+            Err(error)
+        }
+    }
+}
+
+fn serve_lines(session: &mut StudioSession, restricted: bool,
+    lines: mpsc::Receiver<io::Result<(Vec<u8>, usize)>>, mut output: impl Write) -> Result<bool> {
     let mut client = protocol::Client::standalone(restricted);
     loop {
         // 播放与候选始终在持有工程会话的线程推进。
@@ -286,22 +301,20 @@ fn serve(mut session: StudioSession,restricted:bool) -> Result<()> {
         let line = match lines.recv_timeout(Duration::from_millis(16)) {
             Ok(line) => line?,
             Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => {
-                return session.end_input();
-            }
+            Err(RecvTimeoutError::Disconnected) => return Ok(false),
         };
-        let mut response = client.handle(&mut session, line);
+        let mut response = client.handle(session, line);
         while response.is_none() {
             std::thread::sleep(Duration::from_millis(10));
             session.advance_headless();
-            response = client.poll_mix(&mut session);
+            response = client.poll_pending(session);
         }
         let (reply, quit) = response.unwrap();
         serde_json::to_writer(&mut output, &reply)?;
         writeln!(output)?;
         output.flush()?;
         if quit {
-            return Ok(());
+            return Ok(true);
         }
     }
 }

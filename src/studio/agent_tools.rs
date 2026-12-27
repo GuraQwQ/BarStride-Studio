@@ -920,7 +920,7 @@ impl Sandbox {
                     let mut report = super::transcription::compare_staged(workbench,q,song)?;
                     if report["staged"] == true {
                         // 仅复用同一首稿、参考片段、时间范围和目标轨的测量。
-                        let key = ["clip", "track", "start", "end"];
+                        let key = ["revision", "clip", "track", "start", "end"];
                         if let Some((count, first)) = &self.first_comparison {
                             if key.iter().all(|&k| first[k] == report[k]) && *count < self.groups.len() {
                                 report["first_pass"] = first.clone();
@@ -970,6 +970,12 @@ impl Sandbox {
                 if let Some((track,clip))=self.song.tracks.iter().find_map(|track| track.clips.iter().find(|c|c.id>=start_id).map(|c|(track.id,c.id))) {
                     report["clip"]=json!(clip);
                     report["track"]=json!(track);
+                    let (_, take) = self.song.clip(clip).ok_or("转录片段缺失")?;
+                    let controls = &self.song.pattern(take).midi_controls;
+                    report["control_points"] = json!(controls.len());
+                    if report["performance"]["bend"] == true && !controls.iter().any(|e| e.controller == super::song::MidiController::PitchBend) {
+                        report["bend_skipped"] = json!("无可用的稳定单音偏移证据，未生成弯音");
+                    }
                     report["instrument"]=json!(self.song.tracks.iter().find(|t|t.id==track).and_then(super::instrument::track_profile).map(|p|p.id));
                 }
                 report["group"]=json!(self.groups.len());

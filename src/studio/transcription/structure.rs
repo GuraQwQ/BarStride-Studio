@@ -290,7 +290,7 @@ impl Query {
                     .collect::<Result<Vec<_>>>()?;
                 let id =
                     super::super::project_assets::hex(&Sha256::digest(serde_json::to_vec(&(
-                        "guide-v1",
+                        "guide-v2",
                         ALGORITHM,
                         input.info(),
                         &algorithms,

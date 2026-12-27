@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Transcription and export reliability
+
+- Review missed attacks and octave layers across sources, compare installed instruments on one phrase, and reuse unchanged reference measurements within a render budget.
+- Apply optional performance controls to new transcription tracks. Check pedal timing by ear.
+- Preserve the project loop during candidate review, reject out-of-range Python revisions and attempt recovery after a broken CLI reply pipe.
+- Capture native plugin edits before export, surface unavailable VST3 parameter mappings and keep pre-fader frozen stems consistent across tail settings.
+
 ### Interface & Workflow
 
 - Start in a low-glare dark workspace. The first window opens maximized and later sessions remember its size, position and display.

@@ -253,7 +253,7 @@
           <strong>{preflight.ready?'未发现阻断项':'请先处理导出依赖'}</strong>
           · {preflight.stem_count} 分轨 · {preflight.runtime_slots.length} 个插件槽需运行时确认
           {#if preflight.frozen_tracks.length}
-            <p>{preflight.rebuild_frozen?'含尾音（将重算冻结轨）':'不含尾音（干声分轨需保留原素材）'} · {preflight.frozen_tracks.join(', ')}</p>
+            <p>{preflight.rebuild_frozen?'本次将重算冻结轨':'不含尾音（干声分轨需保留原素材）'} · {preflight.frozen_tracks.join(', ')}</p>
           {/if}
           {#each preflight.issues as item}
             <p>{item.history?'仅历史':item.blocking?'阻断':'本次未用'} · {item.unfreeze?'先解冻再操作':''} {remedies[item.action]} {item.pack??''} {item.name} {item.track==null?'':'#'+item.track}{item.slot==null?'':' / '+item.slot}</p>

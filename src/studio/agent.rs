@@ -125,10 +125,23 @@ pub(super) struct ResolvedTarget {
 }
 
 impl TaskTarget {
+    fn unchanged_section(&self, song: &Song) -> bool {
+        let Some(id) = self.section else { return true };
+        let Ok(section) = song.section(id) else { return false };
+        let bars = section.bar_range();
+        let current = song.timing().bars(bars.0, bars.1);
+        self.first_bar.zip(self.last_bar) == Some(bars)
+            && current.start == self.start && current.end == self.start.saturating_add(self.length)
+    }
+
     pub(super) fn resolve(&self, song:&Song, selected:Option<u32>, selected_section:Option<u32>) -> Result<ResolvedTarget> {
         let section = if let Some(id)=self.section {
             let id=if song.section(id).is_ok() {id} else {selected_section.ok_or("原段落已移除，请重新选择")?};
             song.section(id)?;
+            if self.section == Some(id) {
+                ensure(self.unchanged_section(song),
+                    "原段落范围已变化，请重新选择后发起制作任务")?;
+            }
             Some(id)
         } else {None};
         let range=match (self.first_bar,self.last_bar) {
@@ -490,7 +503,9 @@ impl Conversation {
         let section = entry.target.as_ref().and_then(|target| target.section);
         Some(
             json!({"kind":kind, "text":entry.text, "clip":clip, "section":section,
-            "anchorValid":valid && section.is_none_or(|id| song.section(id).is_ok())}),
+            "anchorValid":valid && entry.target.as_ref().is_none_or(|t|t.unchanged_section(song)),
+            "rangeChanged":section.is_some_and(|id|song.section(id).is_ok())
+                && entry.target.as_ref().is_some_and(|t|!t.unchanged_section(song))}),
         )
     }
 

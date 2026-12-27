@@ -153,6 +153,8 @@ pub fn error_info(error: &(dyn std::error::Error + 'static)) -> Value {
     let has = |parts: &[&str]| parts.iter().any(|part| text.contains(part));
     let (code, recovery) = if error.is::<serde_json::Error>() {
         ("INVALID_ARGUMENT", "capabilities")
+    } else if has(&["参数已不可用"]) {
+        ("MISSING_OBJECT", "inspect_plugin_parameters")
     } else if has(&["OUT_OF_SCOPE", "超出授权", "超出选区"]) {
         ("OUT_OF_SCOPE", "request_scope")
     } else if has(&[

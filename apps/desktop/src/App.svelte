@@ -445,7 +445,7 @@
   function toggleLoop() {
     if (!snapshot) return;
     const sectionRange = activeSection && { start: barStart(activeSection.startBar, timeline), end: barStart(activeSection.startBar + activeSection.bars, timeline) };
-    const target = auditionConfig ?? snapshot.audition ?? candidate ?? sectionRange ?? snapshot.loop ?? (activeClip ? {start: activeClip.start, end: activeClip.start + activeClip.length} : {start: 0, end: snapshot.project.end});
+    const target = sectionRange ?? snapshot.loop ?? (activeClip ? {start: activeClip.start, end: activeClip.start + activeClip.length} : {start: 0, end: snapshot.project.end});
     if (target.end <= target.start) return;
     void act({kind: 'set_loop', enabled: !activeLoop, start: target.start, end: target.end});
   }
@@ -1336,7 +1336,7 @@
       {#if snapshot}
         <ExportControl preflight={snapshot.preflight} review={snapshot.candidate?.reviewId} goalReview={!!snapshot.conversation.goal?.review_open}
           revision={snapshot.project.revision} bounceTrack={activeTrack?.id} exportJob={snapshot.exportJob} projectName={snapshot.project.name} {timeline}
-          projectEnd={snapshot.project.end} {loopRange}
+          projectEnd={snapshot.project.end} loopRange={activeLoop ? snapshot.loop : null}
           bind:exportPath busy={busy || recording} canExport={snapshot.project.end > 0}
           canExportMidi={snapshot.project.tracks.some(track => track.kind === 'midi' && track.clips.length > 0)} onAct={act} {error} />
       {/if}

@@ -4455,6 +4455,52 @@ extern "C" __declspec(dllexport) std::uint32_t ma_set_plugin_parameter(Session* 
     catch (...) { return 0; }
 }
 
+static int renderDependencyError(const ProjectEdit& copy, const TrackView* values, size_t count,
+                                 bool includeMaster, std::uint32_t* missing)
+{
+    // 允许抢救打开的空槽不能默默进入正式导出。检查本次离线实例，旁通主链时不检查主效果。
+    const auto unavailable = [missing](const RuntimeTrack& runtime, std::uint32_t track)
+    {
+        const auto failure = [](const PluginSlot& slot) {
+            if (!slot.path.endsWithIgnoreCase(".vst3")) return 0;
+            if (slot.instance() == nullptr) return 3;
+            return slot.unavailable.empty() ? 0 : 5;
+        };
+        missing[0] = track;
+        missing[1] = 0;
+        if (const auto error = failure(runtime.instrument))
+            return error;
+        for (const auto& [id, slot] : runtime.effects)
+            if (const auto error = failure(slot))
+            {
+                missing[1] = id;
+                return error;
+            }
+        return 0;
+    };
+    if (includeMaster)
+        if (const auto error = unavailable(copy.master, 0))
+            return error;
+    for (const auto& value : std::span<const TrackView>(values, count))
+    {
+        const auto sends = std::span<const SendView>(value.sends, value.sendCount);
+        if (!value.outputEnabled && !value.triggerEnabled
+            && std::none_of(sends.begin(), sends.end(), [](const auto& s) { return s.enabled != 0; }))
+            continue;
+        if (auto it = copy.tracks.find(value.id); it != copy.tracks.end())
+        {
+            if (const auto error = unavailable(it->second, value.id))
+                return error;
+            if (it->second.instrument.fallback)
+            {
+                missing[0] = value.id;
+                return 4;
+            }
+        }
+    }
+    return 0;
+}
+
 extern "C" __declspec(dllexport) std::uint32_t ma_render_window_spec(
     Session* session, const TrackView* values, size_t count, ProjectClock clock, const wchar_t* path,
     const RenderOptions* options) noexcept
@@ -4467,6 +4513,9 @@ extern "C" __declspec(dllexport) std::uint32_t ma_render_window_spec(
             clock.bypassMaster();
         if (!copy.replaceProject(values, count, clock))
             return 2;
+        std::uint32_t missing[2]{};
+        if (const auto error = renderDependencyError(copy, values, count, options->includeMaster, missing))
+            return error;
         // Tracktion 只索引仍被引用的波表。让离线会话的连续渲染共用当前采样率的只读表。
         if (session->hosted && (!session->renderWaves || session->renderWaves->sampleRate != options->sampleRate)
             && std::ranges::any_of(copy.tracks, [](const auto& item) { return item.second.instrument.synthDefaults.has_value(); }))
@@ -4489,43 +4538,8 @@ extern "C" __declspec(dllexport) std::uint32_t ma_export_start_checked(
         if (options->includeMaster == 0)
             clock.bypassMaster();
         const auto ready = copy->replaceProject(values, count, clock);
-        // 允许抢救打开的空槽不能默默进入正式导出。检查本次离线实例，旁通主链时不检查主效果。
-        const auto unavailable = [missing](const RuntimeTrack& runtime, std::uint32_t track)
-        {
-            const auto failed = [](const PluginSlot& slot) {
-                return slot.path.endsWithIgnoreCase(".vst3") && slot.instance() == nullptr;
-            };
-            missing[0] = track;
-            missing[1] = 0;
-            if (failed(runtime.instrument))
-                return true;
-            for (const auto& [id, slot] : runtime.effects)
-                if (failed(slot))
-                {
-                    missing[1] = id;
-                    return true;
-                }
-            return false;
-        };
-        if (options->includeMaster && unavailable(copy->master, 0))
-            return 3;
-        for (const auto& value : std::span<const TrackView>(values, count))
-        {
-            const auto sends = std::span<const SendView>(value.sends, value.sendCount);
-            if (!value.outputEnabled && !value.triggerEnabled
-                && std::none_of(sends.begin(), sends.end(), [](const auto& s) { return s.enabled != 0; }))
-                continue;
-            if (auto it = copy->tracks.find(value.id); it != copy->tracks.end())
-            {
-                if (unavailable(it->second, value.id))
-                    return 3;
-                if (it->second.instrument.fallback)
-                {
-                    missing[0] = value.id;
-                    return 4;
-                }
-            }
-        }
+        if (const auto error = renderDependencyError(*copy, values, count, options->includeMaster, missing))
+            return error;
         if (!ready)
             return 2;
         session->pendingExport = std::make_unique<PendingExport>(std::move(copy), output, *options, std::span<const TrackView>(values, count));

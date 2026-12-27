@@ -426,6 +426,7 @@ pub struct Client {
     audio: Vec<tempfile::TempDir>,
     changed: bool,
     mix: Option<PendingMix>,
+    script: Option<(Value, String, Box<super::agent_tools::script::Job>)>,
 }
 
 struct PendingMix {
@@ -491,13 +492,12 @@ impl Client {
             return Ok(Value::Null);
         }
         let before = sandbox.pending().0.len();
-        let mut result = if name == "inspect_music_script" {
-            let mut job = sandbox.start_script(wb, args, true, std::time::Instant::now() + Duration::from_secs(120))?;
-            while !job.tick(wb)? {}
-            sandbox.finish_script(wb, job)?
-        } else {
-            sandbox.call(wb, name, args)?
-        };
+        if name == "inspect_music_script" {
+            let job = sandbox.start_script(wb, args, true, std::time::Instant::now() + Duration::from_secs(120))?;
+            self.script = Some((Value::Null, session.context_id()?, Box::new(job)));
+            return Ok(Value::Null);
+        }
+        let mut result = sandbox.call(wb, name, args)?;
         if name == "inspect_song_overview" { result = super::agent::memory_view(result, memory); }
         if sandbox.pending().0.len() != before || (writing && sandbox.has_variants()) {
             if let Err(error) = sandbox.publish(session, false) {
@@ -513,8 +513,28 @@ impl Client {
 
     pub fn take_changed(&mut self) -> bool { std::mem::take(&mut self.changed) }
 
-    // 每条连接按顺序处理。桌面只在开始和收取结果时访问工程，等待期间释放主线程。
-    pub fn poll_mix(&mut self, session: &mut StudioSession) -> Option<(Value, bool)> {
+    // 每条连接按序处理，脚本每轮最多推进一组。与混音测量共用桌面的让出点。
+    pub fn poll_pending(&mut self, session: &mut StudioSession) -> Option<(Value, bool)> {
+        if let Some((id, context, mut job)) = self.script.take() {
+            let wb = &session.workbench;
+            let result = match job.tick(wb) {
+                Ok(false) => {
+                    self.script = Some((id, context, job));
+                    return None;
+                }
+                done => done.and_then(|_| {
+                    if session.context_id()? != context {
+                        return Err(super::tool_contract::fault("STALE_CONTEXT", "snapshot", "预演期间会话已变化，请刷新"));
+                    }
+                    let (_, sandbox) = self.tools.as_mut().ok_or("预演会话已关闭")?;
+                    let report = sandbox.finish_script(wb, *job)?;
+                    self.observed = session.review_id()?;
+                    Ok(json!({"result":report, "context_id":context,
+                        "candidate_version":wb.candidate_version_id()?, "candidate_review_id":self.observed}))
+                }),
+            };
+            return Some((Self::reply(id, result), false));
+        }
         let mix = self.mix.as_mut()?;
         let result = mix.job.poll(&session.workbench)?;
         let PendingMix { id, mut context, tool, job } = self.mix.take().unwrap();
@@ -578,6 +598,10 @@ impl Client {
             quit = should_quit;
             Ok(data)
         })();
+        if let Some((request_id, _, _)) = &mut self.script {
+            *request_id = id;
+            return None;
+        }
         if let Some(mix) = &mut self.mix {
             self.changed = false;
             mix.id = id;

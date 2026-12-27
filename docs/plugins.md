@@ -1,5 +1,11 @@
 # VST3 and signal routing
 
+## Before exporting
+
+WAV, FLAC and stem exports capture open native editors before creating the offline project. An editor change can invalidate an existing review. Refresh it before rendering a candidate. If a loaded VST3 can no longer resolve a saved parameter or automation target, the render stops. Inspect the affected slot and update the mapping.
+
+A frozen track with mute automation uses the live signal path for a pre-fader stem so that a mute already printed into the freeze cannot leak into the stem. Keep the original media and plugins available. Post-fader stems retain mute automation.
+
 ## Moving a project
 
 Verify the collected folder before editing. A successful check covers the files listed in the manifest. Install required sound packs and external plug-ins separately. A collected project carrying external plug-ins opens with slots skipped each time. Check the vendor and file before authorizing a slot. For a changed installation path, choose the local copy of the same plug-in class. Explicit safe mode and interrupted startup restrict path selection.

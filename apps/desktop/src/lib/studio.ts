@@ -257,7 +257,7 @@ export interface Conversation {
   question?: { id: string; question: string; options: string[]; async: boolean } | null;
   prediction?: string | null;
   settings?: AgentSettingsState;
-  recovery?: { kind: 'interrupted' | 'expired'; text: string; clip: number | null; section?: number | null; anchorValid: boolean } | null;
+  recovery?: { kind: 'interrupted' | 'expired'; text: string; clip: number | null; section?: number | null; anchorValid: boolean; rangeChanged: boolean } | null;
 }
 
 export type StudioTemplate = 'acoustic' | 'synth_pop' | 'lo_fi';

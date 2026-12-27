@@ -260,8 +260,14 @@ impl Sandbox {
     pub(in crate::studio) fn from_candidate(workbench: &Workbench, scope: Option<BatchScope>) -> Result<Self> {
         let mut sandbox = Sandbox::new(&workbench.project, None, None, Vec::new(), None);
         if let Some(candidate) = &workbench.candidate {
-            sandbox.song = workbench.candidate_preview(candidate)?;
+            let (created, preview) = workbench.project_candidate(candidate);
+            sandbox.song = preview?;
             sandbox.groups = candidate.groups.clone();
+            for (group, status) in sandbox.groups.iter_mut().zip(created) {
+                if let Some(h) = &mut group.humming {
+                    h.projected_clip = status.ok().flatten().map(|(_, id)| id);
+                }
+            }
         }
 
         let prior = sandbox.groups.iter().find_map(|g| g.write_scope.as_ref());
