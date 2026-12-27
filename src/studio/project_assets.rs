@@ -6,7 +6,7 @@ use crate::project::{Result, ensure};
 
 #[path = "asset_manifest.rs"]
 mod manifest;
-pub(super) use manifest::{AssetRef, AssetScan, file_digest, bundle_digest, digest_bundle_with, digest_checked, hex};
+pub(super) use manifest::{AssetRef, AssetScan, file_digest, bundle_digest, bundle_with_entry, digest_bundle_with, digest_checked, hex};
 
 pub(super) fn gather_audio_files(value: &Value, files: &mut BTreeSet<String>) {
     match value {
@@ -18,6 +18,10 @@ pub(super) fn gather_audio_files(value: &Value, files: &mut BTreeSet<String>) {
                 && values.contains_key("source_frames") && values.contains_key("sample_rate")
             {
                 files.insert(name.to_owned());
+            }
+            if values.get("kind").is_some_and(|k|k=="load_pads")
+                && let Some(pads)=values.get("pads").and_then(Value::as_array) {
+                files.extend(pads.iter().filter_map(|pair|pair[1]["file"].as_str().map(str::to_owned)));
             }
             if let Some(pads) = values.get("drum_pads").and_then(Value::as_object) {
                 files.extend(pads.values().filter_map(|pad| pad.get("file").and_then(Value::as_str).map(str::to_owned)));

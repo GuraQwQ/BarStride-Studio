@@ -112,6 +112,17 @@
   let selection = $state<Selection>({ track: null, clip: null, notes: [] });
   let sectionId = $state<number | null>(null);
   let snapshot = $state.raw<Snapshot | null>(null);
+  let isolatedSlots=$state<string[]>([]);
+  function slotKey(p: Snapshot['skippedPlugins'][number]) {
+    return JSON.stringify([snapshot?.project.path,snapshot?.project.revision,p.track,p.slot,p.path]);
+  }
+  const selectedSlots=$derived(snapshot?.skippedPlugins.filter(p=>p.slot!==0 && isolatedSlots.includes(slotKey(p))) ?? []);
+  function probeSelected() {
+    if(!snapshot || selectedSlots.length<2 || selectedSlots.length>4) return;
+    const revision=snapshot.project.revision;
+    const [authorize,...additional]=selectedSlots.map(p=>({...p,revision}));
+    void act({kind:'probe_playback',start:0,bridge:true,isolate:true,authorize,additional});
+  }
   let transport = $state.raw<Transport>({ tick: 0, playing: false, deviceReady: false, countingIn: false, instrumentPreviewPlaying: false, instrumentPreviewPeak: 0, peakLeft: 0, peakRight: 0, masterLufs: null, peakHoldLeft: 0, peakHoldRight: 0, trackPeaks: [] });
   let focus = $state.raw<CandidateEdit | null>(null);
   let busy = $state(false);
@@ -131,6 +142,7 @@
   let commandPalette = $state<CommandPalette>();
   let exportPath = $state('');
   let midiDevice = $state('');
+  let recordMPE = $state(false);
   const computerMidiId = 'computer-keyboard';
   const pianoKeys = [
     'KeyZ', 'KeyS', 'KeyX', 'KeyD', 'KeyC', 'KeyV', 'KeyG', 'KeyB', 'KeyH', 'KeyN', 'KeyJ', 'KeyM',
@@ -511,7 +523,7 @@
       if (track) select(track.id, remembered);
     }
     if (created != null) {
-      if (action?.kind === 'add_track' || action?.kind === 'add_bus' || action?.kind === 'add_audio_track' || action?.kind === 'clone_track' || action?.kind === 'apply_template') select(created, tracks.find(item => item.id === created)?.clips[0]?.id ?? null);
+      if (action?.kind === 'add_track' || action?.kind === 'add_instrument_track' || action?.kind === 'add_bus' || action?.kind === 'add_audio_track' || action?.kind === 'clone_track' || action?.kind === 'apply_template') select(created, tracks.find(item => item.id === created)?.clips[0]?.id ?? null);
       if (action?.kind === 'add_clip' || action?.kind === 'create_first_clip' || action?.kind === 'stop_recording'
         || action?.kind === 'import_wav' || action?.kind === 'import_audio' || action?.kind === 'import_midi' || action?.kind === 'split_audio_clip') {
         const track = tracks.find((item) => item.clips.some((clip) => clip.id === created));
@@ -582,7 +594,12 @@
     try {
       const next = await studio.activity();
       if (stamp !== mutation || busy) return;
-      if (next.revision !== snapshot.project.revision || next.saving !== snapshot.saving) reload = true;
+      if (next.revision !== snapshot.project.revision || next.active_thread !== snapshot.conversations?.activeId) reload = true;
+      else if (snapshot.autosaving && !next.saving && !next.save_error && next.revision===next.saved_revision
+          && next.team?.status!=='running' && snapshot.conversation.team?.status===next.team?.status) {
+        snapshot = {...snapshot, saving:false, autosaving:false, saveError:null, playbackRevision:next.playback_revision,
+          syncError:next.sync_error, history:{...snapshot.history,saved_revision:next.saved_revision}, project:{...snapshot.project,dirty:false}};
+      } else if (next.saving !== snapshot.saving) reload = true;
       else if (next.team?.status === 'running' && next.team.id === snapshot.conversation.team?.id) {
         snapshot = {...snapshot, conversation:{...snapshot.conversation, team:next.team}};
       } else if (!snapshot.saving || next.team?.status !== snapshot.conversation.team?.status) reload = true;
@@ -696,6 +713,12 @@
   }
 
   function act(action: StudioAction): Promise<boolean> {
+    if (action.kind === 'add_track') {
+      try {
+        const profile = localStorage.getItem('barstride.instrument.default');
+        if (profile) return act({kind:'add_instrument_track',profile});
+      } catch { /* 未启用本地存储时使用默认空轨。 */ }
+    }
     if (!snapshot || projectSwitching) return Promise.resolve(false);
     if (action.kind === 'send') {
       action = { ...action, asyncQuestions: preferences.asyncQuestions, predictInput: preferences.predictInput, language: preferences.language };
@@ -885,7 +908,7 @@
       }
       const midiSource = activeTrack.kind === 'midi' ? currentMidiDevice : undefined;
       if (midiSource === computerMidiId) computerPlaying = true;
-      void act({ kind: 'start_recording', track: activeTrack.id, start: Math.round(transport.tick), midiDevice: midiSource });
+      void act({ kind: 'start_recording', track: activeTrack.id, start: Math.round(transport.tick), midiDevice: midiSource, mpe:!!midiSource && midiSource!==computerMidiId && recordMPE });
     }
   }
 
@@ -1283,6 +1306,9 @@
                           <small>未连接 MIDI 输入设备</small>
                         {/if}
                       </label>
+                      {#if currentMidiDevice && currentMidiDevice!==computerMidiId}
+                        <label><input type="checkbox" bind:checked={recordMPE} disabled={busy || recording} />MPE 录弹 · 自动通道</label>
+                      {/if}
                       {#if snapshot.midiInputs.some(device => device.id === computerMidiId) || computerTrack != null}
                         <button type="button" class="record-keyboard-btn"
                           aria-pressed={computerPlaying && currentMidiDevice === computerMidiId}
@@ -1756,7 +1782,42 @@
       <p>上次插件加载中断。可逐槽确认恢复，或排除故障后再允许下次启动尝试全部插件。</p>
       <button disabled={busy || recording} onclick={()=>void act({kind:'retry_plugin_startup'})}>下次重开尝试正常加载</button>
     {/if}
+    {#if (snapshot?.skippedPlugins.filter(p=>p.slot!==0).length ?? 0)>1}
+      <button disabled={busy || recording || snapshot?.probe?.state==='running' || selectedSlots.length<2 || selectedSlots.length>4}
+        onclick={probeSelected}>{t('连续隔离所选效果')} · {selectedSlots.length} / 4</button>
+    {/if}
     {#each snapshot?.skippedPlugins ?? [] as plugin}
+      {@const probeId=snapshot?.probe?.probe_id}
+      {@const slotState=snapshot?.probe?.isolations?.find(p=>p.track===plugin.track && p.slot===plugin.slot)}
+      {#if plugin.slot!==0 && (snapshot?.skippedPlugins.length??0)>1}
+        <label><input type="checkbox" bind:group={isolatedSlots} value={slotKey(plugin)} disabled={busy || snapshot?.probe?.state==='running'}/>
+          {t('授权虚拟诊断')} · #{plugin.track} / {plugin.slot} · {plugin.path}</label>
+      {/if}
+      {#if slotState}
+        <p>#{plugin.track} / {plugin.slot} · {slotState.status} · {t('处理块')} {slotState.processed} · {t('累计干声回退')} {slotState.dry_frames}
+          · {t('最长干声段')} {slotState.longest_dry ?? 0} · {t('湿声重入')} {slotState.wet_returns ?? 0}
+          {#if slotState.dry_ratio!=null} · {t('干声占比')} {(slotState.dry_ratio*100).toFixed(3)}%{/if}
+          · {t('回湿淡化帧')} {slotState.fade_frames??0}
+          · {t('非有限采样')} {slotState.invalid_frames ?? 0} {slotState.load_error??''}</p>
+        {#if probeId && snapshot?.probe?.bridge && snapshot.probe.state==='running' && ['active','latency_exceeded'].includes(slotState.status) && slotState.restart_ack!=null && slotState.parameter_ack!=null}
+          <details>
+            <summary>{t('临时调整诊断实例')} · #{plugin.track} / {plugin.slot}</summary>
+            {#key probeId+'-'+slotKey(plugin)+'-'+slotState.restart_ack}
+              <form onsubmit={event=>{
+                event.preventDefault();
+                const data=new FormData(event.currentTarget);
+                if(snapshot)void act({kind:'adjust_probe_slot',probe_id:probeId,authorize:{...plugin,revision:snapshot.project.revision},
+                  generation:slotState.restart_ack!,parameter:Number(data.get('parameter')),value:Math.round(Number(data.get('value'))*1000000)});
+              }}>
+                <label>{t('参数 ID')} <input name="parameter" type="number" required min="0" max="4294967295"/></label>
+                <label>{t('归一化值')} <input name="value" type="number" required min="0" max="1" step="0.000001"/></label>
+                <button type="submit" disabled={busy || (slotState.parameter_sequence??0)>slotState.parameter_ack}>{t('仅本次诊断')}</button>
+              </form>
+            {/key}
+            {slotState.parameter_error ?? (slotState.parameter_ack>0 && slotState.parameter_rejected===slotState.parameter_ack?t('参数拒绝'):t('参数回执'))} · {slotState.parameter_ack}
+          </details>
+        {/if}
+      {/if}
       {#if snapshot?.portablePlugins}
         <button disabled={busy || recording} onclick={async()=>{
           try{const path=await studio.chooseVst3();
@@ -1769,8 +1830,8 @@
       {#if plugin.slot!==0}
         <button disabled={busy || recording || snapshot?.probe?.state==='running'}
           onclick={() => snapshot && void act({kind:'probe_playback',start:0,isolate:true,authorize:{...plugin,revision:snapshot.project.revision}})}>单槽隔离诊断</button>
-        {#if snapshot?.probe?.state==='running' && snapshot.probe.isolated_slot?.[0]===plugin.track && snapshot.probe.isolated_slot[1]===plugin.slot && snapshot.probe.isolation && ['exited','stalled','latency_exceeded','restart_failed'].includes(snapshot.probe.isolation.status) && (snapshot.probe.restarts??0)===(snapshot.probe.isolation.restart_ack??0)}
-          <button disabled={busy || recording} onclick={()=>snapshot && void act({kind:'restart_probe_slot',authorize:{...plugin,revision:snapshot.project.revision}})}>只重启故障效果</button>
+        {#if snapshot?.probe?.state==='running' && snapshot.probe.bridge && slotState && ['exited','stalled','latency_exceeded','restart_failed'].includes(slotState.status) && (slotState.restarts??0)===(slotState.restart_ack??0)}
+          <button disabled={busy || recording} onclick={()=>snapshot && probeId && slotState?.restart_ack!=null && void act({kind:'restart_probe_slot',probe_id:probeId,generation:slotState.restart_ack,authorize:{...plugin,revision:snapshot.project.revision}})}>只重启故障效果</button>
         {:else}
           <button disabled={busy || recording || snapshot?.probe?.state==='running'} onclick={()=>snapshot && void act({kind:'probe_playback',start:0,isolate:true,bridge:true,authorize:{...plugin,revision:snapshot.project.revision}})}>持续单槽诊断</button>
         {/if}
@@ -1779,7 +1840,7 @@
       {/if}
       <button disabled={busy || recording} onclick={() => void act({kind:'restore_plugin', track:plugin.track, slot:plugin.slot})}>恢复轨道 #{plugin.track} · 槽 #{plugin.slot}</button> {plugin.path}</p>
     {:else}<p>本工程没有跳过的插件。</p>{/each}
-    {#if snapshot?.probe?.state==='running' && snapshot.probe.audible}
+    {#if snapshot?.probe?.state==='running' && (snapshot.probe.audible || snapshot.probe.bridge)}
       <button onclick={()=>void act({kind:'cancel_probe'})}>停止隔离试听</button>
     {:else if snapshot?.probe?.error}<p role="alert">{snapshot.probe.error}</p>{/if}
     {#if error}<p role="alert">{error}</p>{/if}

@@ -87,6 +87,8 @@ pub struct CandidateGroup {
     pub edits: Vec<CandidateEdit>,
     scope: Range<u32>,
     before: Vec<Note>,
+    #[serde(default,skip_serializing_if="std::collections::BTreeMap::is_empty")]
+    before_expression:std::collections::BTreeMap<u32,super::mpe::Expression>,
     pub clip_start: u32,
     clip_length: u32,
     timing: (u32, u32),
@@ -186,7 +188,35 @@ pub struct CandidateEdit {
 
 type GroupProjection = std::result::Result<Option<(u32, u32)>, String>;
 
+fn section_instrument(role:TrackRole)->BuiltinInstrument {
+    match role {
+        TrackRole::Drums => BuiltinInstrument::AcousticDrums,
+        TrackRole::Chords => BuiltinInstrument::Piano,
+        TrackRole::Bass => BuiltinInstrument::ElectricBass,
+        _ => BuiltinInstrument::Synth,
+    }
+}
+
 impl Candidate {
+    pub(super) fn collect_instruments(&self,ids:&mut std::collections::BTreeSet<String>){
+        for group in &self.groups {
+            for change in &group.changes {
+                let (builtin,preset)=match change {
+                    Change::SetTrackInstrument{builtin,preset,..}=>(*builtin,*preset),
+                    Change::LoadPads{..}=>(BuiltinInstrument::CustomDrums,None),
+                    Change::AddTrack=>(BuiltinInstrument::Synth,None),
+                    _=>continue,
+                };
+                if let Some(p)=super::instrument::profile(builtin,preset){ids.insert(p.id.into());}
+            }
+            if let Some((_,role,SectionClip::OnNewTrack))=&group.section
+                && let Some(p)=super::instrument::profile(section_instrument(*role),None) {ids.insert(p.id.into());}
+            if let Some(h)=group.humming.as_ref().filter(|h|h.track.is_none()) {
+                let (builtin,preset,_)=h.transcription.as_ref().map_or((BuiltinInstrument::Synth,None,TrackRole::Lead),|e|e.instrument());
+                if let Some(p)=super::instrument::profile(builtin,preset){ids.insert(p.id.into());}
+            }
+        }
+    }
     pub(super) fn has_transition(&self) -> bool {
         self.groups
             .iter()
@@ -241,6 +271,7 @@ impl CandidateGroup {
         self.scope.start=self.scope.start.min(other.scope.start);
         self.scope.end=self.scope.end.max(other.scope.end);
         self.before=notes_in(&song.pattern(clip).notes,&self.scope);
+        self.before_expression.extend(other.before_expression);
         self.edits.extend(other.edits);
         self.read_evidence.extend(other.read_evidence);
         self.title=format!("协作 · 轨道 #{} · {}",self.track,song.bar_span(left.clone()));
@@ -334,7 +365,7 @@ impl CandidateGroup {
             id: 1, title: "哼唱旋律".into(), rationale: "根据麦克风音高和原始节奏生成".into(), enabled: true,
             depends_on: Vec::new(), clip: 0, track: target.unwrap_or(0),
             edits: notes.into_iter().map(|after| CandidateEdit { before: None, after, deleted: false }).collect(),
-            scope: 0..length, before: Vec::new(), clip_start: start, clip_length: length,
+            scope: 0..length, before: Vec::new(), before_expression:Default::default(), clip_start: start, clip_length: length,
             timing: (song.time_sig_num, song.time_sig_den), timing_points: song.timing_points.clone(), changes: Vec::new(),
             humming: Some(HummingTarget { projected_clip: None, track: target, micros_per_quarter: song.timing().micros_per_quarter, audio_source: None, transcription: None }), dependency: None, section: None, section_pedal: None, arrangement_progression: None,
             transition_target: None, variation: None, staged_section_target: false, staged_notes: Vec::new(), allocated: None, bound_ids: Vec::new(), read_evidence: Vec::new(), tone: None,
@@ -365,7 +396,7 @@ impl CandidateGroup {
             track,
             edits,
             scope: 0..length,
-            before: Vec::new(),
+            before: Vec::new(),before_expression:Default::default(),
             clip_start: range.start,
             clip_length: length,
             timing: (song.time_sig_num, song.time_sig_den),
@@ -668,12 +699,7 @@ impl CandidateGroup {
                 SectionClip::OnTrack(id) => id,
                 SectionClip::Existing(_) => return Err("已有片段占用该段落".into()),
                 SectionClip::OnNewTrack => {
-                    let instrument = match role {
-                        TrackRole::Drums => BuiltinInstrument::AcousticDrums,
-                        TrackRole::Chords => BuiltinInstrument::Piano,
-                        TrackRole::Bass => BuiltinInstrument::ElectricBass,
-                        _ => BuiltinInstrument::Synth,
-                    };
+                    let instrument = section_instrument(*role);
                     let id = song.add_track(instrument)?;
                     song.apply(Change::SetTrack {
                         track: id,
@@ -759,6 +785,8 @@ pub struct ClipContext {
     pub length: u32,
     pub revision: u32,
     pub notes: Vec<Note>,
+    #[serde(skip_serializing_if="std::collections::BTreeMap::is_empty")]
+    pub expression:std::collections::BTreeMap<u32,super::mpe::Expression>,
     pub agent_locked: bool,
     pub bar_ticks: u32,
     #[serde(skip)]
@@ -782,6 +810,7 @@ impl ClipContext {
             length: pattern.length,
             revision: project.revision,
             notes: pattern.notes.clone(),
+            expression:pattern.expression.clone(),
             agent_locked: project.clip_agent_locked(id),
             bar_ticks: project.timing().bar_len_at(clip.start),
             timing: project.timing(),
@@ -826,6 +855,10 @@ impl ClipContext {
             depends_on: Vec::new(),
             clip: self.clip,
             track: self.track,
+            before_expression:edits.iter().filter_map(|e|{
+                let id=e.before?.id;
+                Some((id,self.expression.get(&id)?.clone()))
+            }).collect(),
             edits,
             before: notes_in(&self.notes, &scope),
             scope,
@@ -892,7 +925,7 @@ fn project_base(song: &Song, changes: &[Change]) -> Arc<Song> {
     if changes.iter().all(track_only) {
         for pattern in &mut base.patterns {
             *pattern = std::sync::Arc::new(super::song::Pattern {
-                id: pattern.id, length: pattern.length, notes: Vec::new(), midi_controls: Vec::new(),
+                id: pattern.id, length: pattern.length, notes: Vec::new(), midi_controls: Vec::new(), expression:Default::default(),
             });
         }
     }
@@ -1013,7 +1046,7 @@ impl Workbench {
                 track,
                 edits: Vec::new(),
                 scope: scope.unwrap_or(0..song.end().max(pending.end())),
-                before: Vec::new(),
+                before: Vec::new(),before_expression:Default::default(),
                 clip_start,
                 clip_length,
                 timing: (song.time_sig_num, song.time_sig_den),
@@ -1304,6 +1337,8 @@ impl Workbench {
                         track.id == group.track
                             && clip.start == group.clip_start
                             && pattern.length == group.clip_length
+                            && group.edits.iter().filter_map(|e|e.before).all(|note|
+                                group.before_expression.get(&note.id)==pattern.expression.get(&note.id))
                             && if group.section.is_some() {
                                 notes_overlapping(&pattern.notes, &group.scope) == group.before
                             } else if let Some(target) = &group.variation {
@@ -1753,6 +1788,7 @@ fn project_dependency(before: &Song, current: &Song, change: &Change) -> bool {
         | Change::DeleteClip { clip: id }
         | Change::InsertNote { clip: id, .. }
         | Change::DeleteNote { clip: id, .. }
+        | Change::SetNoteExpression { clip:id,.. }
         | Change::SetMidiControls { clip: id, .. } => clip(*id),
         Change::DuplicateClip {
             clip: id,

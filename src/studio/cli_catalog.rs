@@ -118,7 +118,7 @@ fn access(command: &str) -> &'static str {
         | "dispatch.start_stems"
         | "dispatch.collect_project" => "output",
         "dispatch.preflight_export" | "dispatch.verify_package" | "dispatch.measure_loopback" | "dispatch.get_plugin_parameters" | "dispatch.audio_devices" => "read",
-        "dispatch.probe_playback" | "dispatch.restart_probe_slot" | "dispatch.seek_probe" | "dispatch.cancel_probe" | "dispatch.cancel_long" | "dispatch.analyze_long" | "dispatch.page_long_risks" | "dispatch.retry_capture"
+        "dispatch.probe_playback" | "dispatch.adjust_probe_slot" | "dispatch.restart_probe_slot" | "dispatch.seek_probe" | "dispatch.cancel_probe" | "dispatch.cancel_long" | "dispatch.analyze_long" | "dispatch.page_long_risks" | "dispatch.retry_capture"
         | "dispatch.set_memory_enabled"
         | "dispatch.set_group_limits"
         | "dispatch.preview_take"
@@ -278,7 +278,7 @@ fn contract(name: &str, access: &str) -> Value {
         "match_timbre" => vec!["phrase","render_budget","coverage","matches","personal","optimization","cache_hits","skipped","context_id"],
         "compare_transcription" => vec!["summary","voices","bars","repair_windows","local_recheck","reference_reused","render_budget","retest","context_id"],
         "analyze_transcription" => vec!["source","algorithm","context_id"],
-        "measure_render" => vec!["delivery","comparison","mono_power_ratio","stereo_correlation","active_400ms_lufs","algorithm","sample_rate","channels","frames","integrated_lufs",
+        "measure_render" => vec!["delivery","comparison","stem_balance","mono_power_ratio","stereo_correlation","active_400ms_lufs","algorithm","sample_rate","channels","frames","integrated_lufs",
             "true_peak_dbtp","peak_dbfs","rms_dbfs","clipped_samples","full_scale_samples"],
         "submit_blind_review" => vec!["judgment", "judgment_status", "mapping", "source"],
         "propose_studio_pass" => vec!["variants","before","candidate_version","renders","preview_only"],
@@ -356,7 +356,7 @@ pub fn describe(mut state: Value, command: Option<&str>) -> Result<Value> {
     let limits: GroupLimits =
         serde_json::from_value(state["group_limits"].clone()).unwrap_or_default();
     state["limits"] = json!({"music_script":crate::studio::session::script::limits(),"audio_format":"wav", "seconds_including_preroll":30,
-        "measure_render":{"sample_rate":48000,"channels":2,"standalone":true},
+        "measure_render":{"sample_rate":48000,"channels":2,"standalone":true,"lead_path_max_seconds":30},
         "transcription":{"seconds":180,"stem":"HTDemucs 6s","backend":["dsp","basic_pitch","dsp_long"],"long_seconds":1800,"blocks_per_call":6,"models_query":"analyze_transcription","page_limit":256,"timbre_seconds":12,"verify_any_midi":"compare_transcription"},
         "audio_attachments_per_turn":2, "compare_render":{"ab":2,"with_repeats":4},
         "batch_groups":limits.batch, "candidate_groups":limits.candidate,"jsonl_bytes":MAX_LINE,"batch_bytes":MAX_BATCH_BYTES,"batch_items":MAX_BATCH_ITEMS,

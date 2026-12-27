@@ -29,6 +29,7 @@
   let first=$state(1),last=$state(4),destination=$state(5);
   const needsTarget=$derived(!['insert','delete'].includes(barAction));
   let before=$state<number|null>(null);
+  let semitones=$state(2), cents=$state(0);
   let msb=$state(0), lsb=$state(0), program=$state(0);
   const active=$derived(project.tracks.find(t=>t.id===trackId));
   const current=$derived(active?.clips.find(c=>c.id===clipId));
@@ -158,6 +159,11 @@
         {#if current}
           <button disabled={at<0 || at>=current.length || active.frozen}
             onclick={()=>current && apply({op:'finish_expression',clip:current.id,tick:at})}>在播放头松开踏板并复位弯音</button>
+          <label>弯音半音数<input type="number" min="0" max="127" bind:value={semitones}/></label>
+          <label>音分<input type="number" min="0" max="99" bind:value={cents}/></label>
+          <button disabled={busy || active.frozen || at<0 || at>=current.length || !Number.isInteger(semitones) || !Number.isInteger(cents) || semitones<0 || semitones>127 || cents<0 || cents>=100}
+            onclick={()=>current && apply({op:'bend_range',clip:current.id,tick:at,semitones,cents})}>在播放头设置弯音范围</button>
+          <small>写入 MIDI RPN 0，音源响应需试听确认。</small>
           <label>Bank MSB<input type="number" min="0" max="127" bind:value={msb}/></label>
           <label>LSB<input type="number" min="0" max="127" bind:value={lsb}/></label>
           <label>Program<input type="number" min="0" max="127" bind:value={program}/></label>

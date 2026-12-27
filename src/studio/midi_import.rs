@@ -53,8 +53,13 @@ pub(super) fn apply(song: &mut Song, file: &MidiFile, start: u32) -> Result<Repo
     let mut report = Report { tracks: Vec::new(), first_clip: None, ignored_events: 0, adopted_timing: empty, instruments: Vec::new() };
     let mut timing = BTreeMap::<u32, (Option<u32>, Option<(u32, u32)>)>::new();
     let mut parts = BTreeMap::<(usize, u32), Part<'_>>::new();
+    let mut expressive=Vec::new();
     for (index, track) in file.tracks.iter().enumerate() {
         let mut end = 0;
+        let zone=super::mpe::zone(&track.events);
+        if let Some(zone)=zone {
+            expressive.push((track,super::mpe::decode(&track.events,zone,tick_at)?));
+        }
         for event in &track.events {
             let tick = tick_at(event.tick);
             ensure(tick <= TIMELINE_END - start, "MIDI 事件超过时间轴可表示的范围")?;
@@ -72,6 +77,7 @@ pub(super) fn apply(song: &mut Song, file: &MidiFile, start: u32) -> Result<Repo
                     }
                 }
                 "tempo" | "meter" => report.ignored_events += 1,
+                _ if zone.is_some() && event.channel.is_some()=>(),
                 _ if event.channel.is_some() => {
                     let channel = event.channel.expect("已确认通道存在");
                     let part = parts.entry((index, channel)).or_insert_with(|| Part { name: &track.name, ..Part::default() });
@@ -132,6 +138,20 @@ pub(super) fn apply(song: &mut Song, file: &MidiFile, start: u32) -> Result<Repo
         report.first_clip.get_or_insert(created);
         report.tracks.push(id);
         report.instruments.push((id, name));
+    }
+    for (track,part) in expressive{
+        let (builtin,preset,role)=instrument(1,part.program);
+        let id=song.add_track(builtin)?;
+        let t=song.track_mut(id)?;
+        t.builtin_preset=preset;
+        t.role=Some(role);
+        t.name=track.name.chars().take(64).collect();
+        let clip=song.add_midi_take(id,start,part.length,part.notes,part.controls)?;
+        let p=song.editable_pattern(clip)?;
+        p.expression=p.notes.iter().map(|n|n.id).zip(part.curves).collect();
+        report.first_clip.get_or_insert(clip);
+        report.tracks.push(id);
+        report.instruments.push((id,super::instrument::name(builtin,preset).to_owned()));
     }
     ensure(!report.tracks.is_empty(), "MIDI 文件没有可导入的音符或控制点")?;
     Ok(report)

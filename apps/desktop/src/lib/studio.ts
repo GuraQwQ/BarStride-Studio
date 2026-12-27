@@ -24,6 +24,7 @@ export interface Clip {
   length: number;
   notes: Note[];
   midiControls?: MidiControlEvent[];
+  expression?: Record<number,{lift:number;points:{tick:number;bend_cents:number;pressure:number;slide:number}[]}>;
   sharedPattern: boolean;
   agentLocked: boolean;
   audio?: { sourceOffset: number; sourceLength: number; warpPhase:number; warp: [number,number][]; file: string; sampleRate: number; offset: number; frames: number; startShiftTicks: number; clockStart: string; clockEnd: string; clockHz: string; fadeInMs: number; fadeOutMs: number; gainDb: number; loopEnd: number | null; loopTicks: number; stretchBeats?: number | null; semitones?: number; sourceBpm?: number | null };
@@ -229,6 +230,7 @@ export interface ScriptRecord {
   read_set: { id: string }[];
 }
 
+type PassPreview = {id:string;revision:number;ready:boolean;conflicts:{index:number|null;task:number|null;reason:string}[];windows:number[][];refresh:number[];requests:number;remaining_tokens:number;remaining_renders:number|null;remaining_usd:number|null;cost_unknown:number};
 export interface Conversation {
   scripts?: ScriptRecord[];
   script_limits: { edits: number; batch: number; candidate:number; revision: number };
@@ -252,19 +254,23 @@ export interface Conversation {
   context?: { compactions: number; has_history: boolean; summary?: string | null; sources?: unknown };
   plan?: AgentPlan | null;
   team?: {
-    billing:{reviewer:boolean;connection:string|null;model:string|null;input:number|null;output:number|null;cache_read:number|null;cache_write:number|null;attempts:number;requests:number;interrupted:number;unknown:number;known_cost_usd:number;cost_usd:number|null}[];
-    versions:{id:string;tasks:number;summary:string;measured:boolean}[];
+    billing:{reviewer:boolean;connection:string|null;model:string|null;input:number|null;output:number|null;cache_read:number|null;cache_write:number|null;attempts:number;requests:number;failed:number;missing_usage:number;tokens:number;elapsed_ms:number;interrupted:number;unknown:number;known_cost_usd:number;cost_usd:number|null}[];
+    title:string|null;
+    pass_usage:{id:string;kind:string;title:string|null;sources:string[];attempts:number;requests:number;tokens:number;failed:number;renders:number;cost_usd:number|null;known_cost_usd:number}[];
+    merge_preview:PassPreview|null;
+    rebase_preview:(PassPreview & {changed:number[];note_conflicts:{task:number;clip:number;manual_note_ids:number[];candidate_notes_removed:number;can_keep:boolean}[]})|null;
+    versions:{id:string;pinned:boolean;title:string|null;changed:number[];tasks:number;summary:string;measured:boolean}[];
     locked_tracks:number[];
     patch?:[number,[number,number]] | null;
     attempts:{slot:number;reviewer:boolean;usage?:(number|null)[]|null;tokens:number;cost_usd:number|null;status:string}[];
     batch_size:number|null;render_budget:number|null;group_count:number;review_selection:{connection:string|null;model:string|null}|null;
     id: string; revision:number; status: 'running' | 'paused' | 'ready' | 'staged' | 'goal' | 'cancelled'; error: string | null;
     selection:{connection:string|null;model:string|null}; can_restore:boolean; cost_budget_usd:number|null;
-    prompt: string; first_bar:number; last_bar:number; tokens_used:number; token_budget:number;
+    prompt: string; palette?:string; distinct_instruments?:boolean; first_bar:number; last_bar:number; tokens_used:number; token_budget:number;
     cost_unknown:number; cost_usd:number|null; known_cost_usd:number; renders:number;
     parts: (import('./agent/controls').TeamPart & {group:number;instrument?:string|null;points:number|null;summary:string|null; notes:number|null; db:number|null})[];
     review: {summary:string; revise:boolean;targets:number[]} | null;
-    meter: {controllers?:{task:number;track:number;controller:string;instrument:string|null;declared:boolean|null}[];overlaps?:{interval?:number;together?:boolean;bar:number;overlap_ticks:number;first:{track:number;pitch:number};second:{track:number;pitch:number}}[];windows:{first_bar:number;last_bar:number;true_peak_dbtp:number|null;integrated_lufs:number|null}[]; first_bar:number; last_bar:number; track_gains:{track:number;before_db:number;after_db:number;delta_db:number}[]; true_peak_dbtp:number|null; integrated_lufs:number|null} | null;
+    meter: {controllers?:{task:number;track:number;controller:string;instrument:string|null;declared:boolean|null}[];overlaps?:{interval?:number;together?:boolean;in_review_window?:boolean;bar:number;overlap_ticks:number;first:{track:number;pitch:number};second:{track:number;pitch:number}}[];windows:{first_bar:number;last_bar:number;true_peak_dbtp:number|null;integrated_lufs:number|null}[]; first_bar:number; last_bar:number; track_gains:{track:number;before_db:number;after_db:number;delta_db:number}[]; true_peak_dbtp:number|null; integrated_lufs:number|null} | null;
   } | null;
   goal?: AgentGoal | null;
   past_goals?: AgentGoal[];
@@ -275,7 +281,7 @@ export interface Conversation {
   recovery?: { kind: 'interrupted' | 'expired'; text: string; clip: number | null; section?: number | null; anchorValid: boolean; rangeChanged: boolean } | null;
 }
 
-export type StudioTemplate = 'acoustic' | 'synth_pop' | 'lo_fi';
+export type StudioTemplate = 'acoustic' | 'synth_pop' | 'lo_fi' | 'band' | 'cinematic';
 export type TimingPoint = { tick: number; bpmTenths: number; timeSigNum: number; timeSigDen: number; microsPerQuarter?: number };
 export type Timeline = {
   barTicks: number; timeSigNum: number; timeSigDen: number; bpmTenths: number; microsPerQuarter?: number;
@@ -323,7 +329,7 @@ export type RenderSpec = {
   stems?: ('dry' | 'isolated' | 'pre_fader' | 'post_fader' | 'bus')[];
 };
 
-type PatternData = Pick<Clip, 'notes' | 'midiControls'>;
+type PatternData = Pick<Clip, 'notes' | 'midiControls' | 'expression'> & {packed?:number[]};
 export type TrackInput = {track:number; channel:number; stereo:boolean; armed:boolean; monitor:'off'|'auto'|'in'};
 export type TakeSegment = {clip:number; start:number; end:number};
 export type Layout = {
@@ -365,9 +371,9 @@ export interface Snapshot {
   preflight: {review_id?:string;revision:number; ready:boolean; frozen_tracks:number[];rebuild_frozen:boolean;stem_count:number;
     issues:{name:string; track?:number;slot?:number;history:boolean;blocking:boolean;unfreeze?:boolean;action:string;pack?:string}[];
     runtime_slots:{track:number;slot:number}[]} | null;
-  packageCheck:{preview_review_id?:string|null;warnings?:string[];reopen?:{tracks:number;threads:number;undo:number;redo:number}|null;matched_by_content?:{id:string;file:string}[];directory?:string;kind?:string;complete:boolean;checked?:number;issues?:{path:string;status:string}[];restored?:string[];unresolved?:{id:string;reason:string}[];plugins?:{name:string;track:number;slot:number}[];resource_packs?:string[]}|null;
+  packageCheck:{instruments?:{id:string;version:string|null;status:string;substitutes?:string[]}[]|null;rights_check_required?:boolean;requires_plugin_authorization?:boolean;factory_profiles_match?:boolean|null;preview?:boolean;planned?:string[];preview_review_id?:string|null;warnings?:string[];reopen?:{tracks:number;threads:number;undo:number;redo:number}|null;matched_by_content?:{id:string;file:string}[];directory?:string;kind?:string;complete:boolean;checked?:number;issues?:{path:string;status:string}[];restored?:string[];unresolved?:{id:string;asset:string;alternatives?:{folder:string;entries:string[]}[]|null;reason:string}[];plugins?:{name:string;track:number;slot:number;catalog_match?:boolean;catalog_version?:string|null}[];resource_packs?:string[]}|null;
   loopback:{tick:number;spread_frames:number|null;inputs:{track:number;clip:number;channel:number;delta_frames:number|null}[]}|null;
-  probe:{state:string;bridge?:boolean;restarts?:number;isolated_slot?:[number,number]|null;prior_dry_frames?:number;last_failure?:{status:string};isolation?:{status:string;restart_ack?:number;max_process_us:number;pacing_misses:number;max_lag_us:number;processed:number;dry_frames:number;total_latency:number;queue_full:number;latency_changes:number}|null;audible?:boolean;seek_sequence?:number;seek_ack?:number;revision?:number;max_callback_us?:number;overruns?:number;changes?:unknown[];silent?:boolean;fallback?:unknown[];error?:string}|null;
+  probe:{state:string;probe_id?:string;isolations?:{track:number;slot:number;status:string;parameter_sequence?:number;parameter_ack?:number;parameter_rejected?:number;parameter_error?:string;load_error?:string|null;invalid_frames?:number;dry_ratio?:number|null;fade_frames?:number;raw_return_step_ppm?:number;return_step_ppm?:number;wet_frames?:number;wet_returns?:number;longest_dry?:number;first_input?:number;first_output?:number;first_wet?:number;restarts?:number;restart_ack?:number;processed:number;dry_frames:number;total_latency:number}[];bridge?:boolean;restarts?:number;isolated_slot?:[number,number]|null;prior_dry_frames?:number;last_failure?:{status:string};isolation?:{status:string;restart_ack?:number;max_process_us:number;pacing_misses:number;max_lag_us:number;processed:number;dry_frames:number;total_latency:number;queue_full:number;latency_changes:number}|null;audible?:boolean;seek_sequence?:number;seek_ack?:number;revision?:number;max_callback_us?:number;overruns?:number;changes?:unknown[];silent?:boolean;fallback?:unknown[];error?:string}|null;
   collection: { plugins?:{name:string;track:number;slot:number}[];resource_packs?:string[];complete: boolean; skipped: { path: string; status: 'missing' | 'mismatch' | 'unreadable' }[]; copied: number; session_included: boolean } | null;
   differenceJob: { mode: 'raw' | 'enhanced'; levels: { peak_dbfs: number; rms_dbfs: number; audition_gain_db: number } | null; running: boolean; autoplay: boolean; cached: boolean; renders: number; hits: number; error: string | null };
   stretchError?: string | null;
@@ -464,16 +470,18 @@ export type StudioAction =
     {tool:'propose_audio_transcription';args:{clip:number;backend:'dsp_long';region_frames:[number,number];expected_source:string;min_confidence:number;role?:'drums';corrections:NoteCorrection[]}})[] }
   | {kind:'preflight_export';spec:RenderSpec;stems:boolean}
   | {kind:'start_candidate_preview';path:string;stems?:boolean;revision:number;review_id:string;spec:RenderSpec}
-  | {kind:'verify_package'|'restore_folder';directory:string}
+  | {kind:'verify_package';directory:string}
+  | {kind:'restore_folder';directory:string;preview?:boolean}
   | {kind:'deliver_goal';revision:number;review_id:string;directory:string;spec:RenderSpec}
   | {kind:'seek_probe';tick:number}
-  | {kind:'restart_probe_slot';authorize:{track:number;slot:number;path:string;revision:number}}
-  | {kind:'probe_playback';start:number;isolate?:boolean;audible?:boolean;bridge?:boolean;bypass?:{track:number;slot:number;path:string;revision:number};authorize?:{track:number;slot:number;path:string;revision:number}}
+  | {kind:'restart_probe_slot';probe_id:string;generation:number;authorize:{track:number;slot:number;path:string;revision:number}}
+  | {kind:'adjust_probe_slot';probe_id:string;authorize:{track:number;slot:number;path:string;revision:number};generation:number;parameter:number;value:number}
+  | {kind:'probe_playback';start:number;additional?:{track:number;slot:number;path:string;revision:number}[];isolate?:boolean;audible?:boolean;bridge?:boolean;bypass?:{track:number;slot:number;path:string;revision:number};authorize?:{track:number;slot:number;path:string;revision:number}}
   | {kind:'measure_loopback';clips:number[];tick:number;threshold?:number}
   | {kind:'cancel_probe'|'retry_capture'|'cancel_long'}
   | {kind:'analyze_long';clip:number;redo?:[number,number]}
   | {kind:'page_long_risks';clip:number;source_id:string;offset:number}
-  | {kind:'switch_take';group:number;output:number;stamp:string;index:number;clip:number}
+  | {kind:'switch_take';group:number;output:number;stamp:string;index:number;clip:number;fork?:boolean}
   | { kind: 'add_bus' }
   | { kind: 'add_audio_track' | 'stop_recording' }
   | { kind:'set_track_inputs'; inputs:TrackInput[] }
@@ -489,6 +497,7 @@ export type StudioAction =
       | {op:'reorder'; tracks:number[]; before:number|null} | {op:'rename'; tracks:number[]; prefix:string}
       | {op:'tag_media'; clip:number; tags:string[]} | {op:'place_media';clip:number;track:number;start:number}
       | {op:'save_template';track:number;name:string} | {op:'load_template'|'delete_template';name:string;template?:unknown} | {op:'import_articulations';track:number;entries:Record<string,number[]>}
+      | {op:'bend_range';clip:number;tick:number;semitones:number;cents:number}
       | {op:'midi_channel'; track:number; channel:number|null} | {op:'articulation';clip:number;tick:number;name:string;bank:[number,number,number]}
       | {op:'finish_expression'; clip:number; tick:number}
       | {op:'loop_selection';clips:number[];end:number}
@@ -501,7 +510,7 @@ export type StudioAction =
       | {op:'remove_marker'; id:number} }
   | { kind:'remap_cc'; clip:number; from:MidiController; to:MidiController }
   | { kind:'perform_notes'; clip:number; ids:number[]; style:{kind:'legato'|'staccato'}|{kind:'swing';ticks:number}|{kind:'keyswitch';pitch:number} }
-  | { kind: 'start_recording'; track: number; start: number; midiDevice?: string }
+  | { kind: 'start_recording'; track: number; start: number; midiDevice?: string; mpe?:boolean }
   | { kind: 'set_metronome'; enabled: boolean; countIn?: boolean }
   | { kind: 'import_midi'; path: string; start: number }
   | { kind: 'separate_audio'; clip: number }
@@ -518,6 +527,9 @@ export type StudioAction =
   | { kind: 'audio_devices'; probe?: DeviceConfig }
   | { kind: 'configure_audio'; config: DeviceConfig }
   | { kind: 'clone_track'; track: number }
+  | { kind:'add_instrument_track'; profile:string }
+  | { kind:'propose_orchestration'; style:string; directions:{title:string;parts:{track:number;role:string;instrument:string}[]}[] }
+  | { kind:'set_note_expression'; clip:number; note:number; expression:NonNullable<Clip['expression']>[number] | null }
   | { kind: 'apply_template'; template: StudioTemplate }
   | { kind: 'set_audio_warp'; clip: number; markers: [number,number][] }
   | { kind: 'restore_plugin'; track:number; slot:number }
@@ -636,10 +648,23 @@ function hydrate(view: Snapshot, previous?: Snapshot | null): Snapshot {
   const prior = previous?.patternTable;
   if (table.base && table.base !== prior?.token) throw new Error('乐句基准已变化');
   for (const [key, data] of Object.entries(table.items)) {
-    if (data) continue;
+    if (data) {
+      const v=data.packed;
+      if (!v || v.length%5) throw new Error('乐句音符数据不完整');
+      data.notes = new Array(v.length/5);
+      for (let i=0;i<v.length;i+=5) data.notes[i/5]={id:v[i],start:v[i+1],length:v[i+2],pitch:v[i+3],velocity:v[i+4]};
+      delete data.packed;
+      continue;
+    }
     const cached = table.base && prior?.items[key];
     if (!cached) throw new Error('乐句缓存已失效');
     table.items[key] = cached;
+  }
+  for (const [i,track] of view.project.tracks.entries()) {
+    if (track) continue;
+    const cached = table.base && previous?.project.tracks[i];
+    if (!cached) throw new Error('轨道缓存已失效');
+    view.project.tracks[i] = cached;
   }
   const live = view.agentPreview?.clip;
   for (const track of [...view.project.tracks, ...(view.candidate?.previewTracks ?? []), ...(live ? [{ clips: [live] }] : [])]) {
@@ -647,8 +672,10 @@ function hydrate(view: Snapshot, previous?: Snapshot | null): Snapshot {
       if (clip.audio) continue;
       const data = clip.patternKey && table.items[clip.patternKey];
       if (!data) throw new Error('乐句数据缺失');
+      if (clip.notes === data.notes && clip.midiControls === data.midiControls && clip.expression === data.expression) continue;
       clip.notes = data.notes;
       clip.midiControls = data.midiControls;
+      clip.expression = data.expression;
     }
   }
   return view;
@@ -678,11 +705,11 @@ export const studio = {
   audioWaveform: (clip: number) => invoke<AudioWaveform | null>('studio_audio_waveform', { clip }),
   effectParameters: (track: number) => invoke<Record<string, NonNullable<Snapshot['pluginParameters']>>>('studio_effect_parameters', { track }),
   analyzeSectionHarmony: (section: number) => invoke<SectionHarmony>('studio_analyze_section_harmony', { section }),
-  activity: () => invoke<{revision:number; saving:boolean; active_thread:string; team:Conversation['team']}>('studio_activity'),
+  activity: () => invoke<{revision:number; playback_revision:number|null;sync_error:string|null; saved_revision:number; save_error:string|null; autosaving:boolean; saving:boolean; active_thread:string; team:Conversation['team']}>('studio_activity'),
   transport: () => invoke<Transport>('studio_transport'),
   dispatch: async (action: StudioAction, reviewId?: string | null, previous?: Snapshot | null) => {
     const reply = await invoke<{ snapshot: Snapshot; created: number | null }>('studio_dispatch', {
-      action, reviewId: reviewId ?? null, patternBase: previous?.patternTable?.token ?? 0,
+      action, sentMs: Date.now(), reviewId: reviewId ?? null, patternBase: previous?.patternTable?.token ?? 0,
     });
     return { ...reply, snapshot: await resolveSnapshot(reply.snapshot, previous) };
   },

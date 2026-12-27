@@ -23,6 +23,7 @@ batch_tools! {
     "propose_section_arrangement" => FixedSection,
     "propose_note_batch" => NoteBatch,
     "propose_midi_cc" => MidiCc,
+    "propose_performance" => Performance,
     "propose_midi_transform" => Transform,
     "propose_track_instrument" => InstrumentChoice,
     "propose_track_and_clip" => Arrange,

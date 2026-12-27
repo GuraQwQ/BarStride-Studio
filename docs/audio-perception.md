@@ -1,5 +1,7 @@
 # Audio assistance
 
+To investigate a masked part, compare the lead and backing stems over exactly the same bars. The CLI can measure relative midrange energy from these files without rendering again. A unison, inversion or missing chord root can be intentional. Check the musical role in the full mix before proposing a change.
+
 The choice of evidence and the permission to send audio are independent. Switching a session to Enhanced does not authorize a transfer. Check connection settings, selected window and delivery status.
 
 A low peak may belong to a second instrument doubling the bass. Compare the original, a separated estimate and the solo candidate render at several attacks. Keep the MIDI label and observed spectral layers separate. A separated stem can contain leakage. A pitch conflict alone is insufficient evidence to shift a complete part.

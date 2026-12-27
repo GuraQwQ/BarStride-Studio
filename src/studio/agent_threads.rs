@@ -244,13 +244,20 @@ impl Conversations {
         Ok(())
     }
 
-    pub(in crate::studio) fn check_package(path:&Path,refs:&mut std::collections::BTreeSet<String>)->Result<usize>{
+    pub(in crate::studio) fn check_package(path:&Path,refs:&mut std::collections::BTreeSet<String>,profiles:&mut std::collections::BTreeSet<String>)->Result<usize>{
         let bytes=fs::read(path)?;
         let data=serde_json::from_slice(bytes.strip_prefix(&[0xef,0xbb,0xbf]).unwrap_or(&bytes))?;
         crate::studio::project_assets::gather_audio_files(&data,refs);
         let store=ConversationStore::from_value(data,now())?;
         for thread in &store.threads{
-            if let Some(d)=&thread.state.draft {ensure(d.selected<d.variants.len(),"会话草稿选择的候选不存在")?;}
+            if let Some(team)=&thread.state.team {team.package_profiles(profiles)?;}
+            if let Some(d)=&thread.state.draft {
+                ensure(d.selected<d.variants.len(),"会话草稿选择的候选不存在")?;
+                for (_,candidate) in &d.variants{candidate.collect_instruments(profiles);}
+            }
+            for goal in thread.state.goal.iter().chain(&thread.state.past_goals) {
+                for checkpoint in &goal.checkpoints{checkpoint.candidate.collect_instruments(profiles);}
+            }
             if let Some(goal)=&thread.state.goal && let Some(id)=goal.active {
                 ensure(goal.checkpoint(id).is_some(),"会话目标引用的存档不存在")?;
             }
@@ -513,7 +520,7 @@ impl Conversations {
                     Control::Compact
                         | Control::PlanRevise { .. }
                         | Control::PlanExecute { .. }
-                        | Control::TeamLock { .. } | Control::TeamStart { .. } | Control::TeamResume { .. } | Control::TeamStage { .. } | Control::TeamGoal { .. } | Control::TeamRestore { .. } | Control::TeamRebase { .. }
+                        | Control::TeamPin { .. } | Control::TeamMerge { .. } | Control::TeamLock { .. } | Control::TeamStart { .. } | Control::TeamResume { .. } | Control::TeamStage { .. } | Control::TeamGoal { .. } | Control::TeamRestore { .. } | Control::TeamRebase { .. }
                         | Control::GoalStart { .. }
                         | Control::GoalResume { .. }
                         | Control::GoalRedoPart { .. }

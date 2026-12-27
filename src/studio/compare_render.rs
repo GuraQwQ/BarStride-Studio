@@ -364,7 +364,27 @@ pub fn compare_render(session: &mut StudioSession, request: CompareRequest) -> R
     compare(&session.workbench, request)
 }
 
-fn compare(wb: &Workbench, request: CompareRequest) -> Result<Value> {
+impl StudioSession {
+    pub fn matched_variants(&self,review:&str,first_bar:u32)->Result<Vec<u8>>{
+        let wb=&self.workbench;
+        ensure(wb.variants.len()==2 && wb.variant<2 && (1..=65536).contains(&first_bar),"请选择两个候选版本和有效的起始小节")?;
+        let mut audio=Vec::new();
+        compare_into(wb,CompareRequest{
+            scope:Scope::ProjectBars{first_bar,last_bar:first_bar,track:None},
+            baseline_variant:Some(1-wb.variant),expected_review:Some(review.into()),
+            expected_candidate:wb.candidate_version_id()?,expected_revision:Some(wb.project.revision),
+            outputs:vec![],loudness_match:true,difference_mode:Default::default(),render_budget:2,directory:None
+        },Some(&mut audio))?;
+        ensure(!audio.is_empty(),"本小节无法匹配响度，请选择两个方案均有声音的小节")?;
+        Ok(audio)
+    }
+}
+
+fn compare(wb:&Workbench,request:CompareRequest)->Result<Value>{
+    compare_into(wb,request,None)
+}
+
+fn compare_into(wb: &Workbench, request: CompareRequest,preview:Option<&mut Vec<u8>>) -> Result<Value> {
     let baseline;
     if request.baseline_variant.is_some() || request.expected_review.is_some() {
         wb.check_review(request.expected_review.as_deref())?;
@@ -502,8 +522,17 @@ fn compare(wb: &Workbench, request: CompareRequest) -> Result<Value> {
         json!({"status":"unavailable","reason":"window_mismatch"})
     } else if let Some(pair) = matched_pair(original, &a, &b, &left, &right)? {
         if pair.report["status"] == "available" {
-            save("matched_original", &pair.waves[0])?;
-            save("matched_candidate", &pair.waves[1])?;
+            if let Some(buffer)=preview {
+                // 桌面固定 A、B 次序，头部为首个 WAV 长度和预卷秒数，试听数据不写盘。
+                let index=1-wb.variant;
+                buffer.extend_from_slice(&u32::try_from(pair.waves[index].len())?.to_le_bytes());
+                buffer.extend_from_slice(&(a.audio.start_frame as f64/f64::from(a.audio.sample_rate)).to_le_bytes());
+                buffer.extend_from_slice(&pair.waves[index]);
+                buffer.extend_from_slice(&pair.waves[1-index]);
+            }else{
+                save("matched_original", &pair.waves[0])?;
+                save("matched_candidate", &pair.waves[1])?;
+            }
         }
         pair.report
     } else {

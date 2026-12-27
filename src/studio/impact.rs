@@ -179,6 +179,7 @@ impl Impact {
             | MoveClipToTrack { clip, .. }
             | ResizeClip { clip, .. }
             | DeleteClip { clip }
+            | SetNoteExpression{clip,..}
             | SetMidiControls { clip, .. }
             | SetAudioStretch { clip, .. }
             | SetAudioWarp { clip, .. }

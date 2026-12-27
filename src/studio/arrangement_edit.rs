@@ -132,6 +132,7 @@ pub enum Edit {
     WarpSelection {clips: Vec<u32>, markers: Vec<(u64,u32)>, #[serde(default)] crossfade_with:Vec<u32>},
     MapArticulation {clips:Vec<u32>, at:u32, name:String},
     FinishExpression { clip: u32, tick: u32 },
+    BendRange { clip:u32, tick:u32, semitones:u8, #[serde(default)] cents:u8 },
     RegionGain {
         clip: u32,
         #[serde(default)]
@@ -528,8 +529,8 @@ impl Workbench {
                 let mut anchor=None;
                 for &id in &clips {
                     let (track,c)=draft.audio_clip(id).ok_or("请选择音频片段")?;
-                    let key=(c.start,c.start_remainder,c.offset,c.frames,c.sample_rate,c.stretch_ticks,&c.warp);
-                    ensure(tracks.insert(track.id) && *anchor.get_or_insert(key)==key,
+                    let first=*anchor.get_or_insert(c);
+                    ensure(track.frozen.is_none() && tracks.insert(track.id) && c.aligned_with(first) && c.loop_ticks==first.loop_ticks,
                         "同步对拍要求每轨一段，起点、源帧范围、采样率和已有锚点一致")?;
                 }
                 for &clip in &clips {
@@ -551,8 +552,7 @@ impl Workbench {
                 let time=draft.timing();
                 for id in &clips{
                     let (t,c)=draft.audio_clip(*id).ok_or("请选择音频片段")?;
-                    let key=(c.start,c.start_remainder,c.offset,c.frames,c.sample_rate,c.stretch_ticks,&c.warp,c.loop_phase_frames);
-                    ensure(t.frozen.is_none() && tracks.insert(t.id) && *anchor.get_or_insert(key)==key,
+                    ensure(t.frozen.is_none() && tracks.insert(t.id) && c.aligned_with(anchor.get_or_insert(c)),
                         "同步循环需要每轨一段、源帧与相位一致且未冻结的录音")?;
                     ensure(u64::from(end)>=u64::from(c.start)+c.length(&time).max(c.cycle_length(&time)),"同步循环不能缩短录音或已有循环")?;
                 }
@@ -564,6 +564,55 @@ impl Workbench {
                 crossfade_pairs(&mut draft,clips)?;
                 if draft==self.project{return Ok(None)}
                 "多轨交叉淡化"
+            }
+            BendRange {clip,tick,semitones,cents} => {
+                use super::song::{MidiControlEvent,MidiController::Cc};
+                let (track,c)=draft.clip(clip).ok_or("请选择 MIDI 片段")?;
+                let pattern=draft.pattern(c);
+                ensure(track.frozen.is_none() && tick<pattern.length && semitones<=127 && cents<100,
+                    "请核对片段位置、弯音半音数和音分")?;
+                // RPN 0 需要成组修改，最后取消选择。不能打断用户原有的有序参数序列。
+                let at=c.start+tick;
+                let channel=super::midi_export::shared_channel(track);
+                for lane in draft.tracks.iter().filter(|t|t.id==track.id ||
+                    (channel.is_some() && super::midi_export::shared_channel(t)==channel)) {
+                    let mut prior:Vec<_>=lane.clips.iter().flat_map(|other|draft.pattern(other).midi_controls.iter()
+                        .filter(|e|e.controller.parameter_message()).map(move|e|(other.start+e.tick,other.id,e))).collect();
+                    prior.sort_by_key(|(pos,_,_)|*pos);
+                    let mut selected=[127,127];
+                    for (pos,id,e) in prior {
+                        if pos>at { break; }
+                        ensure(pos!=at || id==clip,"同一通道同位置已有其他参数消息")?;
+                        if pos==at {continue;}
+                        match e.controller {
+                            Cc(101|99)=>selected[0]=e.value,
+                            Cc(100|98)=>selected[1]=e.value,
+                            _=>()
+                        }
+                    }
+                    ensure(selected==[127,127],"该通道仍有未结束的 RPN 或 NRPN 参数选择")?;
+                }
+                let sequence=MidiControlEvent::bend_range(tick,semitones,cents);
+                let events=&pattern.midi_controls;
+                let mut prior=None;
+                let mut i=0;
+                while i<events.len(){
+                    let e=&events[i];
+                    if !e.controller.parameter_message(){i+=1;continue;}
+                    let group=events.get(i..i+sequence.len()).filter(|group|group.iter().zip(&sequence).enumerate()
+                        .all(|(k,(x,y))|x.tick==e.tick && x.controller==y.controller && (matches!(k,2|3)||x.value==y.value)))
+                        .ok_or("片段含有其他 RPN 或 NRPN 参数消息，不能自动插入弯音范围")?;
+                    if e.tick==tick {
+                        ensure(prior.is_none(),"同位置有多组弯音范围，请先整理")?;
+                        prior=Some((i,group==sequence));
+                    }
+                    i+=sequence.len();
+                }
+                if prior.is_some_and(|(_,equal)|equal){return Ok(None);}
+                let events=&mut draft.editable_pattern(clip)?.midi_controls;
+                let (at,n)=prior.map_or_else(||(events.partition_point(|e|e.tick<tick),0),|(i,_)|(i,sequence.len()));
+                events.splice(at..at+n,sequence);
+                "设置 MIDI 弯音范围"
             }
             FinishExpression {clip,tick} => {
                 use super::song::{MidiControlEvent, MidiController::{Cc,PitchBend}};

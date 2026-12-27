@@ -15,6 +15,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 
+#[derive(Serialize,Deserialize,schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Reference {
+    style:String, clip:u32, start_s:Option<f64>, end_s:Option<f64>, stem:Option<String>,
+}
+
 #[derive(Default, Deserialize, schemars::JsonSchema)]
 pub struct Query {
     pub clip: Option<u32>,
@@ -26,6 +32,8 @@ pub struct Query {
     pub stem: Option<String>,
     pub start_s: Option<f64>,
     pub end_s: Option<f64>,
+    #[serde(default)]
+    pub references: Vec<Reference>,
     pub profiles: Option<Vec<String>>,
     pub sample_key: Option<u8>,
     pub family: Option<String>,
@@ -1099,6 +1107,14 @@ fn search(wb: &Workbench, mut q: Query, draft: Option<&Song>) -> Result<Value> {
     let reference_id = if q.optimize && trial.is_some() {
         Some(super::transcription::tone_source(wb, q.clip.unwrap(), q.start_s.unwrap(), q.end_s.unwrap(), q.stem.is_some())?)
     } else { None };
+    ensure(q.references.is_empty() || (q.references.len()<=5 && q.clip.is_some() && trial.is_some() && !q.optimize),
+        "多风格同谱对照需要主参考、指定乐句和 1–5 个附加参考，不同时试调参数")?;
+    let mut styles=std::collections::BTreeSet::new();
+    let others=q.references.iter().map(|r|{
+        ensure(!r.style.trim().is_empty() && r.style.len()<=120 && styles.insert(r.style.trim()),
+            "请为每个附加参考指定不同的风格名称")?;
+        reference(wb,&Query{start_s:r.start_s,end_s:r.end_s,stem:r.stem.clone(),..Default::default()},r.clip)
+    }).collect::<Result<Vec<_>>>()?;
     let target = q.clip.map(|id| reference(wb, &q, id)).transpose()?;
     let index = if trial.is_none() {
         let exe = std::env::current_exe()?;
@@ -1138,7 +1154,7 @@ fn search(wb: &Workbench, mut q: Query, draft: Option<&Song>) -> Result<Value> {
                 hits += usize::from(hit);
                 let distance = target
                     .as_ref()
-                    .map(|shape| shape.score(&data.shape, trial.is_some()));
+                    .map(|shape| (shape.score(&data.shape, trial.is_some())+others.iter().map(|s|s.score(&data.shape,true)).sum::<f64>())/(1+others.len()) as f64);
                 ranked.push((distance, id, data));
             }
             Err(e) => skipped.push(json!({"profile_id":id,"reason":e.to_string()})),
@@ -1241,12 +1257,13 @@ fn search(wb: &Workbench, mut q: Query, draft: Option<&Song>) -> Result<Value> {
         .take(limit)
         .map(|(distance, id, data)| {
             json!({
+                "reference_distances":target.iter().chain(&others).map(|s|s.score(&data.shape,trial.is_some())).collect::<Vec<_>>(),
                 "profile_id":id,"category":instrument::PROFILES.iter().find(|p|p.id==id.as_str()).map(|p|p.category), "distance":distance,"baseline_distance":target.as_ref().map(|t| t.distance(&data.shape)),"calibration":data
             })
         })
         .collect();
     Ok(
-        json!({"personal":super::personal::suggestions(target.as_ref())?,"reference":target,"stem":q.stem,"family":q.family,"coverage":{"algorithm":if trial.is_some(){TONE_ALGORITHM}else{"fixed-spectrum-v1"},
+        json!({"personal":super::personal::suggestions(target.as_ref())?,"reference":target,"additional_references":q.references,"stem":q.stem,"family":q.family,"coverage":{"algorithm":if trial.is_some(){TONE_ALGORITHM}else{"fixed-spectrum-v1"},
             "comparison":if target.is_none(){"calibration"}else if sufficient{"close_match"}else{"insufficient"},
             "runner_up_gap":gap,"near_tie":gap.is_some_and(|d|d<0.01),"tested":ranked.len(),"restricted":restricted,"piano_tested":has_piano,"piano_controls":piano_controls,"caveats":caveats},"matches":matches,"count":ranked.len(),"cache_hits":hits,"skipped":skipped,
         "optimization":tuning,"band_edges_hz":BANDS,"phrase":trial.as_ref().map(|t|&t.detail),"velocities":trial.is_none().then_some(VELOCITIES),"probe_db":-14,"probe_target_lufs":trial.is_none().then_some(PROBE_LUFS),

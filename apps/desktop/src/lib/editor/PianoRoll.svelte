@@ -88,6 +88,22 @@
   let noteMenuOpen = $state(false);
   let switchPitch = $state(24);
   let destination = $state(74);
+  let mpeDialog:HTMLDialogElement;
+  let expression=$state<NonNullable<Clip['expression']>[number]>({lift:64,points:[]});
+  let target=$state<{clip:number;note:number;length:number;original:string}>();
+  function openExpression(c:Clip,n:Note){
+    const current=c.expression?.[n.id];
+    target={clip:c.id,note:n.id,length:n.length,original:JSON.stringify(current??null)};
+    expression=current ? $state.snapshot(current) : {lift:64,points:[{tick:0,bend_cents:0,pressure:0,slide:64}]};
+    noteMenuOpen=false;
+    mpeDialog.showModal();
+  }
+  function applyExpression(clear=false){
+    if(!target || clip?.id!==target.clip || selectedNote?.id!==target.note || selectedNote.length!==target.length
+       || JSON.stringify(clip.expression?.[target.note]??null)!==target.original || !canEditNotes || !canEditControls) return;
+    onEdit({kind:'set_note_expression',clip:target.clip,note:target.note,expression:clear?null:$state.snapshot(expression)});
+    mpeDialog.close();
+  }
   function perform(style: Extract<StudioAction, {kind:'perform_notes'}>['style']) {
     if (!clip || !selectedNotes.length || !canEditNotes) return;
     onEdit({kind:'perform_notes', clip:clip.id, ids:selectedNotes.map(note => note.id), style});
@@ -1088,6 +1104,9 @@
                 <button type="button" disabled={!selectedNotes.length || snap === 1 || !canEditNotes} onclick={() => { quantize(); noteMenuOpen = false; }}>量化到吸附网格</button>
                 <button type="button" disabled={!selectedNotes.length || !canEditNotes} onclick={() => { humanize(); noteMenuOpen = false; }}>人性化时序与力度</button>
                 {#if trackId != null && selectedNotes.length && canEditNotes && canEditControls}
+                  {#if selectedNote && selectedNotes.length===1}
+                    <button type="button" onclick={()=>clip && selectedNote && openExpression(clip,selectedNote)}>逐音表情 · MPE</button>
+                  {/if}
                   <button type="button" onclick={() => perform({kind:'legato'})}>连奏至下一音</button>
                   <button type="button" onclick={() => perform({kind:'staccato'})}>断奏 · 时值减半</button>
                   <button type="button" onclick={() => perform({kind:'swing',ticks:160})}>八分摇摆 · +160 tick</button>
@@ -1267,7 +1286,34 @@
   {/if}
 </section>
 
+<dialog class="studio-dialog mpe" bind:this={mpeDialog} aria-label="逐音表情">
+  <form onsubmit={event=>{event.preventDefault();applyExpression()}}>
+    <h3>逐音表情 · MPE</h3>
+    <label>释放速度 <input type="number" required min="0" max="127" bind:value={expression.lift} /></label>
+    {#each expression.points as point,i}
+      <div>
+        <label>音内 tick <input type="number" required readonly={i===0} min={i?expression.points[i-1].tick+1:0} max={(target?.length??1)-1} bind:value={point.tick}/></label>
+        <label>弯音分 <input type="number" required min="-4800" max="4800" bind:value={point.bend_cents}/></label>
+        <label>压力 <input type="number" required min="0" max="127" bind:value={point.pressure}/></label>
+        <label>滑动 <input type="number" required min="0" max="127" bind:value={point.slide}/></label>
+        {#if i}<button type="button" onclick={()=>expression.points.splice(i,1)}>移除</button>{/if}
+      </div>
+    {/each}
+    {#if target && expression.points.length}
+      {@const last=expression.points[expression.points.length-1]}
+      <button type="button" disabled={last.tick>=target.length-1 || expression.points.length>=4096}
+        onclick={()=>expression.points.push({...last,tick:Math.min(last.tick+120,(target?.length??1)-1)})}>添加控制点</button>
+      <button type="button" disabled={target.original==='null'} onclick={()=>applyExpression(true)}>清除逐音表情</button>
+    {/if}
+    <button type="button" onclick={()=>mpeDialog.close()}>取消</button>
+    <button class="primary" type="submit">应用</button>
+  </form>
+</dialog>
+
 <style>
+  .mpe { max-height:80vh; overflow:auto; }
+  .mpe div { display:flex; flex-wrap:wrap; gap:8px; margin-block:8px; }
+  .mpe input { width:6em; }
   .piano-roll { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; min-height: 0; background: var(--paper); }
   .roll-tools, .roll-actions, .roll-title { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
   .roll-tools { position: relative; z-index: 10; justify-content: space-between; padding: 5px 12px; border-bottom: 1px solid var(--line); background: var(--panel); }

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { SvelteSet } from 'svelte/reactivity';
   import MediaPool from './MediaPool.svelte';
   import ArrangementTools from './ArrangementTools.svelte';
   import { tick as rendered } from 'svelte';
@@ -85,7 +86,7 @@
     const left = Math.max(8, Math.min(window.innerWidth - width - 8, rect.left));
     popoverPos = { left: Math.round(left), top: Math.round(rect.bottom + 5) };
   }
-  const templates: [StudioTemplate, string][] = [['acoustic', '原声钢琴四件套'], ['synth_pop', '合成器流行'], ['lo_fi', 'Lo-Fi']];
+  const templates: [StudioTemplate, string][] = [['acoustic', '原声钢琴四件套'], ['synth_pop', '合成器流行'], ['band', '乐队'], ['cinematic', '影视弦乐'], ['lo_fi', 'Lo-Fi']];
   let firstBar = $state(1);
   let lengthBars = $state(4);
   let barWidth = $state(66);
@@ -179,6 +180,27 @@
   let trackDensity = $state<'compact' | 'normal' | 'tall'>('normal');
   const trackRowHeight = $derived(trackDensity === 'compact' ? 48 : trackDensity === 'tall' ? 84 : 62);
   const visibleTracks = $derived(tracks.filter(t=>!hidden.has(t.id)));
+  // 保留各行的网格位置和拖放目标。只在视口附近挂载密集控件、波形和乐谱缩略图。
+  const distant = new SvelteSet<number>();
+  let observer: IntersectionObserver | undefined;
+  function observeLane(node:HTMLElement,id:number) {
+    const root=node.closest('.timeline-scroll');
+    if (observer && observer.root!==root) {
+      observer.disconnect();
+      observer=undefined;
+      distant.clear();
+    }
+    observer ??= new IntersectionObserver(entries=>{
+      for(const {target,isIntersecting} of entries) {
+        if (!target.isConnected) continue;
+        const key=Number((target as HTMLElement).dataset.track);
+        if (isIntersecting || target.matches(':focus-within') || target.previousElementSibling?.matches(':focus-within')) distant.delete(key);
+        else distant.add(key);
+      }
+    },{root, rootMargin:'360px 0px'});
+    observer.observe(node);
+    return {destroy(){observer?.unobserve(node); distant.delete(id);}};
+  }
   const templateAvailable = $derived(!tracks.length && !sections.length);
   const selectedAudio = $derived(tracks.some(track => track.id === trackId && track.kind === 'audio'));
   const selectedClip = $derived(tracks.find(track => track.id === trackId)?.clips.find(clip => clip.id === clipId));
@@ -964,6 +986,7 @@
           {/if}
         </div>
         {#each visibleTracks as track, index (track.id)}
+          {@const show = visibleTracks.length<=32 || trackId===track.id || rename?.id===track.id || drag?.source===track.id || drag?.target===track.id || track.id in volumePreview || !distant.has(track.id)}
           {@const tint = track.color ? rgb(track.color) : null}
           {@const dim = !track.routed}
           {@const folder = folderByTrack.get(track.id)}
@@ -972,6 +995,7 @@
           <div class="track-head" role="group" class:chosen={trackId === track.id} class:in-folder={Boolean(folder)} data-track-color={index % 6} style:--track-tint={tint}
             ondragover={e => { if (poolClip && track.kind === 'audio' && !track.frozen) e.preventDefault(); }}
             ondrop={e => { if (poolClip && track.kind === 'audio' && !track.frozen) dropMedia(e, track); }}>
+            {#if show}
             {#if folder}<span class="folder-rail" title={`文件夹：${folder.name}`} aria-hidden="true"></span>{/if}
             <div class="track-head-line">
               <input type="color" class="track-color" aria-label={trackName(track, index) + ' 颜色'}
@@ -1030,10 +1054,12 @@
                 </div>
               {/if}
             </div>
+            {/if}
           </div>
-          <div class="lane" role="group" aria-label={trackName(track,index)}
+          <div class="lane" role="group" use:observeLane={track.id} aria-label={trackName(track,index)}
             ondragover={e=>{if(poolClip && track.kind==='audio' && !track.frozen)e.preventDefault()}} ondrop={e=>dropMedia(e,track)}
             class:dim data-track={track.id} data-midi={track.kind === 'midi' ? '' : undefined} data-track-color={index % 6} style:--track-tint={tint}>
+            {#if show}
             <button type="button" class="lane-target" aria-label={trackName(track, index) + ' 编排空白'}
               title={track.kind === 'midi' ? '双击新建四小节片段' : undefined} onclick={() => onSelect(track.id, null)} ondblclick={event => addAt(event, track)}></button>
             {#if tick >= 0 && tick <= ticks}
@@ -1102,6 +1128,7 @@
               <div class="clip drag-ghost" class:conflict={overlaps(track, drag.clip, drag.start, drag.length)}
                 style:left={drag.start / ticks * 100 + '%'} style:width={drag.length / ticks * 100 + '%'}><span>MIDI</span></div>
             {/if}
+            {/if}
           </div>
           {#if layers===track.id}
             {#each project.layout.takes.filter(l=>l.source===track.id) as layer (layer.clip)}
@@ -1115,6 +1142,9 @@
                         <button disabled={busy || c.start>s.start || c.start+c.length<s.end}
                           onclick={()=>onAct({kind:'switch_take',group:comp.group,output:comp.track,stamp:comp.stamp,index:i,clip:c.id})}
                           title="替换播放头所在选段，联动轨道一起换遍">替换 #{comp.track} · {i+1}</button>
+                        <button disabled={busy || c.start>s.start || c.start+c.length<s.end}
+                          onclick={()=>onAct({kind:'switch_take',group:comp.group,output:comp.track,stamp:comp.stamp,index:i,clip:c.id,fork:true})}
+                          title="从原录音重新合成，保留现有轨道和手改">另建换遍轨 · #{comp.track} · {i+1}</button>
                       {/if}
                     {/each}
                   {/each}

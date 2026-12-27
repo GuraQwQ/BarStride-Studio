@@ -455,7 +455,26 @@ pub(super) fn resource_pack(track: &Track) -> Option<&'static str> {
         let path = track.instrument.as_deref()?;
         return (super::surge::managed_path(path) || !Path::new(path).exists()).then_some("surge");
     }
-    let bank = track_profile(track)?.sfz?.split_once('/')?.0;
+    profile_pack(track_profile(track)?)
+}
+
+pub(super) fn substitutes(engine:&Engine,id:&str,installed:&[&InstrumentProfile])->Vec<&'static str>{
+    let Some(from)=PROFILES.iter().find(|p|p.id==id) else{return vec![]};
+    let mut options:Vec<_>=installed.iter().copied().filter(|p|p.id!=id && p.builtin!=BuiltinInstrument::CustomDrums
+        && p.drum_map.is_some()==from.drum_map.is_some() && p.category==from.category && samples_ready(engine,p)).collect();
+    options.sort_by_key(|p|(p.drum_map!=from.drum_map,p.attack_profile!=from.attack_profile,
+        p.sustain_behavior!=from.sustain_behavior,p.polyphony!=from.polyphony,
+        std::cmp::Reverse(p.timbre_tags.iter().filter(|v|from.timbre_tags.contains(v)).count())));
+    options.into_iter().take(3).map(|p|p.id).collect()
+}
+
+pub(super) fn choice_profile(id:&str)->Option<serde_json::Value>{
+    let p=PROFILES.iter().find(|p|p.id==id)?;
+    Some(serde_json::json!([id,p.playable_range,p.comfort_range,p.attack_profile,p.sustain_behavior,p.timbre_tags]))
+}
+
+pub(super) fn profile_pack(profile:&InstrumentProfile)->Option<&'static str>{
+    let bank = profile.sfz?.split_once('/')?.0;
     #[derive(Deserialize)]
     struct Pack { id: String, banks: Vec<String> }
     static PACKS: std::sync::OnceLock<Vec<Pack>> = std::sync::OnceLock::new();
@@ -479,6 +498,13 @@ pub(super) fn factory_path(folder: &Path, entry: &str) -> std::path::PathBuf {
         return exe.with_file_name("instruments").join(entry);
     }
     file
+}
+
+pub(super) fn samples_ready(engine:&Engine,p:&InstrumentProfile)->bool{
+    p.sfz.is_none_or(|file|{
+        let id=p.preset.map_or(p.builtin as u32,|preset|preset as u32);
+        engine.check_sample_id(id,&factory_path(&engine.factory_folder,file))
+    })
 }
 
 pub(super) fn installed_profiles(engine: &Engine) -> Vec<&'static InstrumentProfile> {

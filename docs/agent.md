@@ -6,13 +6,22 @@ Open **Production team** in a production chat. Choose 1–128 bars, write a shar
 
 For long passages the workbench divides each part into sections and gives each new member a short excerpt of its predecessor. Choose **Choose ranges and dependencies** to work on separate clips on the same track or to set an explicit order. A writing assignment spans at most 16 bars. Note windows on a track must be disjoint. Expression tasks can share a note window and must use distinct controllers there. **Allow local rewriting** authorizes replacing existing notes in that window. A note crossing a boundary must be resolved first. Mixing changes the whole track’s static level by 1–6 dB. A frozen, locked or volume-automated mix target is unavailable.
 
+### Combine two versions
+
+1. Name the next version and revise a phrase. After review, open **Version history** and restore the common starting point. The completed pass stays in history.
+2. Make a second pass. Open **Revise range** for the same assignment and choose the bars or ticks you want to take from the first pass.
+3. Pin the versions you want to keep. At each task, choose a version under **Add to merge**. Select the local range first for notes. You can also take a whole expression, instrument or mix task.
+4. Choose **Check conflicts and budget**. Remove individual picks to keep the current version, then run **Merge and review**. If someone edits the project, choose **Check manual edits** and approve the direct tasks to redo. Review the resulting candidate before applying it.
+
+The reviewer can see which assignments authorize an instrument change. A member’s private rewrite instructions stay with that member.
+
 ### Continue after a review
 
 Use **Add a production pass** to keep the reviewed notes and assign subsequent work. Choose **Orchestration** to allow a choice among installed built-in instruments. Assign expression to a controller and range. Place the mix last on each track. It sees the previous assignments for that track, including their instrument and performance decisions.
 
 Choose **Revise range** on a reviewed part, select a bar or enter start and end ticks relative to the assignment, then choose **Redo range**. Only notes fully inside that range are replaced. Notes held across an edge and the rest of a fixed import stay in place. Use **Lock part** to protect the reviewed assignments on a track.
 
-After editing the project, choose **Keep inserted notes** on an additive task and review the jobs requiring regeneration. An instrument or mix pass can depend on every clip on its track. **Version history** keeps up to six earlier reviews. Restoring a version preserves cumulative usage. A change to a source, track binding or lock can make earlier versions unavailable for comparison. Review the compatible versions before approving one.
+To continue a transferred team project, close the candidate review and choose **End goal and return to team**. After editing, choose **Keep inserted notes** on an additive task, then **Check manual edits**. If an inserted note overlaps a proposed note of the same pitch, **Keep manual notes** removes only the conflicting proposals. Check the count and any dependent tasks before continuing. An instrument or mix pass can depend on every clip on its track. **Version history** keeps up to six earlier reviews. Restoring a version preserves cumulative usage. A change to a source, track binding or lock can make earlier versions unavailable for comparison. Review the compatible versions before approving one.
 
 For longer sessions, choose a batch size and a cumulative measurement limit. You can close and reopen a paused project between batches. A production model writes the parts. The read-only reviewer uses the same model by default. To use a separate model, select it, pin it for review, then choose the production model. Check the destination before sending the score.
 

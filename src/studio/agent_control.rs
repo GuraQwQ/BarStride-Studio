@@ -206,7 +206,7 @@ impl Conversation {
             | Control::ThreadRename { .. } | Control::ThreadPin { .. } | Control::ThreadDelete { .. } => {
                 unreachable!("工程会话管理器已处理此动作")
             }
-            op @ (Control::TeamLock { .. } | Control::TeamStart { .. } | Control::TeamGoal { .. } | Control::TeamStage { .. } | Control::TeamRestore { .. } | Control::TeamRebase { .. } | Control::TeamResume { .. } | Control::TeamCancel { .. }) => {
+            op @ (Control::TeamPin { .. } | Control::TeamMerge { .. } | Control::TeamLock { .. } | Control::TeamStart { .. } | Control::TeamGoal { .. } | Control::TeamStage { .. } | Control::TeamRestore { .. } | Control::TeamRebase { .. } | Control::TeamResume { .. } | Control::TeamCancel { .. }) => {
                 if !matches!(op, Control::TeamCancel { .. }) { self.require_goal_slot(workbench)?; }
                 self.team_control(workbench, op)
             }

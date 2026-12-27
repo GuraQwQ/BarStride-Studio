@@ -1828,6 +1828,8 @@ fn tool_label(name: &str) -> &'static str {
         "inspect_plugin_parameters" => "读取插件参数",
         "propose_mix_automation" => "暂存混音自动化",
         "propose_plugin_parameter" => "暂存插件参数改动",
+        "propose_orchestration" => "比较两套配器",
+        "propose_performance" => "设计演奏表情",
         "propose_variants" => "暂存多个方案",
         "submit_plan" => "提交制作计划",
         _ => "暂存 MIDI 改动",

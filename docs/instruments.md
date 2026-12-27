@@ -1,5 +1,23 @@
 # Instruments and resource packs
 
+A blank project has no preselected ensemble. Use an acoustic, synth-pop, band, cinematic or lo-fi template in an empty arrangement. To choose a default for new MIDI tracks on this computer, expand the instrument browser or select an approved personal preset. An unset preference uses the basic synth. Templates and existing tracks keep their own sounds.
+
+Select a sound as A, then select B and compare the same score. Choose matched loudness in candidate review. Switching an instrument may replace its parameters and automation. Check the proposed changes and confirm one version. The other version stays out of the project.
+
+A team can share a description of its palette and optionally reserve distinct instruments for each orchestration assignment. Each member receives the earlier choices and the playable and comfortable ranges, attack, sustain and timbre tags of its approved built-ins. Use the separate orchestration proposal for approved personal sounds, Surge XT and scanned VST3 instruments. These proposals can append built-in effects to the existing chain.
+
+## Per-note expression
+
+Select one note in the piano roll and open MPE from the note menu. Enter pitch in cents, pressure and slide at offsets from the note onset, plus release velocity. Points are discrete. A lower zone uses master channel 1 and up to 15 simultaneous member voices including sustained notes. Set the track to automatic channel selection before recording MPE. The recorder expects a lower zone unless it receives an explicit zone configuration before the first note. For MIDI file import put a single zone and its configuration at tick zero in each track. Export uses a separate port per MPE track. Check your destination's routing, bend range and support for pressure and CC74. Instrument response depends on the selected patch.
+
+Projects saved in format 12 require a reader that understands the new history references and per-note expression. Keep a copy before saving if you need to use an older version.
+
+For a collected project, inspect local instrument checks before opening a take for comparison. The package lists built-in instruments used by the project, history, team versions, staged candidates and goal checkpoints. Sample loading can succeed while the installed pack version remains unverified. Check the license before sharing any user samples or recordings.
+
+Playback carries continuous expression across overlapping clips on the same track, including CC1, CC7, CC10, CC11, CC64, CC67, CC74 and pitch bend. A control at the destination overrides an earlier value. Each track has one MIDI channel. Per-note MPE requires separate verification.
+
+On a MIDI clip, place the playhead and set the bend range in semitones and cents. The editor writes RPN 0. FourOSC applies the range per channel in its normal MIDI mode. MPE and third-party instruments use their own handling. Check both MIDI readback and the sound. Project recovery can recognize a renamed SFZ entry when the bundle has a single entry and restoring its original name yields the exact expected content digest.
+
 For a saved preset, `list_personal_presets` accepts a MIDI `phrase`. Its report separates missing samples, unmapped pitch and velocity pairs, and notes outside the preferred range. Check the actual sound when a playable range is unknown. Use `match_timbre` to compare installed sounds on the same passage.
 
 ## Match a personal preset to a MIDI phrase

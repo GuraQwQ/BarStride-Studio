@@ -96,6 +96,8 @@ pub(super) struct ClipRead {
     locked: bool,
     range: Range<u32>,
     pub(super) notes: Vec<Note>,
+    #[serde(default,skip_serializing_if="std::collections::BTreeMap::is_empty")]
+    expression: std::collections::BTreeMap<u32,super::mpe::Expression>,
 }
 
 impl ClipRead {
@@ -111,6 +113,7 @@ impl ClipRead {
             timing: (song.time_sig_num, song.time_sig_den),
             timing_points: song.timing_points.clone(),
             locked: song.clip_agent_locked(id),
+            expression:overlapping(&pattern.notes,&range).filter_map(|n|Some((n.id,pattern.expression.get(&n.id)?.clone()))).collect(),
             notes: overlapping(&pattern.notes, &range).collect(),
             range,
         })
@@ -148,7 +151,7 @@ impl ClipRead {
             .notes
             .iter()
             .copied()
-            .eq(overlapping(&pattern.notes, &self.range))
+            .eq(overlapping(&pattern.notes, &self.range)) || self.notes.iter().any(|n|pattern.expression.get(&n.id)!=self.expression.get(&n.id))
         {
             return Err(format!(
                 "片段 #{id} 的 {}–{} tick 内读取过的音符已变化，请重新读取该范围",

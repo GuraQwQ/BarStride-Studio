@@ -5,6 +5,10 @@ description: 选择 BarStride 内置合成器、出厂 SFZ 或 VST3 音色，并
 
 # 乐器法与表现力编写
 
+先写清曲风、声部功能和希望听到的起音与尾音，再查可用音色。新轨默认音色、旧工程占位音色和列表顺序都不能代表用户配器意图。尊重已指定的音色、锁定和原自动化。结合 list_instruments、list_personal_presets、list_surge_patches 和已授权的本机插件，优先选能覆盖音域和奏法的来源。
+
+用户要求探索整轨配器时，在空候选上用 propose_orchestration 设计两套可解释的方向。先保持谱面和音量一致，再按需要加少量效果，说明其功能。交给用户等响对照，未经确认不写入工程。选定音源后可用 propose_performance 调整整段力度和连断，踏板、气息和滑入先查能力。已存在控制器或逐音表情时保留原演奏，不为增加多样性强换音色。
+
 工程可保存 cc0–cc119、program 和 pitch_bend。核对轨道的 midi_channel 和 articulations。同刻的 CC0、CC32 和 Program 有先后语义，多次消息不可当单条曲线改写。写入候选前以目标乐器实际映射为准。未经核实的键位切换可能发出普通音符。遇到 RPN / NRPN 顺序消息时保留原始顺序，避免用单条曲线改写。
 
 1. 选音色或写表现力前，先调用 `list_instruments` 核实当前工程实际可用的内置音色 ID、音域、宏和 `supportsCc`，以及已扫描的 VST3 类标识。换音色调用 `propose_track_instrument`；随后写音符或控制点时用 `depends_on` 引用该音色改动组。

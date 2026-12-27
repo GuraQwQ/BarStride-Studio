@@ -172,7 +172,7 @@ fn assets(data: &Catalog) -> std::collections::BTreeSet<String> {
     }
     files
 }
-fn version(pack: Option<&str>) -> Result<String> {
+pub(super) fn version(pack: Option<&str>) -> Result<String> {
     let Some(id) = pack else {
         return Ok(env!("CARGO_PKG_VERSION").into());
     };

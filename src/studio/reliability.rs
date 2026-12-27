@@ -82,6 +82,7 @@ fn bs_02_retry_requires_persistence() -> Result<()> {
         track,
         120,
         MidiTake {
+            curves:vec![],raw_mpe:vec![],
             length: 960,
             notes: vec![Note {
                 id: 0,
@@ -115,6 +116,7 @@ fn bs_02_retry_requires_persistence() -> Result<()> {
         track,
         1440,
         MidiTake {
+            curves:vec![],raw_mpe:vec![],
             length: 960,
             notes: vec![Note {
                 id: 0,
@@ -171,6 +173,7 @@ fn bs_02_recover_unsaved_recording_tracks() -> Result<()> {
     let midi = wb.dispatch(Command::Edit(Change::AddTrack))?.unwrap();
     for _ in 0..3 {
         wb.pending_midi = Some((midi, 120, MidiTake {
+            curves:vec![],raw_mpe:vec![],
             length: 480,
             notes: vec![Note { id: 0, start: 0, length: 90, pitch: 68, velocity: 98 }],
             controls: vec![],

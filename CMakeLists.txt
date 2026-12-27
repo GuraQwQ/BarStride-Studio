@@ -16,6 +16,10 @@ function(apply_audio_patch directory tracktion_patch)
     execute_process(COMMAND "${GIT_EXECUTABLE}" apply --ignore-space-change --reverse --check "${patch_path}"
         WORKING_DIRECTORY "${directory}" RESULT_VARIABLE patch_applied ERROR_QUIET)
     if(NOT patch_applied EQUAL 0)
+        if(tracktion_patch STREQUAL "tracktion-fourosc-bend")
+            # 弯音补丁依赖已有的分通道表情实现，两者修改同一段代码。
+            apply_audio_patch("${directory}" tracktion-fourosc-midi)
+        endif()
         execute_process(COMMAND "${GIT_EXECUTABLE}" apply --ignore-space-change "${patch_path}"
             WORKING_DIRECTORY "${directory}" COMMAND_ERROR_IS_FATAL ANY)
     endif()
@@ -23,7 +27,7 @@ endfunction()
 
 apply_audio_patch("${TRACKTION_SOURCE_DIR}/modules/juce" juce-vst3)
 apply_audio_patch("${TRACKTION_SOURCE_DIR}/modules/juce" juce-vst3-sdk)
-foreach(patch IN ITEMS tracktion-sampler tracktion-count-in tracktion-midi-input tracktion-live-midi tracktion-fourosc-delay tracktion-fourosc-midi tracktion-fourosc-buffer tracktion-fourosc-phase tracktion-fourosc-voice tracktion-oscillator-memory tracktion-vst3 tracktion-render-offset tracktion-offline-warmup)
+foreach(patch IN ITEMS tracktion-sampler tracktion-count-in tracktion-midi-input tracktion-live-midi tracktion-midi-cache tracktion-fourosc-delay tracktion-fourosc-bend tracktion-fourosc-buffer tracktion-fourosc-phase tracktion-fourosc-voice tracktion-oscillator-memory tracktion-vst3 tracktion-render-offset tracktion-offline-warmup)
     apply_audio_patch("${TRACKTION_SOURCE_DIR}" ${patch})
 endforeach()
 

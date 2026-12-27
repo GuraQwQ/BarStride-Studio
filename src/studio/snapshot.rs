@@ -12,6 +12,7 @@ pub(super) type PatternDigests = HashMap<u32,(std::sync::Weak<Pattern>,[u8;32])>
 pub(super) struct DesktopPatterns {
     token: u64,
     items: HashMap<String, Arc<Pattern>>,
+    tracks: Vec<Value>,
 }
 
 impl DesktopPatterns {
@@ -32,7 +33,9 @@ impl DesktopPatterns {
             let value = if reuse && self.items.get(id) == Some(pattern) {
                 Value::Null
             } else {
-                json!({"notes":pattern.notes,"midiControls":pattern.midi_controls})
+                // 桌面按乐句一次解包，避免大工程首帧为每个音符构造 JSON 对象。
+                let packed:Vec<_>=pattern.notes.iter().flat_map(|n|[n.id,n.start,n.length,n.pitch,n.velocity]).collect();
+                json!({"packed":packed,"midiControls":pattern.midi_controls,"expression":pattern.expression})
             };
             payload.insert(id.clone(), value);
         }
@@ -123,7 +126,7 @@ impl StudioSession {
     pub fn activity(&self) -> Value {
         let wb=&self.workbench;
         let thread=self.conversations.active();
-        json!({"revision":wb.project.revision,"active_thread":self.conversations.active_id(),"saving":wb.saving(),"autosaving":wb.autosaving(),"save_error":wb.save_error,"saved_revision":wb.saved_revision,
+        json!({"revision":wb.project.revision,"edit_timings":wb.timings,"playback_revision":wb.playback_revision,"sync_error":wb.sync_error,"active_thread":self.conversations.active_id(),"saving":wb.saving(),"autosaving":wb.autosaving(),"save_error":wb.save_error,"saved_revision":wb.saved_revision,
             "busy":self.conversations.busy(),"task":{"running":thread.is_running() || thread.goal_running(),"error":thread.error},
             "team":thread.team_view(),"probe":self.probe.status,"export":self.export_job.as_ref().map(|j|j.activity()),
             "long_analysis_running":self.long_analysis.running(),"separation":self.separation.status(),
@@ -247,7 +250,20 @@ impl StudioSession {
             view["agentPreview"] = json!({"token":sandbox.preview_id(),"track":group.track,
                 "group":group.id,"title":group.title,"clip":clip,"edits":group.edits});
         }
-        view["patternTable"] = self.desktop_patterns.publish(patterns, base);
+        let table=self.desktop_patterns.publish(patterns,base);
+        // 必须同时校验乐句内容。只改音符时轨道元数据和乐句键可能完全不变。
+        if let Some(rows)=view["project"]["tracks"].as_array_mut(){
+            let cache=&mut self.desktop_patterns.tracks;
+            cache.truncate(rows.len());
+            for (i,row) in rows.iter_mut().enumerate(){
+                if i==cache.len(){cache.push(row.clone());}
+                else if table["base"]!=0 && *row==cache[i] && row["clips"].as_array().is_some_and(|clips|clips.iter().all(|clip|
+                    clip["patternKey"].as_str().is_none_or(|id|table["items"].get(id).is_some_and(Value::is_null)))) {
+                    *row=Value::Null;
+                }else{cache[i]=row.clone();}
+            }
+        }
+        view["patternTable"] = table;
         view
     }
 
@@ -418,6 +434,7 @@ fn track_views(song: &Song, peaks: &[TrackPeak], mut table: Option<&mut DesktopP
             } else {
                 item["notes"] = json!(pattern.notes);
                 item["midiControls"] = json!(pattern.midi_controls);
+                item["expression"]=json!(pattern.expression);
             }
             item
         }).collect();
@@ -458,7 +475,7 @@ fn track_views(song: &Song, peaks: &[TrackPeak], mut table: Option<&mut DesktopP
 #[test]
 fn bs_19_patterns_resync_on_missed_reply_and_project_switch() {
     let original = Arc::new(Pattern {
-        id: 3, length: 960, notes: vec![], midi_controls: vec![],
+        id: 3, length: 960, notes: vec![], midi_controls: vec![], expression:Default::default(),
     });
     let mut edited = original.clone();
     Arc::make_mut(&mut edited).notes.push(super::song::Note {
@@ -475,8 +492,8 @@ fn bs_19_patterns_resync_on_missed_reply_and_project_switch() {
     let mut cache = DesktopPatterns::default();
     let first = cache.publish(table(), 0);
     let token = first["token"].as_u64().unwrap();
-    assert_eq!(first["items"]["c3"]["notes"][0]["pitch"], 60);
-    assert_eq!(first["items"]["3"]["notes"], json!([]));
+    assert_eq!(first["items"]["c3"]["packed"],json!([4,0,480,60,80]));
+    assert_eq!(first["items"]["3"]["packed"], json!([]));
     let missed = cache.publish(table(), token);
     assert_eq!(missed["items"], json!({"3":null,"c3":null}));
     let retry = cache.publish(table(), token);

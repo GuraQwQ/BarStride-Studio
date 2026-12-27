@@ -27,6 +27,7 @@ mod humming;
 pub mod transcription;
 mod midi_import;
 mod midi_export;
+pub mod mpe;
 mod drum_pads;
 pub mod devices;
 pub mod engine;

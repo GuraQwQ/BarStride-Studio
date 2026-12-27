@@ -1,0 +1,49 @@
+diff --git a/modules/tracktion_engine/plugins/effects/tracktion_FourOscPlugin.h b/modules/tracktion_engine/plugins/effects/tracktion_FourOscPlugin.h
+--- a/modules/tracktion_engine/plugins/effects/tracktion_FourOscPlugin.h
++++ b/modules/tracktion_engine/plugins/effects/tracktion_FourOscPlugin.h
+@@ -355,5 +355,17 @@
+     std::unordered_map<AutomatableParameter*, ModAssign> modMatrix;
+     float controllerValues[128] = {0};
+-    struct PerformanceControls { float wheel = 0.0f, expression = 1.0f; };
++    struct PerformanceControls
++    {
++        float wheel = 0.0f, expression = 1.0f;
++        int rpnHigh = 127, rpnLow = 127, semitones = 2, cents = 0;
++    };
++    double pitchOffset (const juce::MPENote& note) const
++    {
++        if (! instrument.isLegacyModeEnabled())
++            return note.totalPitchbendInSemitones;
++        const auto& control = performance[note.midiChannel - 1];
++        return note.totalPitchbendInSemitones * (control.semitones + control.cents * 0.01)
++            / juce::jmax (1, instrument.getLegacyModePitchbendRange());
++    }
+     PerformanceControls performance[16];
+
+diff --git a/modules/tracktion_engine/plugins/effects/tracktion_FourOscPlugin.cpp b/modules/tracktion_engine/plugins/effects/tracktion_FourOscPlugin.cpp
+--- a/modules/tracktion_engine/plugins/effects/tracktion_FourOscPlugin.cpp
++++ b/modules/tracktion_engine/plugins/effects/tracktion_FourOscPlugin.cpp
+@@ -691,5 +691,5 @@
+         for (auto& o : oscillators)
+         {
+-            double note = activeNoteSmoothed + currentlyPlayingNote.totalPitchbendInSemitones + vibrato;
++            double note = activeNoteSmoothed + synth.pitchOffset (currentlyPlayingNote) + vibrato;
+             note += juce::roundToInt (paramValue (synth.oscParams[idx]->tune))
+                       + paramValue (synth.oscParams[idx]->fineTune) / 100.0;
+@@ -1389,5 +1389,15 @@
+     controllerValues[controllerNumber] = value;
+     auto& state = performance[channel - 1];
+-    if (controllerNumber == 1)
++    if (controllerNumber == 101)
++        state.rpnHigh = controllerValue;
++    else if (controllerNumber == 100)
++        state.rpnLow = controllerValue;
++    else if (controllerNumber == 98 || controllerNumber == 99)
++        state.rpnHigh = state.rpnLow = 127;
++    else if (controllerNumber == 6 && state.rpnHigh == 0 && state.rpnLow == 0)
++        state.semitones = controllerValue;
++    else if (controllerNumber == 38 && state.rpnHigh == 0 && state.rpnLow == 0)
++        state.cents = juce::jmin (99, controllerValue);
++    else if (controllerNumber == 1)
+         state.wheel = value;
+     else if (controllerNumber == 11)

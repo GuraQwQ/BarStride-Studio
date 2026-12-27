@@ -208,6 +208,10 @@ fn measure_mix_range(
 
 // 48 kHz 双声道，40 ms Hann 窗、10 ms 步长。正负频率功率相加，避免反相声道抵消。
 fn mid_power(pcm: &Measurement, levels: &Levels) -> Vec<f64> {
+    mid_band(&pcm.pcm()[levels.start_frame*8..(levels.start_frame+levels.frames)*8])
+}
+
+fn mid_band(data:&[u8]) -> Vec<f64> {
     use rustfft::{FftPlanner, num_complex::Complex32};
     const N: usize = 1920;
     let fft = FftPlanner::new().plan_fft_forward(N);
@@ -216,7 +220,6 @@ fn mid_power(pcm: &Measurement, levels: &Levels) -> Vec<f64> {
     let hann: Vec<_> = (0..N).map(|i|
         0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / (N-1) as f32).cos()
     ).collect();
-    let data = &pcm.pcm()[levels.start_frame*8..(levels.start_frame+levels.frames)*8];
     data.windows(N*8).step_by(480*8).map(|window| {
         for ((x, &weight), frame) in buf.iter_mut().zip(&hann).zip(window.chunks_exact(8)) {
             let mut samples = measurement::samples(frame);
@@ -1457,11 +1460,41 @@ fn envelope_points(
     points
 }
 
+// 同一时间窗内比较两条已有分轨。仅提供主奏活跃时的相对能量，听感和编配意图由听评判断。
+fn stem_balance(lead:&Path, other:&mut Vec<u8>)->Result<serde_json::Value>{
+    let frames=other.len()/8;
+    ensure(frames>=1920,"分轨对照至少需要 40 毫秒")?;
+    let backing=mid_band(other);
+    other.clear();
+    reference_audio::read_render(lead,|samples,_|{
+        ensure(other.len()+samples.len()*4<=frames*8,"请提供起点相同、等长的两条分轨")?;
+        ensure(samples.iter().all(|&s| (s as f32).is_finite()),"主奏分轨包含非有限采样")?;
+        other.extend(samples.iter().flat_map(|&x|(x as f32).to_le_bytes()));
+        Ok(())
+    })?;
+    ensure(other.len()==frames*8,"请提供起点相同、等长的两条分轨")?;
+    let power=mid_band(other);
+    let gate=power.iter().copied().fold(0.,f64::max)*10f64.powf(-2.4);
+    let mut count=0;
+    let mut sums=[0.,0.];
+    for (a,b) in power.into_iter().zip(backing) {
+        if a>0. && a>=gate {
+            count+=1;
+            sums[0]+=a;
+            sums[1]+=b;
+        }
+    }
+    let db=(sums[0]>0. && sums[1]>0.).then(||10.*(sums[1]/sums[0]).log10());
+    Ok(serde_json::json!({"band_hz":[250,2500],"hop_ms":10,"window_ms":40,
+        "lead_active_frames":count,"other_minus_lead_db":db,"other_silent":count>0 && sums[1]==0.,"renders":0}))
+}
+
 pub(super) fn measure_render(
     wb: &Workbench,
     path: &Path,
     reference_clip: Option<u32>,
     compare_path: Option<&Path>,
+    lead_path: Option<&Path>,
     target_lufs: Option<f64>,
     target_peak_dbtp: Option<f64>,
 ) -> Result<serde_json::Value> {
@@ -1497,7 +1530,12 @@ pub(super) fn measure_render(
     let mut actual = Vec::new();
     let (mut left, mut right) = (boundary(0), boundary(1));
     let mut energy = 0_f64;
+    let mut stem=Vec::new();
     reference_audio::read_render(path, |samples, ceiling| {
+        if lead_path.is_some(){
+            ensure(stem.len()+samples.len()*4<=30*48000*8,"分轨对照每窗最多 30 秒")?;
+            stem.extend(samples.iter().flat_map(|&x|(x as f32).to_le_bytes()));
+        }
         // 整数文件无法反推量化前的过载，只统计达到编码端点的样本。
         full_scale += samples
             .iter()
@@ -1523,6 +1561,7 @@ pub(super) fn measure_render(
     })?;
     let frames = meter.frames;
     let mut result = meter.finish()?;
+    if let Some(lead)=lead_path { result["stem_balance"]=stem_balance(lead,&mut stem)?; }
     result["full_scale_samples"] = serde_json::json!(full_scale);
     let loudness = result["integrated_lufs"].as_f64();
     let peak = result["true_peak_dbtp"].as_f64();

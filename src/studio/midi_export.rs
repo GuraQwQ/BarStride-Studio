@@ -39,9 +39,27 @@ pub(super) fn export(song: &Song, path: &Path, overwrite: bool) -> Result<()> {
     file.write_all(&track_count.to_be_bytes())?;
     file.write_all(&(TICKS_PER_BEAT as u16).to_be_bytes())?;
     write_track(file, &conductor(song, end))?;
+    let mut port=0u8;
     for track in tracks {
-        let channel = if let Some(c) = track.midi_channel { c - 1 }
-            else if is_percussion(track) { 9 }
+        if super::mpe::enabled(song,track) {
+            port=port.checked_add(1).filter(|v|*v<128).ok_or("MPE MIDI 端口不足")?;
+            let mut data=Vec::new();
+            meta(&mut data,0,0x21,&[port]);
+            meta(&mut data,0,0x03,track.name.as_bytes());
+            if !track.clips.iter().any(|c|c.start==0 && song.pattern(c).midi_controls.iter().any(|e|e.tick==0 && e.controller==MidiController::Program)){
+                data.extend_from_slice(&[0,0xc0,program(track)]);
+            }
+            let mut last=0;
+            for (tick,msg) in super::mpe::messages(song,track,true)?{
+                write_delta(&mut data,tick-last);
+                data.extend_from_slice(&msg[..if msg[0]&0xe0==0xc0 {2}else{3}]);
+                last=tick;
+            }
+            meta(&mut data,end-last,0x2f,&[]);
+            write_track(file,&data)?;
+            continue;
+        }
+        let channel = if let Some(c) = shared_channel(track) { c - 1 }
             else { channels.next().ok_or("可自动分配的 MIDI 通道不足，请明确分配共享通道")? };
         write_track(file, &instrument_track(song, track, channel))?;
     }
@@ -149,6 +167,10 @@ fn instrument_track(song: &Song, track: &Track, channel: u8) -> Vec<u8> {
     }
     meta(&mut data, end - last, 0x2f, &[]);
     data
+}
+
+pub(super) fn shared_channel(track:&Track)->Option<u8>{
+    track.midi_channel.or_else(||is_percussion(track).then_some(10))
 }
 
 fn is_percussion(track: &Track) -> bool {

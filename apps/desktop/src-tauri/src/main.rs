@@ -169,6 +169,11 @@ fn studio_presets(op: String, input: Value) -> Result<Value, String> {
 }
 
 #[tauri::command]
+fn studio_matched_variants(review:String,first_bar:u32)->Result<tauri::ipc::Response,String>{
+    with_session(|s|s.matched_variants(&review,first_bar).map(tauri::ipc::Response::new).map_err(|e|e.to_string()))
+}
+
+#[tauri::command]
 fn studio_preset_audio(id:String)->Result<tauri::ipc::Response,String>{
     with_session(|s|{
         let path=s.preview_personal_preset(&id).map_err(|e|e.to_string())?;
@@ -233,13 +238,19 @@ fn studio_effect_parameters(track: u32) -> Result<Value, String> {
 }
 
 #[tauri::command]
-fn studio_dispatch(action: Action, review_id: Option<String>, pattern_base: Option<u64>) -> Result<Value, String> {
+fn studio_dispatch(action: Action, review_id: Option<String>, pattern_base: Option<u64>, sent_ms: Option<u64>) -> Result<Value, String> {
+    let received=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|v|v.as_millis() as u64);
+    let queued_ms=received.zip(sent_ms).and_then(|(now,sent)|now.checked_sub(sent));
     with_session(|session| {
+        let began=std::time::Instant::now();
         let created = session
             .checked_dispatch(action, review_id.as_deref())
             .map_err(|error| error.to_string())?;
+        let command_us=began.elapsed().as_micros() as u64;
+        let snapshot=std::time::Instant::now();
         let mut reply = json!({ "created": created });
         reply["snapshot"] = session.desktop_snapshot(pattern_base);
+        reply["timings"]=json!({"queue_ms":queued_ms,"command_us":command_us,"snapshot_us":snapshot.elapsed().as_micros() as u64});
         Ok(reply)
     })
 }
@@ -472,6 +483,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             studio_snapshot,
             studio_presets,
             studio_preset_audio,
+            studio_matched_variants,
             studio_list_recent_projects,
             studio_choose_project,
             studio_switch_project,

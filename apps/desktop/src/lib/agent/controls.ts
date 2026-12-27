@@ -137,12 +137,15 @@ export type PerceptionState = PerceptionTask & { next_requested?: PerceptionAssi
 
 export type TeamPart = {clip: number; first_bar?:number; last_bar?:number; replace?:boolean; instruction?:string; depends_on?:number[]; controller?:string; choices?:string[]; role: 'melody' | 'chords' | 'bass' | 'drums' | 'mix' | 'expression' | 'instrument'};
 type TeamSelection = {connection: string; model: string; thinking?: string};
+export type MergePick = {version:string;task:number;window?:[number,number]};
 type TeamLimits = {review_selection?:TeamSelection;batch_size?:number;render_budget?:number};
 export type AgentControl =
-  | {op:'team_start'; plan:TeamLimits & {revision:number; prompt:string; first_bar:number; last_bar:number; parts:TeamPart[]; selection:TeamSelection; token_budget:number}}
-  | TeamLimits & {op:'team_resume'; id:string; window?:[number,number]; append?:TeamPart[]; selection?:TeamSelection; redo?:number; guidance?:string; token_budget:number; clear_cost_budget?:boolean}
-  | TeamLimits & {op:'team_rebase'; id:string; revision:number; refresh:number[]; preserve?:number[]; selection?:TeamSelection; token_budget:number; clear_cost_budget?:boolean}
+  | {op:'team_start'; plan:TeamLimits & {revision:number; prompt:string; palette?:string; distinct_instruments?:boolean; first_bar:number; last_bar:number; parts:TeamPart[]; selection:TeamSelection; token_budget:number}}
+  | TeamLimits & {op:'team_resume'; id:string; title?:string; window?:[number,number]; append?:TeamPart[]; selection?:TeamSelection; redo?:number; guidance?:string; token_budget:number; clear_cost_budget?:boolean}
+  | TeamLimits & {op:'team_rebase'; preview?:boolean; id:string; revision:number; refresh:number[]; preserve?:number[]; manual_priority?:number[]; selection?:TeamSelection; token_budget:number; clear_cost_budget?:boolean}
   | {op:'team_cancel' | 'team_stage' | 'team_goal'; id:string}
+  | {op:'team_pin';id:string;version:string;pinned:boolean}
+  | TeamLimits & MergePick & {op:'team_merge';id:string;additional:MergePick[];preview:boolean;title?:string;selection?:TeamSelection;token_budget:number;clear_cost_budget?:boolean}
   | {op:'team_restore'; id:string;version?:string}
   | {op:'team_lock';id:string;track:number;locked:boolean}
   | {op:'project_quota';tasks:number|null;tokens:number|null;reset:boolean}

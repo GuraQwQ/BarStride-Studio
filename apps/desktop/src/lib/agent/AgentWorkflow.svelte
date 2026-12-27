@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { t } from '../i18n.svelte';
   import type { Conversation, StudioAction } from '../studio';
   import { stopLabels, type AgentControl, type ArrangementStyle } from './controls';
 
@@ -246,7 +247,7 @@
       </details>
     {/if}
     {#if goal.from_team && goal.status==='conflict'}
-      <p>请取消制作目标，回到协作并复查已修改的声部。</p>
+      <p>请结束当前目标并回到协作，检查手改影响后再接续。</p>
     {:else if goal.status === 'conflict'}
       <div class="actions">
         {#each goal.checkpoints.filter(entry => entry.milestone === goal?.total) as entry (entry.id)}
@@ -285,7 +286,7 @@
       </details>
     {/if}
     {#if goalActive}
-      <button type="button" class="plain" disabled={busy} onclick={() => control({ op: 'goal_cancel' })}>取消目标</button>
+      <button type="button" class="plain" disabled={busy} onclick={() => control({ op: 'goal_cancel' })}>{goal.from_team?t('结束当前目标并回到协作'):t('取消目标')}</button>
     {/if}
   </section>
 {/if}

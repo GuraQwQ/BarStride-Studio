@@ -45,7 +45,7 @@ Press **Ctrl+,** and choose **English** in the first language menu. Select **Res
 
 ## Work with the Agent
 
-Revise a bar inside a phrase, preserve hand-entered notes, lock a finished part and compare compatible versions before approving a proposal. The [production guide](docs/agent.md) covers these controls.
+Try two arrangements from the same reviewed version. Pin a take, collect phrases from several tasks and choose which expression and mix settings to keep. Check conflicts, dependent tasks and remaining budgets before merging. Audition the result before approving it. See the [production guide](docs/agent.md).
 
 Use a [production team](docs/agent.md) for up to 128 bars and 16 tracks. Write in batches, edit by hand, arrange the existing score and add instrument, expression and mix passes. Review the versions and hand off a mix and stems for approval.
 
@@ -79,7 +79,7 @@ Start with upright piano, finger bass, classical guitar and acoustic drums. Use 
 
 **Before upgrading or sharing**
 
-- Saving writes format 11. Back up the project, conversation and media folder before upgrading if you need to return to an older build.
+- Saving writes format 12. Back up the project, conversation and media folder before upgrading if you need to return to an older build.
 - Voice assignments and transcribed pitches are estimates. Check overlaps and octaves against the source.
 - Scanning runs separately. Playback still hosts plug-ins in process. Hardware coverage remains limited.
 - The preview is unsigned. Automatic updates are unavailable.

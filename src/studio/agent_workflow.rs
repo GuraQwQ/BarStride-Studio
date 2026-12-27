@@ -58,13 +58,18 @@ pub enum PerceptionAssist {
 }
 
 #[derive(schemars::JsonSchema, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Control {
     TeamStart { plan: super::agent::team::TeamPlan },
     TeamLock {id:String,track:u32,locked:bool},
+    TeamPin {id:String,version:String,pinned:bool},
     TeamRestore { id:String, version:Option<String> },
-    TeamRebase { id:String, revision:u32, #[serde(default)] preserve:Vec<usize>, review_selection:Option<ModelSelection>, render_budget:Option<u32>, batch_size:Option<usize>, #[serde(default)] refresh:Vec<usize>, #[serde(default)] clear_cost_budget:bool, selection: Option<ModelSelection>, token_budget: Option<u64>, cost_budget_usd: Option<f64> },
-    TeamResume { id: String, window:Option<[u32;2]>, #[serde(default)] append:Vec<super::agent::team::Part>, review_selection:Option<ModelSelection>,render_budget:Option<u32>,batch_size:Option<usize>, #[serde(default)] clear_cost_budget:bool, redo: Option<usize>, guidance:Option<String>, selection: Option<ModelSelection>, token_budget: Option<u64>, cost_budget_usd: Option<f64> },
+    TeamMerge { id:String, version:String, task:usize, window:Option<[u32;2]>, title:Option<String>,
+        #[serde(default)] additional:Vec<super::agent::team::MergePick>, #[serde(default)] preview:bool,
+        review_selection:Option<ModelSelection>,render_budget:Option<u32>,batch_size:Option<usize>,
+        selection:Option<ModelSelection>,token_budget:Option<u64>,cost_budget_usd:Option<f64>,#[serde(default)] clear_cost_budget:bool },
+    TeamRebase { id:String, revision:u32, #[serde(default)] preview:bool, #[serde(default)] preserve:Vec<usize>, #[serde(default)] manual_priority:Vec<usize>, review_selection:Option<ModelSelection>, render_budget:Option<u32>, batch_size:Option<usize>, #[serde(default)] refresh:Vec<usize>, #[serde(default)] clear_cost_budget:bool, selection: Option<ModelSelection>, token_budget: Option<u64>, cost_budget_usd: Option<f64> },
+    TeamResume { id: String, title:Option<String>, window:Option<[u32;2]>, #[serde(default)] append:Vec<super::agent::team::Part>, review_selection:Option<ModelSelection>,render_budget:Option<u32>,batch_size:Option<usize>, #[serde(default)] clear_cost_budget:bool, redo: Option<usize>, guidance:Option<String>, selection: Option<ModelSelection>, token_budget: Option<u64>, cost_budget_usd: Option<f64> },
     TeamStage { id: String },
     TeamGoal {id:String},
     TeamCancel { id: String },

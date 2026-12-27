@@ -31,14 +31,41 @@
     return entries;
   });
   const storageKey = 'barstride.instrument.favorites';
-  function readFavorites(): string[] {
+  const recentKey = 'barstride.instrument.recent';
+  const defaultKey = 'barstride.instrument.default';
+  function readFavorites(key=storageKey): string[] {
     try {
-      const raw = JSON.parse(localStorage.getItem(storageKey) ?? '[]');
+      const raw = JSON.parse(localStorage.getItem(key) ?? '[]');
       if (Array.isArray(raw)) return raw.filter(id => typeof id === 'string');
     } catch { /* 不可访问本机存储时仅在当前面板内收藏。 */ }
     return [];
   }
   let favorites = $state(readFavorites());
+  let recent = $state(readFavorites(recentKey));
+  let recentOnly = $state(false);
+  let first = $state<Instrument>();
+  let preferred = $state('');
+  function remember(id:string) {
+    recent=[id,...recent.filter(key=>key!==id)].slice(0,12);
+    try { localStorage.setItem(recentKey,JSON.stringify(recent)); } catch { /* 面板内仍可使用。 */ }
+  }
+  function setDefault(id:string) {
+    try { localStorage.setItem(defaultKey,id); preferred=id; }
+    catch { error='无法保存新轨音色偏好'; }
+  }
+  $effect(()=>{
+    void track.id;
+    first=undefined;
+    try { preferred=localStorage.getItem(defaultKey) ?? ''; } catch { preferred=''; }
+  });
+  async function compare(a:Instrument,b:Instrument){
+    if (!await stop()) return;
+    const directions=[a,b].map((item,i)=>({title:(i?'B · ':'A · ')+item.name.slice(0,48),
+      parts:[{track:track.id,role:track.name?.slice(0,48).trim()||'当前轨道',instrument:item.id}]}));
+    if(await onAct({kind:'propose_orchestration',style:'同谱试听',directions})){
+      remember(a.id);remember(b.id);first=undefined;dialog.close();
+    }else error='无法暂存配器，请检查轨道锁定、资源或已有候选';
+  }
   let expanded = $state(false);
   let dialog: HTMLDialogElement;
   let source = $state<Source | ''>('');
@@ -56,6 +83,7 @@
     category = '';
     query = '';
     onlyFavorites = false;
+    recentOnly = false;
     void stop();
   }
   let selection = $state<string | null>(null);
@@ -82,7 +110,7 @@
     const timer = setTimeout(() => void loadPatches(search, 0, token), 140);
     return () => clearTimeout(timer);
   });
-  const matches = $derived.by(() => {
+  const filtered = $derived.by(() => {
     const terms = query.trim().toLowerCase().split(/\s+/);
     const local = instruments.filter(item => {
       if ((source && item.source !== source) || (category && item.profile?.category !== category)) return false;
@@ -97,6 +125,7 @@
     return local.concat(favorites.filter(id => id.startsWith('surge:') && terms.every(term => id.toLowerCase().includes(term)))
       .map(id => ({ id, name: id.slice(6), source: 'surge' as const })));
   });
+  const matches = $derived(recentOnly ? recent.flatMap(id=>filtered.filter(item=>item.id===id)) : filtered);
   const selected = $derived(matches.find(item => item.id === (selection ?? fallbackId ?? currentId)) ?? matches[0]);
 
   const unavailable = $derived(selected?.path && ['missing', 'unreadable'].includes(presence[selected.path]));
@@ -135,6 +164,7 @@
     pending = true;
     try {
       await onPreview(item.source === 'surge' ? item.id : item.profile?.id ?? null, item.source === 'vst3' ? item.id : null);
+      if(id===request) remember(item.id);
     } catch (cause) {
       if (id === request) {
         previewName = '';
@@ -154,6 +184,7 @@
       ? { kind: 'set_track_instrument', track: track.id, builtin: item.profile.builtinInstrument, preset: item.profile.preset }
       : { kind: 'plugin', track: track.id, instrument: true, path: item.path!, class_uid: item.id };
     if (!await onAct(action)) error = `无法将 ${item.name} 应用到轨道。`;
+    else remember(item.id);
   }
 
   $effect(() => {
@@ -175,6 +206,7 @@
   <header>
     <strong>音色浏览器</strong>
     <button type="button" class="plain" onclick={() => { dialog.close(); onResources(); }}>资源下载</button>
+    <button type="button" aria-pressed={recentOnly} onclick={()=>{recentOnly=!recentOnly;void stop()}}>最近</button>
     {#if expanded}
       <button type="button" onclick={() => dialog.close()}>关闭</button>
     {:else}
@@ -237,6 +269,14 @@
           {/each}
         {:else if expanded && selected.path}
           <small>{selected.path}</small>
+        {/if}
+        {#if expanded}
+          <div class="browser-actions">
+            <button type="button" disabled={!selected.profile || !!unavailable} aria-pressed={preferred===selected.id} onclick={()=>setDefault(selected.id)}>新轨默认</button>
+            <button type="button" onclick={()=>setDefault('')}>恢复默认</button>
+            <button type="button" disabled={busy||!!unavailable} onclick={()=>first=selected}>设为 A</button>
+            {#if first}<button type="button" title={first.name} disabled={busy||!!unavailable||first.id===selected.id} onclick={()=>first && compare(first,selected)}>与 A 同谱对比</button>{/if}
+          </div>
         {/if}
         <div class="browser-actions">
         <button type="button" aria-label="收藏音色" aria-pressed={favorites.includes(selected.id)}

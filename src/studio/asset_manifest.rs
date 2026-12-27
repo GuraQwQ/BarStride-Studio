@@ -182,7 +182,7 @@ impl AssetRef {
         self.sha256.as_deref().zip(self.bytes)
     }
 
-    pub(crate) fn restore_from(&self,engine:&Engine,folder:&Path,directory:&Path)->Result<()> {
+    pub(crate) fn restore_from(&self,engine:&Engine,folder:&Path,directory:&Path,preview:bool)->Result<()> {
         ensure(self.sha256.is_some(),"旧素材无摘要，请逐件确认")?;
         let mut source=directory.join(&self.path);
         if let Some(entry)=&self.entry {
@@ -190,6 +190,7 @@ impl AssetRef {
             source.push(entry);
         }
         ensure(fs::symlink_metadata(&source)?.is_file() && fs::canonicalize(&source)?.starts_with(fs::canonicalize(directory)?),"备份素材越出所选目录")?;
+        if preview {return self.clone().observe(engine,&directory.join(&self.path));}
         self.restore(engine,folder,&source)
     }
 
@@ -204,7 +205,17 @@ impl AssetRef {
         let prepared = temp.path().join(&self.path);
         if let Some(entry) = &self.entry {
             let (stage, sfz) = UserSfz::stage(source, folder)?;
-            ensure(&sfz.entry == entry, "请选择工程记录的同名 SFZ 入口")?;
+            if &sfz.entry!=entry {
+                ensure(self.sha256.is_some() && !entry.contains(['/','\\',':'])
+                    && Path::new(entry).extension().is_some_and(|ext|ext.eq_ignore_ascii_case("sfz")),
+                    "缺少可核对的 SFZ 入口记录")?;
+                let dest=stage.path().join(entry);
+                // 先移到同卷的私有暂存目录，允许 Windows 上只改变大小写。
+                let scratch=temp.path().join("entry.tmp");
+                fs::rename(stage.path().join(sfz.entry),&scratch)?;
+                ensure(!dest.try_exists()?,"原入口已存在，无法替换")?;
+                fs::rename(scratch,dest)?;
+            }
             fs::rename(stage.path(), &prepared)?;
         } else {
             let mut staged = File::create_new(&prepared)?;
@@ -278,7 +289,11 @@ pub(crate) fn bundle_digest(path: &Path) -> Result<(String, u64)> {
     digest_bundle_with(path, file_digest, ||Ok(()))
 }
 
-pub(crate) fn digest_bundle_with(path: &Path, mut read: impl FnMut(&Path) -> Result<(String,u64)>, check:impl Fn()->Result<()>) -> Result<(String,u64)> {
+pub(crate) fn digest_bundle_with(path: &Path, read: impl FnMut(&Path) -> Result<(String,u64)>, check:impl Fn()->Result<()>) -> Result<(String,u64)> {
+    bundle_with_entry(path,read,check,None)
+}
+
+pub(crate) fn bundle_with_entry(path:&Path,mut read:impl FnMut(&Path)->Result<(String,u64)>,check:impl Fn()->Result<()>,rename:Option<(&str,&str)>)->Result<(String,u64)> {
     fn enumerate(
         root: &Path,
         folder: &Path,
@@ -306,6 +321,11 @@ pub(crate) fn digest_bundle_with(path: &Path, mut read: impl FnMut(&Path) -> Res
     }
     let mut entries = BTreeMap::new();
     enumerate(path, path, &mut entries,&check)?;
+    // 仅在摘要输入中还原入口名。样本和其他相对路径的校验不变。
+    if let Some((actual,expected))=rename {
+        let file=entries.remove(actual).ok_or("SFZ 入口已变化")?;
+        ensure(entries.insert(expected.into(),file).is_none(),"原入口已存在")?;
+    }
     let mut digest = Sha256::new();
     let mut bytes = 0;
     for (name, file) in entries {

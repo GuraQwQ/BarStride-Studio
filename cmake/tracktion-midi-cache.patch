@@ -1,0 +1,78 @@
+diff --git a/modules/tracktion_engine/playback/graph/tracktion_MidiNode.h b/modules/tracktion_engine/playback/graph/tracktion_MidiNode.h
+--- a/modules/tracktion_engine/playback/graph/tracktion_MidiNode.h
++++ b/modules/tracktion_engine/playback/graph/tracktion_MidiNode.h
+@@ -27,5 +27,6 @@
+               ProcessState&,
+               EditItemID,
+-              std::function<bool()> shouldBeMutedDelegate = nullptr);
++              std::function<bool()> shouldBeMutedDelegate = nullptr,
++              std::shared_ptr<std::vector<juce::MidiMessageSequence>>* cache = nullptr);
+
+     tracktion::graph::NodeProperties getNodeProperties() override;
+@@ -36,5 +37,5 @@
+ private:
+     //==============================================================================
+-    std::vector<juce::MidiMessageSequence> ms;
++    std::shared_ptr<std::vector<juce::MidiMessageSequence>> playbackSequences;
+     const MidiList::TimeBase timeBase;
+     int64_t lastStart = 0;
+diff --git a/modules/tracktion_engine/playback/graph/tracktion_MidiNode.cpp b/modules/tracktion_engine/playback/graph/tracktion_MidiNode.cpp
+--- a/modules/tracktion_engine/playback/graph/tracktion_MidiNode.cpp
++++ b/modules/tracktion_engine/playback/graph/tracktion_MidiNode.cpp
+@@ -24,7 +24,7 @@
+                     ProcessState& processStateToUse,
+                     EditItemID editItemIDToUse,
+-                    std::function<bool()> shouldBeMuted)
++                    std::function<bool()> shouldBeMuted,
++                    std::shared_ptr<std::vector<juce::MidiMessageSequence>>* cache)
+     : TracktionEngineNode (processStateToUse),
+-      ms (std::move (sequences)),
+       timeBase (tb),
+       channelNumbers (midiChannelNumbers),
+@@ -39,6 +39,14 @@
+     jassert (channelNumbers.getStart() > 0 && (channelNumbers.getEnd() - 1) <= 16);
+
+-    for (auto& s : ms)
+-        s.updateMatchedPairs();
++    if (cache && *cache)
++        playbackSequences = *cache;
++    else
++    {
++        for (auto& s : sequences)
++            s.updateMatchedPairs();
++        playbackSequences = std::make_shared<std::vector<juce::MidiMessageSequence>> (std::move (sequences));
++        if (cache)
++            *cache = playbackSequences;
++    }
+
+     controllerMessagesScratchBuffer.ensureStorageAllocated (32);
+@@ -77,4 +85,5 @@
+         return;
+
++    auto& ms = *playbackSequences;
+     if (ms.size() > 0 && timelineRange.getStart() < lastStart)
+         if (++currentSequence >= ms.size())
+diff --git a/modules/tracktion_engine/playback/graph/tracktion_EditNodeBuilder.cpp b/modules/tracktion_engine/playback/graph/tracktion_EditNodeBuilder.cpp
+--- a/modules/tracktion_engine/playback/graph/tracktion_EditNodeBuilder.cpp
++++ b/modules/tracktion_engine/playback/graph/tracktion_EditNodeBuilder.cpp
+@@ -18,3 +18,4 @@
+ namespace tracktion { inline namespace engine
+ {
++std::shared_ptr<std::vector<juce::MidiMessageSequence>>* barstrideMidiCache (MidiClip&);
+
+@@ -702,5 +703,8 @@
+
+     std::vector<juce::MidiMessageSequence> sequences;
+-    sequences.emplace_back (clip.getSequenceLooped().exportToPlaybackMidiSequence (clip, timeBase, generateMPE));
++    // 只有工作台明确标记的实时 MIDI 片段可以共享已经配对的事件，播放游标仍由新节点持有。
++    auto* cache = params.forRendering || generateMPE ? nullptr : barstrideMidiCache (clip);
++    if (cache == nullptr || ! *cache)
++        sequences.emplace_back (clip.getSequenceLooped().exportToPlaybackMidiSequence (clip, timeBase, generateMPE));
+
+     return graph::makeNode<MidiNode> (std::move (sequences),
+@@ -718,4 +722,4 @@
+
+                                           return false;
+-                                      });
++                                      }, cache);
+ }

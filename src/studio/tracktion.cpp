@@ -28,6 +28,21 @@
 #include <unordered_map>
 #include <unordered_set>
 
+namespace tracktion { inline namespace engine
+{
+using BarStrideMidiSequence = std::shared_ptr<std::vector<juce::MidiMessageSequence>>;
+using BarStrideMidiTable = std::unordered_map<const MidiClip*, BarStrideMidiSequence*>;
+static thread_local BarStrideMidiTable* currentMidiTable = nullptr;
+
+BarStrideMidiSequence* barstrideMidiCache (MidiClip& clip)
+{
+    if (currentMidiTable)
+        if (auto it = currentMidiTable->find(&clip); it != currentMidiTable->end())
+            return it->second;
+    return nullptr;
+}
+}}
+
 namespace juce { bool vst3ParameterWritable(const AudioProcessorParameter&); }
 
 namespace
@@ -286,6 +301,28 @@ class DeviceBehaviour final : public te::EngineBehaviour
 {
 public:
     explicit DeviceBehaviour(std::uint32_t threads) : hostedThreads(threads) {}
+    juce::MidiMessageSequence createPlaybackMidiSequence(const te::MidiList& list, te::MidiClip& clip, te::MidiList::TimeBase tb, bool mpe) override
+    {
+        const auto events=clip.state.getProperty("barstrideMPE");
+        if (!mpe || !events.isBinaryData())
+            return te::MidiList::createDefaultPlaybackMidiSequence(list,clip,tb,mpe);
+
+        juce::MidiMessageSequence sequence;
+        juce::MemoryInputStream stream(*events.getBinaryData(),false);
+        while (stream.getNumBytesRemaining()>=12)
+        {
+            const auto beat=stream.readDouble();
+            const auto word=static_cast<unsigned>(stream.readInt());
+            const auto status=word&255;
+            const auto time=tb==te::MidiList::TimeBase::seconds
+                ? clip.edit.tempoSequence.toTime(tracktion::BeatPosition::fromBeats(beat)).inSeconds() : beat;
+            const unsigned char bytes[]{static_cast<unsigned char>(status),static_cast<unsigned char>(word>>8),static_cast<unsigned char>(word>>16)};
+            sequence.addEvent(juce::MidiMessage(bytes,(status&0xe0)==0xc0?2:3,time));
+        }
+        sequence.updateMatchedPairs();
+        return sequence;
+    }
+
     bool autoInitialiseDeviceManager() override { return false; }
     bool shouldOpenAudioInputByDefault() override { return false; }
     int getNumberOfCPUsToUseForAudio() override
@@ -301,6 +338,7 @@ struct RuntimeClip
     te::MidiClip::Ptr clip;
     std::unordered_map<std::uint32_t, te::MidiNote*> notes;
     std::vector<Note> lastNotes;
+    te::BarStrideMidiSequence playback;
     std::uint64_t noteTiming{};
     std::uint32_t noteStart{};
     std::vector<MidiControlView> controls;
@@ -318,6 +356,23 @@ struct RuntimeClip
         sequence.removeAllControllers(nullptr);
         controls.assign(values.begin(), values.end());
         controlBeats.clear();
+        const bool mpe=!controls.empty() && (controls.front().controller&0x10000u)!=0;
+        clip->setMPEMode(mpe);
+        if (mpe)
+        {
+            juce::MemoryOutputStream events;
+            for (const auto& control : controls)
+            {
+                const auto beat=beatAt(control).inBeats();
+                controlBeats.push_back(beat);
+                events.writeDouble(beat);
+                events.writeInt(static_cast<int>((control.controller&255)|(control.value<<8)));
+            }
+            clip->state.setProperty("barstrideMPE",events.getMemoryBlock(),nullptr);
+            clip->changed();
+            return;
+        }
+        clip->state.removeProperty("barstrideMPE",nullptr);
         for (const auto& control : controls)
         {
             const auto beat = beatAt(control).inBeats();
@@ -333,7 +388,7 @@ struct RuntimeClip
     {
         // 变拍和片段位置都会影响局部拍点，不能只比较乐谱内容。
         const std::span<const Note> next(values,count);
-        if (noteTiming == timing && noteStart == clipStart && std::ranges::equal(lastNotes,next))
+        if (noteTiming == timing && (noteStart == clipStart || clock.count == 0) && std::ranges::equal(lastNotes,next))
             return;
         noteTiming=0;
         const auto clipBeat = clock.meterBeatAt(clipStart);
@@ -1435,7 +1490,15 @@ te::Plugin::Ptr createPlugin(te::Edit& edit, const juce::File& factory, const ju
 
 struct ProjectEdit
 {
-    std::shared_ptr<slot_bridge::Link> isolated;
+    std::vector<std::shared_ptr<slot_bridge::Link>> isolated;
+
+    std::shared_ptr<slot_bridge::Link> isolatedSlot(unsigned track, unsigned slot) const
+    {
+        for (auto& link : isolated)
+            if (link->track == track && link->slot == slot)
+                return link;
+        return {};
+    }
     const juce::File factory;
     ProjectEdit(te::Engine& engine, juce::File factory, bool measureMaster = false) : factory(std::move(factory))
     {
@@ -1500,7 +1563,58 @@ struct ProjectEdit
         tempo.updateTempoData();
     }
 
-    bool replaceProject(const TrackView* values, size_t count, ProjectClock nextClock)
+    void replaceMidi(RuntimeTrack& runtime, const TrackView& value, te::BarStrideMidiTable* cache = nullptr)
+    {
+        std::unordered_set<std::uint32_t> clipIds;
+        for (size_t j = 0; j < value.clipCount; ++j)
+        {
+            const auto& clipValue = value.clips[j];
+            clipIds.insert(clipValue.id);
+            const auto finish = clipValue.start + clipValue.length;
+            endTick = std::max(endTick, finish);
+            const tracktion::TimeRange range(timeAt(clipValue.start), timeAt(finish));
+            auto& target = runtime.clips[clipValue.id];
+            if (!target.clip)
+                target.clip = runtime.track->insertMIDIClip(range, nullptr);
+            if (!target.clip)
+                throw std::runtime_error("无法创建 MIDI 片段");
+            if (!cache || target.clip->getPosition().time != range
+                || target.clip->getMidiChannel().getChannelNumber() != runtime.outputChannel()
+                || target.noteTiming != timingGeneration
+                || !std::ranges::equal(target.lastNotes, std::span(clipValue.notes, clipValue.noteCount))
+                || !std::ranges::equal(target.controls, std::span(clipValue.controls, clipValue.controlCount)))
+                target.playback.reset();
+            if (cache)
+                cache->emplace(target.clip.get(), &target.playback);
+            if (target.clip->getPosition().time != range)
+                target.clip->setPosition({range, {}});
+            if (target.clip->getMidiChannel().getChannelNumber() != runtime.outputChannel())
+                target.clip->setMidiChannel(te::MidiChannel(runtime.outputChannel()));
+            if (target.clip->isSendingBankChanges())
+                target.clip->setSendingBankChanges(false);
+            target.replaceNotes(clipValue.notes, clipValue.noteCount, clipValue.start, clock, timingGeneration);
+            target.replaceControls({clipValue.controls, clipValue.controlCount}, clipValue.start, clock);
+        }
+        if (auto* instrument=dynamic_cast<te::FourOscPlugin*>(runtime.instrument.plugin.get()))
+        {
+            const auto mpe=value.clipCount && value.clips[0].controlCount
+                && (value.clips[0].controls[0].controller&0x10000u)!=0;
+            if (static_cast<bool>(instrument->state[te::IDs::mpe])!=mpe)
+                instrument->state.setProperty(te::IDs::mpe,mpe,nullptr);
+        }
+        for (auto it = runtime.clips.begin(); it != runtime.clips.end();)
+        {
+            if (clipIds.contains(it->first))
+                ++it;
+            else
+            {
+                it->second.clip->removeFromParent();
+                it = runtime.clips.erase(it);
+            }
+        }
+    }
+
+    bool replaceProject(const TrackView* values, size_t count, ProjectClock nextClock, te::BarStrideMidiTable* cache = nullptr)
     {
         const auto clockChanged = !clock.sameTiming(nextClock);
         if (clockChanged)
@@ -1642,38 +1756,7 @@ struct ProjectEdit
             if (runtime.track->isMuted(false) != sourceMuted)
                 runtime.track->setMute(sourceMuted);
 
-            std::unordered_set<std::uint32_t> clipIds;
-            for (size_t j = 0; j < value.clipCount; ++j)
-            {
-                const auto& clipValue = value.clips[j];
-                clipIds.insert(clipValue.id);
-                const auto finish = clipValue.start + clipValue.length;
-                endTick = std::max(endTick, finish);
-                const tracktion::TimeRange range(timeAt(clipValue.start), timeAt(finish));
-                auto& target = runtime.clips[clipValue.id];
-                if (!target.clip)
-                    target.clip = runtime.track->insertMIDIClip(range, nullptr);
-                if (!target.clip)
-                    throw std::runtime_error("无法创建 MIDI 片段");
-                if (target.clip->getPosition().time != range)
-                    target.clip->setPosition({range, {}});
-                if (target.clip->getMidiChannel().getChannelNumber() != runtime.outputChannel())
-                    target.clip->setMidiChannel(te::MidiChannel(runtime.outputChannel()));
-                if (target.clip->isSendingBankChanges())
-                    target.clip->setSendingBankChanges(false);
-                target.replaceNotes(clipValue.notes, clipValue.noteCount, clipValue.start, clock, timingGeneration);
-                target.replaceControls({clipValue.controls, clipValue.controlCount}, clipValue.start, clock);
-            }
-            for (auto it = runtime.clips.begin(); it != runtime.clips.end();)
-            {
-                if (clipIds.contains(it->first))
-                    ++it;
-                else
-                {
-                    it->second.clip->removeFromParent();
-                    it = runtime.clips.erase(it);
-                }
-            }
+            replaceMidi(runtime, value, cache);
             std::unordered_set<std::uint32_t> audioIds;
             for (size_t j = 0; j < value.audioClipCount; ++j)
             {
@@ -2077,15 +2160,17 @@ struct ProjectEdit
 
         const auto instrument = id == 0;
         std::optional<BuiltinInstrument> fallback;
-        const bool remote = isolated && id!=0 && id==isolated->slot
-            && &runtime==(isolated->track==0 ? &master : &tracks.at(isolated->track));
-        auto plugin = remote ? edit->getPluginCache().createNewPlugin(slot_bridge::Insert::xmlTypeName,{})
+        const auto remote = std::ranges::find_if(isolated, [&](const auto& link) {
+            return id != 0 && id == link->slot && (link->track == 0 ? &runtime == &master
+                : tracks.contains(link->track) && &runtime == &tracks.at(link->track));
+        });
+        auto plugin = remote != isolated.end() ? edit->getPluginCache().createNewPlugin(slot_bridge::Insert::xmlTypeName,{})
                              : createPlugin(*edit, factory, path, instrument, builtin, effect, fallback, classUid);
-        if (remote)
+        if (remote != isolated.end())
         {
             auto* proxy = dynamic_cast<slot_bridge::Insert*>(plugin.get());
             if (!proxy || !state.isEmpty()) return false;
-            proxy->link = isolated;
+            proxy->link = *remote;
         }
         if (!plugin && !path.endsWithIgnoreCase(".vst3"))
             return false;
@@ -2523,11 +2608,12 @@ struct Recording : te::TransportControl::Listener, te::InputDeviceInstance::Cons
         }
     }
 
+    bool recordMPE{};
     void handleIncomingMidiMessage(const juce::MidiMessage& message, te::MPESourceID) override
     {
         if (midiChannel != 0 && message.getChannel() != midiChannel)
             return;
-        if (!message.isNoteOnOrOff() && !message.isController() && !message.isPitchWheel() && !message.isProgramChange())
+        if (!message.isNoteOnOrOff() && !message.isController() && !message.isPitchWheel() && !message.isProgramChange() && !(recordMPE && message.isChannelPressure()))
             return;
         auto* context = transport.getCurrentPlaybackContext();
         if (!context || !transport.isPlaying())
@@ -2891,12 +2977,14 @@ extern "C" __declspec(dllexport) const char* ma_slot_create(Session* s, unsigned
 {
     try
     {
-        if (!s->hosted || !slot || s->project->isolated) return nullptr;
+        if (!s->hosted || !slot || s->project->isolatedSlot(track,slot)) return nullptr;
         auto link=std::make_shared<slot_bridge::Link>(juce::String("Local\\BarStrideSlot-")+juce::Uuid().toString());
         if (!link->open(true)) return nullptr;
         link->track=track;
         link->slot=slot;
-        s->project->isolated=link;
+        // 多槽虚拟走带允许加载失败的槽保留等延迟干声。加载成功后用实际补偿覆盖。
+        link->fixedDelay=12*testBlock;
+        s->project->isolated.push_back(link);
         s->response=link->key;
         return s->response.toRawUTF8();
     }
@@ -2904,22 +2992,36 @@ extern "C" __declspec(dllexport) const char* ma_slot_create(Session* s, unsigned
 }
 
 // 旧子进程已退出，虚拟走带在两次回调之间重置通信队列，保留播放图和干声延迟线。
-extern "C" __declspec(dllexport) unsigned ma_slot_reset_worker(Session* s) noexcept
+extern "C" __declspec(dllexport) unsigned ma_slot_reset_worker_at(Session* s, unsigned track, unsigned slot) noexcept
 {
-    auto& link=s->project->isolated;
+    auto link=s->project->isolatedSlot(track,slot);
     if (!s->hosted || !link || !link->fixedDelay) return 0;
     auto& pipe=*link->data;
     pipe.ready=0;
     pipe.processed=0;
+    pipe.request=pipe.applied=pipe.rejected=0;
     for (auto& block:pipe.blocks) block.state=0;
     link->sent=0;
     ++link->restarts;
     return 1;
 }
 
-extern "C" __declspec(dllexport) unsigned ma_slot_ready(Session* s) noexcept
+extern "C" __declspec(dllexport) unsigned ma_slot_adjust(Session* s, unsigned track, unsigned slot,
+    unsigned generation, unsigned sequence, unsigned parameter, unsigned value) noexcept
 {
-    auto& link=s->project->isolated;
+    auto link=s->project->isolatedSlot(track,slot);
+    if (!link || value>1000000u || link->restarts!=generation || !sequence) return 0;
+    auto& pipe=*link->data;
+    if (!pipe.ready || pipe.request.load()!=pipe.applied.load() || sequence!=pipe.applied.load()+1) return 0;
+    pipe.parameter=parameter;
+    pipe.value=value;
+    pipe.request.store(sequence,std::memory_order_release);
+    return 1;
+}
+
+extern "C" __declspec(dllexport) unsigned ma_slot_ready_at(Session* s, unsigned track, unsigned slot) noexcept
+{
+    auto link=s->project->isolatedSlot(track,slot);
     if (!link || !link->data->ready.load()) return 0;
     const auto delay=link->data->delay.load();
     if (delay<testBlock || delay>=slot_bridge::history) return 0;
@@ -2969,6 +3071,15 @@ extern "C" __declspec(dllexport) unsigned ma_slot_run(Session* s,const wchar_t* 
                 ma_pump_messages();
                 if (WaitForSingleObject(link.event,25)==WAIT_FAILED) return 0;
                 continue;
+            }
+            const auto seq=data.request.load(std::memory_order_acquire);
+            if (seq!=data.applied.load())
+            {
+                auto* p=fx.externalParameter(data.parameter.load());
+                if (p) p->setValueNotifyingHost(static_cast<float>(data.value.load())/parameterScale);
+                else data.rejected=seq;
+                ma_pump_messages();
+                data.applied.store(seq,std::memory_order_release);
             }
             const auto size=b.length;
             const auto start=b.start;
@@ -3020,7 +3131,9 @@ static std::uint32_t setPlaybackProject(
         const auto* playback = transport.getCurrentPlaybackContext();
         const auto position = transport.isPlaying() && playback ? playback->getPosition() : transport.getPosition();
         const auto tick = timingChanged ? project.tickAt(position.inSeconds()) : 0.0;
-        const auto ready = project.replaceProject(values, count, clock);
+        // 初次建立播放上下文时填充序列，避免首个手势为未改动的片段再做一次排序。
+        te::BarStrideMidiTable cache;
+        const auto ready = project.replaceProject(values, count, clock, playback ? nullptr : &cache);
         if (timingChanged)
         {
             if (session->looping)
@@ -3037,10 +3150,50 @@ static std::uint32_t setPlaybackProject(
             })))
         {
             // 虚拟设备须在泵送消息前初始化播放图。VST3 需要它报告延迟，MIDI 轨也要预先接通键盘。
+            const juce::ScopedValueSetter scope(te::currentMidiTable, &cache);
             project.edit->dispatchPendingUpdatesSynchronously();
             transport.ensureContextAllocated();
         }
         return ready ? 1 : 2;
+    }
+    catch (...) { return 0; }
+}
+
+// 工作台已验证只有 MIDI 事件、乐句长度或片段位置变化。沿用当前路由和播放上下文。
+extern "C" __declspec(dllexport) std::uint32_t ma_refresh_midi(
+    Session* session, const TrackView* values, size_t count, ProjectClock clock) noexcept
+{
+    try
+    {
+        auto& project = *session->project;
+        if (session->playingDifference || session->recording || !project.clock.sameTiming(clock)
+            || project.tracks.size() != count)
+            return 0;
+        std::uint32_t audioEnd = 0;
+        for (const auto& value : std::span(values, count))
+        {
+            const auto it = project.tracks.find(value.id);
+            if (it == project.tracks.end() || it->second.audioClips.size() != value.audioClipCount
+                || it->second.clips.size() != value.clipCount)
+                return 0;
+            for (const auto& clip : std::span(value.audioClips, value.audioClipCount))
+            {
+                const auto item = it->second.audioClips.find(clip.id);
+                if (item == it->second.audioClips.end() || !item->second
+                    || item->second->getOriginalFile() != juce::File(juce::String(clip.path))
+                    || !item->second->getOriginalFile().existsAsFile())
+                    return 0;
+                audioEnd = std::max(audioEnd, clip.end);
+            }
+        }
+        project.endTick = audioEnd;
+        te::BarStrideMidiTable cache;
+        for (const auto& value : std::span(values, count))
+            project.replaceMidi(project.tracks.at(value.id), value, &cache);
+        const juce::ScopedValueSetter scope(te::currentMidiTable, &cache);
+        // Tracktion 把片段变更延后到定时器，发布播放修订前必须完成处理。
+        project.edit->dispatchPendingUpdatesSynchronously();
+        return 1;
     }
     catch (...) { return 0; }
 }
@@ -3551,8 +3704,8 @@ extern "C" __declspec(dllexport) const char* ma_midi_inputs(Session* session) no
     catch (...) { return nullptr; }
 }
 
-extern "C" __declspec(dllexport) std::uint32_t ma_midi_record_start(Session* session, std::uint32_t track,
-    std::uint32_t start, std::uint32_t countIn, const wchar_t* deviceId) noexcept
+extern "C" __declspec(dllexport) std::uint32_t ma_midi_record_start_v2(Session* session, std::uint32_t track,
+    std::uint32_t start, std::uint32_t countIn, const wchar_t* deviceId, std::uint32_t mpe) noexcept
 {
     try
     {
@@ -3610,7 +3763,8 @@ extern "C" __declspec(dllexport) std::uint32_t ma_midi_record_start(Session* ses
         if (!(*route)->setTarget(id, true, nullptr, 0))
             return 0;
         (*route)->setRecordingEnabled(id, true);
-        take->midiChannel = target->midiChannel;
+        take->recordMPE = mpe != 0;
+        take->midiChannel = mpe ? 0 : target->midiChannel;
         take->midiEvents.reserve(4096);
         (*route)->addConsumer(take.get());
         edit.clickTrackEmphasiseBars = true;
@@ -3645,7 +3799,7 @@ extern "C" __declspec(dllexport) const char* ma_midi_record_stop(Session* sessio
         const auto length = std::max(0LL, tick(end.inSeconds()) - start);
         if (length == 0)
             return "null";
-        juce::Array<juce::var> notes, controls;
+        juce::Array<juce::var> notes, controls, rawMPE;
         std::vector<std::tuple<long long, int, int>> ordered;
         std::map<std::pair<int, int>, std::pair<long long, int>> playing;
         const auto appendNote = [&](int pitch, const std::pair<long long, int>& held, long long finish) {
@@ -3665,6 +3819,13 @@ extern "C" __declspec(dllexport) const char* ma_midi_record_stop(Session* sessio
                 const auto position = tick(message.getTimeStamp()) - start;
                 if (position < 0 || position >= length)
                     continue;
+                if (take->recordMPE)
+                {
+                    const auto bytes=message.getRawData();
+                    rawMPE.add(juce::var(juce::Array<juce::var>{static_cast<int>(position), static_cast<int>(bytes[0]),
+                        static_cast<int>(bytes[1]), message.getRawDataSize()>2 ? static_cast<int>(bytes[2]) : 0}));
+                    if (message.isChannelPressure()) continue;
+                }
                 if (message.isNoteOnOrOff())
                 {
                     const auto key = std::pair{message.getChannel(), message.getNoteNumber()};
@@ -3703,6 +3864,7 @@ extern "C" __declspec(dllexport) const char* ma_midi_record_stop(Session* sessio
         data->setProperty("length", static_cast<int>(length));
         data->setProperty("notes", juce::var(notes));
         data->setProperty("controls", juce::var(controls));
+        if (take->recordMPE) data->setProperty("raw_mpe", juce::var(rawMPE));
         session->response = juce::JSON::toString(juce::var(data.get()), true);
         return session->response.toRawUTF8();
     }
@@ -3747,6 +3909,12 @@ extern "C" __declspec(dllexport) const char* ma_read_midi(const wchar_t* path) n
                 {
                     kind = "note_off";
                     value = message.getNoteNumber();
+                    extra = message.getVelocity();
+                }
+                else if (message.isChannelPressure())
+                {
+                    kind = "pressure";
+                    value = message.getChannelPressureValue();
                 }
                 else if (message.isController())
                 {
@@ -3824,7 +3992,11 @@ extern "C" __declspec(dllexport) std::uint32_t ma_seek(Session* session, double 
         if (!std::isfinite(tick) || tick < 0)
             return 0;
         session->clearLiveNotes();
-        if (auto& link=session->project->isolated) ++link->epoch;
+        for (auto& link : session->project->isolated)
+        {
+            link->epochInput=link->epochOutput=link->epochWet=0;
+            ++link->epoch;
+        }
         session->project->edit->getTransport().setPosition(session->project->timeAt(tick));
         return 1;
     }
@@ -4402,6 +4574,13 @@ extern "C" __declspec(dllexport) const char* ma_plugin_info(
             const auto set=[&](auto key, unsigned v){stats->setProperty(key,static_cast<juce::int64>(v));};
             set("worker_ready",shared.ready.load());set("restart_ack",link.restarts.load());
             set("sent",link.sent.load()); set("processed",shared.processed.load());
+            set("parameter_ack",shared.applied.load()); set("parameter_rejected",shared.rejected.load());
+            set("wet_frames",link.wetFrames.load()); set("wet_returns",link.returns.load());
+            set("fade_frames",link.fadeFrames.load()); set("raw_return_step_ppm",link.rawStep.load());
+            set("return_step_ppm",link.blendedStep.load());
+            set("longest_dry",link.maxDry.load()); set("invalid_frames",link.nonFinite.load());
+            set("epoch",link.epoch.load()); set("first_input",link.epochInput.load());
+            set("first_output",link.epochOutput.load()); set("first_wet",link.epochWet.load());
             set("dry_frames",link.missed.load()); set("queue_full",link.dropped.load());
             set("late_blocks",link.late.load()); set("latency_changes",shared.changes.load());
             set("max_process_us",shared.maxProcessUs.load()); set("slot_latency",shared.latency.load()); set("total_latency",link.fixedDelay);

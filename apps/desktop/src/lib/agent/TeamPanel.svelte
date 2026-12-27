@@ -1,6 +1,6 @@
 <script lang="ts">
   import { barStart, type Timeline, type Conversation, type StudioAction, type Track } from '../studio';
-  import type { TeamPart, AgentControl } from './controls';
+  import type { TeamPart, AgentControl, MergePick } from './controls';
   import { t } from '../i18n.svelte';
 
   let { conversation, tracks, timeline, profiles, selection, blocked, onAct }: {
@@ -23,8 +23,10 @@
     parts=[{role:'instrument',clip:0}]; explicit=true; appending=true;
   }
   let guidance=$state('');
+  let versionTitle=$state('');
   let refreshSlots=$state<number[]>([]);
   let preserve=$state<number[]>([]);
+  let manualPriority=$state<number[]>([]);
   let localSlot=$state<number>();
   let lo=$state(0),hi=$state(0);
   function editWindow(i:number,part:TeamPart) {
@@ -37,6 +39,8 @@
   let switchConnection = $state(false);
   let clearLimit = $state(false);
   let prompt = $state('');
+  let palette = $state('');
+  let distinct = $state(false);
   let first = $state(1);
   let last = $state(4);
   let budget = $state(24000);
@@ -71,17 +75,38 @@
     }
   }
   const control = (operation:AgentControl) => onAct({kind:'agent_control',operation});
-  const resume = (id:string,redo?:number) => control({op:'team_resume',id,redo,window:redo!=null&&redo===localSlot?[lo,hi]:undefined,...limits,guidance:redo==null?undefined:guidance.trim()||undefined,
+  let picks=$state<MergePick[]>([]);
+  let previewed=$state('');
+  const rebase=$derived({...limits,id:team?.id??'',revision:conversation.script_limits.revision,
+    selection:switchConnection?selection:undefined,token_budget:budget,clear_cost_budget:clearLimit,preserve,manual_priority:manualPriority.filter(i=>preserve.includes(i))});
+  const impact=$derived(previewed===JSON.stringify(rebase) && team?.rebase_preview?.revision===rebase.revision?team?.rebase_preview:null);
+  async function checkEdits(){
+    const key=JSON.stringify(rebase);
+    previewed='';
+    if(await control({op:'team_rebase',...rebase,preview:true,refresh:[]}))previewed=key;
+  }
+  const merge=$derived({id:team?.id??'', title:versionTitle.trim()||undefined,...limits,
+    selection:switchConnection?selection:undefined,token_budget:budget,clear_cost_budget:clearLimit,
+    ...picks[0],additional:picks.slice(1)});
+  const preview=$derived(!outdated && previewed===JSON.stringify(merge) && team?.merge_preview?.id===team?.id ? team?.merge_preview : null);
+  async function combine(check:boolean) {
+    const key=JSON.stringify(merge);
+    if (!picks.length || (!check && !preview?.ready)) return;
+    previewed='';
+    if (await control({op:'team_merge',...merge,preview:check}) && check) previewed=key;
+  }
+  const resume = (id:string,redo?:number) => control({op:'team_resume',id,redo,title:versionTitle.trim()||undefined,window:redo!=null&&redo===localSlot?[lo,hi]:undefined,...limits,guidance:redo==null?undefined:guidance.trim()||undefined,
     selection:switchConnection ? selection : undefined, token_budget:budget, clear_cost_budget:clearLimit});
-  $effect(()=>{ if(team?.token_budget) budget=team.token_budget; });
   let prior = $state('');
-  $effect(()=>{ if(team?.id && prior!==team.id) {prior=team.id; appending=false; reviewer=undefined; batch=team.batch_size??256; renders=team.render_budget??Math.max(12,team.renders+3); switchConnection=false; clearLimit=false; refreshSlots=[]; preserve=[]; localSlot=undefined; guidance='';} });
+  $effect(()=>{ if(team?.id && prior!==team.id) {prior=team.id; budget=team.token_budget; picks=[]; previewed=''; appending=false; reviewer=undefined; batch=team.batch_size??256; renders=team.render_budget??Math.max(12,team.renders+3); switchConnection=false; clearLimit=false; refreshSlots=[]; preserve=[]; manualPriority=[]; localSlot=undefined; guidance=''; versionTitle='';} });
 </script>
 
 {#if options.length || active}
   <details>
     <summary>多 Agent 协作 {#if team}· {t(states[team.status])}{/if}</summary>
     {#if active && team && !appending}
+      {#if team.title}<strong>{team.title}</strong>{/if}
+      {#if team.palette || team.distinct_instruments}<p>{team.palette ?? ''} {team.distinct_instruments ? t('配器声部音色不重复') : ''}</p>{/if}
       <p>{team.prompt} · {team.first_bar}–{team.last_bar} · {team.selection.connection ?? '—'} / {team.selection.model ?? '—'}</p>
       {#if team.status!=='running'}
         <label><input type="checkbox" bind:checked={switchConnection}/>续跑改用当前连接与模型</label>
@@ -92,6 +117,7 @@
       {#if outdated}
         <p>工程已改动。只勾选依据发生变化、允许重新制作的任务，系统会复查其余结果。</p>
       {:else if team.status==='ready'}
+        <label>{t('新版本名')}<input bind:value={versionTitle} maxlength="48" placeholder="可选"/></label>
         <input aria-label="返工说明" placeholder="返工说明" bind:value={guidance} maxlength="500"/>
       {/if}
       <section class="members">
@@ -128,6 +154,21 @@
                 <small>只替换完全落在范围内的音符，跨界延音保留。</small>
               {/if}
             {/if}
+            {#if !locked && (part.notes==null || localSlot===i)}
+              {@const donors=team.versions.filter(v=>v.measured && v.id && (v.changed.includes(i) || part.notes==null))}
+              {#if donors.length}
+                <label>{t('加入合并清单')}
+                  <select value="" disabled={blocked || picks.length>=64 || (part.notes!=null && (!Number.isInteger(lo) || !Number.isInteger(hi) || lo<0 || hi<=lo || hi>length))}
+                    onchange={e=>{
+                      if (e.currentTarget.value) picks.push({version:e.currentTarget.value,task:i,window:part.notes==null?undefined:[lo,hi]});
+                      e.currentTarget.value='';
+                    }}>
+                    <option value="">{t('选择版本')}</option>
+                    {#each donors as v}<option value={v.id}>{v.title || v.id}</option>{/each}
+                  </select>
+                </label>
+              {/if}
+            {/if}
             <button disabled={blocked || locked || (localSlot===i && (!Number.isInteger(lo) || !Number.isInteger(hi) || lo<0 || lo>=hi || hi>length))}
               onclick={()=>resume(team.id,i)}>{localSlot===i?t('重做此范围'):t('重做此声部')}</button>
           {/if}
@@ -140,10 +181,21 @@
           <button disabled={blocked || team.status==='running'} onclick={()=>control({op:'team_lock',id:team.id,track:id,locked:false})}>{t('解锁声部')} · #{id}</button>
         {/each}
       {/if}
+      {#if team.pass_usage.length}
+        <details>
+          <summary>{t('各轮开销')} · {team.pass_usage.length}</summary>
+          {#each team.pass_usage as pass}
+            <p>{pass.title || pass.id} · {pass.kind} · {pass.requests} {t('次请求')} · {pass.tokens} tokens · {t('渲染')} {pass.renders} · {t('失败')} {pass.failed} · ${pass.known_cost_usd.toFixed(4)} {pass.cost_usd==null?t('报价不完整'):''}</p>
+          {/each}
+        </details>
+      {/if}
       {#each team.billing as row}
         <p>{row.reviewer?t('独立复核'):t('制作')} · {row.connection ?? '—'} / {row.model ?? '—'} · {row.attempts} {t('次尝试')} · {row.requests} {t('次请求')}
           · {t('输入 / 输出 / 缓存读 / 写')} {[row.input,row.output,row.cache_read,row.cache_write].map(n=>n??'—').join(' / ')}
           · {row.cost_usd==null?t('报价不完整'):'$'+row.cost_usd.toFixed(4)}
+          · {row.tokens} tokens · {t('累计耗时')} {(row.elapsed_ms/1000).toFixed(1)} s
+          {#if row.failed} · {t('失败')} {row.failed}{/if}
+          {#if row.missing_usage} · {t('缺少用量回执')} {row.missing_usage}{/if}
           {#if row.interrupted} · {t('中断')} {row.interrupted}{/if}</p>
       {/each}
       {#if team.meter}
@@ -152,7 +204,7 @@
           {#if !cc.declared}<p>#{cc.track} · {cc.controller} · {t('当前音源尚未声明支持，请试听确认')}</p>{/if}
         {/each}
         {#each m.overlaps ?? [] as hit}
-          <p>{t('同音或邻音重叠')} · {hit.bar} · #{hit.first.track} ({hit.first.pitch}) / #{hit.second.track} ({hit.second.pitch}) · {hit.overlap_ticks} ticks</p>
+          <p>{t(hit.together && hit.interval===0?'同起同音':'同音或邻音重叠')} · {hit.bar} {hit.in_review_window===false?t('抽测窗外'):''} · #{hit.first.track} ({hit.first.pitch}) / #{hit.second.track} ({hit.second.pitch}) · {hit.overlap_ticks} ticks</p>
         {/each}
         {#each m.track_gains ?? [] as gain}
           <p>#{gain.track} · {gain.before_db} → {gain.after_db} dB (Δ {gain.delta_db} dB)</p>
@@ -171,6 +223,8 @@
         <p>追加到当前待审作品，配器和混音影响整轨。沿用现有模型和累计预算。</p>
       {:else}
       <textarea aria-label="共同制作目标" placeholder="共同制作目标" bind:value={prompt} maxlength="2400"></textarea>
+      <input aria-label="共同音色方向" placeholder="共同音色方向" maxlength="500" bind:value={palette} />
+      <label><input type="checkbox" bind:checked={distinct} />配器声部音色不重复</label>
       <div>
         <label>起始小节 <input type="number" min="1" bind:value={first}/></label>
         <label>结束小节 <input type="number" min={first} max={first+127} bind:value={last}/></label>
@@ -241,10 +295,23 @@
       {#if active && team && appending}
         <button onclick={()=>appending=false}>返回复核</button>
         <button disabled={parts.length>=16} onclick={()=>parts.push({role:'mix',clip:0})}>添加成员</button>
-        <button disabled={blocked || outdated || invalid || team.status!=='ready'} onclick={()=>control({op:'team_resume',id:team.id,append:assignments,...limits,selection:switchConnection?selection:undefined,token_budget:budget,clear_cost_budget:clearLimit})}>开始下一轮</button>
+        <button disabled={blocked || outdated || invalid || team.status!=='ready'} onclick={()=>control({op:'team_resume',id:team.id,title:versionTitle.trim()||undefined,append:assignments,...limits,selection:switchConnection?selection:undefined,token_budget:budget,clear_cost_budget:clearLimit})}>开始下一轮</button>
       {:else if active && team}
         {#if outdated}
-          <button disabled={blocked} onclick={()=>control({op:'team_rebase',...limits,id:team.id,revision:conversation.script_limits.revision,selection:switchConnection ? selection : undefined,token_budget:budget,clear_cost_budget:clearLimit,preserve,refresh:[...refreshSlots].sort((a,b)=>a-b)})}>复查并接续</button>
+          <button disabled={blocked} onclick={checkEdits}>{t('检查手改影响')}</button>
+          {#if impact}
+            {#each impact.note_conflicts as conflict}
+              <label>
+                <input type="checkbox" value={conflict.task} bind:group={manualPriority} onchange={()=>queueMicrotask(()=>void checkEdits())} disabled={blocked || !conflict.can_keep || !preserve.includes(conflict.task)}/>
+                #{conflict.task} · {t('手工音优先')} · {t('移除重叠候选音')} {conflict.candidate_notes_removed} · {t('手工音编号')} {conflict.manual_note_ids.join(', ')}
+              </label>
+            {/each}
+            {#each impact.conflicts as c}<p>{c.reason}</p>{/each}
+            <p>{t('需授权重做')} · {impact.changed.join(', ') || '—'} · {t('含后继任务')} · {impact.refresh.join(', ') || '—'}</p>
+            <p>{impact.requests} {t('次请求')} · {t('剩余预算')} {impact.remaining_tokens} tokens · {t('渲染')} {impact.remaining_renders??'—'}</p>
+            <button disabled={blocked || !impact.ready} onclick={()=>refreshSlots=[...impact.changed]}>{t('选中需授权的任务')}</button>
+          {/if}
+          <button disabled={blocked || !impact?.ready} onclick={()=>control({op:'team_rebase',...rebase,refresh:[...refreshSlots].sort((a,b)=>a-b)})}>复查并接续</button>
         {:else if team.status==='paused'}
           <button disabled={blocked} onclick={()=>resume(team.id)}>继续未完成任务</button>
         {:else if team.status==='ready'}
@@ -253,12 +320,34 @@
           <button disabled={blocked} onclick={()=>control({op:'team_goal',id:team.id})}>生成整曲制作存档</button>
           <button disabled={blocked} onclick={()=>control({op:'team_stage',id:team.id})}>合并到待审候选</button>
         {/if}
+        {#if !outdated && team.status==='ready' && picks.length}
+          <section>
+            <strong>{t('合并清单')} · {picks.length} / 64</strong>
+            {#each picks as pick,i}
+              <div>
+                <span>#{pick.task} · {team.versions.find(v=>v.id===pick.version)?.title || pick.version} · {pick.window?.join('–') ?? t('完整任务')}</span>
+                <button disabled={blocked} onclick={()=>picks.splice(i,1)}>{t('保留当前版')}</button>
+                {#each preview?.conflicts.filter(c=>c.index===i)??[] as conflict}<small>{conflict.reason}</small>{/each}
+              </div>
+            {/each}
+            <button disabled={blocked} onclick={()=>combine(true)}>{t('检查冲突和预算')}</button>
+            {#if preview}
+              {#each preview.conflicts.filter(c=>c.index==null) as c}<p>{c.reason}</p>{/each}
+              <p>{t('重新制作')} · {preview.refresh.join(', ') || '—'} · {preview.requests} {t('次请求')} · {t('抽测小节')} {preview.windows.map(w=>w.join('–')).join(' / ')}</p>
+              <p>{t('剩余预算')} · {preview.remaining_tokens} tokens · {t('渲染')} {preview.remaining_renders??'—'} · {preview.cost_unknown?t('报价不完整'):preview.remaining_usd==null?'—':'$'+preview.remaining_usd.toFixed(4)}</p>
+              <button disabled={blocked || !preview.ready} onclick={()=>combine(false)}>{t('合并并复核')}</button>
+            {/if}
+          </section>
+        {/if}
         {#if team.can_restore && team.status!=='running'}
           <details>
             <summary>{t('历史版本')} · {team.versions.length}</summary>
             {#each team.versions as version,i}
               <div>
-                <span>{team.versions.length-i} · {version.tasks} {t('制作任务数')} · {version.summary}</span>
+                <span>{version.title || team.versions.length-i} · {version.tasks} {t('制作任务数')} · {version.summary}</span>
+                {#if version.changed.length}<small>{t('结果不同的任务')} {version.changed.join(' / ')}</small>{/if}
+                <button disabled={blocked || !version.id} aria-pressed={version.pinned}
+                  onclick={()=>control({op:'team_pin',id:team.id,version:version.id,pinned:!version.pinned})}>{version.pinned?t('取消固定'):t('固定此版')}</button>
                 <button disabled={blocked} onclick={()=>control({op:'team_restore',id:team.id,version:version.id})}>{version.measured?t('恢复此版'):t('恢复并复核')}</button>
               </div>
             {/each}
@@ -268,7 +357,7 @@
       {:else}
         <button disabled={parts.length>=(explicit?256:16)} onclick={()=>parts.push({role:'bass',clip:0})}>添加成员</button>
         <button disabled={blocked || invalid || !prompt.trim() || !budget || !first || !last || !selection.model}
-          onclick={()=>control({op:'team_start',plan:{...limits,revision:conversation.script_limits.revision,prompt,first_bar:first,last_bar:last,parts:assignments,selection,token_budget:budget}})}>开始协作</button>
+          onclick={()=>control({op:'team_start',plan:{...limits,revision:conversation.script_limits.revision,prompt,palette:palette.trim()||undefined,distinct_instruments:distinct,first_bar:first,last_bar:last,parts:assignments,selection,token_budget:budget}})}>开始协作</button>
       {/if}
     </div>
   </details>

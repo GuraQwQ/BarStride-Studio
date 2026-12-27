@@ -32,7 +32,7 @@ type InstrumentFallback = unsafe extern "C" fn(Handle, u32) -> u32;
 type Play = unsafe extern "C" fn(Handle, u32, f64) -> u32;
 type InputRoutes = unsafe extern "C" fn(Handle, *const [u32; 5], usize, *const u16, u32, u32, u32) -> u32;
 type RecordStart = unsafe extern "C" fn(Handle, u32, f64, u32, *const u16) -> u32;
-type MidiRecordStart = unsafe extern "C" fn(Handle, u32, u32, u32, *const u16) -> u32;
+type MidiRecordStart = unsafe extern "C" fn(Handle, u32, u32, u32, *const u16, u32) -> u32;
 type SetMetronome = unsafe extern "C" fn(Handle, u32) -> u32;
 type ReadWav = unsafe extern "C" fn(*const u16, *mut u32) -> u64;
 type ReadMidi = unsafe extern "C" fn(*const u16) -> *const c_char;
@@ -83,6 +83,64 @@ struct ClipView {
     note_count: usize,
     controls: *const MidiControlView,
     control_count: usize,
+}
+
+// 原生节点只能回查片段内事件。仅回填持续控制状态，不重放换音色、开关音键或任意参数消息。
+fn expression_lanes(song:&Song,track:&super::song::Track)
+    ->std::collections::BTreeMap<super::song::MidiController,Vec<(u32,u32)>> {
+    use super::song::MidiController::{Cc,PitchBend};
+    let mut lanes=std::collections::BTreeMap::new();
+    if track.clips.len()>1 {
+        for clip in &track.clips {
+            for event in &song.pattern(clip).midi_controls {
+                if matches!(event.controller,Cc(1|7|10|11|64|67|74)|PitchBend){
+                    lanes.entry(event.controller).or_insert_with(Vec::new).push((clip.start+event.tick,event.value));
+                }
+            }
+        }
+        for lane in lanes.values_mut(){
+            // 与 Song::controller_before 一样，同刻采用工程顺序中最后一条。
+            lane.sort_by_key(|v|v.0);
+            lane.dedup_by(|next,prior|{
+                if next.0!=prior.0{return false;}
+                *prior=*next;
+                true
+            });
+        }
+    }
+    lanes
+}
+
+// 只在 RPN 已取消选择时恢复弯音范围。
+fn bend_ranges(song:&Song,track:&super::song::Track)->Vec<(u32,Option<[u8;2]>)>{
+    use super::song::MidiController::Cc;
+    let mut changes=Vec::new();
+    for clip in &track.clips {
+        for e in &song.pattern(clip).midi_controls {
+            if e.controller.parameter_message() || e.controller==Cc(121) {
+                changes.push((clip.start+e.tick,e));
+            }
+        }
+    }
+    changes.sort_by_key(|(tick,_)|*tick);
+    let mut ranges=Vec::new();
+    let mut selector=[127,127];
+    let mut value=None;
+    for (tick,event) in changes {
+        let v=event.value as u8;
+        match event.controller {
+            Cc(101)=>selector[0]=v,
+            Cc(100)=>selector[1]=v,
+            Cc(98|99)=>selector=[128,128],
+            Cc(6) if selector==[0,0]=>value=Some([v,0]),
+            Cc(38) if selector==[0,0]=>if let Some(ref mut pair)=value { pair[1]=v.min(99); },
+            Cc(96|97) if selector==[0,0]=>value=None,
+            Cc(121)=>{value=None;selector=[127,127];}
+            _=>()
+        }
+        ranges.push((tick,if selector==[127,127]{value}else{None}));
+    }
+    ranges
 }
 
 #[repr(C)]
@@ -268,6 +326,10 @@ pub struct MidiTake {
     pub length: u32,
     pub notes: Vec<Note>,
     pub controls: Vec<MidiControlEvent>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub raw_mpe:Vec<[u32;4]>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub curves:Vec<super::mpe::Expression>,
 }
 
 #[derive(serde::Deserialize)]
@@ -574,7 +636,7 @@ impl Engine {
             let record_start = *library.get(b"ma_record_start")?;
             let record_stop = *library.get(b"ma_finish_recording")?;
             let midi_inputs = *library.get(b"ma_midi_inputs")?;
-            let midi_record_start = *library.get(b"ma_midi_record_start")?;
+            let midi_record_start = *library.get(b"ma_midi_record_start_v2")?;
             let midi_record_stop = *library.get(b"ma_midi_record_stop")?;
             let set_metronome = *library.get(b"ma_set_metronome")?;
             let read_wav = *library.get(b"ma_read_wav")?;
@@ -736,6 +798,14 @@ impl Engine {
 
     pub fn set_project(&self, song: &Song) -> Result<()> {
         self.set_playback_project(song, false)
+    }
+
+    pub(super) fn refresh_midi(&self, song:&Song)->Result<()> {
+        let update=unsafe{self._dll.get::<Project>(b"ma_refresh_midi")?};
+        let applied=self.with_tracks(song,|tracks,clock|unsafe{
+            update(self.handle.as_ptr(),tracks.as_ptr(),tracks.len(),clock)
+        })?;
+        ensure(applied==1,"播放图需要完整同步")
     }
 
     pub(super) fn set_playback_project(&self, song: &Song, difference: bool) -> Result<()> {
@@ -1036,11 +1106,48 @@ impl Engine {
                     audio_paths.push(wide(&path));
                     audio_clips.push(clip);
                 }
-                let controls: Vec<Vec<_>> = track.clips.iter().map(|clip| {
-                    song.pattern(clip).midi_controls.iter().map(|event| MidiControlView {
-                        tick: event.tick, controller: event.controller.number(), value: event.value,
-                    }).collect()
-                }).collect();
+                let mpe=super::mpe::enabled(song,track);
+                let lanes=expression_lanes(song,track);
+                let ranges=if track.clips.len()>1 {bend_ranges(song,track)}else{vec![]};
+                // shortcut: 极密集重叠时只补片首，原事件仍完整播放。改用轨级控制节点后可移除此限制。
+                let mut extra=0usize;
+                let full_chase=lanes.values().all(|lane|track.clips.iter().all(|c|{
+                    let end=c.start+song.pattern(c).length;
+                    extra=extra.saturating_add(lane.partition_point(|e|e.0<end)-lane.partition_point(|e|e.0<c.start));
+                    extra<=1_000_000
+                }));
+                if !full_chase {eprintln!("轨道 #{} 的重叠表情过密，仅在片段起点追溯，跳转请核听",track.id);}
+                // MPE 轨共用一组成员通道。将重叠片段的事件合成一个只读播放节点，保留工程片段身份。
+                let controls:Vec<Vec<_>>=if mpe {
+                    // FourOsc 已直接设置低区，重复发送 RPN 会让正在演奏的成员失声。
+                    vec![super::mpe::messages(song,track,track.instrument.is_some())?.into_iter().map(|(tick,[status,a,b])|
+                        MidiControlView{tick,controller:0x10000|status as u32,value:a as u32|((b as u32)<<8)}).collect()]
+                }else{track.clips.iter().map(|clip| {
+                    let events=&song.pattern(clip).midi_controls;
+                    let n=ranges.partition_point(|(at,_)|*at<clip.start);
+                    let inherited=ranges[..n].last().and_then(|(_,v)|*v)
+                        .filter(|_|!events.iter().take_while(|e|e.tick==0).any(|e|e.controller.parameter_message()))
+                        .map(|[semi,cents]|MidiControlEvent::bend_range(0,semi,cents));
+                    let mut controls=Vec::new();
+                    for (key,lane) in &lanes {
+                        let n=lane.partition_point(|e|e.0<clip.start);
+                        let end=clip.start+song.pattern(clip).length;
+                        if n>0 && lane.get(n).is_none_or(|e|e.0!=clip.start) {
+                            controls.push(MidiControlView{tick:0,controller:key.number(),value:lane[n-1].1});
+                        }
+                        // 同轨重叠时，前段结束后仍须能从后段节点追到交叠处的最后一次变化。
+                        if !full_chase {continue;}
+                        for &(tick,value) in lane[n..].iter().take_while(|e|e.0<end){
+                            controls.push(MidiControlView{tick:tick-clip.start,controller:key.number(),value});
+                        }
+                    }
+                    let real=|event:&MidiControlEvent|MidiControlView{
+                        tick:event.tick,controller:event.controller.number(),value:event.value,
+                    };
+                    let mut all:Vec<_>=inherited.iter().flatten().map(real).chain(controls).chain(events.iter().filter(|e|!full_chase || !lanes.contains_key(&e.controller)).map(real)).collect();
+                    if !lanes.is_empty(){all.sort_by_key(|e|e.tick);}
+                    all
+                }).collect()};
                 Ok(TrackBacking {
                     sends: track.sends.iter().map(|s| SendView {
                         bus: s.bus, db: s.db, tap: s.tap,
@@ -1056,10 +1163,10 @@ impl Engine {
                             let pattern = song.pattern(c);
                             ClipView {
                                 id: c.id,
-                                start: c.start,
-                                length: pattern.length,
+                                start: if mpe {0}else{c.start},
+                                length: if mpe {track.clips.iter().map(|c|c.start+song.pattern(c).length).max().unwrap_or(0)} else {pattern.length},
                                 notes: pattern.notes.as_ptr(),
-                                note_count: pattern.notes.len(),
+                                note_count: if mpe {0}else{pattern.notes.len()},
                                 controls: controls.as_ptr(),
                                 control_count: controls.len(),
                             }
@@ -1267,10 +1374,11 @@ impl Engine {
         start: u32,
         count_in: u32,
         device: &str,
+        mpe:bool,
     ) -> Result<()> {
         let device = wide_text(Some(device));
         let result = unsafe {
-            (self.midi_record_start)(self.handle.as_ptr(), track, start, count_in, device.as_ptr())
+            (self.midi_record_start)(self.handle.as_ptr(), track, start, count_in, device.as_ptr(),u32::from(mpe))
         };
         match result {
             1 => Ok(()),
@@ -1619,6 +1727,10 @@ impl Engine {
 
     pub(super) fn check_samples(&self, track: &super::song::Track, path:&Path) -> bool {
         let builtin = track.builtin_preset.map_or(track.builtin_instrument as u32, |preset| preset as u32);
+        self.check_sample_id(builtin,path)
+    }
+
+    pub(super) fn check_sample_id(&self,builtin:u32,path:&Path)->bool {
         unsafe { (self.check_factory_samples)(builtin, wide(path).as_ptr()) == 1 }
     }
 
@@ -1676,13 +1788,17 @@ impl Engine {
         let create=unsafe{self._dll.get::<unsafe extern "C" fn(Handle,u32,u32)->*const c_char>(b"ma_slot_create")?};
         native_response(unsafe{create(self.handle.as_ptr(),track,slot)},"无法建立隔离槽缓冲区")
     }
-    pub(super) fn reset_slot_worker(&self)->Result<()>{
-        let reset=unsafe{self._dll.get::<unsafe extern "C" fn(Handle)->u32>(b"ma_slot_reset_worker")?};
-        ensure(unsafe{reset(self.handle.as_ptr())}==1,"隔离效果队列重置失败")
+    pub(super) fn reset_slot_worker(&self,track:u32,slot:u32)->Result<()>{
+        let reset=unsafe{self._dll.get::<unsafe extern "C" fn(Handle,u32,u32)->u32>(b"ma_slot_reset_worker_at")?};
+        ensure(unsafe{reset(self.handle.as_ptr(),track,slot)}==1,"隔离效果队列重置失败")
     }
-    pub(super) fn slot_ready(&self)->Result<bool>{
-        let ready=unsafe{self._dll.get::<unsafe extern "C" fn(Handle)->u32>(b"ma_slot_ready")?};
-        Ok(unsafe{ready(self.handle.as_ptr())}!=0)
+    pub(super) fn slot_adjust(&self,track:u32,slot:u32,generation:u32,sequence:u32,parameter:u32,value:u32)->Result<()>{
+        let adjust=unsafe{self._dll.get::<unsafe extern "C" fn(Handle,u32,u32,u32,u32,u32,u32)->u32>(b"ma_slot_adjust")?};
+        ensure(unsafe{adjust(self.handle.as_ptr(),track,slot,generation,sequence,parameter,value)}==1,"隔离效果未就绪或参数回执尚未返回")
+    }
+    pub(super) fn slot_ready(&self,track:u32,slot:u32)->Result<bool>{
+        let ready=unsafe{self._dll.get::<unsafe extern "C" fn(Handle,u32,u32)->u32>(b"ma_slot_ready_at")?};
+        Ok(unsafe{ready(self.handle.as_ptr(),track,slot)}!=0)
     }
     pub(super) fn slot_run(&self,key:&str,path:&str,uid:&str,state:Option<&str>,params:&[[u32;2]])->Result<()> {
         let run=unsafe{self._dll.get::<unsafe extern "C" fn(Handle,*const u16,*const u16,*const u16,*const u16,*const u32,usize)->u32>(b"ma_slot_run")?};

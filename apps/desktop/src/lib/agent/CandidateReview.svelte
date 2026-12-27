@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { auditionNames, auditionSource, barSpan, beatPosition } from '../studio';
+  import { invoke } from '@tauri-apps/api/core';
+  import { barNumber, auditionNames, auditionSource, barSpan, beatPosition } from '../studio';
   import type { Candidate, CandidateEdit, CandidateGroup, Conversation, Snapshot, StudioAction, Track, Transport, Timeline } from '../studio';
   import BrandMark from '../ui/BrandMark.svelte';
   import Icon from '../ui/Icon.svelte';
@@ -50,6 +51,43 @@
   let redoStyle = $state<import('./controls').ArrangementStyle>('arpeggiated');
   const enabled = $derived(candidate.groups.filter((group) => group.enabled));
   const canApply = $derived(!busy && candidate.fresh && enabled.length > 0);
+  let matched=$state<AudioContext>();
+  let matchError=$state('');
+  let matchBar=$state<number>();
+  const startBar=$derived(barNumber(auditionConfig?.start ?? enabled[0]?.start ?? 0,timeline));
+  function stopMatched(){
+    void matched?.close();
+    matched=undefined;
+  }
+  $effect(()=>{
+    void candidate.reviewId;
+    void candidate.variant;
+    void transport.playing;
+    return stopMatched;
+  });
+  async function listenMatched(){
+    if(matched){stopMatched();return;}
+    if(!candidate.reviewId)return;
+    matchError='';
+    const ctx=matched=new AudioContext();
+    try{
+      const wav=await invoke<ArrayBuffer>('studio_matched_variants',{review:candidate.reviewId,firstBar:matchBar??startBar});
+      if(ctx!==matched)return;
+      const header=new DataView(wav);
+      const split=12+header.getUint32(0,true), offset=header.getFloat64(4,true);
+      const clips=await Promise.all([wav.slice(12,split),wav.slice(split)].map(w=>ctx.decodeAudioData(w)));
+      if(ctx!==matched)return;
+      let at=ctx.currentTime;
+      for (const [i,buffer] of clips.entries()){
+        const node=ctx.createBufferSource();
+        node.buffer=buffer;
+        node.connect(ctx.destination);
+        if(i===1)node.onended=()=>{if(ctx===matched)stopMatched()};
+        node.start(at,offset);
+        at+=buffer.duration-offset+0.25;
+      }
+    }catch(e){if(ctx===matched){matchError=String(e);stopMatched()}}
+  }
   const canAudition = $derived(canApply && transport.deviceReady);
   const source = $derived(auditionSource(audition));
   const auditionSolo = $derived(Boolean(auditionConfig?.solo));
@@ -76,6 +114,14 @@
         {#each candidate.variants as variant (variant.id)}<option value={variant.id}>{variant.title}</option>{/each}
       </select>
     </label>
+  {/if}
+  {#if candidate.variants.length===2}
+    <label class="variant">对比小节
+      <input type="number" min="1" max="65536" style="width:5em" placeholder={String(startBar)} bind:value={matchBar} disabled={!!matched}/>
+      <button type="button" disabled={!matched && (!canApply || transport.playing || agentRunning || !candidate.reviewId)}
+        onclick={listenMatched}>{matched?'停止对比':'等响试听 A → B'}</button>
+    </label>
+    {#if matchError}<p role="alert">{matchError}</p>{/if}
   {/if}
   {#if inline}<CandidateThumbnail {candidate} {tracks} tick={transport.tick} {timeline} loopRange={auditionConfig} />{/if}
   {#if instrumentChanges.length && !comparing}<CandidateInstruments changes={instrumentChanges} />{/if}

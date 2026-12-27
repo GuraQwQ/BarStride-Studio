@@ -32,7 +32,7 @@ struct Request {
     files: u64,
     mode: Mode,
     device: Option<crate::studio::devices::DeviceConfig>,
-    isolated: Option<(u32, u32)>,
+    isolated: Vec<(u32, u32)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -53,9 +53,14 @@ enum Work {
 struct SlotWorker {
     input: fs::File,
     sequence: u64,
+    parameter_sent: u32,
     reloading: Option<Instant>,
     child: Child,
-    _lease: fs::File,
+    track: u32,
+    slot: u32,
+    last_progress: Instant,
+    routed: bool,
+    load_error: Option<&'static str>,
 }
 impl SlotWorker {
     fn spawn(folder: &Path, input: &mut fs::File) -> Result<Child> {
@@ -69,8 +74,21 @@ impl SlotWorker {
             .spawn()?)
     }
 
+    fn adjust(&mut self, engine:&Engine, folder:&Path)->Result<()> {
+        let path=folder.join(format!("parameter-{}-{}.json",self.track,self.slot));
+        let file=match fs::File::open(path) {
+            Ok(f)=>f, Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(()), Err(e)=>return Err(e.into())
+        };
+        let (generation,seq,id,value):(u32,u32,u32,u32)=serde_json::from_reader(file.take(128))?;
+        if u64::from(generation)==self.sequence && seq>self.parameter_sent {
+            engine.slot_adjust(self.track,self.slot,generation,seq,id,value)?;
+            self.parameter_sent=seq;
+        }
+        Ok(())
+    }
+
     fn poll_restart(&mut self, engine: &Engine, folder: &Path) -> Result<()> {
-        let Ok(file) = fs::File::open(folder.join("restart.json")) else {
+        let Ok(file) = fs::File::open(folder.join(format!("restart-{}-{}.json", self.track, self.slot))) else {
             return Ok(());
         };
         let seq: u64 = serde_json::from_reader(file.take(64))?;
@@ -85,9 +103,11 @@ impl SlotWorker {
             }
             return Ok(());
         }
-        engine.reset_slot_worker()?;
+        engine.reset_slot_worker(self.track,self.slot)?;
         self.sequence = seq;
+        self.parameter_sent=0;
         self.child = Self::spawn(folder, &mut self.input)?;
+        self.load_error=None;
         self.reloading = Some(Instant::now());
         Ok(())
     }
@@ -120,6 +140,7 @@ fn start_slot(
     folder: &Path,
     track: u32,
     slot: u32,
+    allow_dry: bool,
 ) -> Result<SlotWorker> {
     let (effects, params, automation, lanes) = if track == 0 {
         (
@@ -173,26 +194,32 @@ fn start_slot(
         state: fx.state.take(),
         parameters,
     };
-    let lease = fs::File::create_new(folder.join("slot-owner"))?;
-    lease.try_lock()?;
     let mut input = tempfile::tempfile_in(folder)?;
     serde_json::to_writer(&mut input, &Work::Slot(req))?;
     let child = SlotWorker::spawn(folder, &mut input)?;
     let mut worker = SlotWorker {
         input,
         sequence: 0,
+        parameter_sent:0,
         reloading: None,
         child,
-        _lease: lease,
+        track,slot,last_progress:Instant::now(),routed:false,load_error:None,
     };
     let start = Instant::now();
-    while !engine.slot_ready()? {
+    while !engine.slot_ready(track,slot)? {
         ensure(!folder.join("stop-slot").is_file(),"已取消隔离槽加载")?;
-        ensure(
-            worker.child.try_wait()?.is_none(),
-            "隔离槽加载失败，请核对双声道布局、参数和插件状态",
-        )?;
-        ensure(start.elapsed() < Duration::from_secs(15), "隔离槽加载超时")?;
+        let failed=if worker.child.try_wait()?.is_some(){
+            Some("隔离槽加载失败，请核对双声道布局、参数和插件状态")
+        } else if start.elapsed()>=Duration::from_secs(15){
+            worker.child.kill()?;
+            worker.child.wait()?;
+            Some("隔离槽加载超时")
+        } else {None};
+        if let Some(reason)=failed {
+            ensure(allow_dry,reason)?;
+            worker.load_error=Some(reason);
+            break;
+        }
         std::thread::sleep(Duration::from_millis(10));
     }
     Ok(worker)
@@ -254,9 +281,19 @@ pub fn run_export_worker() -> Result<()> {
         u32::from(mode != Mode::Listen),
         Some(folder.clone()),
     )?;
-    let slot = isolated
-        .map(|(t, s)| start_slot(&engine, &mut source, &folder, t, s).map(|worker| (t, s, worker)))
-        .transpose()?;
+    let _lease = if isolated.is_empty() {None} else {
+        let lease=fs::File::create_new(folder.join("slot-owner"))?;
+        lease.try_lock()?;
+        Some(lease)
+    };
+    let mut slots=Vec::new();
+    let allow_dry=mode==Mode::Virtual && isolated.len()>1;
+    for (track,slot) in isolated {
+        slots.push(start_slot(&engine,&mut source,&folder,track,slot,allow_dry)?);
+        // 逐槽加载的时限独立计算，主图建好前也要向宿主回报进度。
+        writeln!(fs::OpenOptions::new().create(true).append(true).open(folder.join("progress"))?,"loaded {track} {slot}")?;
+    }
+    ensure(!allow_dry || slots.iter().any(|s|s.load_error.is_none()),"全部隔离槽加载失败，请核对插件")?;
     let _inputs = engine.render_inputs(&source)?;
     if mode != Mode::File {
         ensure(
@@ -270,7 +307,7 @@ pub fn run_export_worker() -> Result<()> {
             options.start,
             device,
             mode == Mode::Virtual,
-            slot,
+            slots,
         );
     }
     engine.start_render(&source, &file, &mut options)?;
@@ -346,7 +383,7 @@ fn probe_graph(
     start: u32,
     device: Option<crate::studio::devices::DeviceConfig>,
     virtual_transport: bool,
-    mut isolated: Option<(u32, u32, SlotWorker)>,
+    mut isolated: Vec<SlotWorker>,
 ) -> Result<()> {
     engine.set_project(song)?;
     let latencies = || -> Result<Vec<_>> {
@@ -371,7 +408,10 @@ fn probe_graph(
                 Ok((
                     track,
                     slot,
-                    info["latencySamples"].as_i64().ok_or("插件未回报延迟")?,
+                    if info["isolation"].is_object() {
+                        if info["isolation"]["worker_ready"]==1 {info["isolation"]["slot_latency"].as_i64().ok_or("插件未回报延迟")?}
+                        else {-1}
+                    } else {info["latencySamples"].as_i64().ok_or("插件未回报延迟")?},
                 ))
             })
             .collect()
@@ -416,40 +456,40 @@ fn probe_graph(
     let mut max_us = 0u128;
     let mut overruns = 0u32;
 
-    // 只有最后一次定位有意义。命令和回执独立原子替换，不在音频回调里读文件。
-    let mut acknowledged = 0u64;
+    // 定位回执随走带进度一同返回，避免 Windows 上替换正被读取的回执文件。
+    let acknowledged = std::cell::Cell::new(0u64);
     let mut origin = start;
     let timing = song.timing();
     let mut pending: Option<(u64, u32, Instant)> = None;
     let tolerance = device.as_ref().map_or(0.03, |d| {
         f64::from(d.buffer_size.max(1)) / f64::from(d.sample_rate.max(1)) + 0.025
     });
-    let mut seek = |pending: &mut Option<(u64, u32, Instant)>| -> Result<Option<u32>> {
+    let seek = |pending: &mut Option<(u64, u32, Instant)>| -> Result<Option<u32>> {
         // Tracktion 把定位排到下一音频块，不能把旧位置视为回跳后的进度。
         if let Some((sequence, tick, sent)) = *pending {
             let elapsed = sent.elapsed().as_secs_f64();
             ensure(elapsed < 5., "隔离播放头未完成定位")?;
             let delta = timing.seconds(engine.status().tick as u32) - timing.seconds(tick);
             if delta >= 0. && delta <= elapsed + tolerance && elapsed >= tolerance {
-                crate::project::write_file(&folder.join("ack.json"), |f| {
-                    serde_json::to_writer(f, &sequence)?;
-                    Ok(())
-                })?;
-                acknowledged = sequence;
+                acknowledged.set(sequence);
                 *pending = None;
                 return Ok(Some(tick));
             }
             return Ok(None);
         }
-        let file = match fs::File::open(folder.join("seek.json")) {
+        let mut file = match fs::File::open(folder.join("seek")) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        let (sequence, tick): (u64, u32) = serde_json::from_reader(file.take(128))?;
-        if sequence <= acknowledged {
-            return Ok(None);
-        }
+        // 每个请求由一个写端追加。只采纳最后一个以换行结束的完整记录。
+        let len=file.metadata()?.len();
+        file.seek(std::io::SeekFrom::Start(len.saturating_sub(128)))?;
+        let mut buf=String::new();
+        file.take(256).read_to_string(&mut buf)?;
+        let Some(line)=buf.rsplit_once('\n').and_then(|(rows,_)|rows.lines().last()) else {return Ok(None)};
+        let (sequence,tick):(u64,u32)=serde_json::from_str(line)?;
+        if sequence<=acknowledged.get(){return Ok(None);}
         ensure(tick < song.end(), "隔离播放头超出工程")?;
         engine.seek(f64::from(tick))?;
         *pending = Some((sequence, tick, Instant::now()));
@@ -504,10 +544,10 @@ fn probe_graph(
                 let now = latencies()?;
                 writeln!(
                     progress,
-                    "{} {} {}",
+                    "{} {} {} {}",
                     state.tick,
                     now.iter().map(|v| v.2).max().unwrap_or(0),
-                    changes.len()
+                    changes.len(),acknowledged.get()
                 )?;
                 if now != previous {
                     if changes.len() < 64 {
@@ -532,24 +572,18 @@ fn probe_graph(
         return Ok(());
     }
     // 复用 JUCE HostedAudioDeviceInterface 的 48 kHz、256 帧回调。子进程不占用物理设备。
-    let mut progress = if virtual_transport {
-        Some(fs::File::create_new(folder.join("progress"))?)
-    } else {
-        None
-    };
+    let mut progress = fs::OpenOptions::new().create(true).append(true).open(folder.join("progress"))?;
     let mut last = origin as f64;
     let mut moved = Instant::now();
     let mut blocks = 0;
-    let mut isolation = serde_json::Value::Null;
-    let mut routed = false;
-    let mut last_progress = Instant::now();
-    let mut deadline = last_progress;
+    let mut readings=vec![serde_json::Value::Null;isolated.len()];
+    let mut deadline=Instant::now();
     let period = Duration::from_secs_f64(256. / 48000.);
     let mut pacing_misses = 0u64;
     let mut max_lag = 0u128;
     for index in 0..if virtual_transport { u64::MAX } else { 375u64 } {
         // 主图退出前先回收它持有的效果进程，避免关闭后仍占用工作目录。
-        if isolated.is_some() && index % 4 == 0 && folder.join("stop-slot").is_file() {
+        if !isolated.is_empty() && index % 4 == 0 && folder.join("stop-slot").is_file() {
             return Ok(());
         }
         blocks = index + 1;
@@ -576,20 +610,29 @@ fn probe_graph(
                 }
                 previous = now;
             }
-            if let Some((track, slot, worker)) = &mut isolated {
+            for (worker, isolation) in isolated.iter_mut().zip(&mut readings) {
                 let restart_error = if virtual_transport {
                     worker.poll_restart(engine, folder).err()
                 } else {
                     None
                 };
-                let mut stats = engine.plugin_info(*track, *slot)?["isolation"].clone();
+                let mut stats = engine.plugin_info(worker.track,worker.slot)?["isolation"].clone();
+                if virtual_transport && stats["worker_ready"]==1 && let Err(e)=worker.adjust(engine,folder) {
+                    stats["parameter_error"]=json!(e.to_string());
+                }
+                let wet=stats["wet_frames"].as_u64().unwrap_or_default();
+                let dry=stats["dry_frames"].as_u64().unwrap_or_default();
+                stats["dry_ratio"]=json!((wet+dry>0).then(||dry as f64/(wet+dry) as f64));
+                stats["load_error"]=json!(worker.load_error);
+                stats["track"]=json!(worker.track);
+                stats["slot"]=json!(worker.slot);
                 if stats["worker_ready"] == 1 {
                     worker.reloading = None;
                 }
                 if stats["processed"] != isolation["processed"]
                     || stats["sent"] == stats["processed"]
                 {
-                    last_progress = Instant::now();
+                    worker.last_progress = Instant::now();
                 }
                 stats["max_callback_us"] = json!(max_us);
                 stats["pacing_misses"] = json!(pacing_misses);
@@ -608,15 +651,15 @@ fn probe_graph(
                     > stats["total_latency"].as_u64().unwrap_or_default()
                 {
                     "latency_exceeded"
-                } else if last_progress.elapsed() > Duration::from_millis(500) {
+                } else if worker.last_progress.elapsed() > Duration::from_millis(500) {
                     "stalled"
                 } else {
                     "active"
                 });
-                routed |= stats["sent"].as_u64().is_some_and(|n|n>0);
-                isolation = stats;
+                worker.routed |= stats["sent"].as_u64().is_some_and(|n|n>0) || stats["dry_frames"].as_u64().is_some_and(|n|n>0);
+                *isolation = stats;
             }
-            if let Some(report) = &mut progress {
+            {
                 let state = engine.status();
                 if pending.is_none() {
                     if state.tick > last {
@@ -626,14 +669,14 @@ fn probe_graph(
                     ensure(moved.elapsed() < Duration::from_secs(5), "隔离播放头未推进")?;
                 }
                 writeln!(
-                    report,
-                    "{} {} {} {}",
+                    progress,
+                    "{} {} {} {} {}",
                     state.tick,
                     previous.iter().map(|v| v.2).max().unwrap_or(0),
-                    changes.len(),
-                    isolation
+                    changes.len(),acknowledged.get(),
+                    json!(readings)
                 )?;
-                if pending.is_none()
+                if virtual_transport && pending.is_none()
                     && (state.tick >= song.end() as f64 || (index > 0 && state.playing == 0))
                 {
                     break;
@@ -666,17 +709,9 @@ fn probe_graph(
         "播放图未推进，请检查设备和工程范围",
     )?;
     engine.play(false, None)?;
-    if isolated.is_some() {
-        ensure(
-            routed,
-            "音频未流经隔离槽",
-        )?;
-    }
-    let degraded = isolated.is_some()
-        && (isolation["status"] != "active"
-            || isolation["processed"] == 0
-            || isolation["dry_frames"] != 0);
-    let reply = json!({"state":if degraded {"degraded"} else {"ready"},"isolation":isolation,"seek_ack":acknowledged,"final_tick":final_tick,"revision":song.revision,"blocks":blocks,"frames_per_block":256,"sample_rate":48000,
+    ensure(isolated.iter().all(|w|w.routed),"音频未流经所有隔离槽")?;
+    let degraded=readings.iter().any(|s|s["status"]!="active" || s["processed"]==0 || s["dry_frames"]!=0);
+    let reply = json!({"state":if degraded {"degraded"} else {"ready"},"isolation":readings.first(),"isolations":readings,"seek_ack":acknowledged,"final_tick":final_tick,"revision":song.revision,"blocks":blocks,"frames_per_block":256,"sample_rate":48000,
         "max_left_rms":peak,"max_right_rms":right_peak,"fallback":fallback,"silent":peak==0. && right_peak==0.,"max_callback_us":max_us,"overruns":overruns,"latencies":previous,"changes":changes});
     serde_json::to_writer(fs::File::create_new(folder.join("probe.json"))?, &reply)?;
     Ok(())
@@ -684,7 +719,7 @@ fn probe_graph(
 
 #[derive(Default)]
 pub(crate) struct Probe {
-    permit: Option<Slot>,
+    permits: Vec<Slot>,
     worker: Option<(Worker, RenderOptions)>,
     pub status: serde_json::Value,
 }
@@ -698,27 +733,21 @@ impl Probe {
         authorize: Option<Slot>,
         bypass: Option<Slot>,
         isolate: bool,
+        additional: Vec<Slot>,
     ) -> Result<()> {
-        let permit = if isolate && bridge {
-            authorize.clone()
-        } else {
-            None
-        };
-        let isolated = if isolate {
-            let slot = authorize.as_ref().ok_or("隔离效果需要指定 authorize")?;
-            ensure(
-                !audible
-                    && slot.slot != 0
-                    && slot.revision == wb.project.revision
-                    && wb.project.vst3_slots().any(|(t, s, p, id)| {
-                        t == slot.track && s == slot.slot && p == slot.path && id.is_some()
-                    }),
-                "请为虚拟走带指定当前工程中的 VST3 效果槽",
-            )?;
-            Some((slot.track, slot.slot))
-        } else {
-            None
-        };
+        ensure(additional.is_empty() || (isolate && bridge && additional.len()<=3),"同时隔离 2–4 个效果需要连续虚拟诊断")?;
+        let mut permits=Vec::new();
+        let mut isolated=Vec::new();
+        if isolate {
+            ensure(!audible && authorize.is_some() && bypass.is_none(),"虚拟隔离需要逐槽授权")?;
+            for slot in authorize.iter().cloned().chain(additional) {
+                ensure(slot.slot!=0 && slot.revision==wb.project.revision && !isolated.contains(&(slot.track,slot.slot))
+                    && wb.project.vst3_slots().any(|(t,s,p,id)|t==slot.track && s==slot.slot && p==slot.path && id.is_some_and(|id|!id.is_empty())),
+                    "请为虚拟走带逐一指定当前工程中未重复的 VST3 效果槽")?;
+                isolated.push((slot.track,slot.slot));
+                permits.push(slot);
+            }
+        }
         ensure(
             self.worker.is_none() && at < wb.project.end(),
             "请先结束探测并选择工程内的起点",
@@ -769,40 +798,76 @@ impl Probe {
             },
             authorize,
             bypassed.is_some(),
-            isolated,
+            isolated.clone(),
         )?
         .ok_or("隔离进程未启动")?;
-        self.permit = permit;
+        let probe_id=worker.folder.path().file_name().and_then(|s|s.to_str()).ok_or("缺少诊断标识")?.to_owned();
+        self.permits=permits;
         self.worker = Some((worker, options));
-        self.status = json!({"state":"running","isolated_slot":isolated,"audible":audible,"bridge":bridge,"tick":at,"bypassed":bypassed,"revision":wb.project.revision});
+        self.status = json!({"state":"running","probe_id":probe_id,"isolated_slot":isolated.first(),"isolations":[],"audible":audible,"bridge":bridge,"tick":at,"bypassed":bypassed,"revision":wb.project.revision});
         Ok(())
     }
-    pub fn restart(&mut self, wb: &Workbench, slot: Slot) -> Result<()> {
-        ensure(
-            self.bridged()
-                && self.permit.as_ref() == Some(&slot)
-                && slot.revision == wb.project.revision
-                && matches!(
-                    self.status["isolation"]["status"].as_str(),
-                    Some("stalled" | "exited" | "latency_exceeded" | "restart_failed")
-                ),
-            "请检查故障槽、授权和工程修订",
-        )?;
-        let count = self.status["restarts"].as_u64().unwrap_or_default();
-        ensure(
-            self.status["isolation"]["restart_ack"].as_u64() == Some(count),
-            "上次单槽重启仍在执行",
-        )?;
-        let (worker, _) = self.worker.as_ref().ok_or("隔离播放已结束")?;
-        let seq = count + 1;
-        crate::project::write_file(&worker.folder.path().join("restart.json"), |file| {
-            serde_json::to_writer(file, &seq)?;
-            Ok(())
-        })?;
-        self.status["last_failure"] = self.status["isolation"].clone();
-        self.status["prior_dry_frames"] = self.status["isolation"]["dry_frames"].clone();
-        self.status["restarts"] = json!(seq);
+    pub fn adjust(&mut self,wb:&Workbench,slot:Slot,probe_id:&str,generation:u32,parameter:u32,value:u32)->Result<()> {
+        let index=self.permits.iter().position(|s|s==&slot).ok_or("槽未授权")?;
+        let row=&self.status["isolations"][index];
+        ensure(self.bridged() && self.status["probe_id"]==probe_id && slot.revision==wb.project.revision && value<=1_000_000
+            && row["restart_ack"]==generation && row["restarts"].as_u64().unwrap_or_default()==u64::from(generation)
+            && matches!(row["status"].as_str(),Some("active"|"latency_exceeded")),"请核对诊断槽的状态、代次与参数范围")?;
+        let seq=u32::try_from(row["parameter_ack"].as_u64().ok_or("缺少参数回执")?)?;
+        ensure(row["parameter_sequence"].as_u64().unwrap_or_default()==u64::from(seq),"请等待上一次参数回执")?;
+        let next=seq.checked_add(1).ok_or("请重新启动诊断")?;
+        let (worker,_)=self.worker.as_ref().ok_or("隔离播放已结束")?;
+        let path=worker.folder.path().join(format!("parameter-{}-{}.json",slot.track,slot.slot));
+        crate::project::write_file(&path,|f|{serde_json::to_writer(f,&(generation,next,parameter,value))?; Ok(())})?;
+        self.status["isolations"][index]["parameter_sequence"]=json!(next);
+        Self::primary(&mut self.status);
         Ok(())
+    }
+
+    pub fn restart(&mut self, wb: &Workbench, slot: Slot,probe_id:&str,generation:u32) -> Result<()> {
+        let index=self.permits.iter().position(|s|s==&slot).ok_or("槽未授权")?;
+        let row=&self.status["isolations"][index];
+        ensure(self.bridged() && self.status["probe_id"]==probe_id && row["restart_ack"]==generation && slot.revision==wb.project.revision
+            && matches!(row["status"].as_str(),Some("stalled"|"exited"|"latency_exceeded"|"restart_failed")),
+            "请检查故障槽、授权和工程修订")?;
+        let count=row["restarts"].as_u64().unwrap_or_default();
+        ensure(row["restart_ack"].as_u64()==Some(count),"上次重启仍在执行")?;
+        let (worker,_) = self.worker.as_ref().ok_or("隔离播放已结束")?;
+        let path=worker.folder.path().join(format!("restart-{}-{}.json",slot.track,slot.slot));
+        crate::project::write_file(&path,|f| {serde_json::to_writer(f,&(count+1))?; Ok(())})?;
+        let mut failure=row.clone();
+        failure.as_object_mut().unwrap().remove("last_failure");
+        let row=&mut self.status["isolations"][index];
+        row["prior_dry_frames"]=failure["dry_frames"].clone();
+        row["last_failure"]=failure;
+        row["restarts"]=json!(count+1);
+        Self::primary(&mut self.status);
+        Ok(())
+    }
+
+    fn primary(status:&mut serde_json::Value) {
+        if let Some(first)=status["isolations"].get(0).cloned() {
+            for key in ["restarts","prior_dry_frames","last_failure"] {
+                if let Some(value)=first.get(key) {status[key]=value.clone();}
+            }
+            status["isolation"]=first;
+        }
+    }
+
+    fn readings(status:&mut serde_json::Value,mut rows:serde_json::Value){
+        if let Some(values)=rows.as_array_mut(){
+            for (i,row) in values.iter_mut().enumerate(){
+                let prior=&status["isolations"][i];
+                if prior["restart_ack"]==row["restart_ack"] && let Some(seq)=prior.get("parameter_sequence") {
+                    row["parameter_sequence"]=seq.clone();
+                }
+                for key in ["restarts","prior_dry_frames","last_failure"] {
+                    if let Some(value)=status["isolations"][i].get(key){row[key]=value.clone();}
+                }
+            }
+            status["isolations"]=rows;
+            Self::primary(status);
+        }
     }
 
     pub fn seek(&mut self, wb: &Workbench, tick: u32) -> Result<()> {
@@ -812,10 +877,8 @@ impl Probe {
             "请核对工程版本和定位范围",
         )?;
         let sequence = self.status["seek_sequence"].as_u64().unwrap_or(0) + 1;
-        crate::project::write_file(&worker.folder.path().join("seek.json"), |f| {
-            serde_json::to_writer(f, &(sequence, tick))?;
-            Ok(())
-        })?;
+        let mut f=fs::OpenOptions::new().create(true).append(true).open(worker.folder.path().join("seek"))?;
+        f.write_all(format!("[{sequence},{tick}]\n").as_bytes())?;
         self.status["seek_sequence"] = json!(sequence);
         self.status["seek_tick"] = json!(tick);
         Ok(())
@@ -841,19 +904,18 @@ impl Probe {
         let Some((worker, options)) = &mut self.worker else {
             return;
         };
-        if self.status["bridge"] == true {
+        {
             let path = worker.folder.path().join("progress");
             if let Ok(mut f) = fs::File::open(path)
                 && let Ok(meta) = f.metadata()
             {
-                let mut buf = String::new();
-                if f.seek(std::io::SeekFrom::Start(meta.len().saturating_sub(2048)))
-                    .is_ok()
-                    && f.take(4096).read_to_string(&mut buf).is_ok()
-                    && let Some((complete, _)) = buf.rsplit_once('\n')
-                    && let Some(row) = complete.lines().last()
+                let mut buf=Vec::new();
+                if f.seek(std::io::SeekFrom::Start(meta.len().saturating_sub(32768))).is_ok()
+                    && f.take(65536).read_to_end(&mut buf).is_ok()
+                    && let Some(line)=buf.rsplit(|&b|b==b'\n').nth(1)
+                    && let Ok(row)=std::str::from_utf8(line)
                 {
-                    let mut fields = row.split_whitespace();
+                    let mut fields = row.splitn(5,' ');
                     if let (Some(tick), Some(peak), Some(count)) = (
                         fields.next().and_then(|v| v.parse::<f64>().ok()),
                         fields.next().and_then(|v| v.parse::<i64>().ok()),
@@ -862,21 +924,16 @@ impl Probe {
                         self.status["tick"] = json!(tick);
                         self.status["max_slot_latency"] = json!(peak);
                         self.status["latency_changes"] = json!(count);
+                        if let Some(ack)=fields.next().and_then(|n|n.parse::<u64>().ok()) { self.status["seek_ack"]=json!(ack); }
                         if let Some(data) = fields
                             .next()
                             .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
                         {
-                            self.status["isolation"] = data;
+                            Self::readings(&mut self.status,data);
                         }
                     }
                 }
             }
-        }
-        if self.status["seek_sequence"] != self.status["seek_ack"]
-            && let Ok(f) = fs::File::open(worker.folder.path().join("ack.json"))
-            && let Ok(sequence) = serde_json::from_reader::<_, u64>(f.take(128))
-        {
-            self.status["seek_ack"] = json!(sequence);
         }
         self.status = match worker.step(options).and_then(|p| {
             if p.is_some() {
@@ -894,22 +951,22 @@ impl Probe {
             {
                 json!({"state":"error","error":"隔离播放在定位生效前结束"})
             }
-            Ok(Some(v)) if self.status["restarts"].as_u64().unwrap_or_default() > v["isolation"]["restart_ack"].as_u64().unwrap_or_default() =>
-                json!({"state":"error","error":"隔离播放在效果重启生效前结束","isolation":v["isolation"]}),
             Ok(Some(mut v)) => {
-                for key in [
-                    "restarts",
-                    "last_failure",
-                    "prior_dry_frames",
-                    "isolated_slot",
-                ] {
-                    if let Some(value) = self.status.get(key) {
-                        v[key] = value.clone();
-                    }
+                let mut stats=self.status.clone();
+                Self::readings(&mut stats,v["isolations"].take());
+                let rows=stats["isolations"].as_array().map(Vec::as_slice).unwrap_or_default();
+                if rows.iter().any(|s|s["restarts"].as_u64().unwrap_or_default()>s["restart_ack"].as_u64().unwrap_or_default()){
+                    v["state"]=json!("error");
+                    v["error"]=json!("隔离播放在效果重启生效前结束");
+                }else if rows.iter().any(|s|s["parameter_sequence"].as_u64().unwrap_or_default()>s["parameter_ack"].as_u64().unwrap_or_default()){
+                    v["state"]=json!("error");
+                    v["error"]=json!("隔离播放结束时仍有未回执的参数调整");
+                }else if rows.iter().any(|s|s["restarts"].as_u64().unwrap_or_default()>0 || s["parameter_rejected"].as_u64().unwrap_or_default()>0){
+                    v["state"]=json!("degraded");
                 }
-                if v["restarts"].as_u64().is_some_and(|n| n > 0) {
-                    v["state"] = json!("degraded");
-                }
+                v["isolated_slot"]=self.status["isolated_slot"].clone();
+                v["isolations"]=stats["isolations"].take();
+                Self::primary(&mut v);
                 v
             }
             Err(e) => json!({"state":"error","error":e.to_string()}),
@@ -934,9 +991,8 @@ impl Drop for Worker {
             && listener_present(&lease)
         {
             let _ = fs::File::create_new(self.folder.path().join("stop-slot"));
-            let until = Instant::now() + Duration::from_millis(200);
+            let until = Instant::now() + Duration::from_secs(1);
             while Instant::now() < until
-                && listener_present(&lease)
                 && !matches!(self.child.try_wait(), Ok(Some(_)))
             {
                 std::thread::sleep(Duration::from_millis(4));
@@ -965,7 +1021,7 @@ impl Worker {
             Mode::File,
             None,
             false,
-            None,
+            vec![],
         )
     }
 
@@ -978,7 +1034,7 @@ impl Worker {
         mode: Mode,
         authorize: Option<Slot>,
         bypassed: bool,
-        isolated: Option<(u32, u32)>,
+        isolated: Vec<(u32, u32)>,
     ) -> Result<Option<Self>> {
         if authorize.is_none() && !bypassed {
             check_plugins(engine, source, options)?;
@@ -1019,7 +1075,7 @@ impl Worker {
             )?;
             let mut found = false;
             for (track, slot, path) in engine.skipped_plugins(source) {
-                if (track, slot, path) == (permit.track, permit.slot, permit.path.as_str()) {
+                if isolated.contains(&(track,slot)) || (track, slot, path) == (permit.track, permit.slot, permit.path.as_str()) {
                     ensure(
                         source.vst3_slots().any(|(t, s, _, uid)| {
                             (t, s) == (track, slot) && uid.is_some_and(|id| !id.is_empty())
@@ -1036,7 +1092,7 @@ impl Worker {
                 }
             }
             ensure(
-                found || isolated == Some((permit.track, permit.slot)),
+                found || isolated.contains(&(permit.track,permit.slot)),
                 "请核对本次试听的插件槽和路径",
             )?;
         } else if bypassed {

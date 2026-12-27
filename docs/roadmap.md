@@ -4,11 +4,11 @@ This is a developer preview. The following objectives are open work. There are n
 
 | Area | Next verification |
 | --- | --- |
-| Production teams | Compare competing passes and merge independent revisions within a phrase. Keep separate approvals and costs for each branch. |
+| Production teams | Review competing edits on the same notes, check branch recovery after asset changes and compare more styles with independent listeners. |
 | Arrangement quality | Compare orchestration, dynamics and expression using labeled intentional doublings and masking examples. Measure false alarms per passage. |
 | Long tasks | Check real-provider costs, cancellation during requests and recovery after manual edits. |
-| Audio host | Stress multiple isolated effects, variable latency and physical device playback. Compare alignment and fallback at every restart. |
-| Large projects | Measure sustained editing, worst-case playback graph refresh and time to durable save. |
+| Audio host | Extend virtual fault tests to longer sessions and physical devices. Verify wet recovery and track alignment on hardware. |
+| Large projects | Trace first-frame delays, file publication stalls and memory pressure in mixed sessions. |
 | Recording and editing | Verify hardware loopback, interruption recovery, grouped take selection and automation recording. |
 | Music understanding | Compare pitch, instrument and separation estimates against independent stems. Separate transcription errors from sound design differences. |
 | Mixing and matching | Compare spectra, transients and dynamics at matched loudness. Keep proposed changes reviewable. |

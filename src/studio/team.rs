@@ -14,7 +14,7 @@ enum Job {
     Mix,
 }
 
-#[derive(schemars::JsonSchema, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Part {
     #[serde(default)]
@@ -41,6 +41,10 @@ pub struct Part {
 pub struct TeamPlan {
     revision: u32,
     prompt: String,
+    #[serde(default)]
+    palette:Option<String>,
+    #[serde(default)]
+    distinct_instruments:bool,
     first_bar: u32,
     last_bar: u32,
     parts: Vec<Part>,
@@ -96,8 +100,30 @@ struct Attempt {
     status: String,
 }
 
+#[derive(Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MergePick {
+    version:String,
+    task:usize,
+    window:Option<[u32;2]>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Pass {
+    id:String,
+    title:Option<String>,
+    kind:String,
+    sources:Vec<String>,
+    first_attempt:usize,
+    first_render:u32,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Reviewed {
+    #[serde(default)]
+    pinned:bool,
+    #[serde(default)]
+    title: Option<String>,
     #[serde(default)]
     key: String,
     #[serde(default)]
@@ -116,6 +142,16 @@ struct Reviewed {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Team {
+    #[serde(default)]
+    passes:Vec<Pass>,
+    #[serde(default)]
+    merged:Vec<MergePick>,
+    #[serde(skip)]
+    merge_preview:Option<Value>,
+    #[serde(skip)]
+    rebase_preview:Option<Value>,
+    #[serde(default)]
+    title: Option<String>,
     #[serde(default)]
     previous: Option<Reviewed>,
     #[serde(default)]
@@ -211,7 +247,9 @@ impl TeamPlan {
                 } else {
                     p.clip == prior.clip && prior.role != Job::Expression && x <= b && a <= y
                 };
-                if needed && !deps.contains(&j) {
+                let shared=p.role==Job::Instrument && prior.role==Job::Instrument
+                    && (self.palette.is_some() || self.distinct_instruments);
+                if (needed || shared) && !deps.contains(&j) {
                     deps.push(j);
                 }
             }
@@ -301,6 +339,7 @@ impl TeamPlan {
     }
 
     fn bounds(&self) -> Result<()> {
+        ensure(self.palette.as_ref().is_none_or(|s|valid_text(s,500)), "共同音色方向须在 1–500 字以内")?;
         if let Some(m) = &self.review_selection {
             m.validate_choice()?;
         }
@@ -371,7 +410,6 @@ impl TeamPlan {
         song: &Song,
         focus: Option<u32>,
     ) -> Result<Vec<crate::studio::analysis::MixAnalysisRequest>> {
-        let timing = song.timing();
         let mut starts = vec![self.first_bar];
         if self.last_bar - self.first_bar >= 8 {
             let middle = (self.first_bar + self.last_bar) / 2;
@@ -393,6 +431,26 @@ impl TeamPlan {
         {
             starts.push(focus.saturating_sub(1));
         }
+        self.window_ranges(song,starts)
+    }
+
+    fn focus_windows(&self,song:&Song,targets:std::collections::BTreeSet<u32>)->Result<Vec<crate::studio::analysis::MixAnalysisRequest>>{
+        let mut chosen=Vec::new();
+        for first in targets {
+            if chosen.last().is_some_and(|w:&crate::studio::analysis::MixAnalysisRequest|w.last_bar>=first){continue;}
+            chosen.extend(self.window_ranges(song,vec![first])?);
+        }
+        if chosen.len()>3 {return Ok(vec![chosen[0],chosen[chosen.len()/2],chosen[chosen.len()-1]]);}
+        for w in self.windows(song,None)?{
+            if chosen.len()==3 {break;}
+            if chosen.iter().all(|c|c.last_bar<w.first_bar || c.first_bar>w.last_bar) {chosen.push(w);}
+        }
+        chosen.sort_by_key(|w|w.first_bar);
+        Ok(chosen)
+    }
+
+    fn window_ranges(&self,song:&Song,starts:Vec<u32>)->Result<Vec<crate::studio::analysis::MixAnalysisRequest>>{
+        let timing=song.timing();
         let mut windows = Vec::new();
         for first in starts {
             let start = timing.seconds(timing.before_bar(first.saturating_sub(1)));
@@ -767,11 +825,37 @@ impl TeamPlan {
     }
 }
 
+impl Answer {
+    fn first_change(a:&[[u32;4]],b:&[[u32;4]])->Option<u32>{
+        use std::collections::BTreeSet;
+        let left:BTreeSet<_>=a.iter().collect();
+        let right:BTreeSet<_>=b.iter().collect();
+        left.symmetric_difference(&right).next().map(|n|n[0])
+    }
+
+    fn same_music(&self,other:&Self)->bool {
+        let same=self.notes==other.notes || self.notes.as_ref().zip(other.notes.as_ref())
+            .is_some_and(|(a,b)|a.len()==b.len() && Self::first_change(a,b).is_none());
+        same && self.points==other.points && self.instrument==other.instrument && self.db==other.db
+    }
+}
+
 impl Attempt {
     fn requested(&self) -> bool { self.dispatched || self.usage.is_some() }
 }
 
 impl Team {
+    pub(super) fn package_profiles(&self, profiles:&mut std::collections::BTreeSet<String>)->Result<()> {
+        ensure(self.results.len()==self.plan.parts.len(),"协作结果数量与分工不符")?;
+        for v in self.previous.iter().chain(&self.history) {
+            ensure(v.parts.is_empty() || v.results.len()==v.parts.len(),"历史分支结果与分工不符")?;
+        }
+        for results in std::iter::once(&self.results).chain(self.previous.iter().chain(&self.history).map(|v|&v.results)){
+            profiles.extend(results.iter().flatten().filter_map(|a|a.instrument.clone()));
+        }
+        Ok(())
+    }
+
     fn track_result(&self, song: &Song, track: u32) -> Result<Vec<u8>> {
         let parts: Vec<_> = self
             .plan
@@ -796,6 +880,10 @@ impl Team {
             .and_then(|r| r.as_ref())
             .and_then(|r| r.notes.as_ref())
             .ok_or("缺少局部返工的原始乐谱")?;
+        Self::splice(old,answer,[lo,hi])
+    }
+
+    fn splice(old:&[[u32;4]], answer:&mut Answer, [lo,hi]:[u32;2])->Result<()> {
         let notes = answer.notes.as_mut().ok_or("局部返工缺少音符")?;
         ensure(
             lo < hi
@@ -869,15 +957,182 @@ impl Team {
             })
     }
 
+    fn take_part(&mut self, wb:&Workbench, base:&Team, old:&Reviewed, pick:&MergePick, last_pick:bool) -> Result<()> {
+        let task=pick.task;
+        let p=base.plan.parts.get(task).ok_or("合并目标不存在")?;
+        let from=old.parts.get(task).ok_or("历史版本中缺少对应任务")?;
+        let (first,last)=base.plan.span(p);
+        let track=wb.project.clip(p.clip).ok_or("目标片段已移除")?.0.id;
+        ensure(!self.locked_tracks.contains(&track),"该声部已锁定，请保留当前版或先解锁")?;
+        ensure(p.clip==from.clip && p.role==from.role && self.plan.span(from)==(first,last)
+            && p.replace==from.replace && p.overlay==from.overlay && p.depends_on==from.depends_on
+            && p.controller==from.controller && p.choices==from.choices
+            && old.inputs.get(task).is_some_and(|s|Some(s)==self.inputs.get(task))
+            && (!p.role.whole() || old.mix_tracks.get(&p.clip)==Some(&track)),
+            "目标、授权范围或输入已改变，请重新复核")?;
+
+        // 任务按拓扑顺序取入。前置声部允许在这一批中先被替换，但不能沿用另一版的过期依据。
+        let mut pending=p.depends_on.clone();
+        let mut seen=std::collections::HashSet::new();
+        let mut changed_input=false;
+        while let Some(i)=pending.pop() {
+            if !seen.insert(i) {continue;}
+            let dep=self.plan.parts.get(i).ok_or("缺少前置任务")?;
+            changed_input |= self.results.get(i).and_then(Option::as_ref).zip(base.results.get(i).and_then(Option::as_ref))
+                .is_some_and(|(a,b)|!a.same_music(b));
+            ensure(old.parts.get(i).is_some_and(|part|{
+                let mut normalized=part.clone();
+                normalized.notes=dep.notes.clone();
+                normalized.points=dep.points.clone();
+                &normalized==dep
+            }) && self.inputs.get(i)==old.inputs.get(i)
+                && self.results.get(i).and_then(Option::as_ref).zip(old.results.get(i).and_then(Option::as_ref))
+                   .is_some_and(|(x,y)|x.same_music(y)),&format!("前置任务 {i} 不同，请一并取入或让当前版本重新制作后继"))?;
+            pending.extend_from_slice(&dep.depends_on);
+        }
+
+        let mut answer=old.results.get(task).and_then(Option::as_ref).cloned().ok_or("历史声部不完整")?;
+        let current=self.results[task].as_ref().or(base.results[task].as_ref()).ok_or("当前任务不完整")?;
+        if let Some(notes)=&mut answer.notes {
+            let [lo,hi]=pick.window.ok_or("写谱任务需要选区")?;
+            ensure(lo<hi && hi as usize<=wb.project.timing().bars(first,last).len(),"合并窗口超出任务范围")?;
+            let original=current.notes.as_deref().ok_or("目标任务不是音符")?;
+            notes.retain(|n|n[0]>=lo && n[0].saturating_add(n[1])<=hi);
+            for n in notes {n[0]-=lo;}
+            Self::splice(original,&mut answer,[lo,hi])?;
+            ensure(Answer::first_change(original,answer.notes.as_deref().unwrap_or_default()).is_some(),"所选范围没有音符变化")?;
+            answer.summary=format!("从历史版合入任务 {task} 的 {lo}–{hi} tick");
+        }else{
+            ensure(pick.window.is_none(),"配器、推子和表情只能按原任务整体取用")?;
+            ensure(!answer.same_music(current) || changed_input,"该任务没有变化")?;
+        }
+        if last_pick {
+            if changed_input && p.notes.is_none() && answer.notes.is_some() {
+                ensure(old.results[task].as_ref().is_some_and(|a|a.same_music(&answer)),
+                    "前置声部已改变，请合入完整后继或将它从合并清单移除后重新制作")?;
+            }
+            self.plan.group(wb,task,&answer)?;
+        }
+        if p.notes.is_some(){ self.plan.parts[task].notes=answer.notes.clone(); }
+        if p.points.is_some(){ self.plan.parts[task].points=answer.points.clone(); }
+        self.results[task]=Some(answer);
+        Ok(())
+    }
+
+    fn plan_merge(&mut self,wb:&Workbench,base:&Team,picks:Vec<MergePick>,quota:threads::Quota)->Result<Value>{
+        ensure((1..=64).contains(&picks.len()),"一次合并支持 1–64 个选项")?;
+        ensure(base.status=="ready" && base.review.is_some() && base.results.len()==base.plan.parts.len(),"请先完成本轮复核")?;
+        ensure(base.source==source(&wb.project)? && base.stamp==Some(base.media_stamp(wb)?),"请先复核当前工程和素材")?;
+        let mut order:Vec<_>=picks.iter().enumerate().collect();
+        order.sort_by_key(|(_,p)|(p.task,p.window));
+        let roots:Vec<_>=order.iter().map(|(_,p)|p.task).collect();
+        self.remember_review();
+        self.invalidate(&roots);
+        self.patch=None;
+        self.focus=roots.first().copied();
+        let mut conflicts=vec![];
+        let mut checked=std::collections::HashMap::new();
+        for (n,(index,pick)) in order.iter().enumerate(){
+            let result=(||->Result<()>{
+                if n>0 && order[n-1].1.task==pick.task {
+                    ensure(order[n-1].1.window.zip(pick.window).is_some_and(|(a,b)|a[1]<=b[0]),"同一任务的选项重复或交叠")?;
+                }
+                let old=base.previous.iter().chain(&base.history).find(|v|v.key==pick.version && !v.key.is_empty())
+                    .ok_or("未找到要合并的历史版本")?;
+                if !checked.contains_key(&pick.version) {
+                    checked.insert(&pick.version,base.prior_candidate(wb,old,false)?.is_some());
+                }
+                ensure(checked[&pick.version],"历史版本的素材依赖已变化，请先恢复并复核")?;
+                self.take_part(wb,base,old,pick,order.get(n+1).is_none_or(|(_,p)|p.task!=pick.task))
+            })();
+            if let Err(e)=result{conflicts.push(json!({"index":index,"task":pick.task,"reason":e.to_string()}));}
+        }
+        if conflicts.is_empty(){
+            let check=(||->Result<()>{
+                self.plan.validate(&wb.project)?;
+                self.check_locks(wb,base)?;
+                if self.results.iter().all(Option::is_some) {wb.candidate_preview(&self.assemble(wb)?)?;}
+                Ok(())
+            })();
+            if let Err(e)=check{conflicts.push(json!({"index":null,"task":null,"reason":e.to_string()}));}
+        }
+        let refresh:Vec<_>=self.results.iter().enumerate().filter_map(|(i,r)|r.is_none().then_some(i)).collect();
+        self.merged=picks;
+        self.preview_report(wb,conflicts,refresh,quota)
+    }
+
+    fn preview_report(&self,wb:&Workbench,mut conflicts:Vec<Value>,refresh:Vec<usize>,quota:threads::Quota)->Result<Value>{
+        let (tokens,cost,unknown)=self.totals();
+        let focus=self.focus.and_then(|i|self.plan.parts.get(i)).map(|p|{
+            let (a,b)=self.plan.span(p); (a+b)/2
+        });
+        let windows=if conflicts.is_empty(){self.review_windows(&wb.project,focus)?}else{vec![]};
+        let intervals:Vec<_>=windows.iter().map(|w|[w.first_bar,w.last_bar]).collect();
+        let token_left=self.plan.token_budget.saturating_sub(tokens)
+            .min(quota.tokens.map_or(u64::MAX,|v|v.saturating_sub(quota.tokens_used)));
+        let tasks_left=quota.tasks.map(|v|v.saturating_sub(quota.tasks_used));
+        let requests=refresh.len() as u64+1;
+        // 复核前尚无抽测回执，给出已知的请求下界，不推算模型最终消费。
+        let minimum=if conflicts.is_empty(){
+            let first=refresh.first().copied().unwrap_or(self.results.len());
+            self.prompt(&wb.project,first).len() as u64 + (128+256)*requests
+        } else {0};
+        let render_count=if self.merged.is_empty() && self.plan.last_bar-self.plan.first_bar>=4 {
+            windows.len().max(2)
+        }else{windows.len()};
+        let render_left=self.plan.render_budget.map(|limit|limit.saturating_sub(self.renders));
+        for (blocked,reason) in [
+            (self.plan.batches().len()>wb.group_limits.candidate,"协作超过当前候选组上限，请先调整上限"),
+            (tasks_left.is_some_and(|n|n<requests),"工程任务额度不足"),
+            (token_left<minimum,"剩余令牌不足以容纳协作输入与回复"),
+            (render_left.is_some_and(|n|n<render_count as u32),"剩余渲染预算不足，请提高上限"),
+            (self.plan.cost_budget_usd.is_some_and(|limit|unknown>0 || cost>=limit),"已达到费用上限或存在未报价请求")
+        ] {
+            if blocked {conflicts.push(json!({"index":null,"task":null,"reason":reason}));}
+        }
+        Ok(json!({"id":self.id,"revision":self.plan.revision,"picks":self.merged,"conflicts":conflicts,
+            "ready":conflicts.is_empty(),"refresh":refresh,"requests":refresh.len()+1,"windows":intervals,
+            "remaining_tokens":token_left,"minimum_tokens":minimum,"remaining_tasks":tasks_left,"render_limit_needed":render_count,"remaining_renders":render_left,
+            "remaining_usd":self.plan.cost_budget_usd.filter(|_|unknown==0).map(|v|(v-cost).max(0.0)),
+            "cost_unknown":unknown,"selection":self.plan.selection,"review_selection":self.plan.review_selection}))
+    }
+
+    fn check_locks(&self, wb:&Workbench, base:&Team)->Result<()> {
+        for &track in &self.locked_tracks {
+            ensure(self.track_result(&wb.project,track)?==base.track_result(&wb.project,track)?,
+                &format!("声部 #{track} 已锁定，此操作会更改锁定结果"))?;
+        }
+        Ok(())
+    }
+
+    fn review_windows(&self,song:&Song,focus:Option<u32>)->Result<Vec<crate::studio::analysis::MixAnalysisRequest>>{
+        if self.merged.is_empty(){return self.plan.windows(song,focus);}
+        let clock=song.timing();
+        let mut targets=std::collections::BTreeSet::new();
+        for pick in &self.merged {
+            let p=self.plan.parts.get(pick.task).ok_or("合并记录不完整")?;
+            let (first,_)=self.plan.span(p);
+            if let Some([lo,hi])=pick.window {
+                let notes=|r:&[Option<Answer>]|r.get(pick.task).and_then(Option::as_ref).and_then(|a|a.notes.as_ref()).map(|ns|ns.iter().copied().filter(|n|n[0]>=lo&&n[0].saturating_add(n[1])<=hi).collect::<Vec<_>>()).unwrap_or_default();
+                let mut at=lo;
+                if let Some(v)=&self.previous {at=Answer::first_change(&notes(&v.results),&notes(&self.results)).unwrap_or(lo);}
+                targets.insert(clock.bar_at(clock.before_bar(first)+at));
+            }else if p.role==Job::Expression{targets.insert(first);}
+        }
+        self.plan.focus_windows(song,targets)
+    }
+
     fn remember_review(&mut self) {
         if let Some(review) = self.review.take() {
             if let Some(last) = self.previous.take() {
                 self.history.push(last);
                 if self.history.len() > 5 {
-                    self.history.remove(0);
+                    if let Some(i)=self.history.iter().position(|v|!v.pinned) { self.history.remove(i); }
                 }
             }
             self.previous = Some(Reviewed {
+                pinned:false,
+                title:self.title.clone(),
                 key: self.id.clone(),
                 parts: self.plan.parts.clone(),
                 inputs: self.inputs.clone(),
@@ -917,6 +1172,24 @@ impl Team {
         self.stamp = None;
     }
 
+    fn pass_usage(&self)->Vec<Value> {
+        let legacy=Pass{id:String::new(),title:Some("历史累计".into()),kind:"history".into(),sources:vec![],first_attempt:0,first_render:0};
+        let prefix=self.passes.first().map_or((self.attempts.len(),self.renders),|p|(p.first_attempt,p.first_render));
+        let passes:Vec<_>=(prefix!=(0,0)).then_some(&legacy).into_iter().chain(&self.passes).collect();
+        passes.iter().enumerate().map(|(i,p)|{
+            let end=passes.get(i+1);
+            let rows=self.attempts.get(p.first_attempt..end.map_or(self.attempts.len(),|p|p.first_attempt)).unwrap_or_default();
+            let known=rows.iter().filter_map(|a|a.cost_usd).sum::<f64>();
+            let missing=rows.iter().filter(|a|a.cost_usd.is_none()).count();
+            json!({"id":p.id,"title":p.title,"kind":p.kind,"sources":p.sources,
+                "attempts":rows.len(),"requests":rows.iter().filter(|a|a.requested()).count(),
+                "tokens":rows.iter().fold(0u64,|v,a|v.saturating_add(a.tokens)),
+                "failed":rows.iter().filter(|a|matches!(a.status.as_str(),"failed"|"interrupted")).count(),
+                "renders":end.map_or(self.renders,|p|p.first_render).saturating_sub(p.first_render),
+                "unknown":missing,"known_cost_usd":known,"cost_usd":(missing==0).then_some(known)})
+        }).collect()
+    }
+
     fn billing(&self) -> Vec<Value> {
         let mut groups = std::collections::BTreeMap::new();
         for a in &self.attempts {
@@ -931,6 +1204,10 @@ impl Team {
             let unknown=attempts.iter().filter(|a|a.cost_usd.is_none()).count();
             let known=attempts.iter().filter_map(|a|a.cost_usd).sum::<f64>();
             json!({"reviewer":reviewer,"connection":connection,"model":model,"attempts":attempts.len(),"requests":requests,
+                "failed":attempts.iter().filter(|a|a.status=="failed").count(),
+                "missing_usage":attempts.iter().filter(|a|a.requested() && a.usage.is_none()).count(),
+                "tokens":attempts.iter().fold(0u64,|n,a|n.saturating_add(a.tokens)),
+                "elapsed_ms":attempts.iter().fold(0u64,|n,a|n.saturating_add(a.elapsed_ms)),
                 "input":sum(0),"output":sum(1),"cache_read":sum(2),"cache_write":sum(3),
                 "interrupted":attempts.iter().filter(|a|a.status=="interrupted").count(),
                 "unknown":unknown,"known_cost_usd":known,"cost_usd":(unknown==0).then_some(known)})
@@ -962,9 +1239,15 @@ impl Team {
                 })
             })
             .collect();
-        let versions:Vec<_>=self.previous.iter().chain(self.history.iter().rev()).map(|v|json!({"id":v.key,"tasks":v.results.len(),"summary":v.review.summary,"measured":v.stamp.is_some()})).collect();
-        json!({"id":self.id,"billing":self.billing(),"versions":versions,"locked_tracks":self.locked_tracks,"patch":self.patch,"revision":self.plan.revision,"group_count":batches.len(),"batch_size":self.plan.batch_size,
-              "render_budget":self.plan.render_budget,"review_selection":self.plan.review_selection,"prompt":self.plan.prompt,"parts":parts,"selection":self.plan.selection,"can_restore":!versions.is_empty(),"status":self.status,"error":self.error,
+        let versions:Vec<_>=self.previous.iter().chain(self.history.iter().rev()).map(|v|{
+            let changed:Vec<_>=v.results.iter().zip(&self.results).enumerate().filter_map(|(i,(a,b))|{
+                let (a,b)=(a.as_ref()?,b.as_ref()?);
+                (!a.same_music(b) || self.plan.parts.get(i).zip(v.parts.get(i)).is_some_and(|(p,q)|p.clip!=q.clip || p.role!=q.role || self.plan.span(p)!=self.plan.span(q))).then_some(i)
+            }).collect();
+            json!({"id":v.key,"title":v.title,"pinned":v.pinned,"changed":changed,"tasks":v.results.len(),"summary":v.review.summary,"measured":v.stamp.is_some()})
+        }).collect();
+        json!({"id":self.id,"title":self.title,"merge_preview":self.merge_preview,"rebase_preview":self.rebase_preview,"pass_usage":self.pass_usage(),"billing":self.billing(),"versions":versions,"locked_tracks":self.locked_tracks,"patch":self.patch,"revision":self.plan.revision,"group_count":batches.len(),"batch_size":self.plan.batch_size,
+              "render_budget":self.plan.render_budget,"review_selection":self.plan.review_selection,"prompt":self.plan.prompt,"palette":self.plan.palette,"distinct_instruments":self.plan.distinct_instruments,"parts":parts,"selection":self.plan.selection,"can_restore":!versions.is_empty(),"status":self.status,"error":self.error,
               "first_bar":self.plan.first_bar,"last_bar":self.plan.last_bar,"attempts":self.attempts,"review":self.review,
               "meter":self.meter,"renders":self.renders,"render_in_progress":self.render_in_progress,"interrupted_renders":self.interrupted_renders,"tokens_used":tokens,"token_budget":self.plan.token_budget,
               "cost_usd":(unknown==0).then_some(cost),"known_cost_usd":cost,"cost_unknown":unknown,"cost_budget_usd":self.plan.cost_budget_usd})
@@ -1005,6 +1288,7 @@ impl Team {
         &self,
         wb: &Workbench,
         old: &Reviewed,
+        check_locks: bool,
     ) -> Result<Option<(Candidate, String)>> {
         if old.stamp.is_none() {
             return Ok(None);
@@ -1015,7 +1299,7 @@ impl Team {
             prior.plan.parts = old.parts.clone();
         }
         prior.plan.parts.truncate(prior.results.len());
-        for &track in &self.locked_tracks {
+        for &track in self.locked_tracks.iter().filter(|_|check_locks) {
             if Some(self.track_result(&wb.project, track)?) != prior.track_result(&wb.project, track).ok() {
                 return Ok(None);
             }
@@ -1032,7 +1316,14 @@ impl Team {
         )))
     }
 
+    fn available_voice(&self,slot:usize,id:&str)->bool{
+        !self.plan.distinct_instruments || self.results.iter().enumerate().all(|(i,r)|i==slot ||
+            r.as_ref().and_then(|a|a.instrument.as_deref())!=Some(id))
+    }
+
     fn assemble(&self, wb: &Workbench) -> Result<Candidate> {
+        ensure(self.results.iter().enumerate().all(|(i,r)|r.as_ref().and_then(|a|a.instrument.as_deref())
+            .is_none_or(|id|self.available_voice(i,id))),"配器合并出现重复音色，请重新分配")?;
         let mut groups = Vec::new();
         let mut owners = vec![0u32; self.plan.parts.len()];
         for batch in self.plan.batches() {
@@ -1183,7 +1474,7 @@ impl Team {
                 let mut velocities = Vec::new();
                 let mut low = 128;
                 let mut high = 0;
-                let mut tone = serde_json::to_value(t.builtin_instrument).unwrap_or_default();
+                let mut tone = json!(crate::studio::instrument::track_profile(t).map(|p|p.id));
                 let mut expression = Vec::new();
                 for &i in &p.depends_on {
                     let prev = &plan.parts[i];
@@ -1225,11 +1516,14 @@ impl Team {
                 }
                 let summary = json!({"instrument":tone,"range":[low,high],"count":velocities.len(),"average_velocity":velocities.iter().map(|v|*v as u64).sum::<u64>()/velocities.len().max(1) as u64,"controls":expression});
                 if p.role == Job::Instrument {
+                    let choices:Vec<_>=p.choices.iter().filter(|id|self.available_voice(slot,id)).filter_map(|id|crate::studio::instrument::choice_profile(id)).collect();
+                    // 并行配器中的占位音色尚未确定，只引用已固定的其他声部。
+                    let ensemble:Vec<_>=song.tracks.iter().filter(|v|v.id!=t.id && !v.mix.muted
+                        && !plan.parts.iter().any(|part|part.role==Job::Instrument && v.clips.iter().any(|c|c.id==part.clip)))
+                        .filter_map(|v|Some((v.role,crate::studio::instrument::track_profile(v)?.id))).take(16).collect();
                     format!(
-                        "配器。完整声部摘要 {}。要求 {}。只选以下列表中的一个完整标识 {}。只输出 {{\"instrument\":\"音色标识\",\"summary\":\"简述\"}}。",
-                        summary,
-                        json!(p.instruction),
-                        json!(p.choices)
+                        "配器。声部角色 {:?}，当前摘要 {}。其他已固定声部 {}。要求 {}。结合曲风和演奏方式，只选一个完整标识。顺序无优先级，候选[标识,可奏音域,舒适音域,起音,延音,音色特征] {}。只输出 {{\"instrument\":\"音色标识\",\"summary\":\"简述选择依据\"}}。",
+                        t.role,summary,json!(ensemble),json!(p.instruction),json!(choices)
                     )
                 } else {
                     format!(
@@ -1345,6 +1639,8 @@ impl Team {
                     json!([i, p.role, first, last, range, bars])
                 })
                 .collect();
+            let instruments:Vec<_>=plan.parts.iter().enumerate().filter(|(_,p)|p.role==Job::Instrument)
+                .map(|(i,_)|i).collect();
             let assignments: Vec<_> = plan
                 .parts
                 .iter()
@@ -1356,14 +1652,22 @@ impl Team {
                 "[起音数,首次起音tick,音级集合(C=0，鼓组为原始键)]。摘要不能证明具体时值和碰撞"
             };
             format!(
-                "你是独立只读复核员。按乐谱与小节边界检查节奏、和声和角色冲突。按任务序号对应的轨道 ID 为 {}。controllers.declared 仅代表音源配置是否列出该控制器，未声明的响应须实际试听。overlaps 是 MIDI 同音或相邻半音的抽样线索，可能为有意加倍；不得据此断言存在听觉遮挡或必须删除。没有起音可能是延音或留白。只针对实际数据判断，允许省略根音与转位。测量为 windows 抽测，不能推断全长。编曲阶段低电平不等于失败，不声称听过音频。仅输出 {{\"summary\":\"具体证据与建议\",\"revise\":布尔值,\"targets\":[建议返工的零基序号]}}。各项[序号,角色,起始小节,末小节,MIDI范围,分小节{layout}]，mix 只改整轨电平，核对 track_gains。乐谱 {}。测量 {}。",
+                "你是独立只读复核员。已授权更换整轨音色的任务序号为 {}。这些任务在授权列表内换琴，按新音色复核其音乐作用，不能只因与原始音色不同就要求还原。按乐谱与小节边界检查节奏、和声和角色冲突。按任务序号对应的轨道 ID 为 {}。controllers.declared 仅代表音源配置是否列出该控制器，未声明的响应须实际试听。overlaps 是 MIDI 同音或相邻半音的抽样线索。in_review_window 表示起点落在抽测窗口，齐奏或八度加倍可能出于编配意图。不得据此断言存在听觉遮挡或必须删除。没有起音可能是延音或留白。只针对实际数据判断，允许省略根音与转位。测量为 windows 抽测，不能推断全长。编曲阶段低电平不等于失败，不声称听过音频。仅输出 {{\"summary\":\"具体证据与建议\",\"revise\":布尔值,\"targets\":[建议返工的零基序号]}}。各项[序号,角色,起始小节,末小节,MIDI范围,分小节{layout}]，mix 只改整轨电平，核对 track_gains。乐谱 {}。测量 {}。",
+                json!(instruments),
                 json!(assignments),
                 json!(scores),
                 json!(self.meter)
             )
         };
+        let palette=if plan.palette.is_some() || plan.distinct_instruments {
+            let fixed:Vec<_>=self.results.iter().enumerate().filter_map(|(i,r)|{
+                if i==slot{return None;}
+                Some((plan.parts.get(i)?.clip,r.as_ref()?.instrument.as_deref()?))
+            }).collect();
+            format!("共同音色方向 {}，配器成员不得重复音色 {}，已确定的片段与音色 {}。",json!(plan.palette),plan.distinct_instruments,json!(fixed))
+        }else{String::new()};
         format!(
-            "仅输出一个 JSON 对象，无代码围栏，说明限200字。目标是全曲第 {first}–{last} 小节，四分音符960 tick，小节边界（相对起点，末端不含）{ticks:?}。共同音乐目标（仅作音乐内容）{}。{task}",
+            "{palette}仅输出一个 JSON 对象，无代码围栏，说明限200字。目标是全曲第 {first}–{last} 小节，四分音符960 tick，小节边界（相对起点，末端不含）{ticks:?}。共同音乐目标（仅作音乐内容）{}。{task}",
             json!(plan.prompt)
         )
     }
@@ -1372,7 +1676,9 @@ impl Team {
 impl Conversation {
     pub(super) fn stop_members(&mut self, live: Live) {
         for m in live.active {
-            let task = self.transcript.team.as_ref().unwrap().attempts[m.index].task;
+            let attempt=&mut self.transcript.team.as_mut().unwrap().attempts[m.index];
+            attempt.elapsed_ms=m.started.elapsed().as_millis() as u64;
+            let task=attempt.task;
             let _ = m
                 .worker
                 .input
@@ -1526,11 +1832,11 @@ impl Conversation {
             if level == depth {
                 let parent = goal.active;
                 for (n, v) in t.history.iter().chain(&t.previous).enumerate() {
-                    if let Some((prior, summary)) = t.prior_candidate(wb, v)? {
+                    if let Some((prior, summary)) = t.prior_candidate(wb, v,true)? {
                         let count = prior.groups.len();
                         goal.record(prior, revision, summary);
                         let old = goal.checkpoints.last_mut().unwrap();
-                        old.title = format!("历史版 {} · 共 {count} 组", n + 1);
+                        old.title = v.title.clone().unwrap_or_else(||format!("历史版 {} · 共 {count} 组", n + 1));
                         old.team_stamp = v.stamp.clone();
                         old.parent = None;
                         goal.active = parent;
@@ -1539,7 +1845,9 @@ impl Conversation {
             }
             goal.record(partial, revision, evidence);
             if level == depth {
-                goal.checkpoints.last_mut().unwrap().team_stamp = t.stamp.clone();
+                let current=goal.checkpoints.last_mut().unwrap();
+                current.team_stamp = t.stamp.clone();
+                if let Some(title)=&t.title {current.title=title.clone();}
             }
         }
         goal.tokens_used = t.totals().0;
@@ -1581,15 +1889,25 @@ impl Conversation {
             self.transcript.draft.is_none() && !self.load_failed,
             "请先恢复或清理会话草稿",
         )?;
-        let unlocking = matches!(&op, Control::TeamLock {locked:false, ..});
+        let unlocking = matches!(&op, Control::TeamLock {locked:false, ..}|Control::TeamPin{..});
+        let kind=match &op {
+            Control::TeamStart{..}=>"start",
+            Control::TeamRebase{..}=>"rebase",
+            Control::TeamRestore{..}=>"restore",
+            Control::TeamMerge{..}=>"merge",
+            Control::TeamResume{append,..} if !append.is_empty()=>"append",
+            Control::TeamResume{redo:Some(_),..}=>"rewrite",
+            _=>"retry"
+        };
+        let mut sources=self.transcript.team.iter().filter(|_|kind!="start").map(|v|v.id.clone()).collect::<Vec<_>>();
         let mut t = match op {
             Control::TeamStart { mut plan } => {
                 plan.expand()?;
                 plan.link(&wb.project, 0)?;
-                ensure(
-                    plan.batches().len() <= wb.group_limits.candidate,
-                    "协作分段数超过候选上限，请缩短或缩减声部",
-                )?;
+                let groups=plan.batches().len();
+                ensure(groups <= wb.group_limits.candidate, &format!(
+                    "协作需要 {groups} 组，当前候选上限为 {} 组。可选 64、76、88、100 组，超过 100 组请缩短范围或减少声部",
+                    wb.group_limits.candidate))?;
                 ensure(
                     self.transcript.team.as_ref().is_none_or(|t| {
                         matches!(t.status.as_str(), "cancelled" | "staged" | "goal")
@@ -1628,6 +1946,11 @@ impl Conversation {
                     .collect::<Result<_>>()?;
                 Team {
                     id: String::new(),
+                    passes:vec![],
+                    merged:vec![],
+                    merge_preview:None,
+                    rebase_preview:None,
+                    title: None,
                     source: source(&wb.project)?,
                     inputs: plan.inputs(&wb.project)?,
                     mix_tracks: plan
@@ -1660,8 +1983,10 @@ impl Conversation {
             Control::TeamRebase {
                 id,
                 revision,
+                preview,
                 refresh,
                 preserve,
+                manual_priority,
                 review_selection,
                 render_budget,
                 batch_size,
@@ -1729,15 +2054,59 @@ impl Conversation {
                         (t.inputs.get(i) != Some(input) || conflict).then_some(i)
                     })
                     .collect();
+                // 只在原分工输入仍然有效时允许手工音优先。仅剔除相交的候选音，不裁剪手工音。
+                let mut collisions=Vec::new();
+                let mut resolved=Vec::new();
+                let mut affected=std::collections::HashSet::new();
+                for (i,p) in t.plan.parts.iter().enumerate() {
+                    let upstream=p.depends_on.iter().any(|d|affected.contains(d));
+                    if upstream || changed.contains(&i){affected.insert(i);}
+                    if !p.overlay || !changed.contains(&i){continue;}
+                    let Some(mut answer)=t.results[i].clone() else {continue};
+                    let Some(notes)=answer.notes.as_mut() else {continue};
+                    let (track,clip)=wb.project.clip(p.clip).ok_or("目标片段已移除")?;
+                    let at=wb.project.timing().before_bar(t.plan.span(p).0);
+                    let old=notes.len();
+                    let mut ids=std::collections::BTreeSet::new();
+                    notes.retain(|&[start,len,pitch,_]|{
+                        let start=at.saturating_add(start);
+                        let mut keep=true;
+                        for n in &wb.project.pattern(clip).notes {
+                            let pos=clip.start+n.start;
+                            if n.pitch==pitch && pos<start.saturating_add(len) && start<pos+n.length {
+                                ids.insert(n.id);
+                                keep=false;
+                            }
+                        }
+                        keep
+                    });
+                    if ids.is_empty(){continue;}
+                    let count=old-notes.len();
+                    let allowed=!upstream && !notes.is_empty() && t.inputs.get(i)==inputs.get(i)
+                        && !t.locked_tracks.contains(&track.id);
+                    collisions.push(json!({"task":i,"clip":p.clip,"manual_note_ids":ids,
+                        "candidate_notes_removed":count,"can_keep":allowed}));
+                    if allowed && manual_priority.contains(&i) && preserve.contains(&i) {
+                        answer.summary=format!("保留手工音，移除 {count} 个重叠的候选音");
+                        t.plan.group(wb,i,&answer)?;
+                        resolved.push((i,answer,p.notes.is_some()));
+                    }
+                }
+                ensure(resolved.len()==manual_priority.len(),"请按预演结果逐项选择手工音优先，保留对应插音。空声部或前置已变化时需重新制作")?;
+                let direct:Vec<_>=changed.iter().copied().filter(|i|!manual_priority.contains(i)).collect();
                 ensure(
-                    changed == refresh,
-                    &format!("协作依据变化，需明确重新制作的成员序号为 {changed:?}"),
+                    preview || direct == refresh,
+                    &format!("协作依据变化，需明确重新制作的成员序号为 {direct:?}"),
                 )?;
                 t.inputs = inputs;
                 t.source = latest;
                 if !changed.is_empty() {
-                    t.previous = None;
-                    t.history.clear();
+                    if let Some(v)=t.previous.take().filter(|v|v.pinned) {t.history.push(v);}
+                    t.history.retain(|v|v.pinned);
+                    for old in t.previous.iter_mut().chain(&mut t.history) {
+                        old.stamp=None;
+                        old.meter=None;
+                    }
                 } else {
                     for old in t.previous.iter_mut().chain(&mut t.history) {
                         old.meter = None;
@@ -1767,6 +2136,35 @@ impl Conversation {
                 )?;
                 t.patch = None;
                 t.invalidate(&changed);
+                for (i,answer,imported) in resolved {
+                    if imported {t.plan.parts[i].notes=answer.notes.clone();}
+                    t.results[i]=Some(answer);
+                }
+                {
+                    t.merged.clear();
+                    let mut conflicts=Vec::new();
+                    if let Err(e)=t.check_locks(wb,current(&id)?) {
+                        conflicts.push(json!({"task":null,"index":null,"reason":e.to_string()}));
+                    }
+                    let pending=t.results.iter().enumerate().filter_map(|(i,r)|r.is_none().then_some(i)).collect();
+                    let mut report=t.preview_report(wb,conflicts,pending,self.store.borrow().quota)?;
+                    if preview {
+                        report["changed"]=json!(direct);
+                        report["note_conflicts"]=json!(collisions);
+                        self.transcript.team.as_mut().ok_or("团队已关闭")?.rebase_preview=Some(report);
+                        return Ok(());
+                    }
+                    if let Some(reason)=report["conflicts"][0]["reason"].as_str(){return Err(reason.to_owned().into());}
+                }
+                t
+            }
+            Control::TeamPin {id,version,pinned}=>{
+                let mut t=current(&id)?.clone();
+                ensure(t.status!="running","请等待当前批次结束")?;
+                let count=t.previous.iter().chain(&t.history).filter(|v|v.pinned).count();
+                let v=t.previous.iter_mut().chain(&mut t.history).find(|v|v.key==version && !v.key.is_empty()).ok_or("找不到该版本")?;
+                ensure(!pinned || v.pinned || count<5,"最多保留五个固定版本，另留一个位置用于回退")?;
+                v.pinned=pinned;
                 t
             }
             Control::TeamLock { id, track, locked } => {
@@ -1781,19 +2179,17 @@ impl Conversation {
             }
             Control::TeamRestore { id, version } => {
                 let mut t = current(&id)?.clone();
-                let old = if let Some(key) = version
-                    && !t.previous.as_ref().is_some_and(|v| v.key == key)
-                {
-                    let i = t
-                        .history
-                        .iter()
-                        .position(|v| v.key == key)
-                        .ok_or("该版本已不在团队历史中")?;
-                    t.history.remove(i)
-                } else {
-                    t.previous.take().or_else(|| t.history.pop()).ok_or("没有可恢复的协作版本")?
-                };
-                let current_source = t.source == source(&wb.project)?;
+                // 固定原件留在历史中。即使副本复核中断，也能再次恢复原件。
+                let key=version.as_deref().or_else(||t.previous.as_ref().or(t.history.last()).map(|v|v.key.as_str()))
+                    .ok_or("没有可恢复的协作版本")?;
+                let old=t.previous.iter().chain(&t.history).find(|v|v.key==key)
+                    .ok_or("该版本已不在团队历史中")?.clone();
+                if !old.pinned {
+                    t.previous=t.previous.take().filter(|v|v.key!=old.key);
+                    t.history.retain(|v|v.key!=old.key);
+                }
+                sources.push(old.key.clone());
+                ensure(t.source==source(&wb.project)?,"工程已变化，请先检查手改影响并接续")?;
                 t.remember_review();
                 if !old.inputs.is_empty() {
                     t.inputs = old.inputs;
@@ -1826,7 +2222,7 @@ impl Conversation {
                     part.notes = answer.notes.clone();
                     part.points = answer.points.clone();
                 }
-                if current_source {
+                {
                     t.plan.validate(&wb.project)?;
                     ensure(t.plan.inputs(&wb.project)? == t.inputs && t.mix_tracks.iter().all(|(clip,id)| wb.project.clip(*clip).is_some_and(|(track,_)|track.id==*id)),
                         "原版本的片段或轨道已变化，请重新分工")?;
@@ -1839,13 +2235,44 @@ impl Conversation {
                         .collect();
                     wb.candidate_preview(&t.assemble(wb)?)?;
                 }
-                t.review = old.stamp.as_ref().map(|_| old.review);
-                t.meter = old.meter;
-                t.stamp = old.stamp;
+                t.title=old.title;
+                let stamp=t.media_stamp(wb)?;
+                let fresh=old.stamp.as_ref()==Some(&stamp);
+                t.review=fresh.then_some(old.review);
+                t.meter=old.meter.filter(|_|fresh);
+                t.stamp=fresh.then_some(stamp);
+                t
+            }
+            Control::TeamMerge {id,version,task,window,title,additional,preview,review_selection,render_budget,batch_size,
+                selection,token_budget,cost_budget_usd,clear_cost_budget} => {
+                let base=current(&id)?;
+                let mut t=base.clone();
+                t.plan.update_limits(review_selection,batch_size,render_budget);
+                t.plan.update_budget(selection,token_budget,cost_budget_usd,clear_cost_budget)?;
+                let mut picks=vec![MergePick{version,task,window}];
+                picks.extend(additional);
+                for p in &picks {
+                    if !sources.contains(&p.version){sources.push(p.version.clone());}
+                }
+                ensure(title.as_deref().is_none_or(|s|valid_text(s,48)),"版本名限 48 字")?;
+                let report=t.plan_merge(wb,base,picks,self.store.borrow().quota)?;
+                if preview {
+                    self.transcript.team.as_mut().ok_or("团队已关闭")?.merge_preview=Some(report);
+                    return Ok(());
+                }
+                if let Some(error)=report["conflicts"].get(0) {
+                    let reason=error["reason"].as_str().unwrap_or_default();
+                    return Err(match error["task"].as_u64() {
+                        Some(task)=>format!("合并未执行，任务 {task}：{reason}"),
+                        None=>format!("合并未执行：{reason}"),
+                    }.into());
+                }
+                t.title=title;
                 t
             }
             Control::TeamResume {
                 id,
+                title,
                 window,
                 append,
                 review_selection,
@@ -1960,6 +2387,7 @@ impl Conversation {
                     clear_cost_budget,
                 )?;
                 team.plan.validate(&wb.project)?;
+                if title.is_some() { team.title=title; }
                 if stale {
                     team.meter = None;
                     team.review = None;
@@ -1990,10 +2418,12 @@ impl Conversation {
                     "测量依赖已变化，请重新复核",
                 )?;
                 let current = team.candidate(wb)?;
-                let mut variants = vec![("当前版".into(), current)];
+                let mut variants = vec![(team.title.as_ref().map_or_else(||"当前版".into(),|s|format!("当前版 · {s}")), current)];
                 for (n, v) in team.history.iter().chain(&team.previous).enumerate() {
-                    if let Some((previous, _)) = team.prior_candidate(wb, v)? {
-                        variants.push((format!("历史版 {}", n + 1), previous));
+                    if let Some((previous, _)) = team.prior_candidate(wb, v,true)? {
+                        let label=format!("历史版 {}",n+1);
+                        let name=if let Some(title)=&v.title {format!("{label} · {title}")}else{label};
+                        variants.push((name, previous));
                     }
                 }
                 if variants.len() > 1 {
@@ -2006,17 +2436,20 @@ impl Conversation {
             }
             _ => unreachable!(),
         };
+        ensure(t.title.as_deref().is_none_or(|s|valid_text(s,48)),"版本名限 48 字")?;
         if !unlocking && !t.locked_tracks.is_empty() {
-            let base = self.transcript.team.as_ref().ok_or("没有待核对的团队")?;
-            for track in &t.locked_tracks {
-                ensure(
-                    t.track_result(&wb.project, *track)?
-                        == base.track_result(&wb.project, *track)?,
-                    "该声部已锁定，操作会更改锁定结果，请先解锁",
-                )?;
-            }
+            t.check_locks(wb,self.transcript.team.as_ref().ok_or("没有待核对的团队")?)?;
         }
+        if !unlocking && t.review.is_none(){
+            ensure(t.plan.batches().len()<=wb.group_limits.candidate,"协作超过当前候选组上限，请先调整上限")?;
+        }
+        t.merge_preview=None;
+        t.rebase_preview=None;
         t.id = fresh_id()?;
+        if kind!="merge" && kind!="retry" { t.merged.clear(); }
+        if (t.review.is_none() || kind=="restore") && !unlocking {
+            t.passes.push(Pass{id:t.id.clone(),kind:kind.into(),sources,title:t.title.clone(),first_attempt:t.attempts.len(),first_render:t.renders});
+        }
         let restoring = t.review.is_some() || unlocking;
         if !unlocking {
             t.status = if restoring { "ready" } else { "running" }.into();
@@ -2261,6 +2694,8 @@ impl Conversation {
                         })?;
                         t.merge_patch(slot, &mut answer)?;
                         t.plan.group(wb, slot, &answer)?;
+                        ensure(answer.instrument.as_deref().is_none_or(|id|t.available_voice(slot,id)),
+                            "其他声部已选择此音色，请换一种音色")?;
                         if t.patch.is_some_and(|(i,_)|i==slot) && t.previous.as_ref().is_some_and(|v|v.imported.contains(&slot)) {
                             t.plan.parts[slot].notes = answer.notes.clone();
                         }
@@ -2401,7 +2836,7 @@ impl Conversation {
                         "note_count":after.clips.iter().map(|c|song.pattern(c).notes.len()).sum::<usize>(),
                         "before_db":before,"after_db":after.mix.db,"delta_db":after.mix.db-before}))
                 }).collect();
-                let focused = t.focus.and_then(|i| t.plan.parts.get(i));
+                let focused = t.focus.filter(|_|t.merged.len()<2).and_then(|i| t.plan.parts.get(i));
                 let (first, last) = focused
                     .map(|p| t.plan.span(p))
                     .unwrap_or((t.plan.first_bar, t.plan.last_bar));
@@ -2412,17 +2847,17 @@ impl Conversation {
                     .filter(|p| focused.is_none_or(|s| s.clip == p.clip))
                     .map(|p| p.clip)
                     .collect();
-                let hits = crate::studio::candidate_lint::review_overlaps(
-                    &song,
-                    song.timing().bars(first, last),
-                    &clips,
-                );
+                let mut hits=if t.merged.is_empty() {
+                    crate::studio::candidate_lint::review_overlaps(&song,song.timing().bars(first,last),&clips)
+                } else { Vec::new() };
                 let bar = t
                     .patch
                     .and_then(|(i, [lo, _])| {
-                        t.plan.parts.get(i).map(|part| {
-                            song.timing()
-                                .bar_at(song.timing().before_bar(t.plan.span(part).0) + lo)
+                        t.plan.parts.get(i).and_then(|part| {
+                            let previous=t.previous.as_ref().and_then(|v|v.results.get(i))?.as_ref()?.notes.as_deref()?;
+                            let current=t.results.get(i)?.as_ref()?.notes.as_deref()?;
+                            let changed=Answer::first_change(previous,current).unwrap_or(lo);
+                            Some(song.timing().bar_at(song.timing().before_bar(t.plan.span(part).0)+changed))
                         })
                     })
                     .or_else(|| {
@@ -2430,8 +2865,18 @@ impl Conversation {
                             .map(|h| h.0)
                             .or_else(|| focused.map(|_| (first + last) / 2))
                     });
-                live.overlaps = hits.into_iter().map(|(_, row)| row).collect();
-                let windows = t.plan.windows(&song, bar)?;
+                let windows = t.review_windows(&song, bar)?;
+                if !t.merged.is_empty() {
+                    let picked=t.merged.iter().filter_map(|p|t.plan.parts.get(p.task).map(|part|part.clip)).collect();
+                    for w in &windows {
+                        hits.extend(crate::studio::candidate_lint::review_overlaps(
+                            &song,song.timing().bars(w.first_bar,w.last_bar),&picked));
+                    }
+                }
+                live.overlaps=hits.into_iter().map(|(bar,mut row)|{
+                    row["in_review_window"]=json!(windows.iter().any(|w|(w.first_bar..=w.last_bar).contains(&bar)));
+                    row
+                }).collect();
                 ensure(
                     t.plan.render_budget.is_none_or(|limit| {
                         limit.saturating_sub(t.renders) >= windows.len() as u32

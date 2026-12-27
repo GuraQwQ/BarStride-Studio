@@ -50,12 +50,13 @@ pub enum Action {
     WriteAutomation {track:u32,target:super::song::ParamTarget,mode:super::automation_write::Mode,value:i32,#[serde(default)] release:bool},
     FinishAutomation { #[serde(default)] cancel:bool, track:Option<u32>, target:Option<super::song::ParamTarget> },
     Arrange { edit: super::arrangement_edit::Edit },
-    SwitchTake { group:u32, output:u32, stamp:String, index:usize, clip:u32 },
+    SwitchTake { group:u32, output:u32, stamp:String, index:usize, clip:u32, #[serde(default)] fork:bool },
     CompTakes { segments: Vec<TakeSegment>, track: Option<u32>, stamp:Option<String>, #[serde(default)] linked: bool },
     PreviewTake { clip: u32, start: u32, end: u32, source_id: Option<String> },
     RemapCc { clip: u32, from: MidiController, to: MidiController },
     PerformNotes { clip: u32, ids: Vec<u32>, style: Phrasing },
     AddTrack,
+    AddInstrumentTrack { profile:String },
     AddBus,
     AddAudioTrack,
     ImportMidi { path: PathBuf, start: u32 },
@@ -94,6 +95,7 @@ pub enum Action {
         start: u32,
         #[serde(alias = "midiDevice")]
         midi_device: Option<String>,
+        #[serde(default)] mpe:bool,
     },
     StopRecording,
     StartHumming { start: u32, track: Option<u32> },
@@ -115,17 +117,19 @@ pub enum Action {
         #[serde(default)] audible:bool,
         #[serde(default)] bridge:bool,
         #[serde(default)] isolate:bool,
+        #[serde(default)] additional:Vec<super::render::offline::Slot>,
         bypass:Option<super::render::offline::Slot>,
         authorize:Option<super::render::offline::Slot>,
     },
-    RestartProbeSlot {authorize:super::render::offline::Slot},
+    AdjustProbeSlot {probe_id:String,authorize:super::render::offline::Slot,generation:u32,parameter:u32,value:u32},
+    RestartProbeSlot {probe_id:String,generation:u32,authorize:super::render::offline::Slot},
     SeekProbe {tick:u32},
     CancelProbe,
     RetryCapture,
     MeasureLoopback { clips: Vec<u32>, tick:u32, #[serde(default)] threshold:Option<f32> },
     PreflightExport { spec: super::render::RenderSpec, #[serde(default)] stems: bool },
     VerifyPackage { directory:PathBuf },
-    RestoreFolder { directory:PathBuf },
+    RestoreFolder { directory:PathBuf, #[serde(default)] preview:bool },
     StartCandidatePreview { path:PathBuf, #[serde(default)] stems:bool, #[serde(default)] spec:RenderSpec, revision:u32, review_id:String },
     DeliverGoal { directory:PathBuf, #[serde(default)] spec:RenderSpec, revision:u32, review_id:String },
     CollectProject { directory: PathBuf, #[serde(default)] include_session:bool },
@@ -296,6 +300,7 @@ pub enum Action {
         clip: u32,
         operations: Vec<NoteOperation>,
     },
+    SetNoteExpression {clip:u32,note:u32,expression:Option<super::mpe::Expression>},
     SetMidiControls {
         clip: u32,
         controller: MidiController,
@@ -459,6 +464,7 @@ pub enum Action {
         #[serde(flatten)]
         request: BatchRequest,
     },
+    ProposeOrchestration { #[serde(flatten)] plan:super::agent_tools::Orchestration },
     ProposeVariants {
         variants: Vec<super::workbench::PlannedVariant>,
         #[serde(default)]
@@ -727,6 +733,8 @@ impl StudioSession {
         context
             .notes
             .retain(|note| note.start < end && start < note.start + note.length);
+        let ids:std::collections::HashSet<_>=context.notes.iter().map(|n|n.id).collect();
+        context.expression.retain(|id,_|ids.contains(id));
         Ok(context)
     }
 
@@ -1261,7 +1269,8 @@ impl StudioSession {
 
     pub fn dispatch(&mut self, action: Action) -> Result<Option<u32>> {
         if matches!(action,Action::CancelSave){self.workbench.cancel_save();return Ok(None);}
-        if let Action::RestartProbeSlot{authorize}=action {return self.probe.restart(&self.workbench,authorize).map(|_|None);}
+        if let Action::AdjustProbeSlot{probe_id,authorize,generation,parameter,value}=action {return self.probe.adjust(&self.workbench,authorize,&probe_id,generation,parameter,value).map(|_|None);}
+        if let Action::RestartProbeSlot{probe_id,generation,authorize}=action {return self.probe.restart(&self.workbench,authorize,&probe_id,generation).map(|_|None);}
         if let Action::SeekProbe{tick}=action { return self.probe.seek(&self.workbench,tick).map(|_|None); }
         if self.probe.bridged() {
             match action {
@@ -1279,7 +1288,7 @@ impl StudioSession {
                 _=>{}
             }
         }
-        if (self.probe.listening() || self.probe.bridged()) && !matches!(action,Action::ProbePlayback {..}) { self.probe.cancel(); }
+        if (self.probe.listening() || self.probe.bridged()) && !matches!(action,Action::ProbePlayback {..}|Action::RestoreFolder{preview:true,..}) { self.probe.cancel(); }
         if self.workbench.gesture.is_some() {
             if matches!(action,Action::Stop | Action::Rewind) {
                 if let Err(error)=self.workbench.finish_automation(false) {
@@ -1315,14 +1324,14 @@ impl StudioSession {
             ensure(!matches!(action,
                 Action::ProposeMelodyVariation { .. } | Action::ProposeRhythmVariation { .. }
                 | Action::ProposeTranspose { .. } | Action::ProposeInsert { .. }
-                | Action::ProposeArrangement { .. } | Action::ProposeVariants { .. }
+                | Action::ProposeArrangement { .. } | Action::ProposeVariants { .. } | Action::ProposeOrchestration {..}
                 | Action::ProposeSectionArrangement { .. } | Action::ProposeSectionsArrangement { .. }
                 | Action::ProposeDrumFill { .. } | Action::ProposeBassTransition { .. }
                 | Action::ProposeVoiceLeading { .. } | Action::RestoreCandidate
             ), "请先暂停制作或结束当前 Goal 审查")?;
         }
         if matches!(&action, Action::RestorePlugin{..} | Action::RelinkPlugin{..} | Action::RefreshAssets |
-            Action::RelinkAsset{..} | Action::RestoreFolder{..} | Action::DeliverGoal{..}) {
+            Action::RelinkAsset{..} | Action::RestoreFolder{preview:false,..} | Action::DeliverGoal{..}) {
             self.preflight = None;
         }
         if matches!(action, Action::Audition {..} | Action::AuditionDifference {..} | Action::SetAuditionSolo {..})
@@ -1449,6 +1458,17 @@ impl StudioSession {
             }
             Action::ProposeBatch { request } => return self.propose_batch(request).map(|_| None),
             Action::AddTrack => Command::Edit(Change::AddTrack),
+            Action::AddInstrumentTrack{profile}=>{
+                let id=workbench.project.next_id;
+                let mut changes=vec![Change::AddTrack];
+                if profile.starts_with("personal:"){
+                    changes.extend(super::personal::load(workbench,id,&profile)?.1);
+                }else{
+                    ensure(profile.starts_with("builtin:"),"默认轨道请选择已安装的内置或个人音色")?;
+                    changes.push(super::instrument::selection(&workbench.engine,id,Some(&profile),None)?);
+                }
+                Command::Edit(Change::Batch{changes})
+            }
             Action::AddBus => Command::Edit(Change::AddBus),
             Action::AddAudioTrack => Command::Edit(Change::AddAudioTrack),
             Action::ImportMidi { .. } | Action::SetParamAutomation { .. } => unreachable!(),
@@ -1539,9 +1559,9 @@ impl StudioSession {
                 workbench.retry_capture()?;
                 return Ok(None)
             }
-            Action::ProbePlayback{start,audible,bridge,authorize,bypass,isolate}=>{
+            Action::ProbePlayback{start,audible,bridge,authorize,bypass,isolate,additional}=>{
                 ensure(!self.export_job.as_ref().is_some_and(|j|j.running) && !workbench.recording_pending(),"请先结束导出和录音")?;
-                self.probe.start(workbench,start,audible,bridge,authorize,bypass,isolate)?;
+                self.probe.start(workbench,start,audible,bridge,authorize,bypass,isolate,additional)?;
                 return Ok(None);
             }
             Action::MeasureLoopback{clips,tick,threshold}=>{
@@ -1556,7 +1576,7 @@ impl StudioSession {
             }
             Action::VerifyPackage{directory}=>{
                 self.package_check=None;
-                self.package_check=Some(super::delivery::verify(&directory)?);
+                self.package_check=Some(super::delivery::verify_local(workbench,&directory)?);
                 return Ok(None)
             }
             Action::CleanProjectAssets | Action::RestoreFolder{..} | Action::CollectProject { .. } => {
@@ -1564,9 +1584,9 @@ impl StudioSession {
                 ensure(!self.export_job.as_ref().is_some_and(|job| job.running) && !workbench.recording_pending()
                     && !workbench.humming_processing() && !self.conversations.busy(), "请先结束录音、导出或制作任务")?;
                 return match action {
-                    Action::RestoreFolder{directory}=>{
+                    Action::RestoreFolder{directory,preview}=>{
                         self.package_check=None;
-                        self.package_check=Some(workbench.restore_folder(&directory)?);
+                        self.package_check=Some(workbench.restore_folder(&directory,preview)?);
                         Ok(None)
                     }
                     Action::CollectProject { directory,include_session } => {
@@ -1594,7 +1614,7 @@ impl StudioSession {
                 return workbench.finish_automation(cancel).map(|()|None);
             }
             Action::Arrange { edit } => return workbench.arrange(edit),
-            Action::SwitchTake{group,output,stamp,index,clip}=>{
+            Action::SwitchTake{group,output,stamp,index,clip,fork}=>{
                 let layout=&workbench.project.layout;
                 let row=layout.comps.iter().find(|c|c.group==group && c.track==output && c.stamp==stamp)
                     .ok_or("选段计划已更新，请重新选择")?;
@@ -1605,7 +1625,7 @@ impl StudioSession {
                     "请从同批同输入选择另一遍")?;
                 old.clip=clip;
                 let linked=layout.comps.iter().filter(|c|c.group==group).count()>1;
-                return workbench.comp_takes(segments,Some(group),linked).map(Some)
+                return workbench.comp_takes(segments,(!fork).then_some(group),linked).map(Some)
             }
             Action::CompTakes { segments, track, linked, stamp } => {
                 if let Some(id)=track {
@@ -1624,13 +1644,13 @@ impl StudioSession {
                     && !self.export_job.as_ref().is_some_and(|job|job.running), "请先结束制作和导出")?;
                 return workbench.record_armed(start,end,looping).map(|()|None);
             }
-            Action::StartRecording { track, start, midi_device } => {
+            Action::StartRecording { track, start, midi_device, mpe } => {
                 ensure(!self.conversations.busy(), "请先结束当前制作任务")?;
                 ensure(
                     !self.export_job.as_ref().is_some_and(|job| job.running),
                     "请等待导出完成",
                 )?;
-                return workbench.start_take(track, start, midi_device.as_deref(), workbench.count_in).map(|()| None);
+                return workbench.start_take(track, start, midi_device.as_deref(), workbench.count_in,mpe).map(|()| None);
             }
             Action::TrimAudioClip { clip, start, end } => {
                 Command::Edit(Change::TrimAudioClip { clip, start, end })
@@ -1826,6 +1846,7 @@ impl StudioSession {
             })),
             Action::DeleteNote { clip, note } => Command::Edit(Change::DeleteNote { clip, note }),
             Action::EditNotes { clip, operations } => Command::EditNotes { clip, operations },
+            Action::SetNoteExpression{clip,note,expression}=>Command::Edit(Change::SetNoteExpression{clip,note,expression}),
             Action::SetMidiControls { clip, controller, points } =>
                 Command::Edit(Change::SetMidiControls { clip, controller, points }),
             Action::Mix { track, mix } => Command::Edit(Change::Mix { track, mix }),
@@ -1920,8 +1941,16 @@ impl StudioSession {
         let previous_owner = workbench.candidate_thread.clone();
         match action {
             Action::StartSave => {
-                persist_slots(workbench,&self.plugin_windows,false)?;
-                workbench.start_save()
+                ensure(!workbench.saving() || workbench.autosaving(),"已有后台保存任务")?;
+                let autosave=std::mem::take(&mut workbench.autosave);
+                let captured=persist_slots(workbench,&self.plugin_windows,false);
+                workbench.autosave=autosave;
+                captured?;
+                if workbench.autosaving() {
+                    workbench.cancel_save();
+                    workbench.poll_save(true);
+                }
+                workbench.start_save().inspect_err(|e|workbench.save_error=Some(e.to_string()))
             }
             Action::Save => {
                 persist_slots(workbench, &self.plugin_windows, false)?;
@@ -2202,6 +2231,13 @@ impl StudioSession {
                 ensure(!self.conversations.busy(), "请等待当前任务结束")?;
                 self.conversations.active_mut().restore_draft(workbench)
             },
+            Action::ProposeOrchestration{plan}=>{
+                let mut sandbox=super::agent_tools::Sandbox::new(&workbench.project,None,None,vec![],None);
+                sandbox.call(workbench,"propose_orchestration",serde_json::to_value(plan)?)?;
+                workbench.install_variants(sandbox.finish(),false)?;
+                self.conversations.claim_candidate(workbench,previous_owner)?;
+                Ok(())
+            }
             Action::ProposeVariants { variants, replace } => {
                 let variants = workbench.build_variants(&workbench.project, variants)?;
                 workbench.install_variants(variants, replace)?;

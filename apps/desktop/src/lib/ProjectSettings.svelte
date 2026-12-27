@@ -24,7 +24,7 @@
   async function choosePackage(kind:'verify_package'|'restore_folder'){
     try{
       const directory=await studio.chooseStemsDirectory();
-      if(directory){checked=false;checked=await onAct({kind,directory});}
+      if(directory){checked=false;checked=await onAct(kind==='restore_folder'?{kind,directory,preview:true}:{kind,directory});}
     } catch(e){assetStatus=String(e);}
   }
   let panel: HTMLDivElement;
@@ -301,22 +301,37 @@
             <h3>跨机交付与恢复</h3>
             <div class="row-actions">
               <button disabled={busy || cacheBusy} onclick={()=>choosePackage('verify_package')}>核验归集或分轨目录</button>
-              <button disabled={busy || cacheBusy} onclick={()=>choosePackage('restore_folder')}>从备份素材目录补齐</button>
+              <button disabled={busy || cacheBusy} onclick={()=>choosePackage('restore_folder')}>预演备份恢复</button>
               <button disabled={busy || cacheBusy} onclick={()=>onAct({kind:'retry_capture'})}>重试采集恢复</button>
             </div>
             <small>只恢复原名和摘要一致的素材。核验文件完整性不代表本机已有插件或音色包。</small>
             {#if checked && packageCheck}
               <p>{packageCheck.directory}</p>
+              {#if packageCheck.preview && packageCheck.directory}
+                {@const directory=packageCheck.directory}
+                <p role="status">可恢复 {packageCheck.planned?.length ?? 0} · 未写入工程</p>
+                <button disabled={busy || cacheBusy || !packageCheck.planned?.length} onclick={()=>onAct({kind:'restore_folder',directory})}>重新核对并恢复</button>
+              {:else}
               <p role="status">{packageCheck.complete?'核验通过':'仍有缺件或不一致'} · {packageCheck.checked ?? packageCheck.restored?.length ?? 0}</p>
+              {/if}
               {#if packageCheck.reopen}
                 <p>复读通过 · {packageCheck.reopen.tracks} 轨 · {packageCheck.reopen.threads} 个对话 · {packageCheck.reopen.undo} 条撤销</p>
               {/if}
               {#if packageCheck.preview_review_id}<p>待审试听分轨，尚未采纳</p>{/if}
               {#each packageCheck.warnings ?? [] as warning}<p>{warning}</p>{/each}
-              {#each packageCheck.matched_by_content??[] as item}<p>按内容找回 · {item.file}</p>{/each}
+              {#each packageCheck.matched_by_content??[] as item}<p>内容匹配 · {item.file}</p>{/each}
               {#each packageCheck.issues??[] as issue}<p>{issue.path} · {issue.status}</p>{/each}
-              {#each packageCheck.unresolved??[] as issue}<p>{issue.id} · {issue.reason}</p>{/each}
-              {#each packageCheck.plugins??[] as item}<p>VST3 #{item.track} · {item.name}</p>{/each}
+              {#each packageCheck.unresolved??[] as issue}
+                <p>{issue.asset} · {issue.reason}</p>
+                {#each issue.alternatives??[] as group}<p>{group.folder} · {group.entries.join(' / ')}</p>{/each}
+              {/each}
+              {#if packageCheck.rights_check_required}<p>外发前请核对采样和录音的分发许可。</p>{/if}
+              {#if packageCheck.requires_plugin_authorization}<p>外部插件需在本机逐槽确认。</p>{/if}
+              {#each packageCheck.instruments??[] as item}
+                {#if item.status && item.status!=='available'}<p>{item.id} · {item.version??'—'} · {item.status==='version_unverified'?'采样可加载，版本未核实':item.status==='version_changed'?'音色版本不一致':item.status==='content_changed'?'采样内容不一致':item.status==='unreadable'?'无法校验音色目录':'本机缺少音色或采样'}</p>{/if}
+                {#if item.substitutes?.length}<p>可在音色浏览器同谱试听替代音色 · {item.substitutes.join(' / ')}</p>{/if}
+              {/each}
+              {#each packageCheck.plugins??[] as item}<p>VST3 #{item.track} / {item.slot} · {item.name} · {item.catalog_match?item.catalog_version:'本机扫描记录未匹配'}</p>{/each}
               {#if packageCheck.resource_packs?.length}<p>音色包 {packageCheck.resource_packs.join(', ')}</p>{/if}
             {/if}
             <h3>隔离播放诊断</h3>

@@ -1601,6 +1601,107 @@ impl Sandbox {
                 reply["profile"] = profile;
                 Ok(reply)
             }
+            "propose_orchestration" => {
+                ensure(self.groups.is_empty() && self.alternatives.is_empty() && self.clip.is_none()
+                    && self.anchor.is_none() && self.section.is_none() && self.selected_notes.is_empty(),
+                    "请在全曲空白候选上比较整轨配器")?;
+                let plan:Orchestration=read(args)?;
+                let label=|v:&str|!v.trim().is_empty() && v.chars().count()<=60;
+                ensure(label(&plan.style) && plan.directions.len()==2,"请指定风格和两套音色方向")?;
+                let mut first=std::collections::BTreeMap::new();
+                for (i,d) in plan.directions.into_iter().enumerate(){
+                    ensure(label(&d.title) && self.alternatives.iter().all(|(s,_)|s.trim()!=d.title.trim())
+                        && (1..=16).contains(&d.parts.len()),"请为两套方案提供不同标题和 1–16 个声部")?;
+                    let mut branch=Sandbox::new(&self.base,None,None,vec![],None);
+                    let mut palette=std::collections::BTreeMap::new();
+                    for part in d.parts {
+                        let id=part.track;
+                        let key=part.instrument.trim();
+                        ensure(label(&part.role) && part.effects.len()<=4 && palette.insert(id,key.to_lowercase()).is_none(),
+                            "请说明各轨的功能，不重复分配，每轨最多追加 4 个内置效果")?;
+                        let track=self.base.tracks.iter().find(|t|t.id==id).ok_or("配器目标轨不存在")?;
+                        ensure(track.frozen.is_none() && track.clips.iter().all(|c|!self.base.clip_agent_locked(c.id)),
+                            "不能更换冻结或含锁定片段的轨道音色")?;
+                        let why=format!("{} · {} · {}",plan.style,d.title,part.role);
+                        let reply=branch.execute_inner(workbench,"propose_track_instrument",
+                            json!({"track":id,"instrument":key,"rationale":why}))?;
+                        if !part.effects.is_empty(){
+                            let add=part.effects.iter().map(|e|json!({"kind":"add","effect":e})).collect::<Vec<_>>();
+                            branch.execute_inner(workbench,"propose_effect_chain",
+                                json!({"track":id,"operations":add,"depends_on":[reply["group"]],"rationale":why}))?;
+                        }
+                    }
+                    if i==0{first=palette;}else{
+                        ensure(first.keys().eq(palette.keys()) && first!=palette,"两套方案须覆盖相同轨道，至少更换一种音色")?;
+                    }
+                    self.alternatives.push((d.title,Candidate{groups:branch.groups}));
+                }
+                Ok(json!({"variants":2,"style":plan.style,"preview_only":true}))
+            }
+            "propose_performance" => {
+                use super::song::BuiltinInstrument::*;
+                let Performance{clip,pedal,breath,bend}=read(args)?;
+                ensure(self.clip.is_none_or(|id|clip==id) && self.anchor.is_none() && self.selected_notes.is_empty(),
+                    "演奏建议针对完整片段，请先取消局部选区")?;
+                let target=self.context(Some(clip))?;
+                let (t,c)=self.song.clip(clip).ok_or("找不到 MIDI 片段")?;
+                let pattern=self.song.pattern(c);
+                ensure(!target.agent_locked && t.frozen.is_none() && (1..=128).contains(&pattern.notes.len()),"请选择未锁定、未冻结且含 1–128 个音符的片段")?;
+                let profile=instrument::track_profile(t).ok_or("第三方音源请先核对演奏法映射，再指定 MIDI 控制点")?;
+                let sustained=matches!(t.builtin_instrument,SoloViolin|Celli|Ensemble|Flute|Horn);
+                let short=matches!(t.builtin_instrument,Spiccato|Marimba|ClassicalGuitar|CleanGuitar|DriveGuitar);
+                let mut notes=pattern.notes.clone();
+                notes.sort_by_key(|n|n.start);
+                let first=notes[0].start;
+                let end=notes.iter().map(|n|n.start+n.length).max().unwrap();
+                let mut changes=Vec::new();
+                for &before in &notes{
+                    let next=notes.get(notes.partition_point(|n|n.start<=before.start));
+                    let mut after=before;
+                    let accent=before.start==first || (before.start+target.start)%target.bar_ticks==0;
+                    let delta=if accent {if sustained{3}else{6}}else if short{-4}else{-2};
+                    after.velocity=(before.velocity as i32+delta).clamp(1,127) as u32;
+                    if short{after.length=(before.length-before.length/5).max(1);}
+                    else if sustained && let Some(n)=next {
+                        let step=n.start-before.start;
+                        if step.abs_diff(before.length)<=120{after.length=step.saturating_sub(if breath && (target.start+n.start)%target.bar_ticks==0{96}else{8}).max(1);}
+                    }
+                    if before!=after{self.check_note(&target,after)?;changes.push(Change::EditNote(NoteEdit{clip,before,after}));}
+                }
+                let mut lane=|controller,points:Vec<MidiControlPoint>|->Result<()> {
+                    ensure(profile.supports_cc.contains(&controller) && !t.clips.iter().any(|other|{
+                        let p=self.song.pattern(other);
+                        p.midi_controls.iter().any(|e|e.controller==controller || controller==MidiController::PitchBend && e.controller.parameter_message())
+                            || !p.expression.is_empty() || other.id!=clip && other.start<c.start+pattern.length && c.start<other.start+p.length
+                    }),"该控制器不受支持，或轨道已有控制、逐音表情或重叠片段，请改为手动编辑")?;
+                    ensure(points.len()<=128 && points.windows(2).all(|p|p[0].tick<p[1].tick),"控制点过密，请缩小片段")?;
+                    changes.push(Change::ReplaceMidiControlRange{clip,controller,range:0..pattern.length,points});
+                    Ok(())
+                };
+                let pt=|tick,value|MidiControlPoint{tick,value};
+                if pedal {
+                    let mut points=vec![];
+                    let mut at=first;
+                    while at+2<end{
+                        let stop=(at+crate::project::TICKS_PER_BEAT).min(end);
+                        points.extend([pt(at,127),pt(stop-1,0)]);
+                        at=stop;
+                    }
+                    ensure(!points.is_empty(),"踏板需要更长的乐句")?;
+                    lane(MidiController::Cc(64),points)?;
+                }
+                if breath {
+                    ensure(end-first>=8,"气息曲线需要更长的乐句")?;
+                    let span=end-first;
+                    lane(MidiController::Cc(11),vec![pt(first,84),pt(first+span/4,110),pt(first+span/2,119),pt(end-2,88),pt(end-1,127)])?;
+                }
+                if bend {
+                    ensure(notes[0].length>=12 && notes.windows(2).all(|w|w[0].start+w[0].length<=w[1].start),"起音滑入只适用于单声部，复音请使用逐音表情")?;
+                    lane(MidiController::PitchBend,vec![pt(first,7168),pt(first+notes[0].length.min(120)/2,7808),pt(first+notes[0].length.min(120)-1,8192)])?;
+                }
+                ensure(changes.len()<=128,"演奏表情每组最多 128 项更改，请缩小片段或减少控制器")?;
+                self.note_group("演奏表情",format!("{} · 力度与奏法，踏板 {pedal}，气息 {breath}，滑入 {bend}",profile.id),changes,vec![])
+            }
             "propose_variants" => {
                 ensure(
                     self.groups.is_empty() && self.alternatives.is_empty(),
@@ -2069,6 +2170,30 @@ struct SampleEdit {
     release_ms:Option<u32>,
     tune_cents:Option<i32>,
 }
+#[derive(serde::Serialize,Deserialize,schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Orchestration {
+    style:String,
+    directions:Vec<Direction>,
+}
+#[derive(serde::Serialize,Deserialize,schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Direction { title:String, parts:Vec<Voice> }
+#[derive(serde::Serialize,Deserialize,schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Voice {
+    track:u32, role:String, instrument:String,
+    #[serde(default)] effects:Vec<BuiltinEffect>,
+}
+#[derive(Deserialize,schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Performance {
+    clip:u32,
+    #[serde(default)] pedal:bool,
+    #[serde(default)] bend:bool,
+    #[serde(default)] breath:bool,
+}
+
 #[derive(Deserialize, schemars::JsonSchema)]
 struct InstrumentChoice {
     #[serde(rename = "tone_evidence")] _tone_evidence: Option<String>,

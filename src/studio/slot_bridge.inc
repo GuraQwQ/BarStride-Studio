@@ -14,6 +14,7 @@ struct Block
 struct Shared
 {
     std::atomic<unsigned> ready{0}, delay{0}, latency{0}, changes{0}, processed{0}, maxProcessUs{0};
+    std::atomic<unsigned> parameter{0}, value{0}, request{0}, applied{0}, rejected{0};
     Block blocks[capacity];
 };
 
@@ -24,6 +25,9 @@ struct Link
     Shared* data{};
     unsigned track{}, slot{}, fixedDelay{};
     std::atomic<unsigned> epoch{1}, restarts{0}, sent{0}, missed{0}, dropped{0}, late{0};
+    std::atomic<unsigned> wetFrames{0}, returns{0}, maxDry{0}, nonFinite{0};
+    std::atomic<unsigned> fadeFrames{0}, rawStep{0}, blendedStep{0};
+    std::atomic<unsigned> epochInput{0}, epochOutput{0}, epochWet{0};
     explicit Link(juce::String id) : key(std::move(id)) {}
     bool open(bool create)
     {
@@ -50,7 +54,13 @@ class Insert final : public te::Plugin
 {
     struct Frame {uint64_t at{}; unsigned epoch{}; float left{}, right{};};
     std::array<Frame,history> wet{}, dry{};
-    unsigned next{}, generation{}, worker{};
+    unsigned next{}, generation{}, worker{}, dryRun{};
+    static constexpr unsigned fadeLength = 48000 / 200; // 虚拟图为 48 kHz，回湿用 5 ms 线性等幅交叉淡化。
+    unsigned fadeLeft{}, toDry{};
+    float tailL{}, tailR{};
+    bool heardWet{};
+    float lastL{}, lastR{};
+    bool hadDry{};
     uint64_t clock{}, wetFrom{};
 public:
     std::shared_ptr<Link> link;
@@ -72,9 +82,13 @@ public:
         auto& pipe = *link->data;
         const auto epoch = link->epoch.load();
         const auto delay = link->fixedDelay;
-        if (epoch != generation) {generation = epoch; clock = 0; wetFrom=0;}
+        if (epoch != generation)
+        {
+            generation = epoch; clock = 0; wetFrom = 0; dryRun = fadeLeft = toDry = 0; hadDry = heardWet = false;
+            link->epochInput = link->epochOutput = link->epochWet = 0;
+        }
         if (const auto n=link->restarts.load(); n!=worker){worker=n;next=0;wetFrom=clock+delay;}
-        const bool loading=worker && !pipe.ready.load();
+        const bool loading=!pipe.ready.load();
         for (auto& b : pipe.blocks)
         {
             if (b.state.load(std::memory_order_acquire) != 2) continue;
@@ -88,7 +102,8 @@ public:
                 {
                     const auto at = time+j;
                     const float left=b.audio[0][j], right=b.audio[1][j];
-                    if (at >= clock && at-clock < history && std::isfinite(left) && std::isfinite(right))
+                    if (!std::isfinite(left) || !std::isfinite(right)) { ++link->nonFinite; continue; }
+                    if (at >= clock && at-clock < history)
                         wet[at%history] = {at,epoch,left,right};
                 }
             }
@@ -102,6 +117,8 @@ public:
             const bool free = !loading && block.state.load(std::memory_order_acquire)==0;
             const int size=std::min(testBlock,ctx.bufferNumSamples-pos);
             if (free) {block.start=clock;block.epoch=epoch;block.length=static_cast<unsigned>(size);}
+            unsigned used=0, missed=0, longest=dryRun, blended=0;
+            auto input=link->epochInput.load(), output=link->epochOutput.load(), firstWet=link->epochWet.load();
             for (int j=0;j<size;++j,++clock,++pos)
             {
                 const auto a=l[pos], b=r?r[pos]:a;
@@ -112,10 +129,59 @@ public:
                 const auto& fallback=dry[clock%history];
                 const bool available=clock>=wetFrom && sample.epoch==epoch && sample.at==clock;
                 const bool original=fallback.epoch==epoch && fallback.at==clock;
-                if (!available && original) ++link->missed;
+                const bool returning = available && hadDry;
+                if (available)
+                {
+                    ++used;
+                    heardWet=true;
+                    if (returning) {++link->returns; hadDry=false; fadeLeft=fadeLength;}
+                    dryRun=0;
+                }
+                else if (original) {
+                    if (!hadDry && heardWet) {tailL=lastL; tailR=lastR; toDry=fadeLength;}
+                    ++missed; longest=std::max(longest,++dryRun); hadDry=true; fadeLeft=0;
+                }
+                // 用一基帧号记录本次定位后的首个信号。零表示尚未检测到。
+                const auto index=static_cast<unsigned>(clock+1);
+                if (!input && (std::abs(a)>0.0001f || std::abs(b)>0.0001f)) input=index;
+                if (!firstWet && available && (std::abs(sample.left)>0.0001f || std::abs(sample.right)>0.0001f)) firstWet=index;
                 l[pos]=available?sample.left:original?fallback.left:0.f;
                 if (r) r[pos]=available?sample.right:original?fallback.right:0.f;
+                // 失去下一块湿声时，沿用最后的输出值平滑衔接延迟对齐的干声，不额外排队。
+                if (original && toDry)
+                {
+                    const float weight=static_cast<float>(fadeLength-toDry+1)/fadeLength;
+                    l[pos]=std::lerp(tailL,fallback.left,weight);
+                    if (r) r[pos]=std::lerp(tailR,fallback.right,weight);
+                    --toDry;
+                }
+                if (available && original && fadeLeft)
+                {
+                    const float weight = static_cast<float>(fadeLength - fadeLeft + 1) / fadeLength;
+                    l[pos]=std::lerp(toDry?l[pos]:fallback.left,sample.left,weight);
+                    if (r) r[pos]=std::lerp(toDry?r[pos]:fallback.right,sample.right,weight);
+                    --fadeLeft;
+                    ++blended;
+                    if (returning)
+                    {
+                        // 同一重入点比较硬切与实际输出的单帧跳变量，统计单位为满幅的百万分之一。
+                        const auto step=[&](float left,float right) {
+                            const float delta=std::max(std::abs(lastL-left),r ? std::abs(lastR-right) : 0.f);
+                            return static_cast<unsigned>(std::min(delta,4000.f)*1000000.f);
+                        };
+                        link->rawStep=std::max(link->rawStep.load(),step(sample.left,sample.right));
+                        link->blendedStep=std::max(link->blendedStep.load(),step(l[pos],r?r[pos]:0.f));
+                    }
+                }
+                lastL=l[pos];
+                lastR=r?r[pos]:0.f;
+                if (!output && (std::abs(l[pos])>0.0001f || (r && std::abs(r[pos])>0.0001f))) output=index;
             }
+            if (blended) link->fadeFrames+=blended;
+            link->wetFrames+=used;
+            link->missed+=missed;
+            link->maxDry=std::max(link->maxDry.load(),longest);
+            link->epochInput=input; link->epochOutput=output; link->epochWet=firstWet;
             if (!free) {if (!loading) ++link->dropped;continue;}
             ++next;
             ++link->sent;

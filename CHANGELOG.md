@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- Compare two orchestrations at matched loudness, share a palette between team members and test one phrase against multiple references.
+- Edit per-note expression and exchange single-zone MPE tracks. Format 12 also reuses unchanged patterns in the first history entry. Back up projects for older versions.
+- Choose new-track sounds, band and cinematic templates and view replacement suggestions for missing instruments.
+
+- Continue a transferred team project and keep hand-entered notes when resolving overlapping proposals.
+- Compare local sample bank contents and installation receipts. Keep external plugins under separate authorization.
+- Publish eligible automatic saves in the background. Report file synchronization, publication and playback graph timings separately.
+- Smooth both transitions between dry and processed audio during virtual effect recovery.
+
+- Pin team versions, preview a merge across several tasks and inspect costs by pass.
+- Keep edited comps while switching takes, preview asset recovery and check sample availability when reopening a package.
+- Follow expression across MIDI clips, compare aligned stems and inspect individual effect failures in virtual playback.
+- Coalesce saves for MIDI edits in mixed projects. Read the [CLI guide](docs/cli.md) for the probe ID and generation required when restarting an effect.
+
+### Branches and long sessions
+
+- Name production passes, compare changed assignments and merge notes from an earlier version into a selected range. Review the result with the chosen connection and budget.
+- Limit arrangement rendering to nearby rows and reuse unchanged track data. Share immutable MIDI events across playback graphs while keeping each transport cursor independent.
+- Avoid duplicating unchanged note lists in long undo histories. Keep the expanded-size limit for deep copies.
+- Test up to four stereo effects in separate processes in virtual playback. Inspect each worker and restart a failed slot while others continue.
+- Write pitch bend sensitivity on the timeline, preserve linked take alignment and match renamed SFZ entries by full bundle content.
+
 ### Editing across production passes
 
 - Revise a range within a phrase, keep manual additions, lock a track's assignments and revisit up to six earlier reviews.

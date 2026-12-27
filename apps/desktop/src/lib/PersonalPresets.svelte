@@ -74,7 +74,7 @@
 </script>
 
 <dialog class="studio-dialog" bind:this={dialog} aria-labelledby="preset-title" onclose={stop}>
-  <header class="section-heading"><h2 id="preset-title">个人音色库</h2><form method="dialog"><button>关闭</button></form></header>
+  <header class="section-heading"><h2 id="preset-title">个人音色库</h2><button type="button" onclick={()=>{try{localStorage.removeItem('barstride.instrument.default');message='已恢复新轨默认音色'}catch{message='无法保存新轨音色偏好'}}}>恢复新轨默认音色</button><form method="dialog"><button>关闭</button></form></header>
   <p>确认保存后可跨工程使用。载入音色只生成整轨候选。</p>
   {#if message}<p role="alert">{message}</p>{/if}
   {#if page}
@@ -120,6 +120,10 @@
         {@render details(item)}
         <button disabled={disabled} onclick={()=>listen(item)}>试听</button>
         <button disabled={disabled} aria-pressed={item.favorite} onclick={()=>request({preset_id:item.id,favorite:!item.favorite})}>{item.favorite?'取消收藏':'收藏'}</button>
+        <button disabled={disabled} onclick={()=>{
+          try { localStorage.setItem('barstride.instrument.default',item.id);message='已设为新轨默认音色'; }
+          catch { message='无法保存新轨音色偏好'; }
+        }}>新轨默认</button>
         <button disabled={disabled} onclick={()=>edit(item)}>编辑</button>
         <button disabled={disabled||selected==null} onclick={()=>apply(item)}>载入候选</button>
       </div>
