@@ -1,6 +1,6 @@
 # Project data and privacy
 
-Production and review can use separate connections. The reviewer receives the shared brief, score or summary, possible note overlaps and short-window meter readings. Review can send data to a different provider if you pin a different connection. A project collection includes team history only when you include the session. Check the brief, imported scores and chat history before sharing it.
+Production and review can use separate connections. A follow-up pass can include a prior score, performance points and track-wide musical summaries. The reviewer receives the shared brief, score or summary, possible note overlaps and short-window meter readings. Review can send data to a different provider if you pin a different connection. A project collection includes team history only when you include the session. Check the brief, imported scores and chat history before sharing it.
 
 ## Team requests
 

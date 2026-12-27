@@ -16,6 +16,7 @@ pub(super) enum ReadEvidence {
     Resource(super::resource::EvidenceRef),
     Clip(ClipRead),
     TeamTrack { track:u32, mix:bool },
+    TrackScore {track:u32,digest:String},
     Controller { clip:u32, at:u32, controller:super::song::MidiController, value:Option<u32> },
     Section {
         section: u32,
@@ -25,6 +26,12 @@ pub(super) enum ReadEvidence {
 }
 
 impl ReadEvidence {
+    pub(super) fn track_score(song:&Song,track:&super::song::Track)->Result<Self>{
+        let contents:Vec<_>=track.clips.iter().map(|clip|(clip,song.pattern(clip),song.clip_agent_locked(clip.id))).collect();
+        let digest=super::analysis::content_id("score",&serde_json::to_vec(&(contents,track.builtin_instrument,track.builtin_preset,&track.instrument_macros,&track.mix_automation))?);
+        Ok(Self::TrackScore{track:track.id,digest})
+    }
+
     pub(super) fn harmony(song: &Song, section: u32, report: &Value) -> Result<Self> {
         Ok(Self::Section {
             section,
@@ -44,6 +51,10 @@ impl ReadEvidence {
             Self::Controller{clip,at,controller,value}=>{
                 let (track,_)=song.clip(*clip).ok_or("控制器目标已移除")?;
                 crate::project::ensure(song.controller_before(track,*controller,*at)==*value,"控制器继承状态变化，请重新复核")
+            }
+            Self::TrackScore{track,..}=>{
+                let t=song.tracks.iter().find(|t|t.id==*track).ok_or("协作轨道已移除")?;
+                crate::project::ensure(*self==Self::track_score(song,t)?,"整轨乐谱、音色或保护状态发生变化，请重新制作")
             }
             Self::TeamTrack{track,mix} => {
                 let track=song.tracks.iter().find(|t|t.id==*track).ok_or("协作轨道已移除")?;
@@ -81,7 +92,7 @@ pub(super) struct ClipRead {
     length: u32,
     timing: (u32, u32),
     #[serde(default, skip_serializing_if = "<[TimingPoint]>::is_empty")]
-    timing_points: std::rc::Rc<[TimingPoint]>,
+    timing_points: std::sync::Arc<[TimingPoint]>,
     locked: bool,
     range: Range<u32>,
     pub(super) notes: Vec<Note>,

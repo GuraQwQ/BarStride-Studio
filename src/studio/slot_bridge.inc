@@ -13,7 +13,7 @@ struct Block
 
 struct Shared
 {
-    std::atomic<unsigned> ready{0}, delay{0}, latency{0}, changes{0}, processed{0};
+    std::atomic<unsigned> ready{0}, delay{0}, latency{0}, changes{0}, processed{0}, maxProcessUs{0};
     Block blocks[capacity];
 };
 

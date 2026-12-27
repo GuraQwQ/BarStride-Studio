@@ -3,17 +3,25 @@
   import type { TeamPart, AgentControl } from './controls';
   import { t } from '../i18n.svelte';
 
-  let { conversation, tracks, selection, blocked, onAct }: {
+  let { conversation, tracks, profiles, selection, blocked, onAct }: {
+    profiles: import('../studio').InstrumentProfile[];
     conversation:Conversation; tracks:Track[]; blocked:boolean;
     selection:{connection:string; model:string; thinking?:string};
     onAct:(action:StudioAction)=>Promise<boolean>;
   } = $props();
-  const roles = {melody:'主旋律', chords:'和弦', bass:'贝斯', drums:'鼓组', expression:'MIDI 表情', mix:'混音（整轨增益）'};
+  const roles = {melody:'主旋律', chords:'和弦', bass:'贝斯', drums:'鼓组', expression:'MIDI 表情', instrument:'配器（整轨音色）', mix:'混音（整轨增益）'};
   const states = {goal:'已转入制作目标',running:'协作中', ready:'复核完成', paused:'已暂停', staged:'已暂存', cancelled:'已取消'};
   const team = $derived(conversation.team);
   const active = $derived(team && team.status !== 'goal' && team.status !== 'staged' && team.status !== 'cancelled');
   const options = $derived(tracks.filter(track => !track.frozen).flatMap(track => track.clips
     .filter(clip => !clip.audio && !clip.agentLocked).map(c => ({track:track.id, title:track.name, clip:c.id}))));
+  let appending=$state(false);
+  const whole=(p:TeamPart)=>p.role==='instrument'||p.role==='mix';
+  function beginPass(){
+    if(!team) return;
+    first=team.first_bar; last=team.last_bar;
+    parts=[{role:'instrument',clip:0}]; explicit=true; appending=true;
+  }
   let guidance=$state('');
   let refreshSlots=$state<number[]>([]);
   const outdated=$derived(team && team.revision!==conversation.script_limits.revision);
@@ -30,21 +38,22 @@
   let parts = $state<TeamPart[]>([{role:'melody',clip:0},{role:'chords',clip:0}]);
   let explicit=$state(false);
   const limit=$derived(conversation.script_limits.candidate);
-  const slots=$derived(explicit?parts.length:parts.reduce((n,p)=>n+(p.role==='mix'?1:last-first<16?1:Math.ceil((last-first+1)/(last-first<64?8:16))),0));
+  const slots=$derived(explicit?parts.length:parts.reduce((n,p)=>n+(whole(p)?1:last-first<16?1:Math.ceil((last-first+1)/(last-first<64?8:16))),0));
   const ids = $derived(parts.map(p => options.find(o=>o.clip===p.clip)?.track));
   const assignments=$derived(parts.map(p=>({
-    role:p.role,controller:p.role==='expression'?p.controller??'cc64':undefined,clip:p.clip,replace:p.role!=='mix' && !!p.replace,
+    role:p.role,choices:p.role==='instrument'?p.choices:undefined,controller:p.role==='expression'?p.controller??'cc64':undefined,clip:p.clip,replace:!whole(p) && !!p.replace,
     instruction:p.instruction?.trim()||undefined,
     first_bar:explicit?p.first_bar??first:undefined,
     last_bar:explicit?p.last_bar??last:undefined,
-    depends_on:explicit?p.depends_on:undefined
+    depends_on:explicit?p.depends_on?.map(n=>n+(appending?team?.parts.length??0:0)):undefined
   })));
-  const invalid = $derived(ids.includes(undefined) || slots>256 || last<first || last-first>=128
+  const invalid = $derived(ids.includes(undefined) || slots+(appending?team?.parts.length??0:0)>256 || last<first || last-first>=128
     || new Set(ids).size>16 || assignments.some((p,i)=>{
       const lo=p.first_bar??first,hi=p.last_bar??last;
-      if (explicit && (lo<first || hi>last || lo>hi || (p.role!=='mix' && hi-lo>=16))) return true;
+      if (explicit && (lo<first || hi>last || lo>hi || (!whole(p) && hi-lo>=16))) return true;
+      if(p.role==='instrument' && (!p.choices?.length || p.choices.length>8))return true;
       return assignments.slice(0,i).some((q,j)=>ids[i]===ids[j] &&
-        (p.role==='mix' || q.role==='mix' || (p.controller===q.controller && (q.first_bar??first)<=hi && lo<=(q.last_bar??last))));
+        (whole(p)||whole(q)?p.role===q.role||q.role==='mix'||(!whole(p)&&p.role!=='expression'):p.controller===q.controller && (q.first_bar??first)<=hi && lo<=(q.last_bar??last)));
     }));
   function removePart(index:number) {
     parts.splice(index,1);
@@ -57,13 +66,13 @@
     selection:switchConnection ? selection : undefined, token_budget:budget, clear_cost_budget:clearLimit});
   $effect(()=>{ if(team?.token_budget) budget=team.token_budget; });
   let prior = $state('');
-  $effect(()=>{ if(team?.id && prior!==team.id) {prior=team.id; reviewer=undefined; batch=team.batch_size??256; renders=team.render_budget??Math.max(12,team.renders+3); switchConnection=false; clearLimit=false; refreshSlots=[]; guidance='';} });
+  $effect(()=>{ if(team?.id && prior!==team.id) {prior=team.id; appending=false; reviewer=undefined; batch=team.batch_size??256; renders=team.render_budget??Math.max(12,team.renders+3); switchConnection=false; clearLimit=false; refreshSlots=[]; guidance='';} });
 </script>
 
 {#if options.length || active}
   <details>
     <summary>多 Agent 协作 {#if team}· {t(states[team.status])}{/if}</summary>
-    {#if active && team}
+    {#if active && team && !appending}
       <p>{team.prompt} · {team.first_bar}–{team.last_bar} · {team.selection.connection ?? '—'} / {team.selection.model ?? '—'}</p>
       {#if team.status!=='running'}
         <label><input type="checkbox" bind:checked={switchConnection}/>续跑改用当前连接与模型</label>
@@ -80,12 +89,18 @@
       {#each team.parts as part, i}
         <div>
           {#if outdated}<input type="checkbox" aria-label={t('允许重算')+' '+i} value={i} bind:group={refreshSlots}/>{/if}
-          <span><strong>G{part.group} · {team.review?.targets?.includes(i)?'⚑ ':''}{i} · {part.first_bar}–{part.last_bar}</strong> {t(roles[part.role])} #{part.clip} · {part.summary ?? '…'} {part.controller ?? ''} {part.points ?? part.notes ?? ''} {part.db == null ? '' : part.db+' dB'}</span>
+          <span><strong>G{part.group} · {team.review?.targets?.includes(i)?'⚑ ':''}{i} · {part.first_bar}–{part.last_bar}</strong> {t(roles[part.role])} #{part.clip} · {part.summary ?? '…'} {part.instrument ?? part.controller ?? ''} {part.points ?? part.notes ?? ''} {part.db == null ? '' : part.db+' dB'}</span>
           <button disabled={blocked || outdated || team.status!=='ready'} onclick={()=>resume(team.id,i)}>重做此声部</button>
         </div>
       {/each}
       </section>
       <p>{team.tokens_used} / {team.token_budget} tokens · ${team.known_cost_usd.toFixed(4)} · {team.cost_unknown} {t('未报价请求')}</p>
+      {#each [false,true] as review}
+        {@const calls=team.attempts.filter(a=>a.reviewer===review)}
+        {@const counted=calls.filter(a=>a.usage)}
+        <p>{review?t('独立复核'):t('制作')} · {calls.length} {t('次请求')} · {calls.reduce((s,a)=>s+a.tokens,0)} tokens
+        · {t('有明细')} {counted.length} · {t('输入 / 输出 / 缓存读 / 写')} { [0,1,2,3].map(i=>!counted.length || counted.some(a=>a.usage?.[i]==null)?'—':counted.reduce((s,a)=>s+(a.usage?.[i]??0),0)).join(' / ') }</p>
+      {/each}
       {#if team.meter}
         {@const m = team.meter}
         {#each m.overlaps ?? [] as hit}
@@ -104,19 +119,23 @@
       {#if team.error}<p role="alert">{team.error}</p>{/if}
     {:else}
       <p>长曲自动分段，同轨写谱或同一控制器的范围不能重叠。改编替换选区内容，混音影响整轨。</p>
+      {#if appending}
+        <p>追加到当前待审作品，配器和混音影响整轨。沿用现有模型和累计预算。</p>
+      {:else}
       <textarea aria-label="共同制作目标" placeholder="共同制作目标" bind:value={prompt} maxlength="2400"></textarea>
       <div>
         <label>起始小节 <input type="number" min="1" bind:value={first}/></label>
         <label>结束小节 <input type="number" min={first} max={first+127} bind:value={last}/></label>
       </div>
       <label><input type="checkbox" bind:checked={explicit}/>指定分段与依赖</label>
+      {/if}
       <p>{t('制作任务数')} {slots} / 256 · {t("候选组上限")} {limit} · {t('另含一次独立复核')}</p>
       {#if slots>limit}<p>{t('相邻同授权写谱可合组，开始前会核对组数。')}</p>{/if}
       <section class="members">
       {#each parts as part,i}
         <div>
           <strong>#{i}</strong>
-          <select aria-label="成员角色" bind:value={part.role} onchange={()=>part.replace=false}>
+          <select aria-label="成员角色" bind:value={part.role} onchange={()=>{part.replace=false;part.choices=[];}}>
             {#each Object.entries(roles) as [key,label]}<option value={key}>{t(label)}</option>{/each}
           </select>
           {#if part.role==='expression'}
@@ -124,11 +143,21 @@
               {#each ['cc64','cc11','cc1','pitch_bend','program'] as cc}<option value={cc}>{cc}</option>{/each}
             </select>
           {/if}
-          <select aria-label="目标片段" bind:value={part.clip}>
+          <select aria-label="目标片段" bind:value={part.clip} onchange={()=>part.choices=[]}>
             <option value={0}>选择片段</option>
             {#each options as o}<option value={o.clip}>{o.title || '#'+o.track} · #{o.clip}</option>{/each}
           </select>
-          {#if part.role!=='mix'}<label><input type="checkbox" bind:checked={part.replace}/>允许局部改编</label>{/if}
+          {#if part.role==='instrument'}
+            {@const current=tracks.find(track=>track.clips.some(c=>c.id===part.clip))?.instrumentProfile?.id}
+            <label>{t('可选音色（最多 8 个）')}
+              <select multiple size="4" value={part.choices??[]} onchange={e=>part.choices=Array.from(e.currentTarget.selectedOptions,o=>o.value)}>
+              {#each profiles.filter(v=>v.id!==current && v.id.startsWith('builtin:') && v.id!=='builtin:drums/custom') as profile}
+                <option value={profile.id}>{profile.name}</option>
+              {/each}
+              </select>
+            </label>
+          {/if}
+          {#if !whole(part)}<label><input type="checkbox" bind:checked={part.replace}/>允许局部改编</label>{/if}
           {#if explicit}
             <label>从 <input type="number" min={first} max={last} value={part.first_bar??first}
               onchange={e=>part.first_bar=e.currentTarget.valueAsNumber}/></label>
@@ -161,12 +190,17 @@
       <label>累计令牌预算 <input type="number" min="256" bind:value={budget}/></label>
     {/if}
     <div>
-      {#if active && team}
+      {#if active && team && appending}
+        <button onclick={()=>appending=false}>返回复核</button>
+        <button disabled={parts.length>=16} onclick={()=>parts.push({role:'mix',clip:0})}>添加成员</button>
+        <button disabled={blocked || outdated || invalid || team.status!=='ready'} onclick={()=>control({op:'team_resume',id:team.id,append:assignments,...limits,selection:switchConnection?selection:undefined,token_budget:budget,clear_cost_budget:clearLimit})}>开始下一轮</button>
+      {:else if active && team}
         {#if outdated}
           <button disabled={blocked} onclick={()=>control({op:'team_rebase',...limits,id:team.id,revision:conversation.script_limits.revision,selection:switchConnection ? selection : undefined,token_budget:budget,clear_cost_budget:clearLimit,refresh:[...refreshSlots].sort((a,b)=>a-b)})}>复查并接续</button>
         {:else if team.status==='paused'}
           <button disabled={blocked} onclick={()=>resume(team.id)}>继续未完成任务</button>
         {:else if team.status==='ready'}
+          <button disabled={blocked} onclick={beginPass}>追加制作任务</button>
           <button disabled={blocked} onclick={()=>resume(team.id)}>素材变化后重新复核</button>
           <button disabled={blocked} onclick={()=>control({op:'team_goal',id:team.id})}>生成整曲制作存档</button>
           <button disabled={blocked} onclick={()=>control({op:'team_stage',id:team.id})}>合并到待审候选</button>

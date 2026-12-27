@@ -4,7 +4,7 @@ use super::super::song::{
     TimingPoint,
 };
 use crate::project::{Result, ensure};
-use std::{collections::HashSet, ops::Range, rc::Rc};
+use std::{collections::HashSet, ops::Range, sync::Arc};
 
 #[derive(schemars::JsonSchema, serde::Deserialize, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
@@ -335,7 +335,7 @@ pub(super) fn edit(
                         e.tick -= r.start;
                     }
                     out.pattern = p.id;
-                    song.patterns.push(Rc::new(p));
+                    song.patterns.push(Arc::new(p));
                 }
                 track.clips.push(out);
             }

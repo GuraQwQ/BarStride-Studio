@@ -961,7 +961,7 @@ impl Conversation {
     ) -> Result<()> {
         ensure(!self.is_running(), "请等待当前任务结束")?;
         let goal = self.transcript.goal.as_ref().ok_or("没有待审查的 Goal")?;
-        if goal.from_team(){self.check_team_stamp(workbench)?;}
+
         ensure(
             goal.status == GoalStatus::AwaitReview
                 || (goal.status == GoalStatus::Conflict && checkpoint.is_some()),
@@ -987,6 +987,7 @@ impl Conversation {
             .filter(|step| step.milestone == goal.plan.spec.milestones.len())
             .ok_or("请选择已经完成所有里程碑的存档")?;
         let prepare = |step: &Checkpoint| -> Result<_> {
+            if goal.from_team(){self.check_team_stamp(workbench,step.id)?;}
             let (candidate, _) = goal.restrict_candidate(workbench, step.candidate.clone())?;
             ensure(!candidate.groups.is_empty(), "保护范围已排除所有改动组")?;
             let end = workbench.candidate_preview(&candidate)?.end();
@@ -1075,11 +1076,12 @@ impl Conversation {
             .goal
             .as_ref()
             .ok_or("没有可采纳的 Goal 候选")?;
-        if goal.from_team(){self.check_team_stamp(workbench)?;}
+
         let checkpoint = *goal
             .review_checkpoints
             .get(workbench.variant)
             .ok_or("没有可采纳的 Goal 候选")?;
+        if goal.from_team(){self.check_team_stamp(workbench,checkpoint)?;}
         let previous = goal.active;
         let label = if self.id == "default" {
             format!("采纳 Goal #{} · 存档 #{}", goal.id, checkpoint)

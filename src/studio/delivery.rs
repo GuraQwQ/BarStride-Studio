@@ -248,6 +248,7 @@ impl Workbench {
         )?;
         self.stop(None)?;
         let folder = self.path.with_extension("barstride-audio");
+        self.invalidate_asset_save();
         let mut scan = super::project_assets::AssetScan::new(&self.engine, &self.path);
         scan.update(&mut self.project, true);
         let mut restored = Vec::new();

@@ -516,16 +516,18 @@ pub(super) fn search(wb: &Workbench, q: Search) -> Result<Value> {
         ensure(count>0,"乐句没有音符")?;
     }
     let mut verified = BTreeMap::new();
-    let coverage = |item: &Preset| pitches.iter()
+    let coverage = |item: &Preset,unavailable:&[&u8]| pitches.iter()
         .filter(|&(&(pitch,velocity),_)| if item.sound.pads.is_empty() {
             (item.range[0]..=item.range[1]).contains(&pitch)
-        } else {item.sound.pads.iter().any(|(&key,pad)|{
+        } else {item.sound.pads.iter().any(|(key,pad)|{
+            if unavailable.contains(&key){return false;}
+            let key=*key;
             let s=&pad.settings;
             let keys=if s.chromatic {s.low_key..=s.high_key} else {key..=key};
             keys.contains(&pitch) && (s.low_velocity..=s.high_velocity).contains(&velocity)
         })})
         .map(|(_,n)|*n).sum::<usize>();
-    if count>0 { items.sort_by_cached_key(|item| std::cmp::Reverse(coverage(item))); }
+    if count>0 { items.sort_by_cached_key(|item| std::cmp::Reverse(coverage(item,&[]))); }
     let start = q.offset.unwrap_or(0);
     let size = q.limit.unwrap_or(16);
     ensure(
@@ -554,7 +556,7 @@ pub(super) fn search(wb: &Workbench, q: Search) -> Result<Value> {
                     *verified.entry(hash.clone()).or_insert_with(||folder().and_then(|p|pad_bytes(&p.join(format!("{hash}.wav"))))
                         .map_or(true, |wav|digest(&wav)!=*hash))
                 }).collect();
-                row["phrase"]=json!({"clip":clip,"notes":count,"covered":coverage(x),"unavailable_pads":unavailable,
+                row["phrase"]=json!({"clip":clip,"notes":count,"covered":coverage(x,&[]),"playable_with_present_pads":coverage(x,&unavailable),"unavailable_pads":unavailable,
                     "pack_changed":x.sound.pack.is_some() && version(x.sound.pack.as_deref()).ok().as_ref()!=Some(&x.sound.version)});
             }
             row

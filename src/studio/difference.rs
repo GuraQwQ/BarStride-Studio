@@ -315,8 +315,8 @@ pub(in crate::studio) struct MixJob {
 }
 
 impl MixJob {
-    pub(in crate::studio) fn team_stamp(wb:&Workbench)->Result<String>{
-        let files=dependencies([&wb.project],&wb.path.with_extension("barstride-audio"),&wb.engine.factory_folder);
+    pub(in crate::studio) fn team_stamp(wb:&Workbench,song:&Song)->Result<String>{
+        let files=dependencies([song],&wb.path.with_extension("barstride-audio"),&wb.engine.factory_folder);
         let (_guard,stop)=mpsc::channel();
         Ok(format!("{:x?}",fingerprint(&files,&stop)?))
     }

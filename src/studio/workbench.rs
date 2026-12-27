@@ -139,6 +139,21 @@ enum TakeFile {
     Single(Take),
 }
 
+struct SaveJob{
+    revision:u32,
+    cancel:std::sync::Arc<std::sync::atomic::AtomicBool>,
+    task:std::thread::JoinHandle<std::result::Result<tempfile::NamedTempFile,String>>,
+}
+
+struct SaveOutput<'a>(&'a mut std::fs::File,&'a std::sync::atomic::AtomicBool);
+impl std::io::Write for SaveOutput<'_>{
+    fn write(&mut self,buf:&[u8])->std::io::Result<usize>{
+        if self.1.load(std::sync::atomic::Ordering::Relaxed){return Err(std::io::Error::other("已取消保存"));}
+        self.0.write(buf)
+    }
+    fn flush(&mut self)->std::io::Result<()>{self.0.flush()}
+}
+
 pub struct Workbench {
     pub project: Song,
     pub path: PathBuf,
@@ -178,6 +193,7 @@ pub struct Workbench {
     pub playback_revision: Option<u32>,
     pub sync_error: Option<String>,
     pub(super) save_error: Option<String>,
+    save_job:Option<SaveJob>,
     pub variants: Vec<(String, Candidate)>,
     pub variant: usize,
     pub loop_range: Option<Range<u32>>,
@@ -240,6 +256,7 @@ impl Workbench {
             playback_revision: None,
             sync_error: None,
             save_error: None,
+            save_job:None,
             project,
             engine,
             recording: None,
@@ -302,7 +319,58 @@ impl Workbench {
         Ok(app)
     }
 
+    pub(super) fn saving(&self)->bool{self.save_job.is_some()}
+
+    pub(super) fn start_save(&mut self)->Result<()> {
+        ensure(!self.saving(),"已有后台保存任务")?;
+        let parent=self.path.parent().ok_or("缺少工程目录")?;
+        let mut tmp=tempfile::NamedTempFile::new_in(parent)?;
+        let (song,undo,redo,portable)=(self.project.clone(),self.undo.clone(),self.redo.clone(),self.portable);
+        let cancel=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag=cancel.clone();
+        let task=std::thread::Builder::new().name("project-save".into()).spawn(move||{
+            let write=||->Result<tempfile::NamedTempFile>{
+                use std::io::Write;
+                let mut out=std::io::BufWriter::with_capacity(64*1024,SaveOutput(tmp.as_file_mut(),&flag));
+                fn entries(stack:&[(Song,String)])->Vec<(&Song,&str)>{stack.iter().map(|(s,l)|(s,l.as_str())).collect()}
+                super::song::ProjectHistory::write(&mut out,&song,portable,entries(&undo),entries(&redo))?;
+                out.flush()?;
+                drop(out);
+                ensure(!flag.load(std::sync::atomic::Ordering::Relaxed),"已取消保存")?;
+                tmp.as_file().sync_all()?;
+                Ok(tmp)
+            };
+            write().map_err(|e|e.to_string())
+        })?;
+        self.save_job=Some(SaveJob{revision:self.project.revision,cancel,task});
+        self.save_error=None;
+        Ok(())
+    }
+
+    pub(super) fn cancel_save(&mut self){
+        if let Some(job)=&self.save_job{job.cancel.store(true,std::sync::atomic::Ordering::Relaxed);}
+    }
+
+    pub(super) fn poll_save(&mut self,wait:bool){
+        if !self.save_job.as_ref().is_some_and(|j|wait||j.task.is_finished()){return;}
+        let SaveJob{revision,cancel,task}=self.save_job.take().unwrap();
+        if cancel.load(std::sync::atomic::Ordering::Relaxed){let _=task.join();return;}
+        let finish=||->Result<()>{
+            let tmp=task.join().map_err(|_|"后台保存线程退出")??;
+            if self.project.revision!=revision{
+                ensure(self.project.revision==self.saved_revision,"保存期间工程已变化，请保存最新修订")?;
+                return Ok(())
+            }
+            tmp.persist(&self.path)?;
+            self.saved_revision=revision;
+            self.clear_saved_takes()
+        };
+        if let Err(e)=finish(){self.save_error=Some(format!("后台保存失败，请重试：{e}"));}
+    }
+
     pub fn save(&mut self) -> Result<()> {
+        self.cancel_save();
+        self.poll_save(true);
         self.save_project(&self.project, None)?;
         self.saved_revision = self.project.revision;
         self.save_error = None;
@@ -334,14 +402,9 @@ impl Workbench {
         write_file(path, |file| {
             use std::io::{BufWriter, Write};
             let mut out = BufWriter::with_capacity(64 * 1024, file);
-            let mut doc = serde_json::to_value(song)?;
-            if self.portable || (path!=self.path && (song.vst3_slots().next().is_some()
-                || undo.iter().chain(&redo).any(|(s,_)|s.vst3_slots().next().is_some()))) {
-                doc["portable_plugins"]=serde_json::json!(true);
-            }
-            doc["history"] = super::song::ProjectHistory::encode(undo, redo)?;
-            super::plugin_states::pack(&mut doc)?;
-            serde_json::to_writer(&mut out, &doc)?;
+            let portable=self.portable || (path!=self.path && (song.vst3_slots().next().is_some()
+                || undo.iter().chain(&redo).any(|(s,_)|s.vst3_slots().next().is_some())));
+            super::song::ProjectHistory::write(&mut out,song,portable,undo,redo)?;
             out.flush()?;
             Ok(())
         })
@@ -506,15 +569,20 @@ impl Workbench {
         self.commit(edit.pending, edit.history, false)
     }
 
-    pub(super) fn commit(&mut self, mut pending: Song, history: History, check_plugin: bool) -> Result<()> {
+    pub(super) fn prepare_commit(&self,pending:&mut Song,new_edit:bool)->Result<()>{
         ensure(self.gesture.is_none(), "请先结束自动化录制")?;
-        if matches!(history, History::New(_)) {
+        if new_edit {
             pending.invalidate_freezes(&self.project);
         }
         pending.revision = self.project.revision.checked_add(1).ok_or("修订号已用尽")?;
         pending.next_id = pending.next_id.max(self.project.next_id);
         pending.validate()?;
-        AssetScan::new(&self.engine, &self.path).update(&mut pending, false);
+        AssetScan::new(&self.engine, &self.path).update(pending, false);
+        Ok(())
+    }
+
+    pub(super) fn commit(&mut self, mut pending: Song, history: History, check_plugin: bool) -> Result<()> {
+        self.prepare_commit(&mut pending,matches!(history,History::New(_)))?;
         if check_plugin {
             self.restore_preview_plugin_parameters();
             let result = self.engine.set_project(&pending)
@@ -528,6 +596,18 @@ impl Workbench {
         }
         self.difference.invalidate();
         let prior = std::mem::replace(&mut self.project, pending);
+        // 停止时平移 MIDI 片段不改变监听路由。播放或录音前按修订号同步最新位置。
+        let moved_only=!check_plugin && self.project.vst3_slots().next().is_none() && self.recording.is_none() && self.audition.is_none()
+            && self.inputs.is_empty() && self.engine.status().playing==0 && prior.tracks.len()==self.project.tracks.len()
+            && prior.tracks.iter().zip(&self.project.tracks).any(|(a,b)|a.clips.iter().zip(&b.clips).any(|(x,y)|x.start!=y.start))
+            && {
+                let mut old=prior.clone();
+                old.revision=self.project.revision;
+                for (a,b) in old.tracks.iter_mut().zip(&self.project.tracks){
+                    for (x,y) in a.clips.iter_mut().zip(&b.clips){x.start=y.start;}
+                }
+                old==self.project
+            };
         let previous_inputs = self.inputs.len();
         self.inputs.retain(|r| self.project.tracks.iter().any(|t| t.id == r.track && t.kind == TrackKind::Audio && t.frozen.is_none()));
         if prior.timing() != self.project.timing() {
@@ -554,7 +634,7 @@ impl Workbench {
                 self.playback_revision = None;
                 self.sync_error = Some(error.to_string());
             }
-        } else {
+        } else if !moved_only {
             let _ = self.sync_committed();
         }
         if previous_inputs != self.inputs.len() { self.resume_inputs(); }
@@ -2708,7 +2788,15 @@ impl Workbench {
         self.undo.iter().chain(&self.redo).map(|(song,_)|song)
     }
 
+    pub(super) fn invalidate_asset_save(&mut self) {
+        if self.saving(){
+            self.cancel_save();
+            self.save_error=Some("素材状态已更新，请重新保存工程".into());
+        }
+    }
+
     pub(super) fn refresh_assets(&mut self) -> Result<()> {
+        self.invalidate_asset_save();
         let mut scan = AssetScan::new(&self.engine, &self.path);
         scan.update(&mut self.project, true);
         for (song, _) in self.undo.iter_mut().chain(&mut self.redo) {
@@ -2721,6 +2809,7 @@ impl Workbench {
     }
 
     pub(super) fn relink_asset(&mut self, id: &str, source: &Path) -> Result<()> {
+        self.invalidate_asset_save();
         let asset = self.project.assets.iter().find(|entry| entry.id() == id)
             .ok_or("工程未引用该素材，请重新读取素材清单")?.clone();
         let folder = self.path.with_extension("barstride-audio");

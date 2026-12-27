@@ -4,6 +4,8 @@ The Rust session owns team assignments, validated member responses, project quot
 
 A production batch limits calls. Candidate groups determine review granularity. Goal checkpoints record dependency levels, with a second final checkpoint when a compatible earlier revision exists. The Rust session validates the controller, clip, tick range and inherited MIDI state. It reserves mix measurements before dispatch and checks media again at handoff. See the [CLI contract](cli.md).
 
+Pattern and timing data use shared immutable snapshots with copy-on-write edits. The engine compares clip position, timing generation and notes before updating a MIDI sequence. Background saves serialize patterns directly into a temporary file. The session checks the revision and cancellation before publishing. A pending save and an audio sync issue have separate status fields.
+
 ~~~mermaid
 flowchart LR
     UI[Svelte and Canvas] --> Host[Tauri session]

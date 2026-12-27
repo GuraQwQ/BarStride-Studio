@@ -25,7 +25,7 @@
   type ScopeTarget = { kind: 'section'; sectionId: number } | { kind: 'clip'; trackId: number; clipId: number } | { kind: 'project' };
   type ProjectSummary = { name: string; bpm: number; meter: string; playing: boolean; canPlay: boolean };
   let { language = 'zh-CN', predictInput = false, showStarterPrompts = false, paletteShortcut = 'Ctrl+K', recoverable = false,
-    conversation, clip, protectedTarget, trackNumber, tracks = [], section, sections, canCreate, pending, busy, timeline, selectedIds, docked = false,
+    conversation, clip, protectedTarget, trackNumber, tracks = [], profiles=[], section, sections, canCreate, pending, busy, timeline, selectedIds, docked = false,
     draft = $bindable(), useSelection = $bindable(), knownClips, agentSelection, agentConnections, review,
     activeThread, threadCommands = [], otherRunning, foreignCandidate, threadsOpen = false, projectSummary,
     onBindScope, onAct, onReview, onEditor, onAnchor, onSettings, onUsage, onPalette, onToggleThreads, onSelectThread, onTogglePlay }: {
@@ -41,6 +41,7 @@
     recoverable?: boolean;
     trackNumber: number;
     tracks?: Track[];
+    profiles?: import('../studio').InstrumentProfile[];
     canCreate: boolean;
     pending: boolean;
     busy: boolean;
@@ -1042,7 +1043,7 @@
             <span>{conversation.listening?.length ? '正在分析试听音频…' : latestActivity || '正在思考与处理制作请求…'}</span>
           </div>
         {/if}
-        <TeamPanel {conversation} {tracks} selection={{connection: selectedConnection?.id ?? '', model: currentModelId, thinking: agentSelection.thinking || undefined}}
+        <TeamPanel {conversation} {tracks} {profiles} selection={{connection: selectedConnection?.id ?? '', model: currentModelId, thinking: agentSelection.thinking || undefined}}
           blocked={busy || running || !!otherRunning || pending || !!foreignCandidate} {onAct} />
         <AgentWorkflow selection={{connection: selectedConnection?.id ?? '', model: currentModelId, thinking: agentSelection.thinking || undefined}} plan={conversation.plan} goal={conversation.goal} pastGoals={conversation.past_goals} question={conversation.question}
           selectedClip={protectedTarget ?? clip?.id} pending={pending || Boolean(foreignCandidate)} {busy} running={running || Boolean(otherRunning)} onAct={onAct} onReview={onReview} />

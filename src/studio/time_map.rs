@@ -30,7 +30,7 @@ pub(super) struct TimeMap {
     pub numerator: u32,
     pub denominator: u32,
     pub micros_per_quarter: u32,
-    pub points: std::rc::Rc<[TimingPoint]>,
+    pub points: std::sync::Arc<[TimingPoint]>,
 }
 
 impl Default for TimeMap {

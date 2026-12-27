@@ -96,6 +96,7 @@ std::unique_ptr<juce::AudioFormatReader> openImportWav(const juce::File& file)
 struct Note
 {
     std::uint32_t id, pitch, start, length, velocity;
+    bool operator==(const Note&) const = default;
 };
 
 struct MidiControlView
@@ -299,6 +300,9 @@ struct RuntimeClip
 {
     te::MidiClip::Ptr clip;
     std::unordered_map<std::uint32_t, te::MidiNote*> notes;
+    std::vector<Note> lastNotes;
+    std::uint64_t noteTiming{};
+    std::uint32_t noteStart{};
     std::vector<MidiControlView> controls;
     std::vector<double> controlBeats;
 
@@ -325,8 +329,13 @@ struct RuntimeClip
         }
     }
 
-    void replaceNotes(const Note* values, size_t count, std::uint32_t clipStart, const ProjectClock& clock)
+    void replaceNotes(const Note* values, size_t count, std::uint32_t clipStart, const ProjectClock& clock, std::uint64_t timing)
     {
+        // 变拍和片段位置都会影响局部拍点，不能只比较乐谱内容。
+        const std::span<const Note> next(values,count);
+        if (noteTiming == timing && noteStart == clipStart && std::ranges::equal(lastNotes,next))
+            return;
+        noteTiming=0;
         const auto clipBeat = clock.meterBeatAt(clipStart);
         auto& sequence = clip->getSequence();
         auto previous = std::move(notes);
@@ -358,6 +367,9 @@ struct RuntimeClip
         }
         for (const auto& unused : previous)
             sequence.removeNote(*unused.second, nullptr);
+        lastNotes.assign(next.begin(),next.end());
+        noteStart=clipStart;
+        noteTiming=timing;
     }
 };
 
@@ -1492,7 +1504,10 @@ struct ProjectEdit
     {
         const auto clockChanged = !clock.sameTiming(nextClock);
         if (clockChanged)
+        {
+            ++timingGeneration;
             replaceTiming(nextClock);
+        }
         auto& masterPlugins = edit->getMasterPluginList();
         auto pluginsReady = updateEffects(master, masterPlugins, nextClock.effects, nextClock.effectCount, 0);
         pluginsReady &= replaceParameters(master, nextClock.parameters, nextClock.parameterCount);
@@ -1646,7 +1661,7 @@ struct ProjectEdit
                     target.clip->setMidiChannel(te::MidiChannel(runtime.outputChannel()));
                 if (target.clip->isSendingBankChanges())
                     target.clip->setSendingBankChanges(false);
-                target.replaceNotes(clipValue.notes, clipValue.noteCount, clipValue.start, clock);
+                target.replaceNotes(clipValue.notes, clipValue.noteCount, clipValue.start, clock, timingGeneration);
                 target.replaceControls({clipValue.controls, clipValue.controlCount}, clipValue.start, clock);
             }
             for (auto it = runtime.clips.begin(); it != runtime.clips.end();)
@@ -2292,6 +2307,7 @@ struct ProjectEdit
     StudioMasterOutput* masterOutput = nullptr;
     std::uint32_t endTick = 0;
     std::vector<TimingPoint> timingPoints;
+    std::uint64_t timingGeneration{1};
     ProjectClock clock{500000, 4, 4, 0, nullptr, 0};
 };
 
@@ -2948,7 +2964,10 @@ extern "C" __declspec(dllexport) unsigned ma_slot_run(Session* s,const wchar_t* 
             audio.setSize(2,static_cast<int>(size),false,false,true);
             for (int i=0;i<2;++i) audio.copyFrom(i,0,b.audio[i],static_cast<int>(size));
             midi.clear();
+            const auto started=std::chrono::steady_clock::now();
             instance->processBlock(audio,midi);
+            const auto elapsed=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-started).count();
+            data.maxProcessUs=std::max(data.maxProcessUs.load(),static_cast<unsigned>(elapsed));
             latency=static_cast<unsigned>(instance->getLatencySamples());
             if (data.latency.exchange(latency)!=latency) {++data.changes;segment=start;}
             // 插件复位后的预热帧没有对应输入，保留该区间的对齐干声。
@@ -4364,13 +4383,13 @@ extern "C" __declspec(dllexport) const char* ma_plugin_info(
         {
             auto& link=*proxy->link;
             const auto& shared=*link.data;
-            info->setProperty("latencySamples", static_cast<int>(shared.delay.load()));
+            info->setProperty("latencySamples", static_cast<int>(link.fixedDelay));
             juce::DynamicObject::Ptr stats(new juce::DynamicObject());
             const auto set=[&](auto key, unsigned v){stats->setProperty(key,static_cast<juce::int64>(v));};
             set("sent",link.sent.load()); set("processed",shared.processed.load());
             set("dry_frames",link.missed.load()); set("queue_full",link.dropped.load());
             set("late_blocks",link.late.load()); set("latency_changes",shared.changes.load());
-            set("slot_latency",shared.latency.load()); set("total_latency",link.fixedDelay);
+            set("max_process_us",shared.maxProcessUs.load()); set("slot_latency",shared.latency.load()); set("total_latency",link.fixedDelay);
             info->setProperty("isolation",juce::var(stats.get()));
         }
         const auto tail = instance ? instance->getTailLengthSeconds() : 0.0;

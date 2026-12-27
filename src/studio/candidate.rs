@@ -91,7 +91,7 @@ pub struct CandidateGroup {
     clip_length: u32,
     timing: (u32, u32),
     #[serde(default, skip_serializing_if = "<[TimingPoint]>::is_empty")]
-    timing_points: std::rc::Rc<[TimingPoint]>,
+    timing_points: std::sync::Arc<[TimingPoint]>,
     changes: Vec<Change>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) humming: Option<HummingTarget>,
@@ -891,7 +891,7 @@ fn project_base(song: &Song, changes: &[Change]) -> Arc<Song> {
     let mut base = song.clone();
     if changes.iter().all(track_only) {
         for pattern in &mut base.patterns {
-            *pattern = std::rc::Rc::new(super::song::Pattern {
+            *pattern = std::sync::Arc::new(super::song::Pattern {
                 id: pattern.id, length: pattern.length, notes: Vec::new(), midi_controls: Vec::new(),
             });
         }

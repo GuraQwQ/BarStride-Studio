@@ -62,10 +62,10 @@ fn digest(state: &str) -> String {
     Sha256::digest(state.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-pub(super) fn pack(doc: &mut Value) -> Result<()> {
+pub(super) fn pack<'a>(doc: &'a mut Value, history:impl Iterator<Item=&'a mut Value>) -> Result<()> {
     let mut pool = Map::new();
     let mut budget = MAX_EXPANSION;
-    visit(doc, |v| {
+    let mut collect = |v:&mut Value| -> Result<()> {
         if let Some(text) = v
             .as_str()
             .filter(|s| s.len() >= MIN_BYTES && s.len() <= budget)
@@ -80,7 +80,9 @@ pub(super) fn pack(doc: &mut Value) -> Result<()> {
             *v = json!({"blob":id});
         }
         Ok(())
-    })?;
+    };
+    visit(doc,&mut collect)?;
+    for row in history { visit(row,&mut collect)?; }
     if !pool.is_empty() {
         doc["plugin_states"] = Value::Object(pool);
     }
@@ -125,7 +127,7 @@ fn shared_state_round_trip() -> Result<()> {
     let mut data = song.clone();
     data["history"] = json!({"undo":[[song,"甲"]],"redo":[[song,"乙"]]});
     let original = data.clone();
-    pack(&mut data)?;
+    pack(&mut data,std::iter::empty())?;
     assert_eq!(data["plugin_states"].as_object().unwrap().len(), 2);
     let mut bad = data.clone();
     bad["plugin_states"][digest(&a)] = "x".into();

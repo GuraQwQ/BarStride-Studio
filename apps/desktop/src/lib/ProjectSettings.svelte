@@ -337,6 +337,8 @@
               {#if probe.isolation.status!=='active' || probe.state==='degraded'}
                 <p role="alert">效果回退到干声，请重新诊断 · {probe.isolation.status}</p>
               {/if}
+              {#if probe.last_failure}<p>上次故障 {probe.last_failure.status} · 之前回退 {probe.prior_dry_frames} 帧</p>{/if}
+              <p>插件最慢 {probe.isolation.max_process_us} μs · 调度超时 {probe.isolation.pacing_misses} · 重启 {probe.restarts??0}</p>
               <p>处理块 {probe.isolation.processed} · 干声回退 {probe.isolation.dry_frames} 帧 · 延迟 {probe.isolation.total_latency} 帧 · 槽延迟变化 {probe.isolation.latency_changes} · 队列满 {probe.isolation.queue_full}</p>
             {/if}
           </div>

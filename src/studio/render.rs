@@ -495,6 +495,14 @@ pub(super) fn free_bytes(parent: &Path) -> Result<u64> {
 
 pub(super) fn verify_layout(doc:&serde_json::Value)->Result<()> {
     let files=doc["files"].as_array().ok_or("缺少分轨列表")?;
+    if !doc["delivery"].is_null(){
+        let receipt=&doc["delivery"];
+        ensure(doc["preview_review_id"].is_null() && doc["spec"]["include_master"]==true
+            && receipt["revision"]==doc["revision"] && receipt["review_id"].as_str().is_some_and(|s|!s.is_empty())
+            && receipt["spec_id"].is_string() && receipt["spec_id"]==doc["spec_id"]
+            && receipt["project_id"].is_string() && receipt["projection_id"].is_string() && receipt["projection_id"]==doc["projection_id"],
+            "交付确认记录与分轨版本、规格或工程不一致")?;
+    }
     let spec:RenderSpec=serde_json::from_value(doc["spec"].clone())?;
     let start=doc["start_frame"].as_u64().ok_or("缺少导出起点")?;
     let end=doc["end_frame_exclusive"].as_u64().ok_or("缺少导出终点")?;
@@ -1001,7 +1009,7 @@ impl StudioSession {
             "请在自动保存开启、工程修订一致且无录音或导出任务时确认")?;
         let owner=self.conversations.candidate_owner_mut(wb);
         ensure(owner.goal_review_open(),"请先打开 Goal 存档审查")?;
-        let receipt=owner.delivery_receipt(wb.variant,&review_id)?;
+        let mut receipt=owner.delivery_receipt(wb.variant,&review_id)?;
         ensure(directory.is_absolute() && directory.parent().is_some_and(Path::is_dir) && !directory.try_exists()?,"交付需要新的绝对目录")?;
         let preview=wb.candidate_preview(wb.candidate.as_ref().ok_or("请先恢复候选")?)?;
         ensure(spec.include_master, "交付须包含主输出链")?;
@@ -1010,6 +1018,17 @@ impl StudioSession {
         let ready = report["ready"] == true;
         self.preflight = (!ready).then_some(report);
         ensure(ready, "交付预检发现缺件或未授权插件，未采纳候选")?;
+        // 与 ExportJob 的分轨默认值保持一致。只有同一规格的重试沿用交付确认。
+        let mut approved=spec.clone();
+        approved.format.get_or_insert(AudioFormat::Wav);
+        approved.end_tick=Some(approved.options(&preview)?.end);
+        let mut seen=HashSet::new();
+        approved.stems.retain(|tap|seen.insert(*tap));
+        receipt["spec_id"]=json!(content_id("render",&serde_json::to_vec(&approved)?));
+        let mut committed=preview;
+        wb.prepare_commit(&mut committed,true)?;
+        receipt["project_id"]=json!(content_id("project",&serde_json::to_vec(&committed)?));
+        receipt["media_stamp"]=json!(super::workbench::MixJob::team_stamp(wb,&committed)?);
         owner.accept_goal(&mut self.workbench, Some(receipt))?;
         if let Err(e)=self.begin_render(directory,spec,true,false,false){
             self.export_job=None;
@@ -1034,7 +1053,18 @@ impl StudioSession {
         let include_receipt = stems && spec.include_master;
         let mut job = ExportJob::start(&self.workbench, path, spec, stems, overwrite, None, None)?;
         if include_receipt {
-            job.delivery = self.conversations.approved_delivery(&self.workbench);
+            if let Some(receipt)=self.conversations.approved_delivery(&self.workbench){
+                let mut receipt=receipt;
+                if receipt["spec_id"]==content_id("render",&serde_json::to_vec(&job.spec)?)
+                    && receipt["project_id"]==content_id("project",&serde_json::to_vec(&self.workbench.project)?)
+                    && receipt["media_stamp"]==super::workbench::MixJob::team_stamp(&self.workbench,&self.workbench.project)? {
+                    let source=&job.pending.as_ref().ok_or("缺少交付渲染副本")?.source;
+                    receipt["projection_id"]=json!(content_id("project",&serde_json::to_vec(source)?));
+                    job.delivery=Some(receipt);
+                }else{
+                    job.warnings.push("工程内容或导出规格与上次确认不同，本次不附原交付回执。".into());
+                }
+            }
         }
         self.export_job = Some(job);
         if wait {

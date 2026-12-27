@@ -1,18 +1,21 @@
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use std::{collections::HashMap, rc::Rc, sync::atomic::{AtomicU64, Ordering}};
+use std::{collections::HashMap, sync::Arc, sync::atomic::{AtomicU64, Ordering}};
 use super::{engine::Transport, session::StudioSession, song::{Pattern, Song}};
+
+// 弱引用不阻止历史释放。写时分离会使旧地址失效。
+pub(super) type PatternDigests = HashMap<u32,(std::sync::Weak<Pattern>,[u8;32])>;
 
 // 只保留本会话上一份视图。桌面丢失回执或切换工程时，基准不匹配就重发完整乐句表。
 #[derive(Default)]
 pub(super) struct DesktopPatterns {
     token: u64,
-    items: HashMap<String, Rc<Pattern>>,
+    items: HashMap<String, Arc<Pattern>>,
 }
 
 impl DesktopPatterns {
-    fn register(&mut self, pattern: &Rc<Pattern>) -> String {
+    fn register(&mut self, pattern: &Arc<Pattern>) -> String {
         let mut key = pattern.id.to_string();
         while self.items.get(&key).is_some_and(|base| base != pattern) {
             key.insert(0, 'c');
@@ -120,7 +123,7 @@ impl StudioSession {
     pub fn activity(&self) -> Value {
         let wb=&self.workbench;
         let thread=self.conversations.active();
-        json!({"revision":wb.project.revision,"active_thread":self.conversations.active_id(),
+        json!({"revision":wb.project.revision,"active_thread":self.conversations.active_id(),"saving":wb.saving(),"save_error":wb.save_error,"saved_revision":wb.saved_revision,
             "busy":self.conversations.busy(),"task":{"running":thread.is_running() || thread.goal_running(),"error":thread.error},
             "team":thread.team_view(),"probe":self.probe.status,"export":self.export_job.as_ref().map(|j|j.activity()),
             "long_analysis_running":self.long_analysis.running(),"separation":self.separation.status(),
@@ -131,7 +134,22 @@ impl StudioSession {
     pub fn context_id(&self) -> crate::project::Result<String> {
         use sha2::{Digest, Sha256};
         let wb = &self.workbench;
-        let bytes = serde_json::to_vec(&(&wb.path, &wb.project, wb.review_id()?,
+        let mut cache=self.context_patterns.borrow_mut();
+        let mut head=wb.project.clone();
+        let mut hashes=Vec::with_capacity(head.patterns.len());
+        for pattern in head.patterns.drain(..) {
+            let hash=if let Some((old,digest))=cache.get(&pattern.id)
+                && old.upgrade().is_some_and(|p|Arc::ptr_eq(&p,&pattern)) {
+                *digest
+            }else{
+                let digest=Sha256::digest(serde_json::to_vec(&pattern)?).into();
+                cache.insert(pattern.id,(Arc::downgrade(&pattern),digest));
+                digest
+            };
+            hashes.push(hash);
+        }
+        cache.retain(|_,(p,_)|p.strong_count()>0);
+        let bytes = serde_json::to_vec(&(&wb.path, &head, hashes, wb.review_id()?,
             &wb.candidate_thread, self.conversations.active().draft_view(wb), self.conversations.active_id(), self.conversations.memory_enabled()))?;
         Ok(super::tool_contract::version_id("ctx", &Sha256::digest(bytes)))
     }
@@ -147,8 +165,8 @@ impl StudioSession {
             "memory_enabled": self.conversations.memory_enabled(),
             "creative_rules":wb.project.creative_rules, "group_limits":wb.group_limits, "project_path":wb.path.to_string_lossy(),
             "context_id":self.context_id()?,
-            "revision":wb.project.revision, "saved_revision":wb.saved_revision,
-            "playback_revision":wb.playback_revision, "sync_error":wb.save_error.as_ref().or(wb.sync_error.as_ref()),
+            "revision":wb.project.revision, "saved_revision":wb.saved_revision,"saving":wb.saving(),
+            "playback_revision":wb.playback_revision, "save_error":wb.save_error,"sync_error":wb.sync_error,
             "candidate_review_id":wb.review_id()?, "candidate_version":wb.candidate_version_id()?, "candidate_thread":wb.candidate_thread,
             "thread_id":id, "active_thread":active, "perception":self.conversations.perception(id)?,
             "busy":self.conversations.busy() || self.conversations.goal_busy(),
@@ -343,7 +361,7 @@ impl StudioSession {
                 "memorySources": self.conversations.memory_sources(&song.memory),
                 "creativeRules": song.creative_rules, "memory": song.memory, "masterDb": song.master_db, "masterEffects": song.master_effects, "dirty": song.revision != workbench.saved_revision,
             },
-            "transport": transport, "syncError": workbench.save_error.as_ref().or(workbench.sync_error.as_ref()), "playbackRevision": workbench.playback_revision,
+            "transport": transport, "syncError": workbench.sync_error, "playbackRevision": workbench.playback_revision,
             "loop": workbench.loop_range.as_ref().map(|range| json!({ "enabled": true, "start": range.start, "end": range.end })),
             "pluginInfo": plugin_info, "scanFailures": workbench.engine.scan_failures(),
             "assets":song.assets, "audioDevices":workbench.engine.devices.status(),
@@ -362,6 +380,8 @@ impl StudioSession {
             "conversation": conversation, "conversations": self.conversations.view(workbench),
             "instrumentProfiles": super::instrument::installed_profiles(&workbench.engine),
         });
+        snapshot["saving"]=json!(workbench.saving());
+        snapshot["saveError"]=json!(workbench.save_error);
         snapshot["project"]["layout"] = serde_json::to_value(&song.layout).expect("编排数据可序列化");
         snapshot["trackInputs"] = json!(workbench.inputs);
         snapshot["longAnalysis"]=self.long_analysis.status(workbench);
@@ -436,11 +456,11 @@ fn track_views(song: &Song, peaks: &[TrackPeak], mut table: Option<&mut DesktopP
 #[cfg(test)]
 #[test]
 fn bs_19_patterns_resync_on_missed_reply_and_project_switch() {
-    let original = Rc::new(Pattern {
+    let original = Arc::new(Pattern {
         id: 3, length: 960, notes: vec![], midi_controls: vec![],
     });
     let mut edited = original.clone();
-    Rc::make_mut(&mut edited).notes.push(super::song::Note {
+    Arc::make_mut(&mut edited).notes.push(super::song::Note {
         id: 4, pitch: 60, start: 0, length: 480, velocity: 80,
     });
     let table = || {

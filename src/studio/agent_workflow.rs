@@ -63,7 +63,7 @@ pub enum Control {
     TeamStart { plan: super::agent::team::TeamPlan },
     TeamRestore { id:String },
     TeamRebase { id:String, revision:u32, review_selection:Option<ModelSelection>, render_budget:Option<u32>, batch_size:Option<usize>, #[serde(default)] refresh:Vec<usize>, #[serde(default)] clear_cost_budget:bool, selection: Option<ModelSelection>, token_budget: Option<u64>, cost_budget_usd: Option<f64> },
-    TeamResume { id: String, review_selection:Option<ModelSelection>,render_budget:Option<u32>,batch_size:Option<usize>, #[serde(default)] clear_cost_budget:bool, redo: Option<usize>, guidance:Option<String>, selection: Option<ModelSelection>, token_budget: Option<u64>, cost_budget_usd: Option<f64> },
+    TeamResume { id: String, #[serde(default)] append:Vec<super::agent::team::Part>, review_selection:Option<ModelSelection>,render_budget:Option<u32>,batch_size:Option<usize>, #[serde(default)] clear_cost_budget:bool, redo: Option<usize>, guidance:Option<String>, selection: Option<ModelSelection>, token_budget: Option<u64>, cost_budget_usd: Option<f64> },
     TeamStage { id: String },
     TeamGoal {id:String},
     TeamCancel { id: String },
@@ -382,7 +382,7 @@ pub(super) struct Plan {
     sections: Vec<Section>,
     meter: (u32, u32),
     #[serde(default, skip_serializing_if = "<[TimingPoint]>::is_empty")]
-    timing_points: std::rc::Rc<[TimingPoint]>,
+    timing_points: std::sync::Arc<[TimingPoint]>,
 }
 
 impl Plan {

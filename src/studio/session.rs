@@ -118,6 +118,7 @@ pub enum Action {
         bypass:Option<super::render::offline::Slot>,
         authorize:Option<super::render::offline::Slot>,
     },
+    RestartProbeSlot {authorize:super::render::offline::Slot},
     SeekProbe {tick:u32},
     CancelProbe,
     RetryCapture,
@@ -520,6 +521,8 @@ pub enum Action {
     Undo,
     Redo,
     Save,
+    StartSave,
+    CancelSave,
     Play {
         #[serde(default)]
         resume: bool,
@@ -592,6 +595,7 @@ pub struct StudioSession {
     pub(crate) loopback:Option<Value>,
     pub(super) blind_review: Option<super::candidate_review::BlindReview>,
     pub(crate) workbench: Workbench,
+    pub(super) context_patterns: std::cell::RefCell<super::snapshot::PatternDigests>,
     pub(super) desktop_patterns: super::snapshot::DesktopPatterns,
     pub(super) conversations: Conversations,
     pub(crate) export_job: Option<ExportJob>,
@@ -691,6 +695,7 @@ impl StudioSession {
         conversations.reconcile_goals(&workbench);
         Ok(Self {
             workbench,
+            context_patterns: Default::default(),
             desktop_patterns: Default::default(),
             script:None,
             long_analysis:Default::default(),
@@ -841,6 +846,7 @@ impl StudioSession {
     }
 
     pub fn poll(&mut self) {
+        self.workbench.poll_save(false);
         if self.workbench.gesture.as_ref().is_some_and(|g|!g.failed) && self.workbench.transport().playing==0
             && let Err(error)=self.workbench.finish_automation(false) {
             self.workbench.sync_error=Some(error.to_string());
@@ -1015,6 +1021,7 @@ impl StudioSession {
         } else if self.workbench.candidate.is_some() {
             self.conversations.candidate_owner_mut(&self.workbench).save_draft(&self.workbench)?;
         }
+        self.workbench.poll_save(true);
         self.persist_windows()?;
         // 收尾和插件捕获都能产生新修订，最后再询问。
         if self.workbench.project.revision != self.workbench.saved_revision {
@@ -1046,6 +1053,7 @@ impl StudioSession {
     }
 
     pub fn end_input(&mut self) -> Result<()> {
+        self.workbench.poll_save(true);
         self.workbench.cancel_stretch();
         // 录音有独立恢复日志，收尾失败时仍要抢救其他未保存修订。
         let recording = if self.workbench.recording.is_some() {
@@ -1232,6 +1240,8 @@ impl StudioSession {
     }
 
     pub fn dispatch(&mut self, action: Action) -> Result<Option<u32>> {
+        if matches!(action,Action::CancelSave){self.workbench.cancel_save();return Ok(None);}
+        if let Action::RestartProbeSlot{authorize}=action {return self.probe.restart(&self.workbench,authorize).map(|_|None);}
         if let Action::SeekProbe{tick}=action { return self.probe.seek(&self.workbench,tick).map(|_|None); }
         if self.probe.bridged() {
             match action {
@@ -1889,6 +1899,10 @@ impl StudioSession {
         let workbench = &mut self.workbench;
         let previous_owner = workbench.candidate_thread.clone();
         match action {
+            Action::StartSave => {
+                persist_slots(workbench,&self.plugin_windows,false)?;
+                workbench.start_save()
+            }
             Action::Save => {
                 persist_slots(workbench, &self.plugin_windows, false)?;
                 workbench.save()

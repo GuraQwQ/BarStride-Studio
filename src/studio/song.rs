@@ -6,7 +6,7 @@ use std::{
     fs,
     io::ErrorKind,
     path::Path,
-    rc::Rc,
+    sync::Arc,
 };
 
 use crate::project::{Project as LegacyProject, Result, TICKS_PER_BEAT, ensure, write_file};
@@ -871,7 +871,7 @@ pub struct Song {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) micros_per_quarter: Option<u32>,
     #[serde(default, skip_serializing_if = "<[TimingPoint]>::is_empty")]
-    pub(super) timing_points: std::rc::Rc<[TimingPoint]>,
+    pub(super) timing_points: std::sync::Arc<[TimingPoint]>,
     #[serde(default)]
     pub key_signature: Option<String>,
     #[serde(default)]
@@ -897,7 +897,7 @@ pub struct Song {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     agent_locked_clips: BTreeSet<u32>,
     // 历史、候选和桌面读视图共享不可变乐句，写入统一经 editable_pattern 分离。
-    pub(super) patterns: Vec<Rc<Pattern>>,
+    pub(super) patterns: Vec<Arc<Pattern>>,
 }
 
 #[derive(Default)]
@@ -908,6 +908,24 @@ pub(super) struct ProjectHistory {
 }
 
 // 两栈各自从完整快照开始。仅引用上一项同位置、同 ID、内容完全一致的对象。
+// 乐句直接写入输出流，避免先为历史里的每个音符分配 JSON 对象。
+#[derive(Serialize)]
+#[serde(untagged)]
+enum StoredPattern<'a> { Prior(u32), Full(&'a Pattern) }
+
+#[derive(Serialize)]
+struct HistoryRow<'a> {
+    #[serde(flatten)]
+    header:serde_json::Value,
+    patterns:Vec<StoredPattern<'a>>,
+}
+
+#[derive(Serialize)]
+struct StoredHistory<'a>{
+    undo:Vec<(HistoryRow<'a>, &'a str)>,
+    redo:Vec<(HistoryRow<'a>, &'a str)>,
+}
+
 impl ProjectHistory {
     const REFERENCE_BYTES: usize = 512 * 1024 * 1024;
 
@@ -919,24 +937,43 @@ impl ProjectHistory {
         Ok(n)
     }
 
-    pub(super) fn encode(undo: Vec<(&Song, &str)>, redo: Vec<(&Song, &str)>) -> Result<serde_json::Value> {
-        use serde_json::{Value, json, to_value};
-        fn items<T: Eq + Serialize>(now: &[T], prev: &[T], id: impl Fn(&T) -> u32, remaining: &mut usize, sizes: &mut Vec<Option<usize>>) -> Result<Value> {
+    pub(super) fn write<'a>(out: impl std::io::Write, song:&Song, portable:bool, undo:Vec<(&'a Song,&'a str)>,redo:Vec<(&'a Song,&'a str)>)->Result<()> {
+        #[derive(Serialize)]
+        struct File<'a>{
+            #[serde(flatten)]
+            header:serde_json::Value,
+            patterns:&'a [Arc<Pattern>],
+            history:StoredHistory<'a>,
+        }
+        let mut head=song.clone();
+        head.patterns.clear();
+        let mut header=serde_json::to_value(head)?;
+        header.as_object_mut().unwrap().remove("patterns");
+        if portable {header["portable_plugins"]=true.into();}
+        let mut history=Self::encode(undo,redo)?;
+        super::plugin_states::pack(&mut header, history.undo.iter_mut().chain(&mut history.redo).map(|(row,_)|&mut row.header))?;
+        serde_json::to_writer(out,&File{header,patterns:&song.patterns,history})?;
+        Ok(())
+    }
+
+    fn encode<'a>(undo: Vec<(&'a Song, &'a str)>, redo: Vec<(&'a Song, &'a str)>) -> Result<StoredHistory<'a>> {
+        use serde_json::{Value, to_value};
+        fn items<'a,T: Eq + Serialize, O>(now: &'a [T], prev: &[T], emit: impl Fn(&'a T,bool)->Result<O>, remaining: &mut usize, sizes: &mut Vec<Option<usize>>) -> Result<Vec<O>> {
             sizes.resize(now.len(), None);
             let mut values = Vec::with_capacity(now.len());
             for (i, item) in now.iter().enumerate() {
                 if prev.get(i) == Some(item) && *remaining > 0
                     && let Some(left) = remaining.checked_sub(ProjectHistory::reference_len(item, &mut sizes[i])?) {
                     *remaining = left;
-                    values.push(id(item).into());
+                    values.push(emit(item,true)?);
                 } else {
                     sizes[i] = None;
-                    values.push(to_value(item)?);
+                    values.push(emit(item,false)?);
                 }
             }
-            Ok(Value::Array(values))
+            Ok(values)
         }
-        fn stack(entries: Vec<(&Song, &str)>, remaining: &mut usize) -> Result<Value> {
+        fn stack<'a>(entries: Vec<(&'a Song, &'a str)>, remaining: &mut usize) -> Result<Vec<(HistoryRow<'a>,&'a str)>> {
             let (mut tracks, mut patterns) = (Vec::new(), Vec::new());
             let mut prior: Option<&Song> = None;
             let mut out = Vec::with_capacity(entries.len());
@@ -945,18 +982,16 @@ impl ProjectHistory {
                 head.tracks.clear();
                 head.patterns.clear();
                 let mut row = to_value(head)?;
-                row["tracks"] = items(&song.tracks, prior.map_or(&[][..], |s| &s.tracks), |t| t.id, remaining, &mut tracks)?;
-                row["patterns"] = items(&song.patterns, prior.map_or(&[][..], |s| &s.patterns), |p| p.id, remaining, &mut patterns)?;
-                out.push(Value::Array(vec![row, label.into()]));
+                row.as_object_mut().unwrap().remove("patterns");
+                row["tracks"] = Value::Array(items(&song.tracks, prior.map_or(&[][..], |s| &s.tracks), |t,reuse|Ok(if reuse{t.id.into()}else{to_value(t)?}), remaining, &mut tracks)?);
+                let refs=items(&song.patterns, prior.map_or(&[][..], |s| &s.patterns), |p,reuse|Ok(if reuse{StoredPattern::Prior(p.id)}else{StoredPattern::Full(p)}), remaining, &mut patterns)?;
+                out.push((HistoryRow{header:row,patterns:refs},label));
                 prior = Some(song);
             }
-            Ok(Value::Array(out))
+            Ok(out)
         }
-        let mut result = json!({});
         let mut remaining = Self::REFERENCE_BYTES;
-        result["undo"] = stack(undo, &mut remaining)?;
-        result["redo"] = stack(redo, &mut remaining)?;
-        Ok(result)
+        Ok(StoredHistory{undo:stack(undo,&mut remaining)?,redo:stack(redo,&mut remaining)?})
     }
 
     fn decode(history: serde_json::Value) -> Result<Self> {
@@ -1017,17 +1052,17 @@ fn history_reuses_only_unchanged_items_in_each_stack() -> Result<()> {
     let mut b = a.clone();
     b.tracks[0].name = "副歌".into();
     let entries = vec![(&a, "建轨"), (&b, "重命名")];
-    let mut data = ProjectHistory::encode(entries.clone(), entries)?;
+    let mut data = serde_json::to_value(ProjectHistory::encode(entries.clone(), entries)?)?;
     assert!(data["undo"][1][0]["tracks"][0].is_object());
     assert_eq!(data["undo"][1][0]["patterns"][0], a.patterns[0].id);
     let history = ProjectHistory::decode(data.clone())?;
     assert_eq!(history.undo, history.redo);
     assert_eq!(history.undo[1].0, b);
-    assert!(Rc::ptr_eq(&history.undo[0].0.patterns[0], &history.undo[1].0.patterns[0]));
+    assert!(Arc::ptr_eq(&history.undo[0].0.patterns[0], &history.undo[1].0.patterns[0]));
     let clip = b.tracks[0].clips[0].id;
     b.apply(Change::InsertNote { clip, note: Note { id: 0, pitch: 64, start: 0, length: 240, velocity: 90 } })?;
     assert!(a.patterns[0].notes.is_empty());
-    let changed = ProjectHistory::encode(vec![(&a, "甲"), (&a, "乙"), (&b, "丙"), (&b, "丁")], vec![])?;
+    let changed = serde_json::to_value(ProjectHistory::encode(vec![(&a, "甲"), (&a, "乙"), (&b, "丙"), (&b, "丁")], vec![])?)?;
     assert!(changed["undo"][2][0]["patterns"][0].is_object());
     assert_eq!(ProjectHistory::decode(changed)?.undo[3].0, b);
     data["redo"][0][0]["tracks"][0] = id.into();
@@ -1411,7 +1446,7 @@ impl Song {
                     start: 0,
                     length: 2 * BAR,
                 })?;
-                Rc::make_mut(&mut song.patterns[0]).notes = flat
+                Arc::make_mut(&mut song.patterns[0]).notes = flat
                     .notes
                     .into_iter()
                     .map(|n| Note {
@@ -1656,7 +1691,7 @@ impl Song {
             let id = self.allocate()?;
             let mut copy = (*self.patterns[index]).clone();
             copy.id = id;
-            self.patterns.push(Rc::new(copy));
+            self.patterns.push(Arc::new(copy));
             for c in self
                 .tracks
                 .iter_mut()
@@ -1665,9 +1700,9 @@ impl Song {
             {
                 c.pattern = id;
             }
-            return Ok(Rc::make_mut(self.patterns.last_mut().expect("乐句已分离")));
+            return Ok(Arc::make_mut(self.patterns.last_mut().expect("乐句已分离")));
         }
-        Ok(Rc::make_mut(&mut self.patterns[index]))
+        Ok(Arc::make_mut(&mut self.patterns[index]))
     }
 
     pub(super) fn set_audio_stretch(&mut self, id: u32, beats: Option<f64>, semitones: i32) -> Result<()> {
@@ -1700,7 +1735,7 @@ impl Song {
                 for note in &mut pattern.notes { note.id = self.allocate()?; }
                 let copy = pattern.id;
                 patterns.insert(clip.pattern, copy);
-                self.patterns.push(Rc::new(pattern));
+                self.patterns.push(Arc::new(pattern));
                 copy
             };
             clip.pattern = pattern_id;
@@ -1773,7 +1808,7 @@ impl Song {
         let mut seen = std::collections::HashSet::new();
         controls.retain(|e| e.controller.ordered() || seen.insert((e.tick, e.controller)));
         controls.reverse();
-        self.patterns.push(Rc::new(Pattern { id: pattern, length, notes, midi_controls: controls }));
+        self.patterns.push(Arc::new(Pattern { id: pattern, length, notes, midi_controls: controls }));
         self.track_mut(track)?.clips.push(Clip { id: clip, start, pattern });
         Ok(clip)
     }
@@ -2070,7 +2105,7 @@ impl Song {
                 self.track_mut(track)?
                     .clips
                     .push(Clip { id, start, pattern });
-                self.patterns.push(Rc::new(Pattern {
+                self.patterns.push(Arc::new(Pattern {
                     id: pattern,
                     length,
                     notes: Vec::new(),
@@ -2154,7 +2189,7 @@ impl Song {
                 if let Some(mut copy) = copy {
                     pattern_id = self.allocate()?;
                     copy.id = pattern_id;
-                    self.patterns.push(Rc::new(copy));
+                    self.patterns.push(Arc::new(copy));
                 }
                 self.track_mut(track)?.clips.push(Clip { id, start, pattern: pattern_id });
                 Ok(Some(id))
@@ -2640,12 +2675,13 @@ impl Song {
                 }) && pattern.midi_controls.windows(2).all(|pair| pair[0].tick <= pair[1].tick),
                 "无效的 MIDI 控制点",
             )?;
+            let ordered=pattern.notes.windows(2).all(|w|w[0].id<w[1].id);
             let mut note_ids = HashSet::new();
             for n in &pattern.notes {
                 ensure(
                     n.id > 0
                         && n.id < self.next_id
-                        && note_ids.insert(n.id)
+                        && (ordered || note_ids.insert(n.id))
                         && n.pitch < 128
                         && (1..=127).contains(&n.velocity)
                         && n.length > 0

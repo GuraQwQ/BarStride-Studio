@@ -15,7 +15,7 @@ enum Mode {
     Virtual,
 }
 
-#[derive(schemars::JsonSchema, Deserialize)]
+#[derive(schemars::JsonSchema, Deserialize, Clone, PartialEq)]
 pub struct Slot {
     track: u32,
     slot: u32,
@@ -379,7 +379,7 @@ fn probe_graph(
     let mut right_peak = 0.0f32;
     let mut max_us = 0u128;
     let mut overruns = 0u32;
-    let clock = Instant::now();
+
     // 只有最后一次定位有意义。命令和回执独立原子替换，不在音频回调里读文件。
     let mut acknowledged = 0u64;
     let mut origin = start;
@@ -506,6 +506,10 @@ fn probe_graph(
     let mut blocks = 0;
     let mut isolation = serde_json::Value::Null;
     let mut last_progress = Instant::now();
+    let mut deadline = last_progress;
+    let period = Duration::from_secs_f64(256. / 48000.);
+    let mut pacing_misses = 0u64;
+    let mut max_lag = 0u128;
     for index in 0..if virtual_transport { u64::MAX } else { 375u64 } {
         blocks = index + 1;
         let (rms, right, nanos) = engine.hosted_block();
@@ -538,6 +542,9 @@ fn probe_graph(
                 {
                     last_progress = Instant::now();
                 }
+                stats["max_callback_us"] = json!(max_us);
+                stats["pacing_misses"] = json!(pacing_misses);
+                stats["max_lag_us"] = json!(max_lag);
                 stats["status"] = json!(if worker.child.try_wait()?.is_some() {
                     "exited"
                 } else if stats["slot_latency"].as_u64().unwrap_or_default() + 256
@@ -575,10 +582,16 @@ fn probe_graph(
                 }
             }
         }
-        std::thread::sleep(
-            Duration::from_secs_f64((index + 1) as f64 * 256. / 48000.)
-                .saturating_sub(clock.elapsed()),
-        );
+        // 虚拟设备被系统抢占后不突发补跑一串回调。保留实际落后量，音频帧仍逐块处理。
+        deadline += period;
+        let now = Instant::now();
+        if now > deadline {
+            pacing_misses += 1;
+            max_lag = max_lag.max(now.duration_since(deadline).as_micros());
+            deadline = now;
+        } else {
+            std::thread::sleep(deadline - now);
+        }
     }
     let final_tick = if virtual_transport {
         last
@@ -613,6 +626,7 @@ fn probe_graph(
 
 #[derive(Default)]
 pub(crate) struct Probe {
+    permit: Option<Slot>,
     worker: Option<(Worker, RenderOptions)>,
     pub status: serde_json::Value,
 }
@@ -627,6 +641,11 @@ impl Probe {
         bypass: Option<Slot>,
         isolate: bool,
     ) -> Result<()> {
+        let permit = if isolate && bridge {
+            authorize.clone()
+        } else {
+            None
+        };
         let isolated = if isolate {
             let slot = authorize.as_ref().ok_or("隔离效果需要指定 authorize")?;
             ensure(
@@ -695,10 +714,42 @@ impl Probe {
             isolated,
         )?
         .ok_or("隔离进程未启动")?;
+        self.permit = permit;
         self.worker = Some((worker, options));
-        self.status = json!({"state":"running","audible":audible,"bridge":bridge,"tick":at,"bypassed":bypassed,"revision":wb.project.revision});
+        self.status = json!({"state":"running","isolated_slot":isolated,"audible":audible,"bridge":bridge,"tick":at,"bypassed":bypassed,"revision":wb.project.revision});
         Ok(())
     }
+    pub fn restart(&mut self, wb: &Workbench, slot: Slot) -> Result<()> {
+        ensure(
+            self.bridged()
+                && self.permit.as_ref() == Some(&slot)
+                && slot.revision == wb.project.revision
+                && matches!(
+                    self.status["isolation"]["status"].as_str(),
+                    Some("stalled" | "exited" | "latency_exceeded")
+                ),
+            "请检查故障槽、授权和工程修订",
+        )?;
+        let at = self.status["seek_tick"]
+            .as_u64()
+            .filter(|_| self.status["seek_sequence"] != self.status["seek_ack"])
+            .or_else(|| self.status["tick"].as_f64().map(|t| t as u64))
+            .ok_or("尚未取得播放位置")? as u32;
+        ensure(at < wb.project.end(), "播放已经结束")?;
+        let restarts = self.status["restarts"].as_u64().unwrap_or_default() + 1;
+        let previous = self.status["isolation"].clone();
+        let prior_dry = self.status["prior_dry_frames"]
+            .as_u64()
+            .unwrap_or_default()
+            .saturating_add(previous["dry_frames"].as_u64().unwrap_or_default());
+        self.cancel();
+        self.start(wb, at, false, true, Some(slot), None, true)?;
+        self.status["last_failure"] = previous;
+        self.status["prior_dry_frames"] = json!(prior_dry);
+        self.status["restarts"] = json!(restarts);
+        Ok(())
+    }
+
     pub fn seek(&mut self, wb: &Workbench, tick: u32) -> Result<()> {
         let (worker, _) = self.worker.as_ref().ok_or("隔离播放已结束")?;
         ensure(
@@ -741,9 +792,9 @@ impl Probe {
                 && let Ok(meta) = f.metadata()
             {
                 let mut buf = String::new();
-                if f.seek(std::io::SeekFrom::Start(meta.len().saturating_sub(1024)))
+                if f.seek(std::io::SeekFrom::Start(meta.len().saturating_sub(2048)))
                     .is_ok()
-                    && f.take(2048).read_to_string(&mut buf).is_ok()
+                    && f.take(4096).read_to_string(&mut buf).is_ok()
                     && let Some((complete, _)) = buf.rsplit_once('\n')
                     && let Some(row) = complete.lines().last()
                 {
@@ -788,7 +839,22 @@ impl Probe {
             {
                 json!({"state":"error","error":"隔离播放在定位生效前结束"})
             }
-            Ok(Some(v)) => v,
+            Ok(Some(mut v)) => {
+                for key in [
+                    "restarts",
+                    "last_failure",
+                    "prior_dry_frames",
+                    "isolated_slot",
+                ] {
+                    if let Some(value) = self.status.get(key) {
+                        v[key] = value.clone();
+                    }
+                }
+                if v["restarts"].as_u64().is_some_and(|n| n > 0) {
+                    v["state"] = json!("degraded");
+                }
+                v
+            }
             Err(e) => json!({"state":"error","error":e.to_string()}),
         };
         self.worker = None;

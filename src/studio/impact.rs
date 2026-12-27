@@ -129,14 +129,8 @@ impl Impact {
                 range,
                 points,
             } => {
-                if let Some((start, len)) = self.clip(song, *clip) {
-                    let (track, target) = song.clip(*clip).unwrap();
-                    let controls = || {
-                        song.pattern(target)
-                            .midi_controls
-                            .iter()
-                            .filter(|e| e.controller == *controller)
-                    };
+                if let Some((start, _)) = self.clip(song, *clip) {
+                    let (track, _) = song.clip(*clip).unwrap();
                     // 控制器一直保持最后的值，直至同类事件重新设值。
                     let prior = |tick| song.controller_before(track,*controller,start+tick);
                     let after = points
@@ -144,14 +138,17 @@ impl Impact {
                         .max_by_key(|p| p.tick)
                         .map(|p| p.value)
                         .or_else(|| prior(range.start));
+                    let boundary=start+range.end;
                     let end = if after == prior(range.end) {
-                        range.end
+                        boundary
                     } else {
-                        controls()
-                            .find(|e| e.tick >= range.end)
-                            .map_or(len, |e| e.tick)
+                        // 同一轨的后续片段也会继承控制器，直至下一次同类事件。
+                        track.clips.iter().flat_map(|c|song.pattern(c).midi_controls.iter()
+                            .filter(|e|e.controller==*controller).map(move|e|c.start+e.tick))
+                            .filter(|tick|*tick>=boundary).min()
+                            .unwrap_or_else(||track.clips.iter().map(|c|c.start+song.pattern(c).length).max().unwrap_or(boundary))
                     };
-                    self.span(start + range.start, start + end);
+                    self.span(start + range.start, end);
                 }
             }
             AddClip {

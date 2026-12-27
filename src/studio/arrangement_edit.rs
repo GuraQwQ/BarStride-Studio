@@ -128,7 +128,7 @@ pub enum Edit {
         bank: [u8; 3],
     },
     CrossfadeSelection {clips: Vec<u32>},
-    WarpSelection {clips: Vec<u32>, markers: Vec<(u64,u32)>},
+    WarpSelection {clips: Vec<u32>, markers: Vec<(u64,u32)>, #[serde(default)] crossfade_with:Vec<u32>},
     MapArticulation {clips:Vec<u32>, at:u32, name:String},
     FinishExpression { clip: u32, tick: u32 },
     RegionGain {
@@ -521,7 +521,7 @@ impl Workbench {
                 }
                 "按轨道映射演奏法"
             }
-            WarpSelection {clips, markers} => {
+            WarpSelection {clips, markers, crossfade_with} => {
                 ensure((2..=128).contains(&clips.len()),"同步对拍请选择 2–128 条录音")?;
                 let mut tracks=std::collections::BTreeSet::new();
                 let mut anchor=None;
@@ -531,31 +531,21 @@ impl Workbench {
                     ensure(tracks.insert(track.id) && *anchor.get_or_insert(key)==key,
                         "同步对拍要求每轨一段，起点、源帧范围、采样率和已有锚点一致")?;
                 }
-                for clip in clips {
+                for &clip in &clips {
                     draft.apply(Change::SetAudioWarp{clip,markers:markers.clone()})?;
+                }
+                if !crossfade_with.is_empty() {
+                    ensure(crossfade_with.len()==clips.len(),"每条对拍录音需要同轨的淡化对象")?;
+                    let mut pair=clips;
+                    pair.extend(crossfade_with);
+                    crossfade_pairs(&mut draft,pair)?;
                 }
                 if draft==self.project {return Ok(None)}
                 "多轨同步对拍"
             }
             CrossfadeSelection {clips} => {
-                ensure(!clips.is_empty(),"请选择各轨的两个重叠录音")?;
-                let mut pairs=BTreeMap::<u32,Vec<(f64,u32)>>::new();
-                for id in clips {
-                    let (t,c)=draft.audio_clip(id).ok_or("请选择音频片段")?;
-                    ensure(t.frozen.is_none(),"请先解冻音频轨")?;
-                    pairs.entry(t.id).or_default().push((c.start_tick(),id));
-                }
-                for (_,mut pair) in pairs {
-                    ensure(pair.len()==2,"每条轨道需要一对重叠片段")?;
-                    pair.sort_by(|a,b|a.0.total_cmp(&b.0));
-                    let (left,right)=(pair[0].1,pair[1].1);
-                    let a=draft.audio_clip(left).unwrap().1;
-                    let b=draft.audio_clip(right).unwrap().1;
-                    let outside=(a.fade_in_ms,b.fade_out_ms);
-                    draft.apply(Change::CrossfadeAudioClips{left,right})?;
-                    ensure(draft.audio_clip(left).unwrap().1.fade_in_ms==outside.0 && draft.audio_clip(right).unwrap().1.fade_out_ms==outside.1,
-                        "交叉淡化会覆盖外侧淡化，请缩短重叠")?;
-                }
+                crossfade_pairs(&mut draft,clips)?;
+                if draft==self.project{return Ok(None)}
                 "多轨交叉淡化"
             }
             FinishExpression {clip,tick} => {
@@ -641,6 +631,28 @@ impl Workbench {
         }
         Ok(created)
     }
+}
+
+fn crossfade_pairs(draft:&mut Song,clips:Vec<u32>)->Result<()>{
+    ensure(!clips.is_empty(),"请选择各轨的两个重叠录音")?;
+    let mut pairs=BTreeMap::<u32,Vec<(f64,u32)>>::new();
+    for id in clips {
+        let (t,c)=draft.audio_clip(id).ok_or("请选择音频片段")?;
+        ensure(t.frozen.is_none(),"请先解冻音频轨")?;
+        pairs.entry(t.id).or_default().push((c.start_tick(),id));
+    }
+    for (_,mut pair) in pairs {
+        ensure(pair.len()==2,"每条轨道需要一对重叠片段")?;
+        pair.sort_by(|a,b|a.0.total_cmp(&b.0));
+        let (left,right)=(pair[0].1,pair[1].1);
+        let a=draft.audio_clip(left).unwrap().1;
+        let b=draft.audio_clip(right).unwrap().1;
+        let outside=(a.fade_in_ms,b.fade_out_ms);
+        draft.apply(Change::CrossfadeAudioClips{left,right})?;
+        ensure(draft.audio_clip(left).unwrap().1.fade_in_ms==outside.0 && draft.audio_clip(right).unwrap().1.fade_out_ms==outside.1,
+            "交叉淡化会覆盖外侧淡化，请缩短重叠")?;
+    }
+    Ok(())
 }
 
 fn insert_articulation(draft:&mut Song,clip:u32,tick:u32,name:&str,bank:[u8;3])->Result<()> {

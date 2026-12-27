@@ -2,9 +2,15 @@
 
 ## Production team
 
-Open **Production team** in a production chat. Choose 1–128 bars, write a shared brief and assign melody, chords, bass, drums, MIDI expression or mix to existing MIDI clips on up to 16 tracks. Up to two workers run together. The panel shows the number of tasks and the project's proposal group limit before you start.
+Open **Production team** in a production chat. Choose 1–128 bars, write a shared brief and assign melody, chords, bass, drums, instruments, MIDI expression or mix to existing MIDI clips on up to 16 tracks. Up to two workers run together. The panel shows the number of tasks and the project's proposal group limit before you start.
 
 For long passages the workbench divides each part into sections and gives each new member a short excerpt of its predecessor. Choose **Choose ranges and dependencies** to work on separate clips on the same track or to set an explicit order. A writing assignment spans at most 16 bars. Note windows on a track must be disjoint. Expression tasks can share a note window and must use distinct controllers there. **Allow local rewriting** authorizes replacing existing notes in that window. A note crossing a boundary must be resolved first. Mixing changes the whole track’s static level by 1–6 dB. A frozen, locked or volume-automated mix target is unavailable.
+
+### Continue after a review
+
+Use **Add a production pass** to keep the reviewed notes and assign subsequent work. Choose **Orchestration** to allow a choice among installed built-in instruments. Assign expression to a controller and range. Place the mix last on each track. It sees the previous assignments for that track, including their instrument and performance decisions.
+
+A local rewrite can use the prior notes from the task. After editing the project yourself, review the suggested affected jobs before authorizing a rebase. An instrument or mix pass can depend on every clip on its track. An unrelated MIDI insert can leave the generated score intact while triggering another ensemble review. Listen to the two final versions before approving either one.
 
 For longer sessions, choose a batch size and a cumulative measurement limit. You can close and reopen a paused project between batches. A production model writes the parts. The read-only reviewer uses the same model by default. To use a separate model, select it, pin it for review, then choose the production model. Check the destination before sending the score.
 

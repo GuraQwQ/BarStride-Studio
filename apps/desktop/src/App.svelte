@@ -769,7 +769,7 @@
         : await studio.dispatch(action, reviewId, snapshot);
       const hadCandidate = !!snapshot?.candidate;
       showSnapshot(next.snapshot, action, next.created);
-      if (action.kind === 'save') pushToast(`已保存 ${next.snapshot.project.name}`, { tone: 'success', dedupeKey: 'save' });
+      if (action.kind === 'save' || (action.kind==='start_save' && !next.snapshot.saving && !next.snapshot.saveError && !next.snapshot.project.dirty)) pushToast(`已保存 ${next.snapshot.project.name}`, { tone: 'success', dedupeKey: 'save' });
       if (action.kind === 'export_wav' || action.kind === 'export_midi') pushToast(`已导出 ${action.path}`, { tone: 'success', dedupeKey: 'export' });
       if (action.kind === 'import_wav' || action.kind === 'import_audio') pushToast('已导入音频', { tone: 'success', dedupeKey: 'import' });
       if (midi) pushToast(`已导入 MIDI · ${midi.tracks.length} 条轨道${midi.ignored_events ? ` · 跳过 ${midi.ignored_events} 个事件` : ''}`, { tone: 'success', dedupeKey: 'import-midi' });
@@ -916,13 +916,13 @@
         void refresh();
         return;
       }
-      if (snapshot?.conversation.team?.status==='running' && !snapshot.exportJob?.running && !snapshot.automationWrite && !recording
+      if (!snapshot?.saving && snapshot?.conversation.team?.status==='running' && !snapshot.exportJob?.running && !snapshot.automationWrite && !recording
           && !snapshot.stretchProcessing && !snapshot.hummingProcessing && !snapshot.conversation.settings?.running
           && !['running','cancelling'].includes(snapshot.longAnalysis?.state??'') && snapshot.separation?.state!=='running' && snapshot.probe?.state!=='running' && !snapshot.differenceJob.running) {
         void refreshTeam();
         return;
       }
-      if (snapshot?.automationWrite || snapshot?.conversation.script_replay?.running || snapshot?.differenceJob.running || snapshot?.conversation.running || snapshot?.conversation.settings?.running || snapshot?.conversation.goal?.status === 'running'
+      if (snapshot?.saving || snapshot?.automationWrite || snapshot?.conversation.script_replay?.running || snapshot?.differenceJob.running || snapshot?.conversation.running || snapshot?.conversation.settings?.running || snapshot?.conversation.goal?.status === 'running'
         || snapshot?.conversations?.items.some(item => item.running)
         || ['running','cancelling'].includes(snapshot?.longAnalysis?.state??'') || snapshot?.probe?.state==='running'
         || snapshot?.separation?.state === 'running' || snapshot?.exportJob?.running || snapshot?.hummingProcessing || snapshot?.stretchProcessing || recording) void refresh();
@@ -1029,7 +1029,7 @@
         if (!drawerOpen) void toggleThreadDrawer();
         else void tick().then(() => threadDrawer?.focusSearch());
         return;
-      case 'save': action = {kind:'save'}; break;
+      case 'save': if(snapshot?.saving)return; action = {kind:'start_save'}; break;
       case 'undo': if (snapshot.canUndo) action = {kind:'undo'}; break;
       case 'redo': case 'redoAlt': if (snapshot.canRedo) action = {kind:'redo'}; break;
       case 'rewind': action = {kind:'rewind'}; break;
@@ -1172,7 +1172,7 @@
       { id: 'cycle-theme', group: '应用', label: '切换明暗主题', keywords: 'theme dark light 主题 深色 浅色', run: () => { setTheme(preferences.theme === 'dark' ? 'light' : preferences.theme === 'light' ? 'system' : 'dark'); } },
       { id: 'play-toggle', group: '工作区与走带', label: transport.playing || playingAudition ? '停止播放' : '开始播放', shortcut: keys.play, keywords: 'play stop 播放 停止', disabled: busy || (!transport.playing && !playingAudition && !canPlay()), run: () => { void act({ kind: transport.playing || playingAudition ? 'stop' : 'play' }); } },
       { id: 'loop-toggle', group: '工作区与走带', label: activeLoop ? '关闭循环' : '开启循环', shortcut: keys.loop, keywords: 'loop 循环', disabled: busy || (!current.project.end && !candidate), run: () => { toggleLoop(); } },
-      { id: 'save', group: '工作区与走带', label: '保存工程', shortcut: keys.save, keywords: 'save 保存', disabled: busy, run: () => { void act({ kind: 'save' }); } },
+      { id: 'save', group: '工作区与走带', label: '保存工程', shortcut: keys.save, keywords: 'save 保存', disabled: busy || !!snapshot?.saving, run: () => { void act({ kind: 'start_save' }); } },
       { id: 'project-settings', group: '工作区与走带', label: '打开工程设置（速度 / 拍号 / 段落 / 素材）', keywords: 'project settings bpm tempo 速度 拍号 工程设置 历史 素材', run: () => { projectSettings?.show(); } },
       { id: 'presets', group: '应用', label: '个人音色库', keywords: '音色 预设 收藏 presets', run: () => personalPresets?.show() },
       { id: 'resources', group: '应用', label: '资源下载', keywords: '音色库 扩展包 Surge XT 采样 下载 安装', run: () => openAppSettings('resources') },
@@ -1352,9 +1352,9 @@
         <Icon name="redo" size={14} />
       </button>
       <span class="tool-sep" aria-hidden="true"></span>
-      <button class="icon-btn compact-icon save-btn" disabled={busy || !snapshot} aria-label="保存"
+      <button class="icon-btn compact-icon save-btn" disabled={busy || !snapshot || snapshot.saving} aria-label="保存"
         use:hint={{ title: '保存工程', detail: snapshot?.project.dirty ? '当前有未保存修改，点击立即落盘' : '当前修订已保存', shortcut: keys.save }}
-        onclick={() => void act({ kind: 'save' })}>
+        onclick={() => void act({ kind: 'start_save' })}>
         <Icon name="save" size={14} />
         {#if snapshot?.project.dirty}<i class="dirty-dot" transition:scale={{ duration: motionDuration(150), start: 0.35 }} aria-hidden="true"></i>{/if}
       </button>
@@ -1450,7 +1450,7 @@
       {:else if mode.view === 'agent'}
         <main class="agent-main panel">
           {#key activeThread?.id}
-            <AgentChat language={preferences.language} predictInput={preferences.predictInput} showStarterPrompts={preferences.showStarterPrompts} paletteShortcut={keys.palette}
+            <AgentChat profiles={snapshot.instrumentProfiles} language={preferences.language} predictInput={preferences.predictInput} showStarterPrompts={preferences.showStarterPrompts} paletteShortcut={keys.palette}
                 recoverable={Boolean(discarded || snapshot.recoverableCandidate) && !candidate} conversation={snapshot.conversation} clip={midiClip} protectedTarget={activeClip?.id} {trackNumber} tracks={snapshot.project.tracks} canCreate={snapshot.project.end === 0}
               section={activeSection} {sections} {activeThread} {threadCommands} {otherRunning} {foreignCandidate} projectSummary={agentProjectSummary}
               pending={candidate !== null && !foreignCandidate} busy={busy || recording} bind:draft bind:useSelection review={pendingReview} {timeline}
@@ -1705,7 +1705,7 @@
               {/if}
               <div class="docked-chat">
                 {#key activeThread?.id}
-                  <AgentChat language={preferences.language} predictInput={preferences.predictInput} showStarterPrompts={preferences.showStarterPrompts} paletteShortcut={keys.palette}
+                  <AgentChat profiles={snapshot.instrumentProfiles} language={preferences.language} predictInput={preferences.predictInput} showStarterPrompts={preferences.showStarterPrompts} paletteShortcut={keys.palette}
                 recoverable={Boolean(discarded || snapshot.recoverableCandidate) && !candidate} conversation={snapshot.conversation} clip={midiClip} protectedTarget={activeClip?.id} {trackNumber} tracks={snapshot.project.tracks} canCreate={snapshot.project.end === 0}
                     section={activeSection} {sections} {activeThread} {threadCommands} {otherRunning} {foreignCandidate}
                     pending={candidate !== null && !foreignCandidate} busy={busy || recording} docked bind:draft bind:useSelection {timeline}
@@ -1768,6 +1768,11 @@
       {#if plugin.slot!==0}
         <button disabled={busy || recording || snapshot?.probe?.state==='running'}
           onclick={() => snapshot && void act({kind:'probe_playback',start:0,isolate:true,authorize:{...plugin,revision:snapshot.project.revision}})}>单槽隔离诊断</button>
+        {#if snapshot?.probe?.state==='running' && snapshot.probe.isolated_slot?.[0]===plugin.track && snapshot.probe.isolated_slot[1]===plugin.slot && snapshot.probe.isolation && snapshot.probe.isolation.status!=='active'}
+          <button disabled={busy || recording} onclick={()=>snapshot && void act({kind:'restart_probe_slot',authorize:{...plugin,revision:snapshot.project.revision}})}>从当前位置重启诊断</button>
+        {:else}
+          <button disabled={busy || recording || snapshot?.probe?.state==='running'} onclick={()=>snapshot && void act({kind:'probe_playback',start:0,isolate:true,bridge:true,authorize:{...plugin,revision:snapshot.project.revision}})}>持续单槽诊断</button>
+        {/if}
         <button disabled={busy || recording || snapshot?.probe?.state==='running'}
           onclick={() => snapshot && void act({kind:'probe_playback',start:0,audible:true,bridge:true,bypass:{...plugin,revision:snapshot.project.revision}})}>仅本次旁通此效果</button>
       {/if}
@@ -1778,7 +1783,7 @@
     {:else if snapshot?.probe?.error}<p role="alert">{snapshot.probe.error}</p>{/if}
     {#if error}<p role="alert">{error}</p>{/if}
   </dialog>
-  <footer class="statusbar" role="status" title={snapshot?.hummingError || snapshot?.syncError || undefined}>
+  <footer class="statusbar" role="status" title={snapshot?.saveError || snapshot?.hummingError || snapshot?.syncError || undefined}>
     {#if snapshot}
       {#if snapshot.automationWrite}
         <span>写入 #{snapshot.automationWrite.track} · {snapshot.automationWrite.mode}</span>
@@ -1798,7 +1803,7 @@
       {/if}
       <span class="tool-sep" aria-hidden="true"></span>
       <span>工程修订 {snapshot.project.revision} · {snapshot.project.autosave ? '自动保存' : '手动保存'}</span>
-      {#if snapshot.project.dirty}<span class="unsaved">* 未保存</span>{/if}
+      {#if snapshot.saving}<button disabled={busy} onclick={()=>void act({kind:'cancel_save'})}>正在保存 · 取消</button>{:else if snapshot.project.dirty}<span class="unsaved">* 未保存</span>{/if}
       <span class:sync-warning={Boolean(snapshot.syncError) || !transport.deviceReady} class="sync-state">
         <i></i>{!transport.deviceReady ? '音频设备未就绪' : auditionMode ? `${transport.playing ? '正在试听' : '已暂停试听'}${auditionNames[auditionMode]}` : snapshot.syncError ? '播放同步失败' : snapshot.playbackRevision === snapshot.project.revision ? '播放已同步' : '播放待同步'}
       </span>
@@ -1852,8 +1857,8 @@
           {#if hintStore.active.detail}<span>{hintStore.active.detail}</span>{/if}
           {#if hintStore.active.shortcut}<kbd class="mono">{hintStore.active.shortcut}</kbd>{/if}
         </span>
-      {:else if snapshot.hummingError || snapshot.syncError}
-        {@const msg = snapshot.hummingError || snapshot.syncError}
+      {:else if snapshot.saveError || snapshot.hummingError || snapshot.syncError}
+        {@const msg = snapshot.saveError || snapshot.hummingError || snapshot.syncError}
         {#key msg}
           <span class="status-message error-text status-enter" role="alert">{msg}</span>
         {/key}

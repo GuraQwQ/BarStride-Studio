@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Multi-pass production
+
+- Continue a reviewed score with new instrument, expression and mix assignments. Track production and review costs separately.
+- Keep MIDI clip moves responsive while stopped. Start or cancel a manual save in the background.
+- Restart a failed virtual effect test with the same slot authorization. Retain the previous fault and dry-frame count.
+- Apply synchronized warp and crossfades as one edit. Include only available pads in the playable phrase count.
+- Bind a delivery retry to the approved project, media and render specification, even when frozen tracks are rendered again for tails.
+
 ### Batch production and handoff
 
 - Resume production in batches with separate production and review models, targeted revisions, MIDI expression assignments and up to 256 tasks.
