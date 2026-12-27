@@ -4,10 +4,10 @@ This is a developer preview. The following objectives are open work. There are n
 
 | Area | Next verification |
 | --- | --- |
-| Production teams | Verify multi-section dependencies, Goal recovery and conflict handling on larger works. Extend scoped revisions to independent mix and arrangement passes. |
+| Production teams | Extend 128-bar handoff to parallel arrangement, performance and mix revisions. Verify restoration and rollback across manual edits and multiple accepted versions. |
 | Arrangement quality | Hold the MIDI and routing constant while comparing instrument choices, dynamic contrast and perceived loudness across sections. |
 | Long tasks | Check real-provider costs, cancellation during requests and recovery after manual edits. |
-| Audio host | Measure callback overruns in large projects. Test live plugin failure isolation, state recovery and routing latency. |
+| Audio host | Measure sustained load and delay changes with actual variable-latency effects. Verify recovery from the single-slot virtual diagnostic before device playback. |
 | Recording and editing | Verify hardware loopback, interruption recovery, grouped take selection and automation recording. |
 | Music understanding | Compare pitch, instrument and separation estimates against independent stems. Separate transcription errors from sound design differences. |
 | Mixing and matching | Compare spectra, transients and dynamics at matched loudness. Keep proposed changes reviewable. |

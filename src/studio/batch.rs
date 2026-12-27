@@ -118,6 +118,7 @@ impl BatchScope {
             "请指定轨道、片段或小节范围",
         )?;
         Ok(crate::studio::candidate::WriteScope {
+                controller: None,
             track,
             clip: self.clip,
             notes: self.note_ids,

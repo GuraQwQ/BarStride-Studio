@@ -2,6 +2,8 @@
 
 The Rust session owns team assignments, validated member responses, project quotas and proposal groups. Each member process sees one assignment and short context from declared dependencies. A read-only reviewer receives score evidence and up to three mix readings. Approved scopes and checkpoints are stored with the conversation. The desktop polls team activity separately from large editing snapshots. No worker can accept the combined candidate. See [production teams](agent.md).
 
+A production batch limits calls. Candidate groups determine review granularity. Goal checkpoints record dependency levels, with a second final checkpoint when a compatible earlier revision exists. The Rust session validates the controller, clip, tick range and inherited MIDI state. It reserves mix measurements before dispatch and checks media again at handoff. See the [CLI contract](cli.md).
+
 ~~~mermaid
 flowchart LR
     UI[Svelte and Canvas] --> Host[Tauri session]

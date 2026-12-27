@@ -17,9 +17,10 @@
   type QuickAction = 'add_midi' | 'add_audio' | 'open_media_pool' | 'import_midi' | 'import_audio' | 'apply_template';
 
   let {
-    project, playing, loopback, assets, tracks, peaks, end, timelineLimit, tick, trackId, clipId, busy, onSelect, onAct, onMixPreview, timeline = defaultTimeline,
+    picked = $bindable([]), project, playing, loopback, assets, tracks, peaks, end, timelineLimit, tick, trackId, clipId, busy, onSelect, onAct, onMixPreview, timeline = defaultTimeline,
     loopRange = null, onLoopRange, sections, sectionId, onSection, onImport, onQuickAction, canHum, canTranscribe, pluginParameters,
   }: {
+    picked?:number[];
     project: Snapshot['project'];
     playing:boolean;
     loopback:Snapshot['loopback'];
@@ -61,7 +62,6 @@
   let addTrackOpen = $state(false);
   let poolClip = $state<number>();
   let mediaPoolOpen = $state(false);
-  let picked = $state<number[]>([]);
   let layers = $state<number>();
   let volumePreview = $state<Record<number, number>>({});
   const byClip = $derived(new Map(tracks.flatMap(t=>t.clips.map(c=>[c.id,c] as const))));

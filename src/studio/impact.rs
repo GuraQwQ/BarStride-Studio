@@ -11,6 +11,8 @@ use std::collections::BTreeSet;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct WriteScope {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub controller:Option<crate::studio::song::MidiController>,
     pub track: Option<u32>,
     pub clip: Option<u32>,
     pub range: Option<Range<u32>>,
@@ -128,7 +130,7 @@ impl Impact {
                 points,
             } => {
                 if let Some((start, len)) = self.clip(song, *clip) {
-                    let (_, target) = song.clip(*clip).unwrap();
+                    let (track, target) = song.clip(*clip).unwrap();
                     let controls = || {
                         song.pattern(target)
                             .midi_controls
@@ -136,7 +138,7 @@ impl Impact {
                             .filter(|e| e.controller == *controller)
                     };
                     // 控制器一直保持最后的值，直至同类事件重新设值。
-                    let prior = |tick| controls().rev().find(|e| e.tick < tick).map(|e| e.value);
+                    let prior = |tick| song.controller_before(track,*controller,start+tick);
                     let after = points
                         .iter()
                         .max_by_key(|p| p.tick)
@@ -337,6 +339,10 @@ impl CandidateGroup {
         let outside =
             "OUT_OF_SCOPE：改动超出所选对象或时间，请改为局部编辑，或由用户切换到整个工程后重试";
         require_scope(!impact.project, outside)?;
+        if let Some(allowed)=scope.controller {
+            require_scope(self.edits.is_empty() && !self.changes.is_empty() && self.changes.iter().all(|op|matches!(op,
+                Change::ReplaceMidiControlRange{controller,..} if *controller==allowed)),outside)?;
+        }
         if let Some(track) = scope.track {
             require_scope(
                 impact.tracks.len() == 1 && impact.tracks.contains(&track),

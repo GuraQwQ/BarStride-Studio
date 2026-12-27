@@ -236,6 +236,7 @@ impl Sandbox {
         let range = anchor.map(|(first, last)| song.timing().bars(first, last));
         let write_scope = (clip.is_some() || range.is_some() || !selected_notes.is_empty()).then(|| {
             super::candidate::WriteScope {
+                controller: None,
                 track: clip.and_then(|id| song.clip(id).map(|(t, _)| t.id)),
                 clip, range: range.clone(), notes: selected_notes.clone(),
             }

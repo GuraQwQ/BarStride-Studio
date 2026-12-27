@@ -103,6 +103,45 @@ pub(super) fn inspect(base: &Song, song: &Song) -> MidiLint {
     report
 }
 
+// 复核用实际同时发声的交集，不能从同一小节出现过的音级推断冲突。
+pub(super) fn review_overlaps(song:&Song, window:std::ops::Range<u32>, clips:&std::collections::HashSet<u32>)->Vec<(u32,serde_json::Value)>{
+    let mut notes=Vec::new();
+    let solo=song.tracks.iter().any(|t|t.mix.solo);
+    for track in &song.tracks {
+        if track.mix.muted || solo && !track.mix.solo || track.role==Some(TrackRole::Drums)
+            || track_profile(track).is_some_and(|p|p.drum_map.is_some()){continue}
+        for c in &track.clips {
+            if c.start>=window.end {continue}
+            for note in &song.pattern(c).notes {
+                let start=c.start+note.start;
+                let end=start+note.length;
+                if start<window.end && end>window.start{
+                    notes.push(NoteAt{track:track.id,clip:c.id,note:note.id,pitch:note.pitch,start,end});
+                }
+            }
+        }
+    }
+    notes.sort_unstable_by_key(|n|(n.start,n.track,n.note));
+    let clock=song.timing();
+    let mut active:[[Option<NoteAt>;2];128]=[[None;2];128];
+    let mut hits=std::collections::BTreeMap::<u32,(u32,NoteAt,NoteAt)>::new();
+    for at in notes {
+        let p=at.pitch as usize;
+        for first in active[p.saturating_sub(1)..=(p+1).min(127)].iter().flatten().flatten().copied(){
+            if first.track==at.track || !clips.contains(&at.clip) && !clips.contains(&first.clip){continue}
+            let start=at.start.max(window.start);
+            let len=first.end.min(at.end).min(window.end).saturating_sub(start);
+            if len<120 {continue}
+            let bar=clock.bar_at(start);
+            if hits.get(&bar).is_none_or(|h|len>h.0){hits.insert(bar,(len,first,at));}
+        }
+        remember(&mut active[p],at);
+    }
+    let mut hits:Vec<_>=hits.into_iter().collect();
+    hits.sort_by_key(|(bar,(len,_,_))|(std::cmp::Reverse(*len),*bar));
+    hits.into_iter().take(8).map(|(bar,(len,a,b))|(bar,serde_json::json!({"bar":bar,"overlap_ticks":len,"first":a,"second":b}))).collect()
+}
+
 fn outside(pitch: u32, [low, high]: [u8; 2]) -> bool {
     !(u32::from(low)..=u32::from(high)).contains(&pitch)
 }

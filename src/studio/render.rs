@@ -964,7 +964,7 @@ impl StudioSession {
         Ok(())
     }
 
-    pub(super) fn preview_candidate_file(&mut self, path:PathBuf, spec:RenderSpec, revision:u32, review_id:String) -> Result<()> {
+    pub(super) fn preview_candidate_file(&mut self, path:PathBuf, spec:RenderSpec, revision:u32, review_id:String, stems:bool) -> Result<()> {
         ensure(!self.export_job.as_ref().is_some_and(|j| j.running)
             && !self.workbench.recording_pending() && !self.separation.running(), "请先结束当前音频任务")?;
         self.workbench.check_review(Some(&review_id))?;
@@ -978,11 +978,12 @@ impl StudioSession {
         wb.check_candidate_sources(draft)?;
         let mut preview = wb.candidate_preview(draft)?;
         let isolated = wb.audition_solo && wb.transcription_reference(draft).is_some();
+        ensure(!isolated || !stems, "请先退出复刻独听，再生成整套待审分轨")?;
         if isolated {
             let tracks = preview.tracks.iter().filter(|t| t.id >= wb.project.next_id).map(|t| t.id).collect();
             Workbench::isolate_tracks(&mut preview, &tracks);
         }
-        let mut job = ExportJob::start(wb,path,spec,false,false,None,Some((&preview,review_id)))?;
+        let mut job = ExportJob::start(wb,path,spec,stems,false,None,Some((&preview,review_id)))?;
         if isolated { job.warnings.push("仅导出复刻声部，未叠加原录音。".into()); }
         job.warnings.push("此文件为待审候选试听，尚未采纳到正式工程。".into());
         self.export_job=Some(job);

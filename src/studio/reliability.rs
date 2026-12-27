@@ -250,6 +250,7 @@ fn bs_05_only_deleted_send_depends_on_its_curve() -> Result<()> {
     assert!(group.details().iter().any(|s| s.contains("停用")));
     assert_eq!(group.impact(&wb.project, None)["tracks"], serde_json::json!([track, b]));
     group.write_scope = Some(crate::studio::candidate::WriteScope {
+                controller: None,
         track: Some(b), clip: None, range: None, notes: vec![],
     });
     assert!(group.check_scope(&wb.project).is_err());

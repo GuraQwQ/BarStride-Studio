@@ -1,5 +1,11 @@
 # VST3 and signal routing
 
+## Test one effect
+
+The development build can run one authorized stereo VST3 effect in a second process during virtual playback. Select **Test effect in isolation** on a skipped effect. The diagnostic uses a bounded 48 kHz queue and a fixed compensation delay. Late responses, excessive latency or a stalled child can produce dry audio. Check the dry-frame count, queue and slot latency changes. Restart the test to reload the saved state. A successful graph run alone does not establish that the effect processed audio.
+
+This diagnostic excludes sidechains, slot automation and frozen tracks. Normal device playback still loads plugins in the host. The child process has the user's permissions. Only load trusted plugins.
+
 ## Seek during an isolated audition
 
 Start **Isolated transport** and use the main playhead to seek, rewind or stop the child. The child reports the latest playhead position, maximum individual slot latency and the number of observed latency changes. The CLI can route an audible audition with `probe_playback` using `audible:true` and `bridge:true`. Omit `audible` for a virtual 48 kHz test without a device.

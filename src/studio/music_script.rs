@@ -1603,6 +1603,7 @@ impl Sandbox {
         if let Some(id) = self.section {
             let ticks = self.base.section(id)?.ticks(&self.base);
             let s = scope.get_or_insert(WriteScope {
+                controller: None,
                 track: None,
                 clip: None,
                 range: None,

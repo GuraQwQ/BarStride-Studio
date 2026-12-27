@@ -51,7 +51,7 @@ node .\examples\demo-project\create.mjs
 
 选中 Hook，试着输入“在第 8 小节末尾加一个弱起音，其他轨道不变”。逐组查看候选。若手工修改了候选依赖的内容，应用前会重新校验。
 
-- 在制作对话中打开“多 Agent 协作”，按段分配写谱、局部改编或整轨增益。支持 1–128 小节、最多 16 轨，受候选组上限约束。可按依赖重做、检查多窗读数并转入整曲制作存档，试听确认后再应用。
+- 在制作对话打开“多 Agent 协作”，分批写谱、改编、编辑 MIDI 表情或调整整轨增益。支持 1–128 小节、最多 16 轨和 256 项任务，合组后仍受工程上限约束。可局部返工、比较前后版本，交接待审工程、总混和分轨。正式采纳需用户确认。
 - [Agent 指南](docs/agent.md)介绍制作计划、存档与受限音乐脚本。应用内置[制作技能](agent/skills)。
 - 外部工具可用 [JSONL CLI](docs/cli.md) 查询 `capabilities` 并提交候选。同一工程由一个工作台持有。
 - [音频辅助感知](docs/audio-perception.md)使用本地测量。直接听音需要明确授权，并选择支持音频输入的[模型提供商](docs/model-providers.md)。关闭听音后，远程请求仍可能发送文本和音乐上下文，请先查看[隐私说明](docs/privacy.md)。
@@ -78,7 +78,7 @@ node .\examples\demo-project\create.mjs
 
 - 保存时写入格式 11。若需要回退旧版，升级前请备份工程、会话和素材目录。
 - 声部归属和音高均为估计值。请对照原声检查重叠音符和八度关系。
-- 插件扫描已隔离，播放仍在宿主进程中加载插件。实体硬件的验证范围有限。
+- 插件扫描和虚拟单效果诊断支持进程隔离。普通设备播放仍在宿主内加载插件，实体硬件验证范围有限。
 - 预览版未签名，暂无自动更新功能。
 
 [Windows 构建任务](https://github.com/GuraQwQ/BarStride-Studio/actions/workflows/windows.yml) · [发行页](https://github.com/GuraQwQ/BarStride-Studio/releases) · [更新记录](CHANGELOG.md)

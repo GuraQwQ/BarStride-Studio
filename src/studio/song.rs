@@ -1236,6 +1236,18 @@ pub enum Change {
 }
 
 impl Song {
+    pub(super) fn controller_before(&self,track:&Track,controller:MidiController,tick:u32)->Option<u32>{
+        track.clips.iter().flat_map(|c| self.pattern(c).midi_controls.iter().map(move |e|(c.start+e.tick,e)))
+            .filter(|(at,e)|*at<tick && e.controller==controller)
+            .max_by_key(|(at,_)|*at).map(|(_,e)|e.value)
+            .or(match controller {
+                MidiController::PitchBend=>Some(8192),
+                MidiController::Cc(64|66|67|1)=>Some(0),
+                MidiController::Cc(11)=>Some(127),
+                _=>None,
+            })
+    }
+
     pub(super) fn empty() -> Self {
         Self {
             schema: SCHEMA,

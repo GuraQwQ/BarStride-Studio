@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { t } from './i18n.svelte';
   import { barNumber, barStart, studio } from './studio';
   import type { RenderSpec, Snapshot, StudioAction, Timeline } from './studio';
   import Icon from './ui/Icon.svelte';
@@ -246,7 +247,7 @@
     {/if}
     {#if !exportingStems}<label class="check"><input type="checkbox" bind:checked={overwrite} disabled={exportJob?.running} /> 允许覆盖同名文件{exportingMidi ? '' : '与清单'}</label>{/if}
     {#if !exportingMidi && !exportJob?.running}
-      <button type="button" disabled={busy || invalidRange || (exportingStems && !taps.length)} onclick={check}>检查导出依赖</button>
+      <button type="button" disabled={busy || invalidRange || (exportingStems && !taps.length)} onclick={check}>检查正式工程依赖</button>
       {#if preflight && (preflight.review_id ? preflight.review_id===review : checked===fingerprint)}
         <div role="status">
           {#if preflight.review_id}<p>本次候选交付预检 · 未采纳</p>{/if}
@@ -286,10 +287,10 @@
           <small>按当前范围和尾音生成静音新轨。含轨道效果与推子，不经过发送与主输出效果链，保留原轨。</small>
         </div>
       {/if}
-      {#if format === 'wav' && openedReview}
-        <p>试听文件使用当前候选，不采纳改动。请另选新文件名。</p>
-        <button type="button" disabled={busy || choosing || invalidRange || !path.trim() || review!==openedReview || revision!==openedRevision}
-          onclick={()=>openedReview && void onAct({kind:'start_candidate_preview',path:path.trim(),review_id:openedReview,revision:openedRevision,spec:settings()})}>导出候选试听</button>
+      {#if (format === 'wav' || exportingStems) && openedReview}
+        <p>{exportingStems ? t('生成待审总混和分轨，不采纳改动。请另选新目录。') : t('试听文件使用当前候选，不采纳改动。请另选新文件名。')}</p>
+        <button type="button" disabled={busy || choosing || invalidRange || !path.trim() || (exportingStems && !taps.length) || review!==openedReview || revision!==openedRevision}
+          onclick={()=>openedReview && void onAct({kind:'start_candidate_preview',path:path.trim(),review_id:openedReview,revision:openedRevision,stems:exportingStems,spec:{...settings(),stems:exportingStems?taps:[]}})}>导出候选试听</button>
       {/if}
       {#if exportingStems && openedReview && goalReview}
         <p>采纳后会保存正式工程并导出带主链的总混及分轨。若导出失败，已采纳的修订仍保留。</p>

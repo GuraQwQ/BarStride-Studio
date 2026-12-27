@@ -1419,8 +1419,11 @@ te::Plugin::Ptr createPlugin(te::Edit& edit, const juce::File& factory, const ju
     return {};
 }
 
+#include "slot_bridge.inc"
+
 struct ProjectEdit
 {
+    std::shared_ptr<slot_bridge::Link> isolated;
     const juce::File factory;
     ProjectEdit(te::Engine& engine, juce::File factory, bool measureMaster = false) : factory(std::move(factory))
     {
@@ -2059,7 +2062,16 @@ struct ProjectEdit
 
         const auto instrument = id == 0;
         std::optional<BuiltinInstrument> fallback;
-        auto plugin = createPlugin(*edit, factory, path, instrument, builtin, effect, fallback, classUid);
+        const bool remote = isolated && id!=0 && id==isolated->slot
+            && &runtime==(isolated->track==0 ? &master : &tracks.at(isolated->track));
+        auto plugin = remote ? edit->getPluginCache().createNewPlugin(slot_bridge::Insert::xmlTypeName,{})
+                             : createPlugin(*edit, factory, path, instrument, builtin, effect, fallback, classUid);
+        if (remote)
+        {
+            auto* proxy = dynamic_cast<slot_bridge::Insert*>(plugin.get());
+            if (!proxy || !state.isEmpty()) return false;
+            proxy->link = isolated;
+        }
         if (!plugin && !path.endsWithIgnoreCase(".vst3"))
             return false;
         PluginSlot replacement{plugin, path, builtin, effect, classUid};
@@ -2598,6 +2610,7 @@ struct Session
         engine.getPluginManager().createBuiltInType<Bypassable<StudioSaturation, BuiltinEffect::saturation>>();
         engine.getPluginManager().createBuiltInType<Bypassable<StudioLimiter, BuiltinEffect::limiter>>();
         engine.getPluginManager().createBuiltInType<StudioMasterOutput>();
+        engine.getPluginManager().createBuiltInType<slot_bridge::Insert>();
         project = std::make_unique<ProjectEdit>(engine, juce::File(juce::String(instruments)), true);
         auto& devices = engine.getDeviceManager();
         if (!devices.findMidiInputDeviceForID(computerMidiDeviceId()))
@@ -2856,6 +2869,99 @@ extern "C" __declspec(dllexport) void ma_pump_messages() noexcept
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
+}
+
+extern "C" __declspec(dllexport) const char* ma_slot_create(Session* s, unsigned track, unsigned slot) noexcept
+{
+    try
+    {
+        if (!s->hosted || !slot || s->project->isolated) return nullptr;
+        auto link=std::make_shared<slot_bridge::Link>(juce::String("Local\\BarStrideSlot-")+juce::Uuid().toString());
+        if (!link->open(true)) return nullptr;
+        link->track=track;
+        link->slot=slot;
+        s->project->isolated=link;
+        s->response=link->key;
+        return s->response.toRawUTF8();
+    }
+    catch (...) {return nullptr;}
+}
+
+extern "C" __declspec(dllexport) unsigned ma_slot_ready(Session* s) noexcept
+{
+    auto& link=s->project->isolated;
+    if (!link || !link->data->ready.load()) return 0;
+    const auto delay=link->data->delay.load();
+    if (delay<testBlock || delay>=slot_bridge::history) return 0;
+    link->fixedDelay=delay;
+    return 1;
+}
+
+extern "C" __declspec(dllexport) unsigned ma_slot_run(Session* s,const wchar_t* key,const wchar_t* path,
+    const wchar_t* uid,const wchar_t* state,const unsigned* params,size_t count) noexcept
+{
+    try
+    {
+        slot_bridge::Link link{juce::String(key)};
+        if (!s->hosted || !link.key.startsWith("Local\\BarStrideSlot-") || !link.open(false)) return 0;
+        auto& data=*link.data;
+        PluginSlot fx;
+        fx.plugin=createPlugin(*s->project->edit,s->project->factory,juce::String(path),false,
+            BuiltinInstrument::synth,BuiltinEffect::none,fx.fallback,juce::String(uid));
+        auto* instance=fx.instance();
+        if (!instance || (state && *state && !restorePluginState(fx,juce::String(state)))) return 0;
+        for (size_t i=0;i<count;++i)
+        {
+            auto* p=fx.externalParameter(params[2*i]);
+            if (!p || params[2*i+1]>1000000u) return 0;
+            p->setValueNotifyingHost(static_cast<float>(params[2*i+1])/parameterScale);
+        }
+        instance->disableNonMainBuses();
+        if (instance->getTotalNumInputChannels()!=2 || instance->getTotalNumOutputChannels()!=2) return 0;
+        instance->setRateAndBufferSizeDetails(48000.,testBlock);
+        instance->prepareToPlay(48000.,testBlock);
+        auto latency=static_cast<unsigned>(instance->getLatencySamples());
+        if (latency>slot_bridge::history-14*testBlock) return 0;
+        // 固定宿主补偿，允许插件在预留窗口内变更自身延迟。
+        data.delay=((latency+testBlock-1)/testBlock+12)*testBlock;
+        data.latency=latency;
+        data.ready=1;
+        unsigned next=0, epoch=0;
+        uint64_t expected=0, segment=0;
+        juce::AudioBuffer<float> audio(2,testBlock);
+        juce::MidiBuffer midi;
+        juce::ScopedNoDenormals noDenormals;
+        for (;;)
+        {
+            auto& b=data.blocks[next%slot_bridge::capacity];
+            if (b.state.load(std::memory_order_acquire)!=1)
+            {
+                ma_pump_messages();
+                if (WaitForSingleObject(link.event,25)==WAIT_FAILED) return 0;
+                continue;
+            }
+            const auto size=b.length;
+            const auto start=b.start;
+            if (size==0 || size>testBlock) return 0;
+            if (b.epoch!=epoch || start!=expected) {instance->reset();epoch=b.epoch;segment=start;}
+            expected=start+size;
+            audio.setSize(2,static_cast<int>(size),false,false,true);
+            for (int i=0;i<2;++i) audio.copyFrom(i,0,b.audio[i],static_cast<int>(size));
+            midi.clear();
+            instance->processBlock(audio,midi);
+            latency=static_cast<unsigned>(instance->getLatencySamples());
+            if (data.latency.exchange(latency)!=latency) {++data.changes;segment=start;}
+            // 插件复位后的预热帧没有对应输入，保留该区间的对齐干声。
+            b.warmup=static_cast<unsigned>(std::min<uint64_t>(size,latency-std::min<uint64_t>(latency,start-segment)));
+            if (audio.getNumChannels()<2 || audio.getNumSamples()<static_cast<int>(size)) return 0;
+            for (int i=0;i<2;++i) std::copy_n(audio.getReadPointer(i),size,b.audio[i]);
+            b.latency=latency;
+            ++data.processed;
+            b.state.store(2,std::memory_order_release);
+            ++next;
+        }
+    }
+    catch (...) {return 0;}
 }
 
 static std::uint32_t setPlaybackProject(
@@ -3685,6 +3791,7 @@ extern "C" __declspec(dllexport) std::uint32_t ma_seek(Session* session, double 
         if (!std::isfinite(tick) || tick < 0)
             return 0;
         session->clearLiveNotes();
+        if (auto& link=session->project->isolated) ++link->epoch;
         session->project->edit->getTransport().setPosition(session->project->timeAt(tick));
         return 1;
     }
@@ -4235,7 +4342,8 @@ extern "C" __declspec(dllexport) const char* ma_plugin_info(
         };
         info->setProperty("track", static_cast<juce::int64>(trackId));
         info->setProperty("slot", static_cast<juce::int64>(slotId));
-        info->setProperty("missing", !instance);
+        const auto* proxy=slot ? dynamic_cast<slot_bridge::Insert*>(slot->plugin.get()) : nullptr;
+        info->setProperty("missing", !instance && !proxy);
         if (instance)
         {
             info->setProperty("name", instance->getName());
@@ -4252,6 +4360,19 @@ extern "C" __declspec(dllexport) const char* ma_plugin_info(
         info->setProperty("inputs", ports(true));
         info->setProperty("outputs", ports(false));
         info->setProperty("latencySamples", instance ? instance->getLatencySamples() : 0);
+        if (proxy && proxy->link)
+        {
+            auto& link=*proxy->link;
+            const auto& shared=*link.data;
+            info->setProperty("latencySamples", static_cast<int>(shared.delay.load()));
+            juce::DynamicObject::Ptr stats(new juce::DynamicObject());
+            const auto set=[&](auto key, unsigned v){stats->setProperty(key,static_cast<juce::int64>(v));};
+            set("sent",link.sent.load()); set("processed",shared.processed.load());
+            set("dry_frames",link.missed.load()); set("queue_full",link.dropped.load());
+            set("late_blocks",link.late.load()); set("latency_changes",shared.changes.load());
+            set("slot_latency",shared.latency.load()); set("total_latency",link.fixedDelay);
+            info->setProperty("isolation",juce::var(stats.get()));
+        }
         const auto tail = instance ? instance->getTailLengthSeconds() : 0.0;
         info->setProperty("tailSeconds", std::isfinite(tail) ? tail : -1.0);
         session->response = juce::JSON::toString(juce::var(info.get()), true);

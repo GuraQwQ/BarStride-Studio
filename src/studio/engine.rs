@@ -1672,6 +1672,20 @@ impl Engine {
         unsafe { (self.export_cancel)(self.handle.as_ptr()) }
     }
 
+    pub(super) fn slot_create(&self,track:u32,slot:u32)->Result<String>{
+        let create=unsafe{self._dll.get::<unsafe extern "C" fn(Handle,u32,u32)->*const c_char>(b"ma_slot_create")?};
+        native_response(unsafe{create(self.handle.as_ptr(),track,slot)},"无法建立隔离槽缓冲区")
+    }
+    pub(super) fn slot_ready(&self)->Result<bool>{
+        let ready=unsafe{self._dll.get::<unsafe extern "C" fn(Handle)->u32>(b"ma_slot_ready")?};
+        Ok(unsafe{ready(self.handle.as_ptr())}!=0)
+    }
+    pub(super) fn slot_run(&self,key:&str,path:&str,uid:&str,state:Option<&str>,params:&[[u32;2]])->Result<()> {
+        let run=unsafe{self._dll.get::<unsafe extern "C" fn(Handle,*const u16,*const u16,*const u16,*const u16,*const u32,usize)->u32>(b"ma_slot_run")?};
+        let [key,path,uid,state]=[Some(key),Some(path),Some(uid),state].map(wide_text);
+        ensure(unsafe{run(self.handle.as_ptr(),key.as_ptr(),path.as_ptr(),uid.as_ptr(),state.as_ptr(),params.as_ptr().cast(),params.len())}==1,"隔离效果器初始化或处理失败")
+    }
+
     pub(super) fn hosted_block(&self)->(f32,f32,u64){
         let (mut ns,mut right)=(0,0.);
         let left=unsafe{(self.hosted_block)(self.handle.as_ptr(),&mut ns,&mut right)};

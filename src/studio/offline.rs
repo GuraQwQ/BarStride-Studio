@@ -32,18 +32,168 @@ struct Request {
     files: u64,
     mode: Mode,
     device: Option<crate::studio::devices::DeviceConfig>,
+    isolated: Option<(u32, u32)>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SlotRequest {
+    key: String,
+    path: String,
+    uid: String,
+    state: Option<String>,
+    parameters: Vec<[u32; 2]>,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Work {
+    Graph(Box<Request>),
+    Slot(SlotRequest),
+}
+
+struct SlotWorker {
+    child: Child,
+    _lease: fs::File,
+}
+impl Drop for SlotWorker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn monitor(path: &Path) -> Result<()> {
+    let lease = fs::File::open(path)?;
+    ensure(listener_present(&lease), "工作台连接已断开")?;
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_millis(250));
+            if !listener_present(&lease) {
+                std::process::exit(1);
+            }
+        }
+    });
+    Ok(())
+}
+
+fn start_slot(
+    engine: &Engine,
+    song: &mut Song,
+    folder: &Path,
+    track: u32,
+    slot: u32,
+) -> Result<SlotWorker> {
+    let (effects, params, automation, lanes) = if track == 0 {
+        (
+            &mut song.master_effects,
+            &mut song.master_parameters,
+            &song.master_automation,
+            &song.master_mix_automation,
+        )
+    } else {
+        let t = song.track_mut(track)?;
+        ensure(t.frozen.is_none(), "隔离槽不适用于冻结轨")?;
+        (
+            &mut t.effects,
+            &mut t.plugin_parameters,
+            &t.automation,
+            &t.mix_automation,
+        )
+    };
+    let fx = effects
+        .iter_mut()
+        .find(|fx| fx.id == slot)
+        .ok_or("找不到隔离效果")?;
+    ensure(
+        fx.sidechain.is_none()
+            && !automation.iter().any(|a| a.effect_id == Some(slot))
+            && !lanes
+                .iter()
+                .any(|a| a.target == (ParamTarget::Bypass { effect_id: slot })),
+        "隔离槽暂不支持侧链或实时自动化",
+    )?;
+    let crate::studio::song::EffectSource::Vst3 {
+        path,
+        class_uid: Some(uid),
+    } = &fx.source
+    else {
+        return Err("需要授权且类标识有效的 VST3 效果".into());
+    };
+    let key = engine.slot_create(track, slot)?;
+    let mut parameters = Vec::new();
+    params.retain(|p| {
+        if p.effect_id != Some(slot) {
+            return true;
+        }
+        parameters.push([p.parameter, p.value]);
+        false
+    });
+    let req = SlotRequest {
+        key,
+        path: path.clone(),
+        uid: uid.clone(),
+        state: fx.state.take(),
+        parameters,
+    };
+    let lease = fs::File::create_new(folder.join("slot-owner"))?;
+    lease.try_lock()?;
+    let mut input = tempfile::tempfile_in(folder)?;
+    serde_json::to_writer(&mut input, &Work::Slot(req))?;
+    input.rewind()?;
+    let child = Command::new(std::env::current_exe()?)
+        .arg("--barstride-offline")
+        .current_dir(folder)
+        .stdin(input)
+        .stdout(std::process::Stdio::null())
+        .creation_flags(0x0800_0000)
+        .spawn()?;
+    let mut worker = SlotWorker {
+        child,
+        _lease: lease,
+    };
+    let start = Instant::now();
+    while !engine.slot_ready()? {
+        ensure(
+            worker.child.try_wait()?.is_none(),
+            "隔离槽加载失败，请核对双声道布局、参数和插件状态",
+        )?;
+        ensure(start.elapsed() < Duration::from_secs(15), "隔离槽加载超时")?;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(worker)
 }
 
 pub fn run_export_worker() -> Result<()> {
+    let job: Work = serde_json::from_reader(std::io::stdin().lock())?;
     let Request {
-        source,
+        mut source,
         assets,
         mut options,
         flac,
         files,
         mode,
         device,
-    } = serde_json::from_reader(std::io::stdin().lock())?;
+        isolated,
+    } = match job {
+        Work::Graph(req) => *req,
+        Work::Slot(req) => {
+            let folder = std::env::current_dir()?;
+            ensure(
+                folder
+                    .file_name()
+                    .is_some_and(|s| s.to_string_lossy().starts_with(".barstride-worker-")),
+                "隔离槽目录无效",
+            )?;
+            monitor(&folder.join("slot-owner"))?;
+            let engine = Engine::open_engine(&folder, folder.clone(), 1, Some(folder.clone()))?;
+            return engine.slot_run(
+                &req.key,
+                &req.path,
+                &req.uid,
+                req.state.as_deref(),
+                &req.parameters,
+            );
+        }
+    };
     let folder = std::env::current_dir()?;
     ensure(
         folder
@@ -60,17 +210,7 @@ pub fn run_export_worker() -> Result<()> {
         "离线任务范围无效",
     )?;
     if matches!(mode, Mode::Listen | Mode::Virtual) {
-        let lease = fs::File::open(folder.join("listener"))?;
-        ensure(listener_present(&lease), "工作台连接已断开")?;
-        // 宿主崩溃时系统会释放锁，监视线程不依赖可能卡住的插件消息循环。
-        std::thread::spawn(move || {
-            loop {
-                std::thread::sleep(Duration::from_millis(500));
-                if !listener_present(&lease) {
-                    std::process::exit(1);
-                }
-            }
-        });
+        monitor(&folder.join("listener"))?;
     }
     let engine = Engine::open_engine(
         &folder,
@@ -78,6 +218,9 @@ pub fn run_export_worker() -> Result<()> {
         u32::from(mode != Mode::Listen),
         Some(folder.clone()),
     )?;
+    let slot = isolated
+        .map(|(t, s)| start_slot(&engine, &mut source, &folder, t, s).map(|worker| (t, s, worker)))
+        .transpose()?;
     let _inputs = engine.render_inputs(&source)?;
     if mode != Mode::File {
         ensure(
@@ -91,6 +234,7 @@ pub fn run_export_worker() -> Result<()> {
             options.start,
             device,
             mode == Mode::Virtual,
+            slot,
         );
     }
     engine.start_render(&source, &file, &mut options)?;
@@ -166,6 +310,7 @@ fn probe_graph(
     start: u32,
     device: Option<crate::studio::devices::DeviceConfig>,
     virtual_transport: bool,
+    mut isolated: Option<(u32, u32, SlotWorker)>,
 ) -> Result<()> {
     engine.set_project(song)?;
     let latencies = || -> Result<Vec<_>> {
@@ -359,6 +504,8 @@ fn probe_graph(
     let mut last = origin as f64;
     let mut moved = Instant::now();
     let mut blocks = 0;
+    let mut isolation = serde_json::Value::Null;
+    let mut last_progress = Instant::now();
     for index in 0..if virtual_transport { u64::MAX } else { 375u64 } {
         blocks = index + 1;
         let (rms, right, nanos) = engine.hosted_block();
@@ -384,6 +531,26 @@ fn probe_graph(
                 }
                 previous = now;
             }
+            if let Some((track, slot, worker)) = &mut isolated {
+                let mut stats = engine.plugin_info(*track, *slot)?["isolation"].clone();
+                if stats["processed"] != isolation["processed"]
+                    || stats["sent"] == stats["processed"]
+                {
+                    last_progress = Instant::now();
+                }
+                stats["status"] = json!(if worker.child.try_wait()?.is_some() {
+                    "exited"
+                } else if stats["slot_latency"].as_u64().unwrap_or_default() + 256
+                    > stats["total_latency"].as_u64().unwrap_or_default()
+                {
+                    "latency_exceeded"
+                } else if last_progress.elapsed() > Duration::from_millis(500) {
+                    "stalled"
+                } else {
+                    "active"
+                });
+                isolation = stats;
+            }
             if let Some(report) = &mut progress {
                 let state = engine.status();
                 if pending.is_none() {
@@ -395,10 +562,11 @@ fn probe_graph(
                 }
                 writeln!(
                     report,
-                    "{} {} {}",
+                    "{} {} {} {}",
                     state.tick,
                     previous.iter().map(|v| v.2).max().unwrap_or(0),
-                    changes.len()
+                    changes.len(),
+                    isolation
                 )?;
                 if pending.is_none()
                     && (state.tick >= song.end() as f64 || (index > 0 && state.playing == 0))
@@ -427,7 +595,17 @@ fn probe_graph(
         "播放图未推进，请检查设备和工程范围",
     )?;
     engine.play(false, None)?;
-    let reply = json!({"state":"ready","seek_ack":acknowledged,"final_tick":final_tick,"revision":song.revision,"blocks":blocks,"frames_per_block":256,"sample_rate":48000,
+    if isolated.is_some() {
+        ensure(
+            isolation["sent"].as_u64().is_some_and(|n| n > 0),
+            "音频未流经隔离槽",
+        )?;
+    }
+    let degraded = isolated.is_some()
+        && (isolation["status"] != "active"
+            || isolation["processed"] == 0
+            || isolation["dry_frames"] != 0);
+    let reply = json!({"state":if degraded {"degraded"} else {"ready"},"isolation":isolation,"seek_ack":acknowledged,"final_tick":final_tick,"revision":song.revision,"blocks":blocks,"frames_per_block":256,"sample_rate":48000,
         "max_left_rms":peak,"max_right_rms":right_peak,"fallback":fallback,"silent":peak==0. && right_peak==0.,"max_callback_us":max_us,"overruns":overruns,"latencies":previous,"changes":changes});
     serde_json::to_writer(fs::File::create_new(folder.join("probe.json"))?, &reply)?;
     Ok(())
@@ -447,7 +625,23 @@ impl Probe {
         bridge: bool,
         authorize: Option<Slot>,
         bypass: Option<Slot>,
+        isolate: bool,
     ) -> Result<()> {
+        let isolated = if isolate {
+            let slot = authorize.as_ref().ok_or("隔离效果需要指定 authorize")?;
+            ensure(
+                !audible
+                    && slot.slot != 0
+                    && slot.revision == wb.project.revision
+                    && wb.project.vst3_slots().any(|(t, s, p, id)| {
+                        t == slot.track && s == slot.slot && p == slot.path && id.is_some()
+                    }),
+                "请为虚拟走带指定当前工程中的 VST3 效果槽",
+            )?;
+            Some((slot.track, slot.slot))
+        } else {
+            None
+        };
         ensure(
             self.worker.is_none() && at < wb.project.end(),
             "请先结束探测并选择工程内的起点",
@@ -498,6 +692,7 @@ impl Probe {
             },
             authorize,
             bypassed.is_some(),
+            isolated,
         )?
         .ok_or("隔离进程未启动")?;
         self.worker = Some((worker, options));
@@ -546,9 +741,9 @@ impl Probe {
                 && let Ok(meta) = f.metadata()
             {
                 let mut buf = String::new();
-                if f.seek(std::io::SeekFrom::Start(meta.len().saturating_sub(256)))
+                if f.seek(std::io::SeekFrom::Start(meta.len().saturating_sub(1024)))
                     .is_ok()
-                    && f.take(512).read_to_string(&mut buf).is_ok()
+                    && f.take(2048).read_to_string(&mut buf).is_ok()
                     && let Some((complete, _)) = buf.rsplit_once('\n')
                     && let Some(row) = complete.lines().last()
                 {
@@ -561,6 +756,12 @@ impl Probe {
                         self.status["tick"] = json!(tick);
                         self.status["max_slot_latency"] = json!(peak);
                         self.status["latency_changes"] = json!(count);
+                        if let Some(data) = fields
+                            .next()
+                            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                        {
+                            self.status["isolation"] = data;
+                        }
                     }
                 }
             }
@@ -628,6 +829,7 @@ impl Worker {
             Mode::File,
             None,
             false,
+            None,
         )
     }
 
@@ -640,6 +842,7 @@ impl Worker {
         mode: Mode,
         authorize: Option<Slot>,
         bypassed: bool,
+        isolated: Option<(u32, u32)>,
     ) -> Result<Option<Self>> {
         if authorize.is_none() && !bypassed {
             check_plugins(engine, source, options)?;
@@ -696,7 +899,10 @@ impl Worker {
                     Engine::mask_slot(&mut snapshot, track, slot)?;
                 }
             }
-            ensure(found, "请核对本次试听的插件槽和路径")?;
+            ensure(
+                found || isolated == Some((permit.track, permit.slot)),
+                "请核对本次试听的插件槽和路径",
+            )?;
         } else if bypassed {
             for (track, slot, _) in engine.skipped_plugins(source) {
                 Engine::mask_slot(&mut snapshot, track, slot)?;
@@ -736,7 +942,7 @@ impl Worker {
         }
         serde_json::to_writer(
             &mut input,
-            &Request {
+            &Work::Graph(Box::new(Request {
                 source: snapshot,
                 assets: std::path::absolute(&engine.asset_folder)?,
                 options: *options,
@@ -744,7 +950,8 @@ impl Worker {
                 files,
                 mode,
                 device,
-            },
+                isolated,
+            })),
         )?;
         input.rewind()?;
         let error = tempfile::tempfile_in(folder.path())?;

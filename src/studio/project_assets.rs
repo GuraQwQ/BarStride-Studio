@@ -6,7 +6,7 @@ use crate::project::{Result, ensure};
 
 #[path = "asset_manifest.rs"]
 mod manifest;
-pub(super) use manifest::{AssetRef, AssetScan, file_digest, bundle_digest, hex};
+pub(super) use manifest::{AssetRef, AssetScan, file_digest, bundle_digest, digest_bundle_with, digest_checked, hex};
 
 pub(super) fn gather_audio_files(value: &Value, files: &mut BTreeSet<String>) {
     match value {

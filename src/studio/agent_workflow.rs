@@ -62,8 +62,8 @@ pub enum PerceptionAssist {
 pub enum Control {
     TeamStart { plan: super::agent::team::TeamPlan },
     TeamRestore { id:String },
-    TeamRebase { id:String, revision:u32, #[serde(default)] refresh:Vec<usize>, #[serde(default)] clear_cost_budget:bool, selection: Option<ModelSelection>, token_budget: Option<u64>, cost_budget_usd: Option<f64> },
-    TeamResume { id: String, #[serde(default)] clear_cost_budget:bool, redo: Option<usize>, guidance:Option<String>, selection: Option<ModelSelection>, token_budget: Option<u64>, cost_budget_usd: Option<f64> },
+    TeamRebase { id:String, revision:u32, review_selection:Option<ModelSelection>, render_budget:Option<u32>, batch_size:Option<usize>, #[serde(default)] refresh:Vec<usize>, #[serde(default)] clear_cost_budget:bool, selection: Option<ModelSelection>, token_budget: Option<u64>, cost_budget_usd: Option<f64> },
+    TeamResume { id: String, review_selection:Option<ModelSelection>,render_budget:Option<u32>,batch_size:Option<usize>, #[serde(default)] clear_cost_budget:bool, redo: Option<usize>, guidance:Option<String>, selection: Option<ModelSelection>, token_budget: Option<u64>, cost_budget_usd: Option<f64> },
     TeamStage { id: String },
     TeamGoal {id:String},
     TeamCancel { id: String },
@@ -524,7 +524,7 @@ impl Plan {
         let style = style.or(milestone.arrangement_style).unwrap_or_default();
         for mut group in milestone.groups(workbench, &projected, style)?.groups {
             if matches!(milestone.action,MilestoneAction::AudioPlan | MilestoneAction::Reconstruction) && let Some(range)=&self.audio_range {
-                group.write_scope=Some(super::candidate::WriteScope{track:None,clip:None,range:Some(range.clone()),notes:vec![]});
+                group.write_scope=Some(super::candidate::WriteScope{controller:None,track:None,clip:None,range:Some(range.clone()),notes:vec![]});
                 group.check_initial_scope(&projected)?;
             }
             group.mark_staged_references(&workbench.project);

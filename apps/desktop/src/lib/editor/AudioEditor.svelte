@@ -3,8 +3,9 @@
   import { untrack } from 'svelte';
   import ClipWaveform from './ClipWaveform.svelte';
 
-  let { clip, analysis, revision, reviewing, timeline, tick, busy, fadeInMs = $bindable(), fadeOutMs = $bindable(), onAct }: {
+  let { picked, clip, analysis, revision, reviewing, timeline, tick, busy, fadeInMs = $bindable(), fadeOutMs = $bindable(), onAct }: {
     analysis:Snapshot['longAnalysis'];
+    picked:number[];
     revision:number;
     reviewing:boolean;
     clip: Clip;
@@ -336,6 +337,9 @@
     {/if}
     {#if dirty || anchors.length}
       <button disabled={busy || !dirty} onclick={() => void onAct({kind:'set_audio_warp', clip:clip.id, markers:anchors})}>应用局部对拍</button>
+      {#if picked.some(id=>id!==clip.id)}
+        <button disabled={busy || !dirty} onclick={()=>void onAct({kind:'arrange',edit:{op:'warp_selection',clips:[...new Set([clip.id,...picked])],markers:anchors}})}>同步对拍所选录音</button>
+      {/if}
       <button onclick={() => { anchors = []; selected = 0; }}>清空锚点</button>
       <small>目标相对片段开头。应用后锁定拍长，剪裁和拆分保留内部锚点，循环按单周期重复。</small>
     {/if}

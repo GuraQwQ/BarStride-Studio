@@ -307,6 +307,8 @@
               {#if packageCheck.reopen}
                 <p>复读通过 · {packageCheck.reopen.tracks} 轨 · {packageCheck.reopen.threads} 个对话 · {packageCheck.reopen.undo} 条撤销</p>
               {/if}
+              {#if packageCheck.preview_review_id}<p>待审试听分轨，尚未采纳</p>{/if}
+              {#each packageCheck.warnings ?? [] as warning}<p>{warning}</p>{/each}
               {#each packageCheck.matched_by_content??[] as item}<p>按内容找回 · {item.file}</p>{/each}
               {#each packageCheck.issues??[] as issue}<p>{issue.path} · {issue.status}</p>{/each}
               {#each packageCheck.unresolved??[] as issue}<p>{issue.id} · {issue.reason}</p>{/each}
@@ -327,10 +329,16 @@
               <button disabled={busy || cacheBusy || !project.end} onclick={()=>onAct({kind:'probe_playback',start:0,audible:true,bridge:true})}>隔离走带试听</button>
             {/if}
             {#if probe?.state==='ready' && probe.audible}<p role="status">隔离试听已结束</p>
-            {:else if probe?.state==='ready'}<p role="status">#{probe.revision} · 最慢 {probe.max_callback_us} μs · 超时 {probe.overruns} · 延迟变化 {probe.changes?.length}</p>
+            {:else if probe?.state==='ready' || probe?.state==='degraded'}<p role="status">#{probe.revision} · 最慢 {probe.max_callback_us} μs · 超时 {probe.overruns} · 延迟变化 {probe.changes?.length}</p>
             {#if probe.silent}<small>该窗口没有检测到输出</small>{/if}
               {#if probe.fallback?.length}<small>部分音色不可用，已使用替代音色</small>{/if}
             {:else if probe?.error}<p role="alert">{probe.error}</p>{/if}
+            {#if probe?.isolation}
+              {#if probe.isolation.status!=='active' || probe.state==='degraded'}
+                <p role="alert">效果回退到干声，请重新诊断 · {probe.isolation.status}</p>
+              {/if}
+              <p>处理块 {probe.isolation.processed} · 干声回退 {probe.isolation.dry_frames} 帧 · 延迟 {probe.isolation.total_latency} 帧 · 槽延迟变化 {probe.isolation.latency_changes} · 队列满 {probe.isolation.queue_full}</p>
+            {/if}
           </div>
           <div class="card-block">
             <h3>音频缓存维护</h3>

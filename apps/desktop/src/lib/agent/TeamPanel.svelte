@@ -8,7 +8,7 @@
     selection:{connection:string; model:string; thinking?:string};
     onAct:(action:StudioAction)=>Promise<boolean>;
   } = $props();
-  const roles = {melody:'主旋律', chords:'和弦', bass:'贝斯', drums:'鼓组', mix:'混音（整轨增益）'};
+  const roles = {melody:'主旋律', chords:'和弦', bass:'贝斯', drums:'鼓组', expression:'MIDI 表情', mix:'混音（整轨增益）'};
   const states = {goal:'已转入制作目标',running:'协作中', ready:'复核完成', paused:'已暂停', staged:'已暂存', cancelled:'已取消'};
   const team = $derived(conversation.team);
   const active = $derived(team && team.status !== 'goal' && team.status !== 'staged' && team.status !== 'cancelled');
@@ -23,24 +23,28 @@
   let first = $state(1);
   let last = $state(4);
   let budget = $state(24000);
+  let batch = $state(8);
+  let renders = $state(12);
+  let reviewer=$state<typeof selection>();
+  const limits=$derived({batch_size:batch, render_budget:renders,review_selection:reviewer});
   let parts = $state<TeamPart[]>([{role:'melody',clip:0},{role:'chords',clip:0}]);
   let explicit=$state(false);
   const limit=$derived(conversation.script_limits.candidate);
   const slots=$derived(explicit?parts.length:parts.reduce((n,p)=>n+(p.role==='mix'?1:last-first<16?1:Math.ceil((last-first+1)/(last-first<64?8:16))),0));
   const ids = $derived(parts.map(p => options.find(o=>o.clip===p.clip)?.track));
   const assignments=$derived(parts.map(p=>({
-    role:p.role,clip:p.clip,replace:p.role!=='mix' && !!p.replace,
+    role:p.role,controller:p.role==='expression'?p.controller??'cc64':undefined,clip:p.clip,replace:p.role!=='mix' && !!p.replace,
     instruction:p.instruction?.trim()||undefined,
     first_bar:explicit?p.first_bar??first:undefined,
     last_bar:explicit?p.last_bar??last:undefined,
     depends_on:explicit?p.depends_on:undefined
   })));
-  const invalid = $derived(ids.includes(undefined) || slots>limit || last<first || last-first>=128
+  const invalid = $derived(ids.includes(undefined) || slots>256 || last<first || last-first>=128
     || new Set(ids).size>16 || assignments.some((p,i)=>{
       const lo=p.first_bar??first,hi=p.last_bar??last;
       if (explicit && (lo<first || hi>last || lo>hi || (p.role!=='mix' && hi-lo>=16))) return true;
       return assignments.slice(0,i).some((q,j)=>ids[i]===ids[j] &&
-        (p.role==='mix' || q.role==='mix' || ((q.first_bar??first)<=hi && lo<=(q.last_bar??last))));
+        (p.role==='mix' || q.role==='mix' || (p.controller===q.controller && (q.first_bar??first)<=hi && lo<=(q.last_bar??last))));
     }));
   function removePart(index:number) {
     parts.splice(index,1);
@@ -49,11 +53,11 @@
     }
   }
   const control = (operation:AgentControl) => onAct({kind:'agent_control',operation});
-  const resume = (id:string,redo?:number) => control({op:'team_resume',id,redo,guidance:redo==null?undefined:guidance.trim()||undefined,
+  const resume = (id:string,redo?:number) => control({op:'team_resume',id,redo,...limits,guidance:redo==null?undefined:guidance.trim()||undefined,
     selection:switchConnection ? selection : undefined, token_budget:budget, clear_cost_budget:clearLimit});
   $effect(()=>{ if(team?.token_budget) budget=team.token_budget; });
   let prior = $state('');
-  $effect(()=>{ if(team?.id && prior!==team.id) {prior=team.id; switchConnection=false; clearLimit=false; refreshSlots=[]; guidance='';} });
+  $effect(()=>{ if(team?.id && prior!==team.id) {prior=team.id; reviewer=undefined; batch=team.batch_size??256; renders=team.render_budget??Math.max(12,team.renders+3); switchConnection=false; clearLimit=false; refreshSlots=[]; guidance='';} });
 </script>
 
 {#if options.length || active}
@@ -76,7 +80,7 @@
       {#each team.parts as part, i}
         <div>
           {#if outdated}<input type="checkbox" aria-label={t('允许重算')+' '+i} value={i} bind:group={refreshSlots}/>{/if}
-          <span><strong>{team.review?.targets?.includes(i)?'⚑ ':''}{i} · {part.first_bar}–{part.last_bar}</strong> {t(roles[part.role])} #{part.clip} · {part.summary ?? '…'} {part.notes ?? ''} {part.db == null ? '' : part.db+' dB'}</span>
+          <span><strong>G{part.group} · {team.review?.targets?.includes(i)?'⚑ ':''}{i} · {part.first_bar}–{part.last_bar}</strong> {t(roles[part.role])} #{part.clip} · {part.summary ?? '…'} {part.controller ?? ''} {part.points ?? part.notes ?? ''} {part.db == null ? '' : part.db+' dB'}</span>
           <button disabled={blocked || outdated || team.status!=='ready'} onclick={()=>resume(team.id,i)}>重做此声部</button>
         </div>
       {/each}
@@ -84,6 +88,9 @@
       <p>{team.tokens_used} / {team.token_budget} tokens · ${team.known_cost_usd.toFixed(4)} · {team.cost_unknown} {t('未报价请求')}</p>
       {#if team.meter}
         {@const m = team.meter}
+        {#each m.overlaps ?? [] as hit}
+          <p>{t('同音或邻音重叠')} · {hit.bar} · #{hit.first.track} ({hit.first.pitch}) / #{hit.second.track} ({hit.second.pitch}) · {hit.overlap_ticks} ticks</p>
+        {/each}
         {#each m.track_gains ?? [] as gain}
           <p>#{gain.track} · {gain.before_db} → {gain.after_db} dB (Δ {gain.delta_db} dB)</p>
         {/each}
@@ -96,15 +103,15 @@
       {/if}
       {#if team.error}<p role="alert">{team.error}</p>{/if}
     {:else}
-      <p>长曲自动分段接续。指定分段时同轨范围不能重叠。改编替换所选音符，混音影响整轨。</p>
+      <p>长曲自动分段，同轨写谱或同一控制器的范围不能重叠。改编替换选区内容，混音影响整轨。</p>
       <textarea aria-label="共同制作目标" placeholder="共同制作目标" bind:value={prompt} maxlength="2400"></textarea>
       <div>
         <label>起始小节 <input type="number" min="1" bind:value={first}/></label>
         <label>结束小节 <input type="number" min={first} max={first+127} bind:value={last}/></label>
       </div>
       <label><input type="checkbox" bind:checked={explicit}/>指定分段与依赖</label>
-      <p>{t('制作任务数')} {slots} / {limit} · {t('另含一次独立复核')}</p>
-      {#if slots>limit}<p role="alert">任务超出候选组上限，请缩小范围或减少成员。</p>{/if}
+      <p>{t('制作任务数')} {slots} / 256 · {t("候选组上限")} {limit} · {t('另含一次独立复核')}</p>
+      {#if slots>limit}<p>{t('相邻同授权写谱可合组，开始前会核对组数。')}</p>{/if}
       <section class="members">
       {#each parts as part,i}
         <div>
@@ -112,6 +119,11 @@
           <select aria-label="成员角色" bind:value={part.role} onchange={()=>part.replace=false}>
             {#each Object.entries(roles) as [key,label]}<option value={key}>{t(label)}</option>{/each}
           </select>
+          {#if part.role==='expression'}
+            <select aria-label={t('MIDI 表情')} value={part.controller??'cc64'} onchange={e=>part.controller=e.currentTarget.value}>
+              {#each ['cc64','cc11','cc1','pitch_bend','program'] as cc}<option value={cc}>{cc}</option>{/each}
+            </select>
+          {/if}
           <select aria-label="目标片段" bind:value={part.clip}>
             <option value={0}>选择片段</option>
             {#each options as o}<option value={o.clip}>{o.title || '#'+o.track} · #{o.clip}</option>{/each}
@@ -138,12 +150,20 @@
       </section>
     {/if}
     {#if team?.status !== 'running'}
+      <div>
+        <label>{t('每批制作调用')} <input type="number" min="1" max="256" bind:value={batch}/></label>
+        <label>{t('累计抽测上限')} {active?team?.renders??0:0} / <input type="number" min="1" bind:value={renders}/></label>
+      </div>
+      <div>
+        <span>{t('独立复核')} · {reviewer?.model ?? (active && team?.review_selection?.model || t('跟随制作模型'))}</span>
+        <button disabled={blocked || !selection.model} onclick={()=>reviewer={...selection}}>{t('固定当前模型复核')}</button>
+      </div>
       <label>累计令牌预算 <input type="number" min="256" bind:value={budget}/></label>
     {/if}
     <div>
       {#if active && team}
         {#if outdated}
-          <button disabled={blocked} onclick={()=>control({op:'team_rebase',id:team.id,revision:conversation.script_limits.revision,selection:switchConnection ? selection : undefined,token_budget:budget,clear_cost_budget:clearLimit,refresh:[...refreshSlots].sort((a,b)=>a-b)})}>复查并接续</button>
+          <button disabled={blocked} onclick={()=>control({op:'team_rebase',...limits,id:team.id,revision:conversation.script_limits.revision,selection:switchConnection ? selection : undefined,token_budget:budget,clear_cost_budget:clearLimit,refresh:[...refreshSlots].sort((a,b)=>a-b)})}>复查并接续</button>
         {:else if team.status==='paused'}
           <button disabled={blocked} onclick={()=>resume(team.id)}>继续未完成任务</button>
         {:else if team.status==='ready'}
@@ -156,9 +176,9 @@
         {/if}
         <button onclick={()=>control({op:'team_cancel',id:team.id})}>放弃协作</button>
       {:else}
-        <button disabled={parts.length>=(explicit?limit:16)} onclick={()=>parts.push({role:'bass',clip:0})}>添加成员</button>
+        <button disabled={parts.length>=(explicit?256:16)} onclick={()=>parts.push({role:'bass',clip:0})}>添加成员</button>
         <button disabled={blocked || invalid || !prompt.trim() || !budget || !first || !last || !selection.model}
-          onclick={()=>control({op:'team_start',plan:{revision:conversation.script_limits.revision,prompt,first_bar:first,last_bar:last,parts:assignments,selection,token_budget:budget}})}>开始协作</button>
+          onclick={()=>control({op:'team_start',plan:{...limits,revision:conversation.script_limits.revision,prompt,first_bar:first,last_bar:last,parts:assignments,selection,token_budget:budget}})}>开始协作</button>
       {/if}
     </div>
   </details>

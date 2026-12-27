@@ -128,6 +128,7 @@ pub enum Edit {
         bank: [u8; 3],
     },
     CrossfadeSelection {clips: Vec<u32>},
+    WarpSelection {clips: Vec<u32>, markers: Vec<(u64,u32)>},
     MapArticulation {clips:Vec<u32>, at:u32, name:String},
     FinishExpression { clip: u32, tick: u32 },
     RegionGain {
@@ -274,7 +275,7 @@ impl Workbench {
                 "请先选择有效且不重复的轨道",
             )?;
         }
-        let moving = matches!(edit, Bars {..} | Shift { .. } | RegionGain { .. } | PlaceMedia { .. });
+        let moving = matches!(edit, Bars {..} | Shift { .. } | WarpSelection { .. } | RegionGain { .. } | PlaceMedia { .. });
         let action = match edit {
             Bars {action,first_bar,last_bar,before_bar} => {
                 bar_edit::edit(&mut draft, action, first_bar, last_bar, before_bar)?;
@@ -519,6 +520,22 @@ impl Workbench {
                     insert_articulation(&mut draft,id,tick,&name,bank)?;
                 }
                 "按轨道映射演奏法"
+            }
+            WarpSelection {clips, markers} => {
+                ensure((2..=128).contains(&clips.len()),"同步对拍请选择 2–128 条录音")?;
+                let mut tracks=std::collections::BTreeSet::new();
+                let mut anchor=None;
+                for &id in &clips {
+                    let (track,c)=draft.audio_clip(id).ok_or("请选择音频片段")?;
+                    let key=(c.start,c.start_remainder,c.offset,c.frames,c.sample_rate,c.stretch_ticks,&c.warp);
+                    ensure(tracks.insert(track.id) && *anchor.get_or_insert(key)==key,
+                        "同步对拍要求每轨一段，起点、源帧范围、采样率和已有锚点一致")?;
+                }
+                for clip in clips {
+                    draft.apply(Change::SetAudioWarp{clip,markers:markers.clone()})?;
+                }
+                if draft==self.project {return Ok(None)}
+                "多轨同步对拍"
             }
             CrossfadeSelection {clips} => {
                 ensure(!clips.is_empty(),"请选择各轨的两个重叠录音")?;

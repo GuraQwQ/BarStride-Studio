@@ -17,7 +17,7 @@ use super::{Engine, Song, Workbench, analysis};
 use crate::project::{Result, ensure};
 use crate::studio::{
     analysis::DifferenceMode,
-    project_assets::{bundle_digest, file_digest},
+    project_assets::{digest_bundle_with, digest_checked},
 };
 
 #[derive(Serialize, Deserialize)]
@@ -90,10 +90,15 @@ fn fingerprint(files: &[PathBuf], stop: &Receiver<()>) -> Result<[u8; 32]> {
             matches!(stop.try_recv(), Err(TryRecvError::Empty)),
             "离线渲染已取消",
         )?;
+        let check=||ensure(matches!(stop.try_recv(),Err(TryRecvError::Empty)),"离线渲染已取消");
+        let read = |file:&std::path::Path| {
+            ensure(std::fs::symlink_metadata(file)?.is_file(),"请选择普通素材文件")?;
+            digest_checked(&mut std::fs::File::open(file)?,check)
+        };
         let (digest, _) = if path.is_dir() {
-            bundle_digest(path)
+            digest_bundle_with(path, read,check)
         } else {
-            file_digest(path)
+            read(path)
         }
         .map_err(|e| format!("无法核验渲染依赖 {}：{e}", path.display()))?;
         hash.update(digest);

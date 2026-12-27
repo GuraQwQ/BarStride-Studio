@@ -227,6 +227,29 @@ impl CandidateGroup {
         let actual=self.cost();
         self.batch_cost=Some([input[0].max(actual[0]),input[1].max(actual[1])]);
     }
+    pub(super) fn join_team(&mut self,song:&Song,other:Self)->Result<()> {
+        let a=self.write_scope.as_mut().ok_or("缺少声部授权")?;
+        let b=other.write_scope.as_ref().ok_or("缺少声部授权")?;
+        ensure(self.track==other.track && self.clip==other.clip && a.track==b.track && a.clip==b.clip
+            && a.clip==Some(self.clip) && a.notes.is_empty() && b.notes.is_empty()
+            && self.changes.is_empty() && other.changes.is_empty(),"不可合并不同授权的候选")?;
+        let left=a.range.as_mut().ok_or("缺少声部范围")?;
+        let right=b.range.as_ref().ok_or("缺少声部范围")?;
+        ensure(left.end==right.start,"不能跨越未授权范围合并")?;
+        left.end=right.end;
+        let (_,clip)=song.clip(self.clip).ok_or("目标片段已变化")?;
+        self.scope.start=self.scope.start.min(other.scope.start);
+        self.scope.end=self.scope.end.max(other.scope.end);
+        self.before=notes_in(&song.pattern(clip).notes,&self.scope);
+        self.edits.extend(other.edits);
+        self.read_evidence.extend(other.read_evidence);
+        self.title=format!("协作 · 轨道 #{} · {}",self.track,song.bar_span(left.clone()));
+        self.rationale.push('\n');
+        self.rationale.push_str(&other.rationale);
+        self.batch_cost=None;
+        Ok(())
+    }
+
     pub(super) fn cost(&self) -> [usize;2] {
         // 只计编辑载荷，避免重复计算重基用的工程快照。
         self.batch_cost.unwrap_or_else(||super::tool_contract::cost(&self.title,

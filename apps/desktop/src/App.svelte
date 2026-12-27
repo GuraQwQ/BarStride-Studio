@@ -108,6 +108,7 @@
     if (drag.moved) applyBpmTenths(drag.tick, drag.currentTenths);
     else projectSettings?.show();
   }
+  let picked = $state<number[]>([]);
   let selection = $state<Selection>({ track: null, clip: null, notes: [] });
   let sectionId = $state<number | null>(null);
   let snapshot = $state.raw<Snapshot | null>(null);
@@ -665,6 +666,7 @@
       await Promise.all([computerNoteQueue, actionQueue, mixInFlight, instrumentPreviewQueue]);
       const next = await studio.switchProject(path, create, saveChanges);
       if (snapshot?.project.path !== next.project.path) {
+        picked=[];
         selection = { track: null, clip: null, notes: [] };
         sectionId = diffClip = null;
         focus = null;
@@ -1466,7 +1468,7 @@
           bind:clientHeight={editorHeight} style:--arrangement-height={`${arrangementHeight}px`} style:--lower-mixer-height={`${lowerMixerSize}px`}>
           {#if editorLayout !== 'roll'}
             <div class="panel arrangement-dock">
-              <Arrangement playing={transport.playing} loopback={snapshot.loopback} assets={snapshot.assets} project={snapshot.project} tracks={projectTracks} peaks={trackPeaks} end={snapshot.project.end} timelineLimit={snapshot.project.timelineEnd} tick={transport.tick} trackId={selection.track} {loopRange} onLoopRange={changeLoopRange}
+              <Arrangement bind:picked playing={transport.playing} loopback={snapshot.loopback} assets={snapshot.assets} project={snapshot.project} tracks={projectTracks} peaks={trackPeaks} end={snapshot.project.end} timelineLimit={snapshot.project.timelineEnd} tick={transport.tick} trackId={selection.track} {loopRange} onLoopRange={changeLoopRange}
                 {sections} {sectionId} onSection={selectSection} clipId={selection.clip} busy={busy || recording} pluginParameters={snapshot.pluginParameters}
                 {timeline}
                 onSelect={(track, clip) => { sectionId = null; select(track, clip); }} onAct={act} onMixPreview={previewMix} onImport={importMedia}
@@ -1555,7 +1557,7 @@
                       {/if}
                     {/if}
                   </div>
-                  <AudioEditor revision={snapshot.project.revision} reviewing={!!candidate} analysis={snapshot.longAnalysis} clip={activeClip} {timeline} tick={transport.tick} bind:fadeInMs bind:fadeOutMs busy={busy || recording || !!activeTrack.frozen} onAct={act} />
+                  <AudioEditor picked={picked.filter(id=>projectTracks.some(track=>track.clips.some(c=>c.id===id)))} revision={snapshot.project.revision} reviewing={!!candidate} analysis={snapshot.longAnalysis} clip={activeClip} {timeline} tick={transport.tick} bind:fadeInMs bind:fadeOutMs busy={busy || recording || !!activeTrack.frozen} onAct={act} />
                   {#if fadeClip}
                     <form class="clip-fades" onsubmit={event => {
                       event.preventDefault();
@@ -1764,6 +1766,8 @@
       <p><button disabled={busy || recording || snapshot?.probe?.state==='running'}
         onclick={() => snapshot && void act({kind:'probe_playback',start:0,audible:true,bridge:true,authorize:{...plugin,revision:snapshot.project.revision}})}>仅本次隔离试听</button>
       {#if plugin.slot!==0}
+        <button disabled={busy || recording || snapshot?.probe?.state==='running'}
+          onclick={() => snapshot && void act({kind:'probe_playback',start:0,isolate:true,authorize:{...plugin,revision:snapshot.project.revision}})}>单槽隔离诊断</button>
         <button disabled={busy || recording || snapshot?.probe?.state==='running'}
           onclick={() => snapshot && void act({kind:'probe_playback',start:0,audible:true,bridge:true,bypass:{...plugin,revision:snapshot.project.revision}})}>仅本次旁通此效果</button>
       {/if}

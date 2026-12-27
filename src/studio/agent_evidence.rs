@@ -16,6 +16,7 @@ pub(super) enum ReadEvidence {
     Resource(super::resource::EvidenceRef),
     Clip(ClipRead),
     TeamTrack { track:u32, mix:bool },
+    Controller { clip:u32, at:u32, controller:super::song::MidiController, value:Option<u32> },
     Section {
         section: u32,
         range: Range<u32>,
@@ -40,6 +41,10 @@ impl ReadEvidence {
         match self {
             Self::Resource(reference) => reference.check(song),
             Self::Clip(read) => read.check(song),
+            Self::Controller{clip,at,controller,value}=>{
+                let (track,_)=song.clip(*clip).ok_or("控制器目标已移除")?;
+                crate::project::ensure(song.controller_before(track,*controller,*at)==*value,"控制器继承状态变化，请重新复核")
+            }
             Self::TeamTrack{track,mix} => {
                 let track=song.tracks.iter().find(|t|t.id==*track).ok_or("协作轨道已移除")?;
                 crate::project::ensure(track.frozen.is_none(),"协作轨道已冻结")?;

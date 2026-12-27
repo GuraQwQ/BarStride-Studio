@@ -1,5 +1,7 @@
 # Project data and privacy
 
+Production and review can use separate connections. The reviewer receives the shared brief, score or summary, possible note overlaps and short-window meter readings. Review can send data to a different provider if you pin a different connection. A project collection includes team history only when you include the session. Check the brief, imported scores and chat history before sharing it.
+
 ## Team requests
 
 A writing member receives the shared brief, role, timing, its part instructions and up to twelve tail notes from each explicit predecessor. A rewrite includes in-range notes. Mixing includes track gain and note statistics. The independent reviewer receives assigned scores or a summary, including imported material, plus local mix readings. Team requests exclude raw audio, chat history and general editing tools. A provider switch sends the new step's inputs to that provider.

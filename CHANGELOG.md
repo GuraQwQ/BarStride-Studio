@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Batch production and handoff
+
+- Resume production in batches with separate production and review models, targeted revisions, MIDI expression assignments and up to 256 tasks.
+- Compare two reviewed versions with matched loudness. Export preview stems with a review ID and verify the package before approval.
+- Diagnose one stereo VST3 effect in virtual playback. Track missed audio and fall back to aligned dry sound.
+- Apply warp markers to aligned recordings together. Recover renamed SFZ folders by matching the complete bundle.
+
 ### Full-song production
 
 - Coordinate parts across sections, authorize local rewrites, rerun dependent assignments and save a reviewed team as Goal checkpoints.

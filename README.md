@@ -45,7 +45,7 @@ Press **Ctrl+,** and choose **English** in the first language menu. Select **Res
 
 ## Work with the Agent
 
-Use a [production team](docs/agent.md) to write, rearrange and review sections over 1–128 bars. Inspect dependencies and measured mix windows, retry a part or turn the work into Goal checkpoints. Always audition before accepting.
+Use a [production team](docs/agent.md) for up to 128 bars and 16 tracks. Work in batches, revise one assignment, review overlapping notes, compare versions and hand off a mix and stems for approval.
 
 ![Agent workspace with the Night Keys overview, a restore link, a scoped composer and a one-line example below it.](docs/screenshots/agent-en.png)
 

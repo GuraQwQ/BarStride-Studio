@@ -106,7 +106,7 @@ impl AssetRef {
             Ok(digest)
         };
         let path = folder.join(&self.path);
-        let (hash, _) = if self.entry.is_some() {digest_bundle_with(&path, &mut retain)?} else {retain(&path)?};
+        let (hash, _) = if self.entry.is_some() {digest_bundle_with(&path, &mut retain, ||Ok(()))?} else {retain(&path)?};
         ensure(self.ready() && self.sha256.as_ref()==Some(&hash), "素材已离线或内容变化")
     }
 
@@ -171,6 +171,10 @@ impl AssetRef {
         self.bytes = Some(bytes);
         self.status = Status::Ready;
         Ok(())
+    }
+
+    pub(crate) fn bundle_key(&self)->Option<(&str,&str,u64)> {
+        Some((self.entry.as_deref()?,self.sha256.as_deref()?,self.bytes?))
     }
 
     pub(crate) fn audio_key(&self)->Option<(&str,u64)> {
@@ -251,10 +255,15 @@ pub(crate) fn file_digest(path: &Path) -> Result<(String, u64)> {
 }
 
 fn digest_reader(input: &mut File) -> Result<(String, u64)> {
+    digest_checked(input,||Ok(()))
+}
+
+pub(crate) fn digest_checked(input:&mut File, mut check:impl FnMut()->Result<()>) -> Result<(String, u64)> {
     let mut hash = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     let mut bytes = 0;
     loop {
+        check()?;
         let len = input.read(&mut buffer)?;
         if len == 0 {
             break;
@@ -266,21 +275,23 @@ fn digest_reader(input: &mut File) -> Result<(String, u64)> {
 }
 
 pub(crate) fn bundle_digest(path: &Path) -> Result<(String, u64)> {
-    digest_bundle_with(path, file_digest)
+    digest_bundle_with(path, file_digest, ||Ok(()))
 }
 
-fn digest_bundle_with(path: &Path, mut read: impl FnMut(&Path) -> Result<(String,u64)>) -> Result<(String,u64)> {
+pub(crate) fn digest_bundle_with(path: &Path, mut read: impl FnMut(&Path) -> Result<(String,u64)>, check:impl Fn()->Result<()>) -> Result<(String,u64)> {
     fn enumerate(
         root: &Path,
         folder: &Path,
         entries: &mut BTreeMap<String, PathBuf>,
+        check:&dyn Fn()->Result<()>,
     ) -> Result<()> {
         ensure(fs::symlink_metadata(folder)?.is_dir(), "SFZ 包目录不可用")?;
         for item in fs::read_dir(folder)? {
+            check()?;
             let item = item?;
             let kind = item.file_type()?;
             if kind.is_dir() {
-                enumerate(root, &item.path(), entries)?;
+                enumerate(root, &item.path(), entries,check)?;
             } else if kind.is_file() {
                 let relative = item
                     .path()
@@ -294,7 +305,7 @@ fn digest_bundle_with(path: &Path, mut read: impl FnMut(&Path) -> Result<(String
         Ok(())
     }
     let mut entries = BTreeMap::new();
-    enumerate(path, path, &mut entries)?;
+    enumerate(path, path, &mut entries,&check)?;
     let mut digest = Sha256::new();
     let mut bytes = 0;
     for (name, file) in entries {

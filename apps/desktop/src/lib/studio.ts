@@ -252,13 +252,14 @@ export interface Conversation {
   context?: { compactions: number; has_history: boolean; summary?: string | null; sources?: unknown };
   plan?: AgentPlan | null;
   team?: {
+    batch_size:number|null;render_budget:number|null;group_count:number;review_selection:{connection:string|null;model:string|null}|null;
     id: string; revision:number; status: 'running' | 'paused' | 'ready' | 'staged' | 'goal' | 'cancelled'; error: string | null;
     selection:{connection:string|null;model:string|null}; can_restore:boolean; cost_budget_usd:number|null;
     prompt: string; first_bar:number; last_bar:number; tokens_used:number; token_budget:number;
     cost_unknown:number; cost_usd:number|null; known_cost_usd:number; renders:number;
-    parts: (import('./agent/controls').TeamPart & {summary:string|null; notes:number|null; db:number|null})[];
+    parts: (import('./agent/controls').TeamPart & {group:number;points:number|null;summary:string|null; notes:number|null; db:number|null})[];
     review: {summary:string; revise:boolean;targets:number[]} | null;
-    meter: {windows:{first_bar:number;last_bar:number;true_peak_dbtp:number|null;integrated_lufs:number|null}[]; first_bar:number; last_bar:number; track_gains:{track:number;before_db:number;after_db:number;delta_db:number}[]; true_peak_dbtp:number|null; integrated_lufs:number|null} | null;
+    meter: {overlaps?:{bar:number;overlap_ticks:number;first:{track:number;pitch:number};second:{track:number;pitch:number}}[];windows:{first_bar:number;last_bar:number;true_peak_dbtp:number|null;integrated_lufs:number|null}[]; first_bar:number; last_bar:number; track_gains:{track:number;before_db:number;after_db:number;delta_db:number}[]; true_peak_dbtp:number|null; integrated_lufs:number|null} | null;
   } | null;
   goal?: AgentGoal | null;
   past_goals?: AgentGoal[];
@@ -359,9 +360,9 @@ export interface Snapshot {
   preflight: {review_id?:string;revision:number; ready:boolean; frozen_tracks:number[];rebuild_frozen:boolean;stem_count:number;
     issues:{name:string; track?:number;slot?:number;history:boolean;blocking:boolean;unfreeze?:boolean;action:string;pack?:string}[];
     runtime_slots:{track:number;slot:number}[]} | null;
-  packageCheck:{reopen?:{tracks:number;threads:number;undo:number;redo:number}|null;matched_by_content?:{id:string;file:string}[];directory?:string;kind?:string;complete:boolean;checked?:number;issues?:{path:string;status:string}[];restored?:string[];unresolved?:{id:string;reason:string}[];plugins?:{name:string;track:number;slot:number}[];resource_packs?:string[]}|null;
+  packageCheck:{preview_review_id?:string|null;warnings?:string[];reopen?:{tracks:number;threads:number;undo:number;redo:number}|null;matched_by_content?:{id:string;file:string}[];directory?:string;kind?:string;complete:boolean;checked?:number;issues?:{path:string;status:string}[];restored?:string[];unresolved?:{id:string;reason:string}[];plugins?:{name:string;track:number;slot:number}[];resource_packs?:string[]}|null;
   loopback:{tick:number;spread_frames:number|null;inputs:{track:number;clip:number;channel:number;delta_frames:number|null}[]}|null;
-  probe:{state:string;audible?:boolean;seek_sequence?:number;seek_ack?:number;revision?:number;max_callback_us?:number;overruns?:number;changes?:unknown[];silent?:boolean;fallback?:unknown[];error?:string}|null;
+  probe:{state:string;isolation?:{status:string;processed:number;dry_frames:number;total_latency:number;queue_full:number;latency_changes:number}|null;audible?:boolean;seek_sequence?:number;seek_ack?:number;revision?:number;max_callback_us?:number;overruns?:number;changes?:unknown[];silent?:boolean;fallback?:unknown[];error?:string}|null;
   collection: { plugins?:{name:string;track:number;slot:number}[];resource_packs?:string[];complete: boolean; skipped: { path: string; status: 'missing' | 'mismatch' | 'unreadable' }[]; copied: number; session_included: boolean } | null;
   differenceJob: { mode: 'raw' | 'enhanced'; levels: { peak_dbfs: number; rms_dbfs: number; audition_gain_db: number } | null; running: boolean; autoplay: boolean; cached: boolean; renders: number; hits: number; error: string | null };
   stretchError?: string | null;
@@ -454,11 +455,11 @@ export type StudioAction =
     {tool:'propose_reconstruction';args:{clip:number;expected_source:string;region_frames:[number,number];parts:{role:string;performance?:{dynamics:boolean}}[]}} |
     {tool:'propose_audio_transcription';args:{clip:number;backend:'dsp_long';region_frames:[number,number];expected_source:string;min_confidence:number;role?:'drums';corrections:NoteCorrection[]}})[] }
   | {kind:'preflight_export';spec:RenderSpec;stems:boolean}
-  | {kind:'start_candidate_preview';path:string;revision:number;review_id:string;spec:RenderSpec}
+  | {kind:'start_candidate_preview';path:string;stems?:boolean;revision:number;review_id:string;spec:RenderSpec}
   | {kind:'verify_package'|'restore_folder';directory:string}
   | {kind:'deliver_goal';revision:number;review_id:string;directory:string;spec:RenderSpec}
   | {kind:'seek_probe';tick:number}
-  | {kind:'probe_playback';start:number;audible?:boolean;bridge?:boolean;bypass?:{track:number;slot:number;path:string;revision:number};authorize?:{track:number;slot:number;path:string;revision:number}}
+  | {kind:'probe_playback';start:number;isolate?:boolean;audible?:boolean;bridge?:boolean;bypass?:{track:number;slot:number;path:string;revision:number};authorize?:{track:number;slot:number;path:string;revision:number}}
   | {kind:'measure_loopback';clips:number[];tick:number;threshold?:number}
   | {kind:'cancel_probe'|'retry_capture'|'cancel_long'}
   | {kind:'analyze_long';clip:number;redo?:[number,number]}
@@ -481,6 +482,7 @@ export type StudioAction =
       | {op:'save_template';track:number;name:string} | {op:'load_template'|'delete_template';name:string;template?:unknown} | {op:'import_articulations';track:number;entries:Record<string,number[]>}
       | {op:'midi_channel'; track:number; channel:number|null} | {op:'articulation';clip:number;tick:number;name:string;bank:[number,number,number]}
       | {op:'finish_expression'; clip:number; tick:number}
+      | {op:'warp_selection';clips:number[];markers:[number,number][]}
       | {op:'crossfade_selection'; clips:number[]}
       | {op:'map_articulation'; clips:number[]; at:number; name:string}
       | {op:'region_gain'; clip:number; linked_clips?:number[]; start:number; end:number; gain_db:number}

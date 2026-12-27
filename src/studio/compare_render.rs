@@ -19,6 +19,8 @@ pub struct CompareRequest {
     scope: Scope,
     expected_revision: Option<u32>,
     expected_candidate: Option<String>,
+    baseline_variant:Option<usize>,
+    expected_review:Option<String>,
     directory: Option<PathBuf>,
     #[serde(default = "all_outputs")]
     outputs: Vec<Output>,
@@ -132,8 +134,9 @@ fn render_pair(
     candidate: &Song,
     mut request: MixAnalysisRequest,
     version: Option<&str>,
+    baseline: Option<String>,
 ) -> Result<Pair> {
-    request.source = ExcerptSource::Original;
+    request.source = if baseline.is_some() {ExcerptSource::Candidate} else {ExcerptSource::Original};
     let edited = MixAnalysisRequest {
         source: ExcerptSource::Candidate,
         ..request
@@ -150,7 +153,8 @@ fn render_pair(
     } else {
         edited.range(candidate)?
     };
-    let (a, left) = measure_mix_range(wb, original, request, range_a, None)?;
+    let (mut a, left) = measure_mix_range(wb, original, request, range_a, None)?;
+    a.evidence.candidate_version=baseline;
     let (mut b, right) = measure_mix_range(wb, candidate, edited, range_b, None)?;
     b.evidence.candidate_version = version.map(str::to_owned);
     let comparable = same_clock
@@ -310,7 +314,7 @@ pub(in crate::studio) fn review_pair(
         right,
         comparable,
         gain,
-    } = render_pair(wb, original, candidate, request, Some(candidate_version))?;
+    } = render_pair(wb, original, candidate, request, Some(candidate_version),None)?;
     ensure(comparable, "原版与候选无法对齐到同一测量窗口")?;
     let difference = if !verify_difference {
         json!({"status":"not_requested"})
@@ -361,11 +365,23 @@ pub fn compare_render(session: &mut StudioSession, request: CompareRequest) -> R
 }
 
 fn compare(wb: &Workbench, request: CompareRequest) -> Result<Value> {
-    let original = &wb.project;
+    let baseline;
+    if request.baseline_variant.is_some() || request.expected_review.is_some() {
+        wb.check_review(request.expected_review.as_deref())?;
+    }
+    let mut baseline_version=None;
+    let original=if let Some(i)=request.baseline_variant{
+        ensure(i!=wb.variant && request.expected_candidate.is_some(),"对比候选版本需指定另一版和当前候选标识")?;
+        let prior=&wb.variants.get(i).ok_or("候选对照版本不存在")?.1;
+        wb.check_candidate_sources(prior)?;
+        baseline_version=Some(crate::studio::analysis::content_id("candidate",&serde_json::to_vec(&(i,prior))?));
+        baseline=wb.candidate_preview(prior)?;
+        &baseline
+    }else{&wb.project};
     ensure(
         request
             .expected_revision
-            .is_none_or(|v| v == original.revision),
+            .is_none_or(|v| v == wb.project.revision),
         "工程修订已变化，请重新查询原版",
     )?;
     let version = wb.candidate_version_id()?;
@@ -377,6 +393,7 @@ fn compare(wb: &Workbench, request: CompareRequest) -> Result<Value> {
         "候选版本已变化，请重新检查候选",
     )?;
     let pending = wb.candidate.as_ref().ok_or("没有可试听的候选")?;
+    wb.check_candidate_sources(pending)?;
     let groups: Vec<_> = pending
         .groups
         .iter()
@@ -416,7 +433,7 @@ fn compare(wb: &Workbench, request: CompareRequest) -> Result<Value> {
         right,
         comparable,
         gain,
-    } = render_pair(wb, original, &candidate, base, version.as_deref())?;
+    } = render_pair(wb, original, &candidate, base, version.as_deref(),baseline_version)?;
     let mut paths = json!({});
     let mut save = |name: &str, bytes: &[u8]| -> Result<()> {
         let path = dir.path().join(format!("{name}.wav"));
@@ -498,7 +515,8 @@ fn compare(wb: &Workbench, request: CompareRequest) -> Result<Value> {
     }
     let delta = |x: Option<f64>, y: Option<f64>| Some(y? - x?);
     Ok(json!({
-        "revision":original.revision, "candidate_version":version, "enabled_groups":groups,
+        "revision":wb.project.revision, "review_id":wb.review_id()?, "candidate_version":version, "enabled_groups":groups,
+        "baseline_variant":request.baseline_variant,
         "scope":request.scope, "paths":paths, "aligned":comparable,
         "audition_gain_db":dbfs(gain),
         "renders":count-stats.0, "render_ms":(elapsed-stats.1).as_millis(),

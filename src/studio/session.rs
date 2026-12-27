@@ -114,6 +114,7 @@ pub enum Action {
         #[serde(default)] start:u32,
         #[serde(default)] audible:bool,
         #[serde(default)] bridge:bool,
+        #[serde(default)] isolate:bool,
         bypass:Option<super::render::offline::Slot>,
         authorize:Option<super::render::offline::Slot>,
     },
@@ -124,7 +125,7 @@ pub enum Action {
     PreflightExport { spec: super::render::RenderSpec, #[serde(default)] stems: bool },
     VerifyPackage { directory:PathBuf },
     RestoreFolder { directory:PathBuf },
-    StartCandidatePreview { path:PathBuf, #[serde(default)] spec:RenderSpec, revision:u32, review_id:String },
+    StartCandidatePreview { path:PathBuf, #[serde(default)] stems:bool, #[serde(default)] spec:RenderSpec, revision:u32, review_id:String },
     DeliverGoal { directory:PathBuf, #[serde(default)] spec:RenderSpec, revision:u32, review_id:String },
     CollectProject { directory: PathBuf, #[serde(default)] include_session:bool },
     ImportUserSfz { track: u32, path: PathBuf },
@@ -1305,8 +1306,8 @@ impl StudioSession {
             ensure(self.workbench.recording.is_none() && self.workbench.transport().playing==0, "请先停止录音和播放")?;
             self.persist_windows()?;
         }
-        if let Action::StartCandidatePreview { path,spec,revision,review_id }=action {
-            return self.preview_candidate_file(path,spec,revision,review_id).map(|_|None);
+        if let Action::StartCandidatePreview { path,spec,revision,review_id,stems }=action {
+            return self.preview_candidate_file(path,spec,revision,review_id,stems).map(|_|None);
         }
         if let Action::DeliverGoal{directory,spec,revision,review_id}=action {
             return self.deliver_goal(directory,spec,revision,review_id).map(|_|None);
@@ -1508,9 +1509,9 @@ impl StudioSession {
                 workbench.retry_capture()?;
                 return Ok(None)
             }
-            Action::ProbePlayback{start,audible,bridge,authorize,bypass}=>{
+            Action::ProbePlayback{start,audible,bridge,authorize,bypass,isolate}=>{
                 ensure(!self.export_job.as_ref().is_some_and(|j|j.running) && !workbench.recording_pending(),"请先结束导出和录音")?;
-                self.probe.start(workbench,start,audible,bridge,authorize,bypass)?;
+                self.probe.start(workbench,start,audible,bridge,authorize,bypass,isolate)?;
                 return Ok(None);
             }
             Action::MeasureLoopback{clips,tick,threshold}=>{

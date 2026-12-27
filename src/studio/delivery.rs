@@ -236,7 +236,7 @@ pub(super) fn verify(directory: &Path) -> Result<Value> {
     }
     Ok(
         json!({"directory":directory,"kind":if collected {"collection"}else{"stems"},"revision":doc["revision"],"checked":rows.len(),"reopen":reopen,
-        "complete":issues.is_empty(),"issues":issues,"plugins":if collected{&doc["plugins"]}else{&Value::Null},"resource_packs":if collected{&doc["resource_packs"]}else{&Value::Null},"delivery":doc["delivery"]}),
+        "complete":issues.is_empty(),"issues":issues,"plugins":if collected{&doc["plugins"]}else{&Value::Null},"resource_packs":if collected{&doc["resource_packs"]}else{&Value::Null},"delivery":doc["delivery"],"preview_review_id":doc["preview_review_id"],"warnings":doc["warnings"]}),
     )
 }
 
@@ -266,6 +266,26 @@ impl Workbench {
                 Err(e)=>fallback.push((asset,e.to_string()))
             }
         }
+        // 入口名先筛选候选包，摘要覆盖全部相对路径和内容。恢复时再校验暂存副本。
+        let mut bundles=std::collections::BTreeMap::new();
+        let names:std::collections::BTreeSet<_>=fallback.iter().filter_map(|(a,_)|a.bundle_key().map(|k|k.0)).collect();
+        if !names.is_empty(){
+            for entry in &entries {
+                let path=entry.path();
+                if entry.file_type()?.is_dir()
+                    && names.iter().any(|name| fs::symlink_metadata(path.join(name)).is_ok_and(|m|m.is_file()))
+                    && let Ok(key)=super::project_assets::bundle_digest(&path){
+                    if bundles.contains_key(&key) || !fallback.iter().any(|(a,_)|a.bundle_key().is_some_and(|(_,hash,size)| hash==key.0 && size==key.1)){continue;}
+                    let source=if let Some(stage)=&staged {
+                        let copy=stage.path().join(&key.0);
+                        super::user_sfz::copy_tree(&path,&copy)?;
+                        ensure(super::project_assets::bundle_digest(&copy)?==key,"备份已变化，请重试")?;
+                        copy
+                    } else {path.clone()};
+                    bundles.insert(key,(source,path));
+                }
+            }
+        }
         // 只回查所选目录第一层的普通 WAV。先筛长度，再共享一次内容校验。
         let wanted:std::collections::BTreeSet<_>=fallback.iter().filter_map(|(a,_)|a.audio_key().map(|(_,bytes)|bytes)).collect();
         let mut index=std::collections::BTreeMap::new();
@@ -287,6 +307,17 @@ impl Workbench {
         }
         let mut matched=Vec::new();
         for (asset,mut reason) in fallback {
+            if let Some((entry,hash,size))=asset.bundle_key()
+                && let Some((root,original))=bundles.get(&(hash.to_owned(),size)) {
+                match asset.restore(&self.engine,&folder,&root.join(entry)) {
+                    Ok(())=>{
+                        restored.push(asset.id().to_owned());
+                        matched.push(json!({"id":asset.id(),"file":original.file_name().and_then(|n|n.to_str())}));
+                        continue;
+                    }
+                    Err(e)=>reason=e.to_string(),
+                }
+            }
             if let Some((hash,_))=asset.audio_key()
                 && let Some((source,original))=index.get(hash){
                 match asset.restore(&self.engine,&folder,source) {

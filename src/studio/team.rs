@@ -1,4 +1,5 @@
 use super::*;
+use crate::studio::song::{MidiControlPoint, MidiController};
 use crate::studio::{analysis::content_id, candidate::CandidateGroup, workbench::MixJob};
 
 #[derive(schemars::JsonSchema, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -8,6 +9,7 @@ enum Job {
     Chords,
     Bass,
     Drums,
+    Expression,
     Mix,
 }
 
@@ -24,6 +26,8 @@ struct Part {
     #[serde(default)]
     instruction: String,
     clip: u32,
+    controller: Option<MidiController>,
+    points: Option<Vec<MidiControlPoint>>,
     notes: Option<Vec<[u32; 4]>>,
 }
 
@@ -38,12 +42,16 @@ pub struct TeamPlan {
     #[serde(default)]
     selection: ModelSelection,
     token_budget: u64,
+    review_selection: Option<ModelSelection>,
+    batch_size: Option<usize>,
+    render_budget: Option<u32>,
     cost_budget_usd: Option<f64>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Answer {
+    points: Option<Vec<MidiControlPoint>>,
     summary: String,
     notes: Option<Vec<[u32; 4]>>,
     db: Option<i32>,
@@ -74,6 +82,8 @@ struct Attempt {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Reviewed {
+    #[serde(default)]
+    imported: Vec<usize>,
     results: Vec<Option<Answer>>,
     review: Review,
     meter: Option<Value>,
@@ -94,6 +104,8 @@ pub(super) struct Team {
     mix_tracks: std::collections::BTreeMap<u32, u32>,
     #[serde(default)]
     redo_guidance: Option<(usize, String)>,
+    #[serde(default)]
+    focus: Option<usize>,
     plan: TeamPlan,
     status: String,
     error: Option<String>,
@@ -104,6 +116,8 @@ pub(super) struct Team {
     renders: u32,
     #[serde(default)]
     pending_renders: u32,
+    #[serde(default)]
+    reserved_renders: u32,
     #[serde(default)]
     render_in_progress: bool,
     #[serde(default)]
@@ -122,6 +136,8 @@ struct Member {
 #[derive(Default)]
 pub(super) struct Live {
     active: Vec<Member>,
+    started: usize,
+    overlaps: Vec<Value>,
     render: Option<MixJob>,
 }
 
@@ -146,6 +162,23 @@ impl TeamPlan {
         )
     }
 
+    fn update_limits(
+        &mut self,
+        reviewer: Option<ModelSelection>,
+        batch: Option<usize>,
+        renders: Option<u32>,
+    ) {
+        if reviewer.is_some() {
+            self.review_selection = reviewer;
+        }
+        if batch.is_some() {
+            self.batch_size = batch;
+        }
+        if renders.is_some() {
+            self.render_budget = renders;
+        }
+    }
+
     fn update_budget(
         &mut self,
         selection: Option<ModelSelection>,
@@ -167,11 +200,50 @@ impl TeamPlan {
         Ok(())
     }
 
+    // 只合并连续且授权等价的写谱工作。不能把后来的前置条件接到更早的组上。
+    fn batches(&self) -> Vec<Vec<usize>> {
+        let mut batches: Vec<Vec<usize>> = Vec::new();
+        let mut owner = Vec::new();
+        let mut previous = std::collections::HashMap::new();
+        for (i, p) in self.parts.iter().enumerate() {
+            let (a, b) = self.span(p);
+            let bucket = previous
+                .get(&p.clip)
+                .copied()
+                .filter(|&id: &usize| {
+                    let batch = &batches[id];
+                    let prior = &self.parts[*batch.last().unwrap()];
+                    self.parts.len() > 64
+                        && !matches!(p.role, Job::Mix | Job::Expression)
+                        && prior.role == p.role
+                        && p.replace == prior.replace
+                        && self.span(prior).1.checked_add(1) == Some(a)
+                        && b.saturating_sub(self.span(&self.parts[batch[0]]).0) < 32
+                        && p.depends_on
+                            .iter()
+                            .all(|&d| owner.get(d).is_some_and(|&dep| dep <= id))
+                })
+                .unwrap_or_else(|| {
+                    batches.push(vec![]);
+                    batches.len() - 1
+                });
+            batches[bucket].push(i);
+            owner.push(bucket);
+            previous.insert(p.clip, bucket);
+        }
+        batches
+    }
+
     fn bounds(&self) -> Result<()> {
+        if let Some(m) = &self.review_selection {
+            m.validate_choice()?;
+        }
         ensure(
-            valid_text(&self.prompt, 2400)
-                && !self.parts.is_empty()
-                && self.parts.len() <= crate::studio::tool_contract::MAX_GROUPS,
+            self.batch_size.is_none_or(|n| (1..=256).contains(&n)) && self.render_budget != Some(0),
+            "每批 1–256 次制作调用，渲染上限须为正数",
+        )?;
+        ensure(
+            valid_text(&self.prompt, 2400) && !self.parts.is_empty() && self.parts.len() <= 256,
             "请填写共同目标并指定成员",
         )?;
         ensure(
@@ -214,7 +286,10 @@ impl TeamPlan {
                     }
                     continue;
                 }
-                ensure(p.notes.is_none(), "导入长曲或跨段音符请逐项指定起止小节")?;
+                ensure(
+                    p.notes.is_none() && p.points.is_none(),
+                    "导入长曲或跨段音符请逐项指定起止小节",
+                )?;
                 let mut part = p.clone();
                 part.first_bar = Some(start);
                 part.last_bar = Some(end);
@@ -226,7 +301,11 @@ impl TeamPlan {
         Ok(())
     }
 
-    fn windows(&self, song: &Song) -> Result<Vec<crate::studio::analysis::MixAnalysisRequest>> {
+    fn windows(
+        &self,
+        song: &Song,
+        focus: Option<u32>,
+    ) -> Result<Vec<crate::studio::analysis::MixAnalysisRequest>> {
         let timing = song.timing();
         let mut starts = vec![self.first_bar];
         if self.last_bar - self.first_bar >= 8 {
@@ -238,7 +317,16 @@ impl TeamPlan {
                 .filter(|&b| b > self.first_bar + 3 && b < self.last_bar - 2)
                 .min_by_key(|b| b.abs_diff(middle))
                 .unwrap_or(middle);
-            starts.extend([transition.saturating_sub(1), self.last_bar - 3]);
+            let auto = transition.saturating_sub(1);
+            let risk = focus
+                .filter(|b| *b >= self.first_bar + 4 && *b < self.last_bar - 3)
+                .map(|b| b.saturating_sub(1))
+                .unwrap_or(auto);
+            starts.extend([risk, self.last_bar - 3]);
+        } else if let Some(focus) = focus
+            && focus >= self.first_bar + 4
+        {
+            starts.push(focus.saturating_sub(1));
         }
         let mut windows = Vec::new();
         for first in starts {
@@ -277,7 +365,7 @@ impl TeamPlan {
                         a <= last && first <= b
                     })
                     .collect::<Vec<_>>();
-                Ok(content_id(
+                let digest = content_id(
                     "part",
                     &serde_json::to_vec(&(
                         read,
@@ -286,7 +374,25 @@ impl TeamPlan {
                         sections,
                         song.bpm_tenths,
                     ))?,
-                ))
+                );
+                if let Some(controller) = p.controller {
+                    let events: Vec<_> = song
+                        .pattern(c)
+                        .midi_controls
+                        .iter()
+                        .filter(|e| e.controller == controller && c.start + e.tick < r.end)
+                        .collect();
+                    Ok(content_id(
+                        "expression",
+                        &serde_json::to_vec(&(
+                            digest,
+                            events,
+                            song.controller_before(track, controller, r.start),
+                        ))?,
+                    ))
+                } else {
+                    Ok(digest)
+                }
             })
             .collect()
     }
@@ -294,7 +400,7 @@ impl TeamPlan {
     fn validate(&self, song: &Song) -> Result<()> {
         ensure(self.revision == song.revision, "工程版本已变化，请重新分工")?;
         self.bounds()?;
-        self.windows(song)?;
+        self.windows(song, None)?;
         let mut tracks = std::collections::HashSet::new();
         for (i, p) in self.parts.iter().enumerate() {
             let (track, clip) = song.clip(p.clip).ok_or("找不到分配的 MIDI 片段")?;
@@ -324,7 +430,9 @@ impl TeamPlan {
                 if song.clip(prior.clip).is_some_and(|(t, _)| t.id == track.id) {
                     let (a, b) = self.span(prior);
                     ensure(
-                        p.role != Job::Mix && prior.role != Job::Mix && (last < a || first > b),
+                        p.role != Job::Mix
+                            && prior.role != Job::Mix
+                            && (last < a || first > b || p.controller != prior.controller),
                         "同轨任务写入范围重叠或存在整轨混音授权",
                     )?;
                 }
@@ -345,7 +453,21 @@ impl TeamPlan {
                 mix: p.role == Job::Mix,
             }
             .check(song)?;
-            if p.role == Job::Mix {
+            ensure(
+                (p.role == Job::Expression) == p.controller.is_some()
+                    && (p.role == Job::Expression || p.points.is_none()),
+                "控制器和控制点只用于表情分工",
+            )?;
+            if let Some(controller) = p.controller {
+                ensure(
+                    p.notes.is_none()
+                        && (p.replace
+                            || !pattern.midi_controls.iter().any(|e| {
+                                e.controller == controller && range.contains(&(clip.start + e.tick))
+                            })),
+                    "控制器已有事件，请授权局部改编。表情分工不接受音符",
+                )?;
+            } else if p.role == Job::Mix {
                 ensure(
                     !p.replace && p.notes.is_none() && !pattern.notes.is_empty(),
                     "混音成员需要已有音符，不接受写谱输入",
@@ -387,7 +509,22 @@ impl TeamPlan {
             vec![],
             None,
         );
-        if mix {
+        ensure(
+            p.controller.is_some() == a.points.is_some(),
+            "表情分工只接受指定控制器的控制点",
+        )?;
+        if let Some(controller) = p.controller {
+            let mut points = a.points.clone().unwrap();
+            ensure(
+                a.db.is_none() && a.notes.is_none() && (1..=128).contains(&points.len()),
+                "每项表情只允许 1–128 个控制点",
+            )?;
+            for point in &mut points {
+                ensure(point.tick < range.end - range.start, "控制点超出授权范围")?;
+                point.tick += range.start - clip.start;
+            }
+            sandbox.call(wb,"propose_midi_cc",json!({"clip":p.clip,"controller":controller,"points":points,"rationale":a.summary}))?;
+        } else if mix {
             let db = a.db.ok_or("缺少混音电平")?;
             ensure(
                 a.notes.is_none() && (1..=6).contains(&db.abs_diff(track.mix.db)),
@@ -436,6 +573,19 @@ impl TeamPlan {
         group.id = i as u32 + 1;
         group.depends_on = p.depends_on.iter().map(|n| *n as u32 + 1).collect();
         use crate::studio::agent_evidence::{ClipRead, ReadEvidence};
+        if let Some(controller) = p.controller {
+            group
+                .write_scope
+                .as_mut()
+                .ok_or("缺少控制器授权范围")?
+                .controller = Some(controller);
+            group.read_evidence.push(ReadEvidence::Controller {
+                clip: p.clip,
+                at: range.start,
+                controller,
+                value: wb.project.controller_before(track, controller, range.start),
+            });
+        }
         group.read_evidence.push(ReadEvidence::TeamTrack {
             track: track.id,
             mix,
@@ -443,6 +593,7 @@ impl TeamPlan {
 
         let local = if mix {
             group.write_scope = Some(crate::studio::candidate::WriteScope {
+                controller: None,
                 track: Some(track.id),
                 clip: None,
                 notes: vec![],
@@ -482,6 +633,7 @@ impl Team {
         if self.status == "running" {
             if self.render_in_progress {
                 self.interrupted_renders += 1;
+                self.reserved_renders = 0;
                 self.render_in_progress = false;
             }
             self.status = "paused".into();
@@ -510,9 +662,15 @@ impl Team {
         let mut affected = std::collections::HashSet::new();
         for (i, p) in self.plan.parts.iter_mut().enumerate() {
             if roots.contains(&i) || p.depends_on.iter().any(|d| affected.contains(d)) {
-                affected.insert(i);
-                p.notes = None;
-                self.results[i] = None;
+                if roots.contains(&i) {
+                    p.notes = None;
+                    p.points = None;
+                }
+                // 外部导入的固定谱只在明确点名返工时改由模型接手。
+                if p.notes.is_none() && p.points.is_none() {
+                    affected.insert(i);
+                    self.results[i] = None;
+                }
             }
         }
         self.review = None;
@@ -522,21 +680,31 @@ impl Team {
 
     pub(super) fn view(&self) -> Value {
         let (tokens, cost, unknown) = self.totals();
+        let batches = self.plan.batches();
+        let mut owner = vec![0; self.results.len()];
+        for (i, group) in batches.iter().enumerate() {
+            for &n in group {
+                if let Some(slot) = owner.get_mut(n) {
+                    *slot = i + 1;
+                }
+            }
+        }
         let parts: Vec<_> = self
             .plan
             .parts
             .iter()
-            .zip(&self.results)
-            .map(|(p, r)| {
+            .zip(&self.results).enumerate()
+            .map(|(slot,(p, r))| {
                 json!({
-                    "clip":p.clip,"role":p.role,"first_bar":self.plan.span(p).0,"last_bar":self.plan.span(p).1,
+                    "group":owner[slot],"controller":p.controller,"points":r.as_ref().and_then(|a|a.points.as_ref().map(Vec::len)),"clip":p.clip,"role":p.role,"first_bar":self.plan.span(p).0,"last_bar":self.plan.span(p).1,
                     "replace":p.replace,"depends_on":p.depends_on,"summary":r.as_ref().map(|a|&a.summary),
                     "notes":r.as_ref().and_then(|a|a.notes.as_ref().map(Vec::len)),
                     "db":r.as_ref().and_then(|a|a.db)
                 })
             })
             .collect();
-        json!({"id":self.id,"revision":self.plan.revision,"prompt":self.plan.prompt,"parts":parts,"selection":self.plan.selection,"can_restore":self.previous.is_some(),"status":self.status,"error":self.error,
+        json!({"id":self.id,"revision":self.plan.revision,"group_count":batches.len(),"batch_size":self.plan.batch_size,
+              "render_budget":self.plan.render_budget,"review_selection":self.plan.review_selection,"prompt":self.plan.prompt,"parts":parts,"selection":self.plan.selection,"can_restore":self.previous.is_some(),"status":self.status,"error":self.error,
               "first_bar":self.plan.first_bar,"last_bar":self.plan.last_bar,"attempts":self.attempts,"review":self.review,
               "meter":self.meter,"renders":self.renders,"render_in_progress":self.render_in_progress,"interrupted_renders":self.interrupted_renders,"tokens_used":tokens,"token_budget":self.plan.token_budget,
               "cost_usd":(unknown==0).then_some(cost),"known_cost_usd":cost,"cost_unknown":unknown,"cost_budget_usd":self.plan.cost_budget_usd})
@@ -548,12 +716,62 @@ impl Team {
             self.source == source(&wb.project)?,
             "协作依据已变化，请重新分工",
         )?;
-        let groups = self
-            .results
-            .iter()
-            .enumerate()
-            .map(|(i, a)| self.plan.group(wb, i, a.as_ref().ok_or("成员尚未完成")?))
-            .collect::<Result<Vec<_>>>()?;
+        self.assemble(wb)
+    }
+
+    fn prior_candidate(&self, wb: &Workbench) -> Result<Option<(Candidate, String)>> {
+        let Some(old) = self
+            .previous
+            .as_ref()
+            .filter(|v| v.stamp.is_some() && v.stamp == self.stamp)
+        else {
+            return Ok(None);
+        };
+        let mut prior = self.clone();
+        prior.results = old.results.clone();
+        let candidate = prior.assemble(wb)?;
+        wb.candidate_preview(&candidate)?;
+        Ok(Some((
+            candidate,
+            format!("返工前 · {}", old.review.summary),
+        )))
+    }
+
+    fn assemble(&self, wb: &Workbench) -> Result<Candidate> {
+        let mut groups = Vec::new();
+        let mut owners = vec![0u32; self.plan.parts.len()];
+        for batch in self.plan.batches() {
+            let id = groups.len() as u32 + 1;
+            let mut combined: Option<CandidateGroup> = None;
+            let mut deps = std::collections::BTreeSet::new();
+            for i in batch {
+                owners[i] = id;
+                let part = &self.plan.parts[i];
+                for &dep in &part.depends_on {
+                    ensure(owners[dep] != 0, "分批后的前置任务顺序无效")?;
+                    if owners[dep] != id {
+                        deps.insert(owners[dep]);
+                    }
+                }
+                let next = self.plan.group(
+                    wb,
+                    i,
+                    self.results
+                        .get(i)
+                        .and_then(Option::as_ref)
+                        .ok_or("成员尚未完成")?,
+                )?;
+                if let Some(group) = &mut combined {
+                    group.join_team(&wb.project, next)?;
+                } else {
+                    combined = Some(next);
+                }
+            }
+            let mut group = combined.ok_or("缺少声部")?;
+            group.id = id;
+            group.depends_on = deps.into_iter().collect();
+            groups.push(group);
+        }
         let candidate = Candidate { groups };
         wb.group_limits.check(&candidate.groups, 0, [0, 0])?;
         wb.check_candidate_sources(&candidate)?;
@@ -573,7 +791,54 @@ impl Team {
             .collect();
         let task = if let Some(p) = plan.parts.get(slot) {
             let (t, c) = song.clip(p.clip).unwrap();
-            if p.role == Job::Mix {
+            if let Some(controller) = p.controller {
+                let lane = song
+                    .pattern(c)
+                    .midi_controls
+                    .iter()
+                    .filter(|e| e.controller == controller);
+                let prior = song.controller_before(t, controller, start);
+                let deps: Vec<_> = p
+                    .depends_on
+                    .iter()
+                    .map(|&i| {
+                        let r = self.results[i].as_ref();
+                        json!([
+                            plan.span(&plan.parts[i]),
+                            r.and_then(|r| r.notes.as_ref())
+                                .map(|n| &n[..n.len().min(32)]),
+                            r.and_then(|r| r.points.as_ref()).and_then(|v| v.last())
+                        ])
+                    })
+                    .collect();
+                let notes: Vec<_> = song
+                    .pattern(c)
+                    .notes
+                    .iter()
+                    .filter(|n| (start..time.before_bar(last + 1)).contains(&(n.start + c.start)))
+                    .take(64)
+                    .map(|n| [n.start + c.start - start, n.length, n.pitch])
+                    .collect();
+                let events: Vec<_> = lane
+                    .filter(|e| (start..time.before_bar(last + 1)).contains(&(c.start + e.tick)))
+                    .take(128)
+                    .map(|e| (c.start + e.tick - start, e.value))
+                    .collect();
+                format!(
+                    "只写 {}，值域 0–{}，初值 {:?}，原有事件 {:?}，每小节边界 tick {:?}。原谱起音 {notes:?}，依赖声部和末态 {}。要求 {}。输出 {{\"points\":[{{\"tick\":相对起点整数,\"value\":整数}}],\"summary\":\"简述\"}}，1–128 点，恢复结束状态，避免影响后段。",
+                    controller.label(),
+                    if controller == MidiController::PitchBend {
+                        16383
+                    } else {
+                        127
+                    },
+                    prior,
+                    events,
+                    ticks,
+                    json!(deps),
+                    json!(p.instruction)
+                )
+            } else if p.role == Job::Mix {
                 let notes = &song.pattern(c).notes;
                 format!(
                     "你负责一条轨道的全轨静态增益。单项要求 {}。音色 {}，当前 {} dB，音符数 {}，平均力度 {}。仅输出 {{\"db\":修改后整数增益（相对原值改变1到6dB）,\"summary\":\"简述\"}}。",
@@ -627,6 +892,9 @@ impl Team {
                 .enumerate()
                 .map(|(i, (p, a))| {
                     let (first, last) = plan.span(p);
+                    if let Some(points)=a.as_ref().and_then(|a|a.points.as_ref()){
+                        return json!([i,p.role,first,last,p.controller,{"count":points.len(),"head":&points[..points.len().min(16)],"last":points.last()}]);
+                    }
                     let notes = a.as_ref().and_then(|a| a.notes.as_ref());
                     let bars = notes.map(|notes| {
                         let offset = time.before_bar(first);
@@ -683,7 +951,7 @@ impl Team {
                 "[起音数,首次起音tick,音级集合(C=0，鼓组为原始键)]。摘要不能证明具体时值和碰撞"
             };
             format!(
-                "你是独立只读复核员。按乐谱与小节边界检查节奏、和声和角色冲突。只针对实际数据判断，允许省略根音与转位。测量为 windows 抽测，不能推断全长。编曲阶段低电平不等于失败，不声称听过音频。仅输出 {{\"summary\":\"具体证据与建议\",\"revise\":布尔值,\"targets\":[建议返工的零基序号]}}。各项[序号,角色,起始小节,末小节,MIDI范围,分小节{layout}]，mix 只改整轨电平，核对 track_gains。乐谱 {}。测量 {}。",
+                "你是独立只读复核员。按乐谱与小节边界检查节奏、和声和角色冲突。overlaps 是实际交叠的 MIDI 同音或相邻半音，只作为核查线索。没有起音可能是延音或留白。只针对实际数据判断，允许省略根音与转位。测量为 windows 抽测，不能推断全长。编曲阶段低电平不等于失败，不声称听过音频。仅输出 {{\"summary\":\"具体证据与建议\",\"revise\":布尔值,\"targets\":[建议返工的零基序号]}}。各项[序号,角色,起始小节,末小节,MIDI范围,分小节{layout}]，mix 只改整轨电平，核对 track_gains。乐谱 {}。测量 {}。",
                 json!(scores),
                 json!(self.meter)
             )
@@ -750,11 +1018,23 @@ impl Conversation {
         let t = self.transcript.team.as_ref().unwrap();
         let revision = wb.project.revision;
         let mut levels = Vec::<usize>::new();
-        for p in &t.plan.parts {
-            let depth = p.depends_on.iter().map(|i| levels[*i]).max().unwrap_or(0) + 1;
-            levels.push(depth.min(4));
+        for group in &candidate.groups {
+            let level = group
+                .depends_on
+                .iter()
+                .map(|id| levels[*id as usize - 1])
+                .max()
+                .unwrap_or(0)
+                + 1;
+            levels.push(level.min(4));
         }
         let depth = *levels.iter().max().ok_or("没有可交付的声部")?;
+        let mut task_levels = vec![depth; t.plan.parts.len()];
+        for (batch, level) in t.plan.batches().iter().zip(&levels) {
+            for &slot in batch {
+                task_levels[slot] = *level;
+            }
+        }
         let names = (1..=depth)
             .map(|level| {
                 let n = levels.iter().filter(|v| **v == level).count();
@@ -776,6 +1056,7 @@ impl Conversation {
             t.plan.token_budget,
         );
         goal.cost_budget_usd = t.plan.cost_budget_usd;
+        goal.render_budget = t.plan.render_budget.map(u64::from);
 
         for level in 1..=depth {
             let groups = candidate
@@ -799,7 +1080,7 @@ impl Conversation {
             for a in t
                 .attempts
                 .iter()
-                .filter(|a| levels.get(a.slot).copied().unwrap_or(depth) == level)
+                .filter(|a| task_levels.get(a.slot).copied().unwrap_or(depth) == level)
             {
                 let renders = a.renders;
                 goal.attempts.push(GoalAttempt {
@@ -826,6 +1107,13 @@ impl Conversation {
                         _ => StopReason::Error,
                     }),
                 });
+            }
+            if level == depth
+                && let Some((prior, summary)) = t.prior_candidate(wb)?
+            {
+                let parent = goal.active;
+                goal.record(prior, revision, summary);
+                goal.active = parent;
             }
             goal.record(partial, revision, evidence);
         }
@@ -872,7 +1160,7 @@ impl Conversation {
             Control::TeamStart { mut plan } => {
                 plan.expand()?;
                 ensure(
-                    plan.parts.len() <= wb.group_limits.candidate,
+                    plan.batches().len() <= wb.group_limits.candidate,
                     "协作分段数超过候选上限，请缩短或缩减声部",
                 )?;
                 ensure(
@@ -887,12 +1175,12 @@ impl Conversation {
                     .iter()
                     .enumerate()
                     .map(|(i, p)| {
-                        p.notes
-                            .as_ref()
-                            .map(|n| {
+                        (p.notes.is_some() || p.points.is_some())
+                            .then(|| {
                                 let a = Answer {
                                     summary: "已导入独立声部".into(),
-                                    notes: Some(n.clone()),
+                                    notes: p.notes.clone(),
+                                    points: p.points.clone(),
                                     db: None,
                                 };
                                 plan.group(wb, i, &a).map(|_| a)
@@ -911,6 +1199,7 @@ impl Conversation {
                         .map(|p| (p.clip, wb.project.clip(p.clip).unwrap().0.id))
                         .collect(),
                     redo_guidance: None,
+                    focus: None,
                     plan,
                     results,
                     status: String::new(),
@@ -922,6 +1211,7 @@ impl Conversation {
                     meter: None,
                     renders: 0,
                     pending_renders: 0,
+                    reserved_renders: 0,
                     render_in_progress: false,
                     interrupted_renders: 0,
                 }
@@ -930,14 +1220,20 @@ impl Conversation {
                 id,
                 revision,
                 refresh,
+                review_selection,
+                render_budget,
+                batch_size,
                 selection,
                 token_budget,
                 cost_budget_usd,
                 clear_cost_budget,
             } => {
                 let mut t = current(&id)?.clone();
+                t.plan
+                    .update_limits(review_selection, batch_size, render_budget);
+                let latest = source(&wb.project)?;
                 ensure(
-                    revision == wb.project.revision && source(&wb.project)? != t.source,
+                    revision == wb.project.revision && latest != t.source,
                     "请对照最新工程修订",
                 )?;
                 for part in t.plan.parts.iter().filter(|p| p.role == Job::Mix) {
@@ -967,7 +1263,7 @@ impl Conversation {
                     &format!("协作依据变化，需明确重新制作的成员序号为 {changed:?}"),
                 )?;
                 t.inputs = inputs;
-                t.source = source(&wb.project)?;
+                t.source = latest;
                 if !changed.is_empty() {
                     t.previous = None;
                 } else if let Some(old) = t.previous.as_mut() {
@@ -975,6 +1271,7 @@ impl Conversation {
                     old.stamp = None;
                 }
                 t.redo_guidance = None;
+                t.focus = changed.first().copied();
                 t.invalidate(&changed);
                 t
             }
@@ -982,6 +1279,16 @@ impl Conversation {
                 let mut t = current(&id)?.clone();
                 let old = t.previous.take().ok_or("没有可恢复的协作版本")?;
                 t.results = old.results;
+                for i in old.imported {
+                    let answer = t
+                        .results
+                        .get(i)
+                        .and_then(Option::as_ref)
+                        .ok_or("已导入分工记录不完整")?;
+                    let part = t.plan.parts.get_mut(i).ok_or("已导入分工索引错误")?;
+                    part.notes = answer.notes.clone();
+                    part.points = answer.points.clone();
+                }
                 t.review = old.stamp.as_ref().map(|_| old.review);
                 t.meter = old.meter;
                 t.stamp = old.stamp;
@@ -989,6 +1296,9 @@ impl Conversation {
             }
             Control::TeamResume {
                 id,
+                review_selection,
+                render_budget,
+                batch_size,
                 clear_cost_budget,
                 redo,
                 guidance,
@@ -997,14 +1307,17 @@ impl Conversation {
                 cost_budget_usd,
             } => {
                 let mut team = current(&id)?.clone();
+                team.plan
+                    .update_limits(review_selection, batch_size, render_budget);
                 ensure(
                     team.source == source(&wb.project)?,
                     "工程已变化，请重新分工",
                 )?;
-                let stale = team
-                    .stamp
-                    .as_ref()
-                    .is_some_and(|s| MixJob::team_stamp(wb).as_ref().ok() != Some(s));
+                let stale = redo.is_none()
+                    && team
+                        .stamp
+                        .as_ref()
+                        .is_some_and(|s| MixJob::team_stamp(wb).as_ref().ok() != Some(s));
                 ensure(
                     team.status == "paused" || redo.is_some() || stale,
                     "已完成复核，请选择要重做的成员",
@@ -1017,6 +1330,15 @@ impl Conversation {
                     )?;
                     if let Some(review) = team.review.take() {
                         team.previous = Some(Reviewed {
+                            imported: team
+                                .plan
+                                .parts
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, p)| {
+                                    (p.notes.is_some() || p.points.is_some()).then_some(i)
+                                })
+                                .collect(),
                             results: team.results.clone(),
                             review,
                             meter: team.meter.take(),
@@ -1028,6 +1350,7 @@ impl Conversation {
                         "返工说明限 500 字",
                     )?;
                     team.redo_guidance = guidance.map(|v| (i, v));
+                    team.focus = Some(i);
                     team.invalidate(&[i]);
                 } else {
                     ensure(guidance.is_none(), "返工说明需要指定成员")?;
@@ -1068,7 +1391,15 @@ impl Conversation {
                     team.stamp == Some(MixJob::team_stamp(wb)?),
                     "测量依赖已变化，请重新复核",
                 )?;
-                wb.stage_batch(team.candidate(wb)?)?;
+                let current = team.candidate(wb)?;
+                if let Some((previous, _)) = team.prior_candidate(wb)? {
+                    wb.install_variants(
+                        vec![("返工后".into(), current), ("返工前".into(), previous)],
+                        false,
+                    )?;
+                } else {
+                    wb.stage_batch(current)?;
+                }
                 self.transcript.team.as_mut().unwrap().status = "staged".into();
                 return self.save_draft(wb);
             }
@@ -1118,9 +1449,25 @@ impl Conversation {
             "费用已达上限或上次请求未报价，暂停派发",
         )?;
         let task = self.transcript.entries.len();
-        let model = t.plan.selection.clone();
         let review = slot == t.results.len();
+        let model = if review {
+            t.plan
+                .review_selection
+                .as_ref()
+                .unwrap_or(&t.plan.selection)
+        } else {
+            &t.plan.selection
+        }
+        .clone();
         let mut prompt = t.prompt(&wb.project, slot);
+        let failures = t
+            .attempts
+            .iter()
+            .filter(|a| a.slot == slot && a.status == "failed")
+            .count();
+        if failures > 0 {
+            prompt.push_str(&format!(" 这是第 {failures} 次重试，之前的回执未通过。请简化回答，先核对每个数组的长度、数字、逗号和括号，再只输出有效 JSON。"));
+        }
         if let Some((target, text)) = &t.redo_guidance
             && *target == slot
         {
@@ -1181,6 +1528,9 @@ impl Conversation {
             self.transcript.entries.pop();
             return Err(e);
         }
+        if !review {
+            live.started += 1;
+        }
         live.active.push(Member {
             worker,
             index,
@@ -1217,7 +1567,11 @@ impl Conversation {
                         model,
                         thinking,
                     };
-                    t.plan.selection = selection.clone();
+                    if slot == t.results.len() && t.plan.review_selection.is_some() {
+                        t.plan.review_selection = Some(selection.clone());
+                    } else {
+                        t.plan.selection = selection.clone();
+                    }
                     t.attempts[m.index].selection = selection;
                     self.save()?;
                 }
@@ -1248,7 +1602,13 @@ impl Conversation {
                         t.review = Some(review);
                         t.redo_guidance = None;
                     } else {
-                        let answer = serde_json::from_str(&m.reply)?;
+                        let answer = serde_json::from_str(&m.reply).map_err(|e| {
+                            format!(
+                                "声部格式错误，第 {} 行第 {} 列，请单独重试",
+                                e.line(),
+                                e.column()
+                            )
+                        })?;
                         t.plan.group(wb, slot, &answer)?;
                         t.results[slot] = Some(answer);
                     }
@@ -1298,8 +1658,13 @@ impl Conversation {
             let end = job.windows[0].last_bar;
             let t = self.transcript.team.as_mut().unwrap();
             let count = job.render_stats.0 as u32;
-            t.renders += count;
-            t.pending_renders += count;
+            let reserved = std::mem::take(&mut t.reserved_renders);
+            if count > 0 || data.is_ok() {
+                t.renders = t.renders.saturating_sub(reserved).saturating_add(count);
+                t.pending_renders += count;
+            } else {
+                t.interrupted_renders += 1;
+            }
             t.render_in_progress = false;
             let stamp = job.measured_stamp.take();
             live.render = None;
@@ -1315,6 +1680,8 @@ impl Conversation {
             let windows=data.get("windows").cloned().unwrap_or_else(||json!([{"first_bar":t.plan.first_bar,"last_bar":end,"true_peak_dbtp":data["audio"]["true_peak_dbtp"],"integrated_lufs":data["audio"]["integrated_lufs"]}]));
             let mut meter = windows[0].clone();
             meter["windows"] = windows;
+            meter["overlaps"] = json!(live.overlaps);
+            meter["focus_task"] = json!(t.focus);
             meter["track_gains"] = json!(gains);
             t.meter = Some(meter);
             self.save()?;
@@ -1352,6 +1719,12 @@ impl Conversation {
                         .all(|d| t.results[*d].is_some())
                     && !live.active.iter().any(|m| t.attempts[m.index].slot == i)
             }) {
+                if t.plan.batch_size.is_some_and(|size| live.started >= size) {
+                    if live.active.is_empty() {
+                        self.transcript.team.as_mut().unwrap().status = "paused".into();
+                    }
+                    return Ok(());
+                }
                 if let Err(e) = self.launch_member(wb, live, i) {
                     self.transcript.team.as_mut().unwrap().error = Some(e.to_string());
                 }
@@ -1362,8 +1735,44 @@ impl Conversation {
             }
             if t.meter.is_none() {
                 let song = wb.candidate_preview(&t.candidate(wb)?)?;
-                let windows = t.plan.windows(&song)?;
+                let focused = t.focus.and_then(|i| t.plan.parts.get(i));
+                let (first, last) = focused
+                    .map(|p| t.plan.span(p))
+                    .unwrap_or((t.plan.first_bar, t.plan.last_bar));
+                let clips = t
+                    .plan
+                    .parts
+                    .iter()
+                    .filter(|p| focused.is_none_or(|s| s.clip == p.clip))
+                    .map(|p| p.clip)
+                    .collect();
+                let hits = crate::studio::candidate_lint::review_overlaps(
+                    &song,
+                    song.timing().bars(first, last),
+                    &clips,
+                );
+                let bar = hits
+                    .first()
+                    .map(|h| h.0)
+                    .or_else(|| focused.map(|_| (first + last) / 2));
+                live.overlaps = hits.into_iter().map(|(_, row)| row).collect();
+                let windows = t.plan.windows(&song, bar)?;
+                ensure(
+                    t.plan.render_budget.is_none_or(|limit| {
+                        limit.saturating_sub(t.renders) >= windows.len() as u32
+                    }),
+                    "剩余渲染预算不足，请提高上限后继续",
+                )?;
 
+                // 开始前保存整批上限。没有可靠回执时保留已占用额度。
+                let t = self.transcript.team.as_mut().unwrap();
+                t.reserved_renders = windows.len() as u32;
+                t.renders = t
+                    .renders
+                    .checked_add(t.reserved_renders)
+                    .ok_or("抽测计数溢出")?;
+                t.render_in_progress = true;
+                self.save()?;
                 live.render = Some(MixJob::start(
                     wb,
                     song,
@@ -1372,9 +1781,6 @@ impl Conversation {
                     None,
                     Default::default(),
                 )?);
-                let t = self.transcript.team.as_mut().unwrap();
-                t.render_in_progress = true;
-                self.save()?;
             } else {
                 self.launch_member(wb, live, t.results.len())?;
             }

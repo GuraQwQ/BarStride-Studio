@@ -81,11 +81,13 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
       可选 scope:{track?,clip?,note_ids?,first_bar?,last_bar?} 限定编辑，追加继承授权，impact 返回实际影响范围。
       compare_render（scope:{basis:"project_bars",first_bar,last_bar,track?}，可选 expected_revision、expected_candidate、
       directory、outputs、loudness_match、render_budget，A/B 至少 2 次，差分复测默认 4 次）
-差分：audition_difference.mode 和 compare_render.difference_mode 可选 enhanced（默认）或 raw（Float32 原电平）。
+差分：compare_render 对照另一候选可传 baseline_variant，须同时指定 expected_candidate、expected_review（当前 candidate_review_id）。
+      audition_difference.mode 和 compare_render.difference_mode 可选 enhanced（默认）或 raw（Float32 原电平）。
 归集：collect_project 默认不含会话，include_session:true 可携带。检查 collection.complete 和 skipped。
       preflight_export（spec、stems?）检查当前工程的素材、外部插件授权、音色和历史缺件，不加载新插件。读取 preflight.ready 与 issues。
       verify_package（directory）校验归集或分轨目录。归集包复读工程、历史及可选会话，返回 reopen。restore_folder（directory）先按原名再按同层 WAV 的长度和内容摘要找回，返回 matched_by_content。
       归集工程默认隔离外部插件，逐槽 restore_plugin 或 relink_plugin。probe_playback（start?）默认虚拟诊断，audible:true 使用独立进程和当前设备试听。seek_probe（tick）在原进程定位，poll_activity.probe.seek_ack 回报序号。cancel_probe 停止。
+      probe_playback 指定 isolate:true、authorize:{track,slot,path,revision} 使用单效果槽隔离，仅限虚拟立体声。诊断结果见 probe.isolation。
       probe_playback 可传 bridge:true 接管走带、定位、回到开头与停止。audible:false 为虚拟回调，bypass:{track,slot,path,revision} 仅在副本旁通一个 VST3 效果，不能与 authorize 同用。
       安全模式可用 authorize:{track,slot,path,revision} 仅为本次诊断或试听授权一个已跳过的槽。
       analyze_long（clip、redo? 相对起止帧对）、cancel_long 从 longAnalysis 查看进度与风险。
@@ -96,7 +98,7 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
 恢复：dispatch retry_capture、measure_loopback（clips、tick、threshold?）、retry_projection、cancel_recording、cancel_humming、cancel_stretch、cancel_export。
       recordingPending 为真时用 stop_recording 逐条重试，未落盘的目标轨会按原 ID 和类型重建。
       插件关窗写盘失败后用 save 重试，退出前检查 project.dirty。
-试听：start_candidate_preview（path、revision、review_id、spec?）异步生成未采纳候选试听文件，读取 exportJob，禁止覆盖。
+试听：start_candidate_preview（path、revision、review_id、spec?、stems?）stems:true 时 path 为新目录，附分轨和待审清单。异步生成未采纳候选试听文件，读取 exportJob，禁止覆盖。
 交付：deliver_goal（directory、spec、revision、review_id）仅限用户明确确认最终存档，采纳后启动总混与分轨。失败可用 start_stems 重试。
 导出：export_wav、export_flac、start_export、start_stems 可带 spec（format 为 wav/flac，FLAC 支持 16/24 位，sample_rate、bits、dither、start_tick、end_tick、
       tail_ms、include_master、stems），从 exportJob 读取进度、错误与 manifest。时间轴最长 48 小时。WAV 按双声道、含尾音、每文件预留 4 KiB 校验 RIFF 上限。
@@ -161,6 +163,7 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
   arrange 支持 crossfade_selection(clips) 每轨选两个重叠片段，map_articulation(clips,at,name) 按全局 tick 插入各轨已保存的同名演奏法。
   arrange 还支持 region_gain(clip,start,end,gain_db,linked_clips? 同步切分的其他音频片段 ID)、tag_media(clip,tags)、place_media(clip,track,start)
   save_template(track,name)、load_template(name)、delete_template(name)、midi_channel(track,channel 1..16 或 null)
+  warp_selection(clips,markers) 多轨同步对拍，使用相同的绝对源帧和相对 tick 锚点，要求录音已对齐。
   finish_expression(clip,tick) 在片段内松开正在按下的 CC64/66/67 并复位弯音。
   articulation(clip,tick 片段内位置,name,bank:[MSB,LSB,Program])，三值均 0..127
   write_automation（track、target.kind=volume|pan|send|plugin、mode=touch|latch、value 为 dB 或声像整数、release?）
@@ -240,9 +243,10 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
   agent_control（operation.op：set_perception_assist、compact、answer、plan_revise、plan_approve、plan_execute、
     goal_start、goal_pause、goal_resume、goal_redo_part、goal_steer、goal_review、goal_cancel、connection、auth_open、auth_reply、connection_cancel）
     全工程或限定小节计划可提交 audio_plan 里程碑，参数同 propose_audio_plan。冲突查看 resume_milestone。
-    team_start {plan:{revision,prompt,first_bar,last_bar,parts:[{clip,role,notes?,first_bar?,last_bar?,replace?,depends_on?,instruction?}],selection,token_budget,cost_budget_usd?}} 支持 1–128 小节、最多 16 轨。
-    自动分段时最多两个任务并行。显式分段时每个写谱任务最多 16 小节，同轨不重叠。depends_on 为前序任务的零基序号，replace:true 允许改编范围内已有 MIDI。
+    team_start {plan:{revision,prompt,first_bar,last_bar,parts:[{clip,role,controller?,points?,notes?,first_bar?,last_bar?,replace?,depends_on?,instruction?}],selection,review_selection?,batch_size?,render_budget?,token_budget,cost_budget_usd?}} 支持 1–128 小节、最多 16 轨、256 项，超过 64 项后自动合并相邻同授权写谱（组上限仍生效）。
+    自动分段时最多两个任务并行。显式分段时每个写谱任务最多 16 小节，同轨同类写入不重叠。depends_on 为前序任务的零基序号，replace:true 允许改编范围内已有 MIDI。
     role 为 melody/chords/bass/drums（空白范围，notes 可传相对窗口的 [start,length,pitch,velocity] 列表）或 mix（整轨静态增益）。
+    expression 仅编辑 controller，points?:[{tick,value}] 使用任务内相对位置。batch_size 每批制作调用数，render_budget 累计抽测次数，review_selection 只读复核模型，续跑与重算均可设置三项。
     conversation.team 给出三窗抽测、复核目标及用量。team_resume {id,redo?,guidance?,selection?,token_budget?,cost_budget_usd?} 重做指定成员及依赖它的后续成员。
     team_resume 默认沿用原连接。clear_cost_budget:true 显式解除费用上限，保留未知费用。team_restore {id} 恢复重做前已复核版本。
     team_rebase {id,revision,refresh:[]} 比对手改，refresh 须列出所有直接失效的序号。续作和重算都可传 selection 和预算，切换时须同时指定连接与模型。team_goal {id} 保存分批里程碑，goal_review 打开最终审查。
