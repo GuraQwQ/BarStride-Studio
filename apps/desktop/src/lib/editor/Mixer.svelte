@@ -11,8 +11,10 @@
   import PeakMeter from './PeakMeter.svelte';
   import { hint } from '../ui/hint.svelte';
 
-  let { bank = $bindable({density:'normal',first:null,offset:0,track:null}), tracks, trackId, transport, masterEffects, masterMixAutomation = [], masterDb, parameters, plugins, pluginInfo, peaks, busy, onAct, onMixPreview, onInspect, onSelect }: {
+  let { source, originalGains, bank = $bindable({density:'normal',first:null,offset:0,track:null}), tracks, trackId, transport, masterEffects, masterMixAutomation = [], masterDb, parameters, plugins, pluginInfo, peaks, busy, onAct, onMixPreview, onInspect, onSelect }: {
     bank?: {density:'compact'|'normal'|'expanded'; first:number|null; offset:number; track:number|null};
+    source: import('svelte').Snippet;
+    originalGains: Map<number,number> | null;
     tracks: Track[];
     trackId: number | null;
     transport: Transport;
@@ -79,7 +81,8 @@
   let viewportWidth = $state(0);
   const column = $derived(density === 'compact'
     ? Math.min(92, Math.max(62, Math.floor(viewportWidth / Math.min(16, Math.max(1, tracks.length)))))
-    : density === 'normal' ? 154 : 204);
+    : density === 'normal' ? viewportWidth >= 308 && tracks.length * 154 > viewportWidth
+      ? viewportWidth / Math.floor(viewportWidth / 154) : 154 : 204);
   let expanded = $state<number[]>([]);
   const active = $derived(tracks.find(item => item.id === trackId) ?? tracks[0]);
   const roomForDetails = $derived(viewportWidth - tracks.length * column >= 364);
@@ -254,6 +257,7 @@
 <main class="mixer panel" data-density={density} style:--channel-width={column + 'px'} aria-labelledby="mixer-heading">
   <header class="section-heading">
     <h1 id="mixer-heading">调音台</h1>
+    {@render source()}
     <div class="track-actions">
       <div class="seg-group" role="group" aria-label="通道宽度">
         <button type="button" aria-pressed={density === 'compact'} onclick={() => bank.density = 'compact'}>紧凑</button>
@@ -302,14 +306,14 @@
           <div class="channel-heading">
             <button type="button" class="channel-select-btn" aria-label={name} use:hint={{title:name, detail:'选择通道并查看混音状态'}} aria-pressed={track.id === trackId}
               onclick={() => onSelect?.(track.id)}>
-              {#if density === 'compact'}<span class="channel-no mono">{String(index+1).padStart(2,'0')}</span>{/if}
+              <span class="channel-no mono">{String(index+1).padStart(2,'0')}</span>
               <span class="channel-name">{name}</span>
               <span class="kind-tag mono">{track.kind === 'bus' ? 'BUS' : track.kind === 'audio' ? 'AUD' : 'MID'}</span>
             </button>
           </div>
           <div class="rack">
             <div class="rack-head">
-              <button type="button" class="effects" aria-label={name + ' 效果链'}
+              <button type="button" class="effects" class:unassigned={!track.effects.length} aria-label={name + ' 效果链'}
                 use:hint={{ title: name + ' · 效果链', detail: '在右侧检查器打开该通道的音色与插入效果链' }}
                 onclick={() => onInspect(track, 'effects')}>
                 <Icon name="sliders" size={12} />
@@ -378,7 +382,7 @@
               </div>
             {/if}
           </div>
-          <TrackMix {track} compact={density === 'compact'} peak={trackPeak(track)} {busy} {onAct} {onMixPreview} strip />
+          <TrackMix referenceDb={originalGains?.get(track.id)} {track} compact={density === 'compact'} peak={trackPeak(track)} {busy} {onAct} {onMixPreview} strip />
           {#if density==='compact'}
             <button type="button" class="mini-route" aria-label={name + ' 输出与发送'} use:hint={{title:name,detail:'在检查器查看输出与发送'}}
               onclick={()=>onInspect(track, 'routing')}><Icon name="bus" size={13}/>{#if track.sends.length}{track.sends.length}{/if}</button>
@@ -641,7 +645,7 @@
   .mixer-add-btn { display: inline-flex; align-items: center; justify-content: center; gap: 3px; min-width: 34px; padding-inline: 8px; }
   .mixer-body { display: grid; grid-template-columns: minmax(0, 1fr) 176px; min-height: 0; }
   .mixer-body.editing-master { grid-template-columns: minmax(0, 1fr) min(432px, 68%); }
-  .channels { display: flex; align-items: stretch; overflow: auto; }
+  .channels { scroll-snap-type:x proximity; display: flex; align-items: stretch; overflow: auto; }
   .channel-add-slot {
     flex: 0 0 96px;
     display: grid;
@@ -654,7 +658,7 @@
     background: color-mix(in srgb, var(--canvas) 55%, transparent);
     color: var(--subtle);
   }
-  .add-slot-title { text-align: center; font-size: 10.5px; color: var(--subtle); opacity: 0.8; margin-bottom: 2px; }
+  .add-slot-title { text-align: center; font-size: 11.5px; color: var(--subtle); opacity: 0.8; margin-bottom: 2px; }
   .channel-add-slot button {
     display: inline-flex;
     align-items: center;
@@ -668,6 +672,7 @@
   }
   .channel-add-slot button:hover:enabled { color: var(--brand-text); border-color: var(--selection-line); background: var(--selection); }
   .channel {
+    scroll-snap-align:start;
     position: relative;
     display: grid;
     align-content: start;
@@ -681,13 +686,20 @@
   .mixer[data-density="compact"] .channel { padding:7px 4px; gap:7px; }
   .mixer[data-density="compact"] .channel-select-btn { flex-direction:column; gap:1px; padding:2px 0; text-align:center; }
   .mixer[data-density="compact"] .channel-name { display:block; width:100%; flex:none; font-size:12px; }
-  .channel-no { font-size:11px; color:var(--subtle); }
+  .channel-no { font-size:11.5px; color:var(--track-accent); }
+  .channel.selected { box-shadow:inset 2px 0 var(--track-accent),inset -1px 0 var(--track-accent); background:color-mix(in srgb,var(--track-accent) 10%,var(--panel)); }
+  .mixer[data-density="compact"] .channel.selected { background:color-mix(in srgb,var(--track-accent) 12%,var(--panel)); }
+  .channel .effects.unassigned:not(:hover),.mini-route:not(:hover) { border-color:transparent; background:transparent; color:var(--subtle); }
+  .channel .effects:not(.unassigned) { color:var(--brand-text); background:var(--selection); border-color:var(--selection-line); }
+  .mixer .channel .channel-select-btn[aria-pressed=true] { background:transparent; }
+  .mixer .channel .channel-name { font-weight:550; }
+  .mixer .channel.selected .channel-name { color:var(--ink); font-weight:650; }
   .mini-route { display:flex; align-items:center; justify-content:center; gap:4px; padding-inline:2px; color:var(--subtle); }
   .mixer[data-density="compact"] .effects { gap:2px; padding:0; font-size:11px; }
   .mixer[data-density="compact"] .effects :global(svg) { display:none; }
-  .mixer[data-density="compact"] .channel.selected { background: color-mix(in srgb,var(--selection) 33%,var(--panel)); }
   .mixer[data-density="compact"] .kind-tag { display: none; }
   .mixer[data-density="expanded"], .mixer:has(.rack-list) { --fader-length: clamp(104px, calc(100vh - 592px), 540px); }
+  #mixer-heading { font-size:15px; white-space:nowrap; }
   .track-actions .seg-group button { padding-inline: 8px; font-size: 12px; }
   .rack { display: grid; grid-template-rows: auto minmax(0, 1fr); min-width: 0; overflow: hidden; }
   .mixer[data-density="compact"] .rack { height: 30px; }
@@ -712,10 +724,10 @@
   .slot-led { width: 5px; height: 5px; border-radius: 50%; flex: none; background: var(--success); }
   .slot-led.warn { background: var(--danger); }
   .slot-led.off { background: var(--line-strong); }
-  .slot-idx { font-size: 10px; color: var(--subtle); flex: none; }
+  .slot-idx { font-size: 11.5px; color: var(--subtle); flex: none; }
   .slot-empty { justify-content: center; border-style: dashed; border-color: var(--line); background: transparent; color: var(--subtle); }
   .slot-empty:hover:enabled { color: var(--brand-text); border-color: var(--selection-line); background: var(--selection); }
-  .send-pill { position: relative; display: flex; align-items: center; justify-content: space-between; gap: 4px; min-height: 20px; padding: 1px 6px; font-size: 10.5px; color: var(--subtle); background: linear-gradient(to right, var(--selection) 0%, var(--selection) var(--send-fill, 50%), var(--canvas) var(--send-fill, 50%), var(--canvas) 100%); border-color: var(--line-soft); overflow: hidden; }
+  .send-pill { position: relative; display: flex; align-items: center; justify-content: space-between; gap: 4px; min-height: 20px; padding: 1px 6px; font-size: 11.5px; color: var(--subtle); background: linear-gradient(to right, var(--selection) 0%, var(--selection) var(--send-fill, 50%), var(--canvas) var(--send-fill, 50%), var(--canvas) 100%); border-color: var(--line-soft); overflow: hidden; }
   .send-target { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .signal { align-self: start; max-height: calc(100% - 24px); margin: 12px 16px 12px auto; display: grid; grid-template-columns: minmax(0,1fr); gap: 10px; flex: 0 0 clamp(236px, 24%, 312px); min-width: 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); align-content: start; overflow: auto; overflow-wrap: anywhere; }
   .signal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 8px; border-bottom: 1px solid var(--line-soft); }
@@ -749,7 +761,7 @@
   .channel-select-btn:hover:enabled { background: var(--surface-hover); border-color: transparent; }
   .channel.selected .channel-select-btn:hover:enabled { background: transparent; }
   .channel-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .kind-tag { color: var(--subtle); font-size: 9.5px; padding: 1px 4px; border-radius: 3px; background: var(--canvas); border: 1px solid var(--line-soft); }
+  .kind-tag { color: var(--subtle); font-size: 11px; padding: 1px 2px; }
   .effects { display: inline-flex; align-items: center; justify-content: center; gap: 5px; font-size: 12px; }
   .master { --track-accent: var(--brand); display: grid; grid-template-rows: auto minmax(0, 1fr); gap: 8px; padding: 12px; border-left: 1px solid var(--line); min-height: 0; overflow: hidden; }
   .master-head { display: grid; gap: 6px; }
@@ -779,7 +791,7 @@
   .effect-controls { display: flex; flex-wrap: wrap; gap: 4px; }
   .effect-controls select { min-width: 0; flex: 1; }
   .master-loudness { font-size: 11.5px; padding: 5px 6px; border-radius: 6px; background: var(--canvas); border: 1px solid var(--line-soft); text-align: center; }
-  .master-loudness span { display: block; color: var(--subtle); font-size: 10px; }
+  .master-loudness span { display: block; color: var(--subtle); font-size: 11.5px; }
   .master-fader-rack {
     display: grid;
     grid-template-columns: 28px auto;
@@ -799,8 +811,8 @@
   .over { color: var(--danger); font-size: 12px; text-align: center; }
   .master-db-readout { text-align: center; font-size: 11px; color: var(--subtle); }
   .stereo { display: flex; justify-content: center; gap: 6px; }
-  .master-channel { display: grid; justify-items: center; gap: 4px; color: var(--subtle); font-size: 10.5px; }
-  .master-channel output { font-size: 10px; font-variant-numeric: tabular-nums; }
+  .master-channel { display: grid; justify-items: center; gap: 4px; color: var(--subtle); font-size: 11.5px; }
+  .master-channel output { font-size: 11.5px; font-variant-numeric: tabular-nums; }
   .empty { padding: 4px 12px; color: var(--subtle); }
   @media (max-width: 680px) {
     .master.expanded .master-layout { grid-template-columns: minmax(0, 1fr); overflow: auto; }

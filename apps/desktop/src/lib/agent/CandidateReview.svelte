@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { notePath } from '../editor/piano-roll';
+  import { trackAccent } from '../studio';
   import { invoke } from '@tauri-apps/api/core';
   import { barNumber, auditionNames, auditionSource, barSpan, beatPosition } from '../studio';
   import type { Candidate, CandidateEdit, CandidateGroup, Conversation, Snapshot, StudioAction, Track, Transport, Timeline } from '../studio';
@@ -11,7 +13,7 @@
   import { connectionModels, type AgentConnections, type AgentSelection } from './controls';
   import { compareInstruments, noteChange } from './candidate';
 
-  let { agentConnections, agentSelection, onSettings, candidate, tracks, audition, auditionConfig, transport, busy, onAct, onLocate, onCompare, onRegenerate, timeline, modelReview, scriptThread, agentRunning, inline = false, comparing = false, activeClip = null }: {
+  let { agentConnections, agentSelection, onSettings, candidate, tracks, audition, auditionConfig, transport, busy, onAct, onLocate, onCompare, onScope, onRegenerate, timeline, modelReview, scriptThread, agentRunning, inline = false, comparing = false, activeClip = null }: {
     agentSelection: AgentSelection;
     agentConnections: AgentConnections;
     onSettings: () => void;
@@ -30,7 +32,8 @@
     timeline: Timeline;
     onAct: (action: StudioAction) => void;
     onLocate: (group: CandidateGroup, edit?: CandidateEdit) => void;
-    onCompare: () => void;
+    onCompare: (clip?: number) => void;
+    onScope: (group: CandidateGroup) => void;
     onRegenerate?: () => void;
   } = $props();
 
@@ -49,6 +52,15 @@
   let redoFirst = $state<number>();
   let redoLast = $state<number>();
   let redoStyle = $state<import('./controls').ArrangementStyle>('arpeggiated');
+  let groupList = $state<HTMLDivElement>();
+  $effect(() => {
+    const current = activeClip;
+    void candidate.variant;
+    const list = groupList;
+    if (!list || !current || !comparing) return;
+    const item = list.querySelector<HTMLElement>('[data-clip="' + current + '"]');
+    if (item) list.scrollTop += item.getBoundingClientRect().top - list.getBoundingClientRect().top - 1;
+  });
   const enabled = $derived(candidate.groups.filter((group) => group.enabled));
   const canApply = $derived(!busy && candidate.fresh && enabled.length > 0);
   let matched=$state<AudioContext>();
@@ -92,28 +104,88 @@
   const source = $derived(auditionSource(audition));
   const auditionSolo = $derived(Boolean(auditionConfig?.solo));
   const instrumentChanges = $derived(compareInstruments(tracks, candidate.previewTracks));
-  const sections = $derived([...new Set(candidate.groups.map(group => group.section))]);
+  let filterTrack = $state<number | null>(null);
+  const affectedIds = $derived(new Set(candidate.groups.map(g => g.track)));
+  const overview = $derived.by(() => {
+    if (!inline) return [];
+    const all = new Map(tracks.map(t => [t.id,t]));
+    for (const track of candidate.previewTracks) all.set(track.id,track);
+    return [...all.values()].filter(t => affectedIds.has(t.id));
+  });
+  const lastTick = $derived(overview.reduce((end,t) => t.clips.reduce((last,c) => Math.max(c.start+c.length,last),end),Math.max(1,candidate.end)));
+  const workMap = $derived(overview.length > 1);
+  $effect(() => {
+    void candidate.variant;
+    filterTrack = null;
+  });
+  function filterVoice(next: number | null) {
+    filterTrack = next;
+    if (groupList?.parentElement) groupList.parentElement.scrollTop = 0;
+  }
+  const filter = $derived(workMap && filterTrack !== null && affectedIds.has(filterTrack) ? filterTrack : null);
+  const shown = $derived(filter === null ? candidate.groups : candidate.groups.filter(g => g.track === filter));
+  const sections = $derived([...new Set(shown.map(group => group.section))]);
   const groupedBySection = $derived(sections.filter(section => section !== undefined).length > 1);
 </script>
 
 <section class:inline class="candidate" aria-label="候选审查">
+  <div class="review-top">
   <header class="section-heading">
     <h2>候选审查</h2>
     <span class:warning={!candidate.fresh} class="status-chip">{candidate.fresh ? '待确认' : '依赖已变化'}</span>
   </header>
   <div class="summary">
-    <span>全曲{barSpan(candidate.start, candidate.end, timeline)}</span>
-    <span>{enabled.length} / {candidate.groups.length} 组</span>
+    <span>{barSpan(candidate.start, candidate.end, timeline)}</span>
+    <span>已选 {enabled.length} / {candidate.groups.length} 组</span>
   </div>
-  {#if scriptThread?.scripts?.length}
-    <ScriptReview conversation={scriptThread} {tracks} {timeline} busy={busy || agentRunning} {onAct} />
-  {/if}
   {#if candidate.variants.length > 1}
     <label class="variant">候选方案
       <select value={candidate.variant} disabled={busy} onchange={(event) => onAct({ kind: 'select_variant', variant: Number(event.currentTarget.value) })}>
         {#each candidate.variants as variant (variant.id)}<option value={variant.id}>{variant.title}</option>{/each}
       </select>
     </label>
+  {/if}
+  </div>
+  <div class="review-main" class:with-map={workMap}>
+    {#if workMap}
+      <section class="work-map" aria-label="候选声部总览">
+        <div class="map-head">
+          <strong>{overview.length} 轨 · {candidate.groups.length} 组</strong>
+          <button type="button" aria-pressed={filter===null} onclick={() => filterVoice(null)}>全部声部</button>
+        </div>
+        <div class="map-rows">
+          {#each overview as channel, i (channel.id)}
+            {@const total = candidate.groups.filter(g=>g.track===channel.id)}
+            <button type="button" class="map-track" data-track-color={i%6} style:--track-accent={trackAccent(channel.color)}
+              aria-pressed={channel.id===filter} aria-label={trackName(channel.id)}
+              use:hint={{title:trackName(channel.id),detail:'只筛选显示，不改变应用范围'}}
+              onclick={() => filterVoice(filter===channel.id ? null : channel.id)}>
+              <span class="map-no mono">{String(i+1).padStart(2,'0')}</span>
+              <span class="map-name">{trackName(channel.id)}</span>
+              <svg aria-hidden="true" viewBox={'0 0 '+lastTick+' 18'} preserveAspectRatio="none">
+                {#each channel.clips as clip (clip.id)}
+                  {#if clip.audio}<rect x={clip.start} y="5" width={clip.length} height="8" fill="currentColor" opacity=".55"/>
+                  {:else}<path d={notePath(clip.notes)} transform={'translate('+clip.start+' 0)'} vector-effect="non-scaling-stroke" stroke="currentColor" stroke-linecap="round" stroke-width="1.3" fill="none"/>{/if}
+                {/each}
+              </svg>
+              <span class="mono">{total.filter(g=>g.enabled).length}/{total.length}</span>
+            </button>
+          {/each}
+        </div>
+      </section>
+    {/if}
+    <div class="review-browser">
+    {#if filter !== null}
+      {@const clipGroup = shown.find(g => g.clip && tracks.some(t => t.id === g.track && t.clips.some(c=>c.id===g.clip)))}
+      <div class="filter-name"><strong>{trackName(filter)}</strong><span>{shown.length} 组</span>
+        {#if clipGroup && new Set(shown.map(g=>g.clip).filter(Boolean)).size===1}
+          <button type="button" class="plain" disabled={busy || agentRunning} onclick={() => onScope(clipGroup)}
+            use:hint={{title:'设为改稿范围',detail:'将此片段设为下一条制作请求的范围，不变更勾选组'}}>设为改稿范围</button>
+        {/if}
+        <button class="plain" onclick={() => filterVoice(null)}>显示全部</button></div>
+    {/if}
+  {#if scriptThread?.scripts?.length}
+    <ScriptReview conversation={scriptThread} {tracks} {timeline} busy={busy || agentRunning} {onAct} />
   {/if}
   {#if candidate.variants.length===2}
     <label class="variant">对比小节
@@ -123,10 +195,10 @@
     </label>
     {#if matchError}<p role="alert">{matchError}</p>{/if}
   {/if}
-  {#if inline}<CandidateThumbnail {candidate} {tracks} tick={transport.tick} {timeline} loopRange={auditionConfig} />{/if}
+  {#if inline && !workMap}<CandidateThumbnail {candidate} {tracks} {timeline} loopRange={auditionConfig} />{/if}
   {#if instrumentChanges.length && !comparing}<CandidateInstruments changes={instrumentChanges} />{/if}
-  <div class="groups" aria-label="改动分组">
-    {#if groupedBySection}
+  <div class="groups" aria-label="改动分组" bind:this={groupList}>
+    {#if groupedBySection && filter === null}
       {#each sections as section (section)}
         {@const groups = candidate.groups.filter(group => group.section === section)}
         {@const all = groups.every(group => group.enabled)}
@@ -147,14 +219,23 @@
         {#each groups as group (group.id)}{@render reviewGroup(group)}{/each}
       {/each}
     {:else}
-      {#each candidate.groups as group (group.id)}{@render reviewGroup(group)}{/each}
+      {#each shown as group (group.id)}{@render reviewGroup(group)}{/each}
     {/if}
   </div>
   {#snippet reviewGroup(group: CandidateGroup)}
       {@const impact = group.impact}
-      <div class="group" class:stale={!group.fresh} class:focused={comparing && group.clip > 0 && group.clip === activeClip}>
+      <div class="group" data-clip={group.clip} class:stale={!group.fresh} class:focused={comparing && group.clip > 0 && group.clip === activeClip}>
         <input class="group-toggle" type="checkbox" aria-label={`纳入${groupedBySection && group.sectionName ? `${group.sectionName} · ` : ''}${group.title}`} checked={group.enabled} disabled={busy || candidate.variant===1 && candidate.variants[1]?.title==='首稿'} onchange={(event) => {
-          const enabled = event.currentTarget.checked;
+          let groupList = $state<HTMLDivElement>();
+  $effect(() => {
+    const current = activeClip;
+    void candidate.variant;
+    const list = groupList;
+    if (!list || !current || !comparing) return;
+    const item = list.querySelector<HTMLElement>('[data-clip="' + current + '"]');
+    if (item) list.scrollTop += item.getBoundingClientRect().top - list.getBoundingClientRect().top - 1;
+  });
+  const enabled = event.currentTarget.checked;
           event.currentTarget.checked = group.enabled;
           onAct({ kind: 'toggle_candidate_group', group: group.id, enabled });
         }} />
@@ -321,6 +402,8 @@
       </details>
     {/if}
   </div>
+    </div>
+  </div>
   {#if !comparing}
     <div class="actions" role="group" aria-label="候选试听与操作">
       <div class="audition-row">
@@ -356,7 +439,7 @@
       <div class="decision-row">
         <button type="button" class="act-btn"
           use:hint={{ title: '查看音符差异', detail: '进入双栏原版/候选对比视图逐条检查改动' }}
-          onclick={onCompare}>
+          onclick={() => onCompare(filter !== null ? shown.find(g=>g.clip)?.clip : undefined)}>
           <Icon name="diff" size={13} />查看差异
         </button>
         <div class="decision-primary">
@@ -368,7 +451,7 @@
           <button type="button" class="primary act-btn" disabled={!canApply}
             use:hint={{ title: '应用修改', detail: '将勾选的候选改动整体提交到正式工程（可一键撤销）' }}
             onclick={() => onAct({ kind: 'accept' })}>
-            <Icon name="check" size={13} />应用修改
+            <Icon name="check" size={13} />应用 {enabled.length} 组
           </button>
         </div>
       </div>
@@ -385,12 +468,35 @@
 
 <style>
   .candidate { display: grid; min-width: 0; gap: 9px; padding: 12px; animation: studio-fade-up 160ms var(--ease-out) both; }
-  .inline { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); padding: 14px; }
+  .review-top,.review-main,.review-browser { display:grid; min-width:0; gap:8px; align-content:start; }
+  .inline { height:100%; min-height:300px; grid-template-rows:auto minmax(0,1fr) auto auto; padding:10px 16px; }
+  .inline .review-top { display:flex; align-items:center; flex-wrap:wrap; gap:6px 14px; }
+  .inline .review-top h2 { font-size:15px; }
+  .inline .review-top header,.inline .summary { gap:9px; }
+  .inline .variant { margin-left:auto; max-width:50%; }
+  .inline .review-main { min-height:0; align-content:stretch; grid-template-rows:minmax(0,1fr); }
+  .inline .review-main.with-map { grid-template-columns:minmax(260px,1.45fr) minmax(300px,1fr); }
+  .inline .review-browser { grid-auto-rows:max-content; overflow:auto; overscroll-behavior:contain; padding-right:3px; }
+  .filter-name,.map-head { display:flex; align-items:center; gap:10px; background:var(--panel); padding:4px 8px; }
+  .filter-name { flex-wrap:wrap; gap:4px; position:sticky; top:0; z-index:1; }
+  .filter-name button,.map-head button { margin-left:auto; font-size:12px; }
+  .work-map { min-height:0; min-width:0; display:flex; flex-direction:column; }
+  .map-rows { overflow:auto; background:var(--canvas); flex:1; container-type:size; }
+  .map-track { width:100%; display:grid; grid-template-columns:20px minmax(62px,1fr) 3fr 34px; gap:6px; align-items:center; border:0; border-block-end:1px solid var(--line-soft); border-left:3px solid var(--track-accent); padding:2px 6px; min-height:clamp(21px,6.25cqh,28px); height:clamp(21px,6.25cqh,28px); border-radius:0; font-size:12px; }
+  .map-track[aria-pressed=true] { background:var(--selection); color:var(--brand-text); }
+  .map-track svg { width:100%; min-width:0; height:100%; color:var(--track-accent); }
+  .map-track .mono { color:var(--subtle); font-size:11.5px; }
+  .map-track .map-no { color:var(--track-accent); }
+  .map-name { text-align:left; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .inline .actions { display:flex; align-items:center; justify-content:space-between; gap:6px; flex-wrap:wrap; }
+  .inline .decision-row { border:none; padding:0; flex:1; }
+  @media(max-width:1320px){.inline .review-main.with-map {grid-template-columns:minmax(210px,1fr) minmax(256px,1fr)}}
+
   .summary { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 10px; color: var(--subtle); font-size: 12px; }
   .variant { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--subtle); }
   .variant select { flex: 1; min-width: 0; }
   .groups { max-height:min(62dvh,calc(100dvh - 275px)); overflow:auto; overscroll-behavior:contain; scrollbar-gutter:stable; border-block:1px solid var(--line); }
-  .inline .groups { max-height:min(40dvh,360px); }
+  .inline .groups { max-height:none; overflow:visible; scrollbar-gutter:auto; }
   .group-head { display:grid; grid-template-columns:14px minmax(0,1fr) auto; align-items:center; gap:5px; list-style:none; }
   .group-head :global(svg) { color:var(--subtle); transform:rotate(-90deg); transition:transform 135ms var(--ease-out); }
   details[open] > .group-head :global(svg) { transform:rotate(0); }
@@ -410,7 +516,7 @@
   .stale summary { color: var(--warning); }
   .group-count { float: right; color: var(--subtle); font-size: 11.5px; font-weight: 400; }
   .group-content { padding: 2px 4px 8px 0; color: var(--subtle); font-size: 12.5px; }
-  .group-content p { margin: 4px 0; overflow-wrap: anywhere; }
+  .group-content p { margin:4px 0; overflow-wrap:anywhere; }
   .group-issue { padding: 5px 8px; border-radius: 5px; border-left: 3px solid var(--warning); background: var(--chip-warning-bg); color: var(--chip-warning-ink); font-size: 12px; }
   .redo-form { display: grid; gap: 6px; margin-top: 6px; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
   .redo-form label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--subtle); }

@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { useDisplay } from '../playback.svelte';
+  const display = useDisplay();
   import { onMount } from 'svelte';
   import { millisecondsAt, studio } from '../studio';
   import type { AudioWaveform, Clip, Timeline } from '../studio';
@@ -54,7 +56,7 @@
   $effect(() => {
     void themeTick;
     if (!canvas || !waveform) return;
-    const pixelRatio = window.devicePixelRatio || 1;
+    const pixelRatio = display.ratio;
     const columns = Math.max(1, Math.min(4096, Math.round(width * pixelRatio)));
     const height = Math.max(1, Math.round(displayHeight * pixelRatio));
     canvas.width = columns;

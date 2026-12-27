@@ -121,7 +121,7 @@
   --glass-tint: rgb(24 41 58 / 88%);
   --scrim: rgb(0 0 0 / 48%);
   --shadow-popover: 0 12px 32px rgb(0 0 0 / 52%), 0 2px 6px rgb(0 0 0 / 34%);
-  --disabled-ink: #6d7482;
+  --disabled-ink: #8992a0;
   --hover-border: #555c6b;
   --scroll-thumb: #3c424d;
   --scroll-thumb-hover: #535a68;
@@ -141,10 +141,14 @@
 }
 
 *, *::before, *::after { box-sizing: border-box; }
-body { margin: 0; overflow: hidden; -webkit-font-smoothing: antialiased; }
+body { margin:0; overflow:hidden; -webkit-font-smoothing:antialiased; font-variant-numeric:tabular-nums; }
+button:focus-visible, summary:focus-visible, select:focus-visible { outline-offset:2px; }
+button[aria-pressed="true"]:focus-visible { outline-color:var(--brand-text); }
+dialog.studio-dialog > .section-heading h2 { font-size:16px; font-weight:600; }
+:root[data-theme="dark"] .panel { border-color:color-mix(in srgb, var(--line) 79%, var(--paper)); }
 h1, h2, h3 { margin: 0; font-weight: 600; line-height: 1.3; letter-spacing: -0.015em; }
-h1 { font-size: 15.5px; }
-h2 { font-size: 13.5px; }
+h1 { font-size:16px; }
+h2 { font-size:14px; }
 h3 { font-size: 13px; }
 summary { list-style:none; cursor:pointer; }
 summary::-webkit-details-marker { display:none; }

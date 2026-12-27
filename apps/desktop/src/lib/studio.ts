@@ -202,6 +202,7 @@ export interface Candidate {
   variant: number;
   variants: { id: number; title: string }[];
   previewTracks: Track[];
+  previewMaster: { masterDb: number; masterEffects: TrackEffect[]; masterMixAutomation: Track['mixAutomation'] } | null;
 }
 
 export interface Entry {

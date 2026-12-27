@@ -10,7 +10,7 @@ export const VISIBLE_PITCHES = 30;
 export const DEFAULT_LOW_PITCH = 48;
 const PIANO_KEYS_WIDTH = 51;
 const DRUM_KEYS_WIDTH = 88;
-const RULER_HEIGHT = 24;
+export const RULER_HEIGHT = 24;
 const CHORD_BAND_HEIGHT = 16;
 const VELOCITY_HEIGHT = 58;
 
@@ -63,6 +63,7 @@ export interface RollMemory {
   drumScroll: number;
   showGhosts: boolean;
   showChords: boolean;
+  pitchZoom: boolean;
 }
 export type RollLayout = {
   width: number; height: number; bottom: number; top: number; start: number; end: number;
@@ -103,7 +104,7 @@ export function layoutRoll(
   const start = clamp(view.start, 0, length - span);
   const bottom = clamp(view.bottom, 0, 128 - view.rows);
   const gridTop = RULER_HEIGHT + (options?.hasChords && !drumRows ? CHORD_BAND_HEIGHT : 0);
-  const gridBottom = height - VELOCITY_HEIGHT;
+  const gridBottom = height - (height < 230 ? 40 : VELOCITY_HEIGHT);
   const keyboardWidth = drumRows ? DRUM_KEYS_WIDTH : PIANO_KEYS_WIDTH;
   const rightPadding = Math.max(0, options?.rightPadding ?? 0);
   return {
@@ -114,7 +115,7 @@ export function layoutRoll(
   };
 }
 
-const xAt = (layout: RollLayout, tick: number) => layout.keyboardWidth + (tick - layout.start) * layout.tickWidth;
+export const xAt = (layout: RollLayout, tick: number) => layout.keyboardWidth + (tick - layout.start) * layout.tickWidth;
 const pitchRow = (layout: RollLayout, pitch: number) => layout.drumRows ? layout.drumRows.indexOf(pitch) : layout.top - pitch;
 const yAt = (layout: RollLayout, pitch: number) => layout.gridTop + pitchRow(layout, pitch) * layout.row;
 const velocityBottom = (layout: RollLayout) => layout.height - 5;
@@ -133,7 +134,7 @@ export function containsPitch(layout: RollLayout, pitch: number): boolean {
 }
 
 export function drumRowCapacity(height: number, namedCount: number): number {
-  return Math.max(namedCount, Math.floor((height - VELOCITY_HEIGHT - RULER_HEIGHT) / 12));
+  return Math.max(2, Math.min(Math.max(namedCount, Math.floor((height - VELOCITY_HEIGHT - RULER_HEIGHT) / 12)), Math.floor((height - (height < 230 ? 40 : VELOCITY_HEIGHT) - RULER_HEIGHT) / 10)));
 }
 
 export function zoomTime(layout: RollLayout, x: number, factor: number, length: number): { start: number; span: number } {
@@ -547,7 +548,7 @@ function drawControlLane(ctx: CanvasRenderingContext2D, palette: Palette, layout
 }
 
 type PaintState = {
-  clip: Clip; tick: number; edits: CandidateEdit[]; focus: CandidateEdit | null; selected: ReadonlySet<number>;
+  clip: Clip; edits: CandidateEdit[]; focus: CandidateEdit | null; selected: ReadonlySet<number>;
   preview: Note[]; ghosts: Note[]; scale: ReadonlySet<number> | null; chords?: ChordSpan[]; step: number;
   marquee: { origin: Point; point: Point } | null;
   ramp?: { origin: Point; point: Point; shape: CurveShape };
@@ -561,7 +562,8 @@ type PaintState = {
 export function paintRoll(ctx: CanvasRenderingContext2D, layout: RollLayout, state: PaintState) {
   const palette = resolvePalette();
   const { width, height, gridTop, gridBottom, bottom, top, row, start, end, tickWidth, timeline, drumRows, rightPadding } = layout;
-  const { clip, tick, edits, focus, selected, preview, ghosts, scale, chords, step, marquee, ramp, comparisonRole, loopRange, drumMap, controlLane, hover } = state;
+  const { clip, edits, focus, selected, preview, ghosts, scale, chords, step, marquee, ramp, comparisonRole, loopRange, drumMap, controlLane, hover } = state;
+  const overview = timeline.barTicks * tickWidth < 20;
   const hasChordBand = gridTop > RULER_HEIGHT;
   const hoverPitch = hover && (hover.zone === 'keys' || hover.zone === 'grid') ? hover.pitch : null;
   ctx.fillStyle = palette.paper;
@@ -618,7 +620,11 @@ export function paintRoll(ctx: CanvasRenderingContext2D, layout: RollLayout, sta
     const drum = drumMap?.get(pitch);
     const isHoverRow = hoverPitch === pitch;
     ctx.fillStyle = drumRows ? (index % 2 ? palette.blackRow : palette.paper) : scale?.has(mod) ? palette.inScale : black ? palette.blackRow : palette.paper;
-    ctx.fillRect(layout.keyboardWidth, y, width - layout.keyboardWidth, row);
+    if (!overview || scale?.has(mod)) {
+      ctx.globalAlpha = drumRows || scale?.has(mod) ? 1 : .5;
+      ctx.fillRect(layout.keyboardWidth, y, width - layout.keyboardWidth, row);
+      ctx.globalAlpha = 1;
+    }
     if (isHoverRow) {
       ctx.fillStyle = palette.hoverRow;
       ctx.fillRect(layout.keyboardWidth, y, width - layout.keyboardWidth, row);
@@ -628,7 +634,7 @@ export function paintRoll(ctx: CanvasRenderingContext2D, layout: RollLayout, sta
       ctx.fillRect(0, y, layout.keyboardWidth, row);
       line(ctx, palette.rowLine, 0, y, width, y, 0.7);
       if (row >= 7) {
-        const font = Math.min(11, row - 1);
+        const font = Math.min(12, row - 1);
         ctx.fillStyle = isHoverRow ? palette.blue : palette.subtle;
         ctx.font = `${font}px Consolas, monospace`;
         ctx.fillText(String(pitch), 6, y + row / 2);
@@ -650,8 +656,8 @@ export function paintRoll(ctx: CanvasRenderingContext2D, layout: RollLayout, sta
     } else if (mod === 0 || mod === 5) {
       line(ctx, palette.keyBorder, 0, y + row, layout.keyboardWidth, y + row, 0.8);
     }
-    line(ctx, mod === 11 ? palette.beat : palette.rowLine, layout.keyboardWidth, y, width, y, mod === 11 ? 1 : 0.7);
-    if ([0, 5, 9].includes(mod) || isHoverRow || pitch === focus?.before?.pitch || pitch === focus?.after?.pitch) {
+    if (!overview || mod === 11) line(ctx, mod === 11 ? palette.beat : palette.rowLine, layout.keyboardWidth, y, width, y, mod === 11 ? 1 : 0.7);
+    if ((row >= 5 ? [0, 5, 9].includes(mod) : mod === 0) || isHoverRow || pitch === focus?.before?.pitch || pitch === focus?.after?.pitch) {
       ctx.fillStyle = isHoverRow ? palette.blue : mod === 0 ? palette.ink : palette.subtle;
       ctx.font = mod === 0 || isHoverRow ? '600 10px Consolas, monospace' : '10px Consolas, monospace';
       ctx.fillText(pitchName(pitch), 27, y + row / 2, layout.keyboardWidth - 29);
@@ -689,18 +695,18 @@ export function paintRoll(ctx: CanvasRenderingContext2D, layout: RollLayout, sta
       if (label && x + 24 < width - rightPadding) {
         const isBar = (time - origin) % bar === 0;
         ctx.fillStyle = isBar ? palette.ink : palette.subtle;
-        ctx.font = isBar ? '600 10.5px Consolas, monospace' : '10px Consolas, monospace';
+        ctx.font = isBar ? '600 11px Consolas, monospace' : '11px Consolas, monospace';
         ctx.fillText(beatPosition(time, timeline), x + 4, RULER_HEIGHT / 2);
       }
     }
   }
-  if (step > 1 && tickWidth * step >= 4) gridLines(first, last, 0, step, palette.subdivision, false, 1, 0.8);
+  if (!overview && step > 1 && tickWidth * step >= 8) gridLines(first, last, 0, step, palette.subdivision, false, 1, 0.8);
   function meterLines(from: number, to: number) {
     if (from >= to) return;
     const { start: origin, beat, bar } = meterAt(from, timeline);
     if (tickWidth * beat >= 5) gridLines(from, to, origin, beat, palette.beat, tickWidth * beat >= 40, bar, 0.9);
     const stride = rulerStep(tickWidth * bar);
-    if (stride > 1 && tickWidth * bar >= 5) gridLines(from, to, origin, bar, palette.beat, false, bar, 0.75);
+    if (stride > 1 && tickWidth * bar >= 20) gridLines(from, to, origin, bar, palette.beat, false, bar, 0.75);
     const offset = (stride - (barNumber(origin,timeline)-1) % stride) % stride;
     gridLines(from, to, origin + offset * bar, bar * stride, palette.barLine, tickWidth * beat < 40, bar, 1.2);
   }
@@ -722,7 +728,7 @@ export function paintRoll(ctx: CanvasRenderingContext2D, layout: RollLayout, sta
     ctx.textAlign = 'left';
     const velocityLabel = t('力度');
     ctx.fillText(velocityLabel === 'Velocity' ? 'Vel' : velocityLabel, 4, gridBottom + (height - gridBottom) / 2, 24);
-    ctx.font = '9.5px Consolas, monospace';
+    ctx.font = '11px Consolas, monospace';
     ctx.textAlign = 'right';
     for (const velocity of [127, 64, 0]) {
       const y = velocityY(layout, velocity);
@@ -742,6 +748,19 @@ export function paintRoll(ctx: CanvasRenderingContext2D, layout: RollLayout, sta
     ? new Map(edits.flatMap(edit => edit.deleted ? [] : [[edit.after.id, 'candidate'] as const]))
     : new Map(edits.flatMap(edit => edit.before ? [[edit.before.id, edit.deleted ? 'removed' : 'original'] as const] : []));
   const previewById = new Map(preview.map(note => [note.id, note]));
+  // 远景每两像素保留力度的最大和最小值，命中与写入仍按原始音符计算。
+  const columns = overview && !controlLane ? new Map<number, [number, number]>() : null;
+  function velocityDetail(note: Note) {
+    if (!columns) return !controlLane;
+    if (note.start < start || note.start >= end) return false;
+    const x = Math.floor(xAt(layout, note.start) / 2) * 2 + 1;
+    const range = columns.get(x);
+    if (range) {
+      range[0] = Math.min(range[0], note.velocity);
+      range[1] = Math.max(range[1], note.velocity);
+    } else columns.set(x, [note.velocity, note.velocity]);
+    return false;
+  }
   const hoveredNoteId = hover?.noteId ?? null;
   const hoveredEdge = hover?.edge ?? null;
   for (const note of ghosts) drawNote(ctx, palette, layout, note, 'ghost', !controlLane, drumMap);
@@ -752,18 +771,18 @@ export function paintRoll(ctx: CanvasRenderingContext2D, layout: RollLayout, sta
       layout,
       previewById.get(note.id) ?? note,
       changes.get(note.id) ?? (selected.has(note.id) ? 'selected' : 'normal'),
-      !controlLane,
+      velocityDetail(previewById.get(note.id) ?? note),
       drumMap,
       hoveredNoteId === note.id ? hoveredEdge : null,
     );
   }
   for (const note of preview) {
-    if (note.id === 0) drawNote(ctx, palette, layout, note, 'selected', !controlLane, drumMap);
+    if (note.id === 0) drawNote(ctx, palette, layout, note, 'selected', velocityDetail(note), drumMap);
   }
   const badgeMaxX = width - Math.max(2, rightPadding);
   for (const edit of comparisonRole ? [] : edits) {
     if (edit.deleted) continue;
-    drawNote(ctx, palette, layout, edit.after, 'candidate', !controlLane, drumMap);
+    drawNote(ctx, palette, layout, edit.after, 'candidate', velocityDetail(edit.after), drumMap);
     if (!edit.before || edit.before.pitch === edit.after.pitch) continue;
     if (!visible(layout, edit.before) || !visible(layout, edit.after)) continue;
     const from = noteBounds(layout, edit.before);
@@ -775,6 +794,13 @@ export function paintRoll(ctx: CanvasRenderingContext2D, layout: RollLayout, sta
     line(ctx, palette.blue, x, y, x - 3, y - 3 * direction, 1.3);
     line(ctx, palette.blue, x, y, x + 3, y - 3 * direction, 1.3);
     drawDiffBadge(ctx, palette, `${pitchName(edit.before.pitch)}→${pitchName(edit.after.pitch)}`, to.x + to.width / 2, to.y - 8, layout.keyboardWidth, badgeMaxX, gridTop);
+  }
+  if (columns) {
+    ctx.fillStyle = palette.blue;
+    for (const [x, [low, high]] of columns) {
+      const y = velocityY(layout, high);
+      ctx.fillRect(x, y, 1.5, Math.max(2, velocityY(layout, low) - y));
+    }
   }
   const focusedNote = comparisonRole === 'original' ? focus?.before
     : focus?.deleted ? (comparisonRole ? null : focus.before) : focus?.after;
@@ -823,20 +849,20 @@ export function paintRoll(ctx: CanvasRenderingContext2D, layout: RollLayout, sta
     }
   }
   ctx.restore();
+}
 
-  const playhead = tick - clip.start;
-  if (playhead >= start && playhead <= end) {
-    const x = xAt(layout, playhead);
-    if (x >= layout.keyboardWidth && x <= width) {
-      line(ctx, palette.blue, x, RULER_HEIGHT, x, height - 2, 1.6);
-      // 在标尺区域绘制播放头倒三角帽，避免与网格线或选中框混淆
-      ctx.fillStyle = palette.blue;
-      ctx.beginPath();
-      ctx.moveTo(x - 5, RULER_HEIGHT - 7);
-      ctx.lineTo(x + 5, RULER_HEIGHT - 7);
-      ctx.lineTo(x, RULER_HEIGHT);
-      ctx.closePath();
-      ctx.fill();
-    }
+const thumbnails = new WeakMap<Clip['notes'], string>();
+export function notePath(notes: Clip['notes']) {
+  const saved = thumbnails.get(notes);
+  if (saved !== undefined) return saved;
+  let low = 127;
+  let high = 0;
+  for (const note of notes) {
+    low = Math.min(low, note.pitch);
+    high = Math.max(high, note.pitch);
   }
+  const span = Math.max(12, high - low);
+  const path = notes.map(n => `M${n.start} ${17 - Math.round((n.pitch - low) * 16 / span)}h${n.length}`).join('');
+  thumbnails.set(notes, path);
+  return path;
 }

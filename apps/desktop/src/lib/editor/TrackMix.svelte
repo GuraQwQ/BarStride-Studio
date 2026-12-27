@@ -5,9 +5,10 @@
   import LevelMeter from '../ui/LevelMeter.svelte';
   import { hint } from '../ui/hint.svelte';
 
-  let { track, peak, busy, onAct, onMixPreview, compact = false, strip = false }: {
+  let { track, referenceDb, peak, busy, onAct, onMixPreview, compact = false, strip = false }: {
     track: Track;
     peak?: number;
+    referenceDb?: number;
     busy: boolean;
     onAct: (action: StudioAction) => Promise<boolean>;
     onMixPreview: (track: number, mix: Mix) => void;
@@ -92,7 +93,7 @@
 
 <div class="track-mix" class:strip class:compact>
   {#if strip}
-    <select class="write-mode" aria-label="自动化录制模式" use:hint={{ title: '自动化录制模式', detail: 'Read 读取 · Touch 触控写入 · Latch 保持写入' }} bind:value={write} disabled={busy}>
+    <select class="write-mode" class:reading={write==='read'} aria-label="自动化录制模式" use:hint={{ title: '自动化录制模式', detail: 'Read 读取 · Touch 触控写入 · Latch 保持写入' }} bind:value={write} disabled={busy}>
       <option value="read">Read</option><option value="touch">Touch</option><option value="latch">Latch</option>
     </select>
     <div class="strip-pan">
@@ -114,6 +115,13 @@
       />
     </div>
     <div class="strip-fader-area">
+      {#if compact}
+        <div class="references" aria-hidden="true">
+          {#each [0,-6,-12,-18,-24,-36,-48] as mark}
+            <i class:unity={mark===0} style:bottom={(mark+60)*100/66+'%'}></i>
+          {/each}
+        </div>
+      {/if}
       <div class="fader-col">
         <div class="fader-slot">
           <input type="range" class="fader-range" min="-60" max="6" value={shownDb} disabled={busy}
@@ -137,7 +145,7 @@
       <PeakMeter peak={currentPeak} {held} scale={!compact} label="轨道电平" />
     </div>
     <div class="readings mono">
-      <output>{shownDb} dB</output>
+      <output class:changed={referenceDb != null && referenceDb !== shownDb} title={referenceDb == null ? undefined : 'A ' + referenceDb + ' dB · B ' + shownDb + ' dB'}>{shownDb} dB</output>
       <button type="button" class="peak plain" class:limit={held >= 1} onclick={() => held = currentPeak}
         use:hint={{ title: held >= 1 ? '峰值达到满幅' : '峰值保持', detail: '自打开调音台以来的最高读数（dBFS），点击重置' }}
         aria-label="重置轨道峰值保持">{held >= 1 ? '≥0' : held > 0.0000316 ? (20 * Math.log10(held)).toFixed(1) : '−∞'}</button>
@@ -200,7 +208,7 @@
               use:hint={{ title: '独奏 (Solo)', detail: '仅聆听当前独奏轨道' }}
               onclick={() => mix({ solo: !track.mix.solo })}>S</button>
           </div>
-          <div class="inspector-meter" use:hint={{ title: '轨道实时电平', detail: '分段 LED 实时显示轨道输出峰值（绿正常 · 黄预警 · 红削波）' }}>
+          <div class="inspector-meter" use:hint={{ title: '轨道实时电平', detail: '分段 LED 实时显示轨道输出峰值（绿正常 · 黄预警 · 红达满幅）' }}>
             <LevelMeter value={currentPeak} orientation="horizontal" segments={16} label="轨道电平" />
           </div>
         </div>
@@ -258,6 +266,7 @@
   }
   .strip-pan { display: grid; place-items: center; }
   .strip-fader-area {
+    position:relative;
     display: grid;
     grid-template-columns: 28px auto;
     align-items: center;
@@ -278,6 +287,16 @@
   .readings .limit { color: var(--danger); font-weight: 700; }
   .strip .ms-row { width: 100%; }
   .strip.compact { gap: 6px; grid-template-columns:minmax(0,1fr); }
+  .compact .strip-pan :global(.knob-label) { display:none; }
+  .compact .strip-pan :global(.knob-val) { font-size:12px; color:var(--ink); }
+  .compact .strip-fader-area { width:100%; justify-content:center; }
+  .references { position:absolute; inset:7px -4px; pointer-events:none; }
+  .references i { position:absolute; width:100%; border-top:1px solid var(--line); }
+  .references .unity { border-color:var(--line-strong); }
+  .compact .write-mode.reading:not(:hover) { color:var(--subtle); background-color:transparent; border-color:transparent; }
+  .strip .readings output { font-size:12px; font-weight:600; }
+  .strip .readings .changed { color:var(--brand-text); text-decoration:underline; text-underline-offset:3px; }
+  .compact .readings .peak { background:transparent; border-color:transparent; font-size:11.5px; }
   .compact .write-mode { padding-inline:3px; background-image:none; text-align:center; font-size:11px; cursor:pointer; }
   .compact .strip-fader-area { gap:4px; }
   .compact .readings { flex-direction:column; gap:2px; font-size:11px; }

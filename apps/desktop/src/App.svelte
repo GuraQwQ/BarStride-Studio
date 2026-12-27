@@ -1,6 +1,7 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
+  import { playbackDisplay } from './lib/playback.svelte';
   import { Follow, type Take } from './lib/agent/follow.svelte';
   import { agentEvent } from './lib/notifications';
   import { chord, commandIds } from './lib/shortcuts';
@@ -201,7 +202,20 @@
   let mixerInspectorOpen = $state(false);
   let windowWidth = $state(typeof window !== 'undefined' ? window.innerWidth : 1280);
   let editorHeight = $state(600);
-  let arrangementRatio = $state(0.36);
+  const taskHeight = $derived(preferences.musicTask === 'arrange' ? 'arrangeHeight' : 'performHeight');
+  let resizingRatio = $state<number | null>(null);
+  const arrangementRatio = $derived(resizingRatio ?? preferences[taskHeight] / 100);
+  function chooseTask(task: AppPreferences['musicTask']) {
+    if (arrangementDragStart !== null) return;
+    editorLayout = 'split';
+    updatePreferences({ ...preferences, musicTask: task });
+  }
+  function saveSplit() {
+    if (resizingRatio !== null) {
+      updatePreferences({ ...preferences, [taskHeight]: Math.round(resizingRatio * 100) });
+      resizingRatio = null;
+    }
+  }
   let editorLayout = $state<'split' | 'arrangement' | 'roll'>('split');
   const DEFAULT_SIDEBAR_WIDTHS: Readonly<Record<View, number>> = { agent: 280, editor: 312, mixer: 312, diff: 296 };
   const DEFAULT_LOWER_MIXER_HEIGHT = 176;
@@ -313,6 +327,26 @@
   const trackNumber = $derived((snapshot?.project.tracks.findIndex((track) => track.id === selection.track) ?? -1) + 1);
   const candidate = $derived(snapshot?.candidate ?? null);
   const auditionMode = $derived(auditionSource(snapshot?.audition ?? null));
+  const candidateMix = $derived(auditionMode === 'candidate');
+  const fileAudition = $derived(auditionMode === 'difference' || auditionMode === 'reference');
+  const mixLocked = $derived(candidateMix || fileAudition);
+  const displayCandidate = $derived(candidateMix || (!auditionMode && !transport.playing));
+  const arrangementPreview = $derived(candidate?.fresh && displayCandidate
+    ? new Map(candidate.previewTracks.flatMap(track => track.clips.map(clip => [clip.id, clip] as const))) : null);
+  const mixTracks = $derived(fileAudition ? [] : candidateMix ? candidate?.previewTracks ?? [] : projectTracks);
+  const mixMaster = $derived(candidateMix ? candidate?.previewMaster : snapshot?.project);
+  let previewChannel = $state<number | null>(null);
+  const mixSelection = $derived(candidateMix ? previewChannel ?? selection.track : selection.track);
+  const mixTrack = $derived(mixTracks.find(track => track.id === mixSelection) ?? mixTracks[0] ?? null);
+  const mixSource = $derived(fileAudition ? auditionNames[auditionMode!] : candidateMix ? 'B 候选' : 'A 正式工程');
+  const originalGains = $derived(candidateMix ? new Map(projectTracks.map(track => [track.id, track.mix.db])) : null);
+  const allowCompare = $derived(!!candidate?.fresh && candidate.groups.some(g => g.enabled) && transport.deviceReady && !recording && !busy);
+  $effect(() => {
+    if (!candidateMix || !mixTracks.some(t => t.id === previewChannel)) previewChannel = null;
+  });
+  function mixAction(action: StudioAction) {
+    return mixLocked ? Promise.resolve(false) : act(action);
+  }
   let markPulse = $state<'ready' | 'accepted' | null>(null);
   let markTimer: ReturnType<typeof setTimeout>;
   const conversations = $derived(snapshot?.conversations);
@@ -330,7 +364,13 @@
   const activeLoop = $derived(Boolean(snapshot?.loop?.enabled));
   const loopRange = $derived(candidate && auditionConfig ? auditionConfig : activeLoop ? snapshot?.loop ?? null : null);
   const timeline = $derived(snapshot?.project ?? defaultTimeline);
-  const readoutTick = $derived(Math.max(0, transport.tick + 1e-7));
+  const display = playbackDisplay(() => ({
+    transport, timeline, visible: mode.view !== 'mixer',
+    end: (snapshot?.audition?.end ?? (activeLoop ? snapshot?.loop?.end : undefined))
+      ?? snapshot?.project.end ?? 0,
+  }));
+  // 音频按整帧定位，换回 tick 后可能略早于目标小节线。读数和速度点选择与录音起点对齐。
+  const readoutTick = $derived(Math.max(0, Math.round(transport.tick)));
   const activeTiming = $derived(timingAt(readoutTick, timeline));
   const activeTimingTick = $derived('tick' in activeTiming ? activeTiming.tick : 0);
   const displayedPosition = $derived.by(() => {
@@ -348,6 +388,11 @@
     ? (candidate?.previewTracks ?? []).find(t => t.id === follow.current?.track)
         ?? snapshot?.project.tracks.find(t => t.id === follow.current?.track)
     : activeTrack);
+
+  function takeName(take: Take) {
+    const track = candidate?.previewTracks.find(t => t.id === take.track) ?? projectTracks.find(t => t.id === take.track);
+    return [track?.name || take.title, barSpan(take.clip.start, take.clip.start + take.clip.length, timeline)].join(' · ');
+  }
 
   function openTake(take: Take) {
     if (mode.view === 'agent') dock();
@@ -401,6 +446,7 @@
   }
 
   function selectMixTrack(trackId: number) {
+    if (candidateMix) previewChannel = trackId;
     const track = projectTracks.find((item) => item.id === trackId);
     if (!track) return;
     sectionId = null;
@@ -419,11 +465,18 @@
     control?.focus({preventScroll:true});
   }
 
+  async function focusPhrase(id: number, at: number) {
+    await tick();
+    if (rollClip?.id === id) rollEditor?.focusPhrase(at);
+  }
+
   function selectSection(section: Section) {
     if (!snapshot) return;
     sectionId = section.id;
     useSelection = true;
-    void act({ kind: 'seek', tick: barStart(section.startBar, timeline) });
+    const at = barStart(section.startBar, timeline);
+    if (rollClip && at >= rollClip.start && at < rollClip.start + rollClip.length) void focusPhrase(rollClip.id, at);
+    void act({ kind: 'seek', tick: at });
   }
 
   function dock() {
@@ -435,7 +488,7 @@
   function showDiff() {
     if (!candidate) return;
     if (mode.view !== 'diff') {
-      diffClip = selection.clip;
+      diffClip = candidate.groups.some(g => g.clip && g.clip === selection.clip) ? selection.clip : candidate.groups.find(g => g.clip)?.clip ?? null;
       mode.view = 'diff';
       sidebarOpen = true;
     }
@@ -512,6 +565,9 @@
 
   function showSnapshot(next: Snapshot, action?: StudioAction, created?: number | null) {
     const first = snapshot === null;
+    if (!snapshot || next.project.path !== snapshot.project.path) {
+      arrangementCamera = { width:66, fit:next.project.end >= 16 * next.project.barTicks, left:0, top:0 };
+    }
     const previous = snapshot;
     const oldThread = snapshot?.conversations?.activeId;
     const nextThread = next.conversations?.activeId;
@@ -739,7 +795,7 @@
       if (snapshot?.project.path !== next.project.path) {
         picked=[];
         channelBank = {density:'normal',first:null,offset:0,track:null};
-        arrangementCamera = {width:66, fit:false, left:0, top:0};
+        display.paused = false;
         rollViews = new Map();
         rollRange = null;
         selection = { track: null, clip: null, notes: [] };
@@ -778,6 +834,7 @@
       } catch { /* 未启用本地存储时使用默认空轨。 */ }
     }
     if (!snapshot || projectSwitching) return Promise.resolve(false);
+    if (mixLocked && (action.kind === 'mix' || action.kind === 'set_master' || action.kind === 'write_automation')) return Promise.resolve(false);
     if (action.kind === 'send') {
       action = { ...action, asyncQuestions: preferences.asyncQuestions, predictInput: preferences.predictInput, language: preferences.language };
     }
@@ -821,7 +878,7 @@
   }
 
   function previewMix(track: number, mix: Mix) {
-    if (!transport.deviceReady || busy || projectSwitching) return;
+    if (!transport.deviceReady || busy || projectSwitching || mixLocked) return;
     pendingMix = { track, mix };
     scheduleMix();
   }
@@ -832,7 +889,7 @@
       mixTimer = undefined;
       const next = pendingMix;
       pendingMix = null;
-      if (!next) return;
+      if (!next || mixLocked) return;
       mixInFlight = studio.previewMix(next.track, next.mix)
         .catch((cause) => { if (!busy) error = String(cause); })
         .finally(() => { mixInFlight = undefined; scheduleMix(); });
@@ -992,6 +1049,8 @@
     });
     const playing = setInterval(() => { if (transport.playing || transport.countingIn || transport.instrumentPreviewPlaying) void refreshTransport(); }, 33);
     const conversation = setInterval(() => {
+      // WebView2 在逻辑尺寸不变时可能漏发缩放事件。
+      display.ratio = window.devicePixelRatio;
       if (pending && !busy && !projectSwitching && !readingSnapshot) {
         pending = false;
         void refresh();
@@ -1128,7 +1187,7 @@
         break;
       case 'solo': case 'mute':
         if (id === 'solo' && snapshot.audition) action = {kind:'set_audition_solo', enabled: !auditionConfig?.solo};
-        else if (activeTrack && mode.view === 'editor') {
+        else if (!mixLocked && activeTrack && mode.view === 'editor') {
           const flag = id === 'solo' ? 'solo' : 'muted';
           action = { kind: 'mix', track: activeTrack.id, mix: { ...activeTrack.mix, [flag]: !activeTrack.mix[flag] } };
         }
@@ -1202,6 +1261,11 @@
 
   const agentProjectSummary = $derived(snapshot ? {
     name: snapshot.project.name,
+    source: auditionMode ? auditionNames[auditionMode] : '工程',
+    end: Math.max(snapshot.project.end, snapshot.audition?.end ?? (activeLoop ? snapshot.loop?.end ?? 0 : 0), auditionMode === 'candidate' ? candidate?.end ?? 0 : 0),
+    preview: auditionMode === 'candidate' ? candidate?.previewTracks : undefined,
+    audioOnly: auditionMode === 'difference' || auditionMode === 'reference',
+    audition: snapshot.audition,
     bpm: (activeTiming?.bpmTenths ?? snapshot.project.bpmTenths) / 10,
     meter: `${activeTiming?.timeSigNum ?? snapshot.project.timeSigNum}/${activeTiming?.timeSigDen ?? snapshot.project.timeSigDen}`,
     playing: transport.playing || Boolean(snapshot.audition),
@@ -1284,6 +1348,34 @@
 
 <svelte:window bind:innerWidth={windowWidth} onkeydown={shortcut} onpointerdown={closeMenusOnOutsidePointer} />
 
+{#snippet mixSwitch()}
+  {#if candidate && !fileAudition}
+    <div class="mix-source" role="group" aria-label="混音试听来源">
+      <button aria-pressed={!candidateMix} disabled={!allowCompare} use:hint={{title:'试听原版 (A)',shortcut:'Alt+A'}}
+        onclick={() => void act({kind:'audition',candidate:false})}>A 正式工程</button>
+      <button aria-pressed={candidateMix} disabled={!allowCompare} use:hint={{title:'试听候选 (B)',shortcut:'Alt+B'}}
+        onclick={() => void act({kind:'audition',candidate:true})}>B 候选</button>
+      {#if candidateMix}<strong>只读</strong>{/if}
+    </div>
+    {#if candidateMix && mixTrack}
+      {@const base = originalGains?.get(mixTrack.id)}
+      <span class="gain-pair" title={mixTrack.name}><b>{mixTrack.name}</b> <span class="mono">A {base ?? '—'}　B {mixTrack.mix.db} dB</span></span>
+    {/if}
+  {/if}
+{/snippet}
+
+{#snippet audioMonitor()}
+  <div class="file-monitor panel">
+    <strong>{mixSource} · 独立音频</strong>
+    <span>试听期间不使用工程通道推子</span>
+    <div class="monitor-pair">
+      <LevelMeter value={transport.peakLeft} orientation="horizontal" segments={32} label="左声道" />
+      <LevelMeter value={transport.peakRight} orientation="horizontal" segments={32} label="右声道" />
+    </div>
+    <button onclick={() => void act({kind:'stop'})} disabled={busy}>停止试听</button>
+  </div>
+{/snippet}
+
 {#snippet review(inline: boolean)}
   {#if candidate && snapshot}
     {@const multiClipCandidate = new Set(candidate.groups.map(g => g.clip).filter(Boolean)).size > 1}
@@ -1292,12 +1384,13 @@
       modelReview={!foreignCandidate ? snapshot.conversation.candidate_review : null} agentRunning={snapshot.conversation.running || snapshot.conversation.goal?.status === 'running' || Boolean(otherRunning)}
       {inline} comparing={mode.view === 'diff'}
       activeClip={mode.view === 'diff' && multiClipCandidate ? (diffClip ?? candidate.groups.find(g => g.clip)?.clip ?? null) : null}
-      onAct={reviewAction} onLocate={locate} onCompare={showDiff} onRegenerate={foreignCandidate || snapshot.conversation.pendingTask == null ? undefined : regenerate} />
+      onAct={reviewAction} onLocate={locate} onCompare={clip => { showDiff(); if (clip) { diffClip=clip; focus=null; } }}
+      onScope={group => bindAgentScope({kind:'clip', trackId:group.track, clipId:group.clip})} onRegenerate={foreignCandidate || snapshot.conversation.pendingTask == null ? undefined : regenerate} />
   {/if}
 {/snippet}
 {#snippet pendingReview()}{@render review(true)}{/snippet}
 
-<div class="desktop-shell">
+<div class="desktop-shell" class:previewing={candidateMix}>
   <header class="topbar">
     <div class="wordmark">
       <BrandMark size={20} />
@@ -1319,6 +1412,7 @@
       {#if candidate}<button aria-pressed={mode.view === 'diff'} transition:fade={{ duration: motionDuration(150) }} onclick={showDiff}><Icon name="diff" size={12} />候选对比</button>{/if}
     </nav>
     <div class="transport" aria-label="播放控制">
+      {#if auditionMode}<span class="audition-source" aria-live="polite">{mixSource}</span>{/if}
       <div class="transport-deck">
         <button class="icon-btn compact-icon" disabled={busy || !snapshot || recording} aria-label="回到开头"
           use:hint={{ title: '回到开头', detail: '将播放头定位到第 1 小节起点', shortcut: keys.rewind }}
@@ -1460,7 +1554,7 @@
         {#if snapshot?.project.dirty}<i class="dirty-dot" transition:scale={{ duration: motionDuration(150), start: 0.35 }} aria-hidden="true"></i>{/if}
       </button>
       {#if snapshot}
-        <ExportControl bind:this={exportControl} preflight={snapshot.preflight} review={snapshot.candidate?.reviewId} goalReview={!!snapshot.conversation.goal?.review_open}
+        <ExportControl bind:this={exportControl} {projectTracks} {candidate} {candidateMix} preflight={snapshot.preflight} review={snapshot.candidate?.reviewId} goalReview={!!snapshot.conversation.goal?.review_open}
           revision={snapshot.project.revision} bounceTrack={activeTrack?.id} exportJob={snapshot.exportJob} projectName={snapshot.project.name} {timeline}
           projectEnd={snapshot.project.end} loopRange={activeLoop ? snapshot.loop : null}
           bind:exportPath busy={busy || recording} canExport={snapshot.project.end > 0}
@@ -1562,14 +1656,22 @@
           {/key}
         </main>
       {:else if mode.view === 'mixer'}
-        <Mixer bind:bank={channelBank} plugins={snapshot.plugins} pluginInfo={snapshot.pluginInfo} tracks={projectTracks} peaks={trackPeaks} trackId={selection.track} {transport} masterEffects={snapshot.project.masterEffects}
-          masterMixAutomation={snapshot.project.masterMixAutomation} masterDb={snapshot.project.masterDb} parameters={snapshot.pluginParameters} busy={busy || recording} onAct={act} onMixPreview={previewMix} onSelect={selectMixTrack} onInspect={inspectMixTrack} />
+        {#if fileAudition}
+          {@render audioMonitor()}
+        {:else if mixMaster}
+          {#key auditionMode}
+            <Mixer source={mixSwitch} {originalGains} bind:bank={channelBank} plugins={snapshot.plugins} pluginInfo={snapshot.pluginInfo} tracks={mixTracks} peaks={trackPeaks} trackId={mixTrack?.id ?? null} {transport} masterEffects={mixMaster.masterEffects}
+          masterMixAutomation={mixMaster.masterMixAutomation} masterDb={mixMaster.masterDb} parameters={candidateMix ? null : snapshot.pluginParameters} busy={busy || recording || mixLocked} onAct={mixAction} onMixPreview={previewMix} onSelect={selectMixTrack} onInspect={inspectMixTrack} />
+          {/key}
+        {:else}
+          <p role="status">候选已变化，请停止试听后重新选择</p>
+        {/if}
       {:else}
         <main class="editor-main" class:layout-arrangement={editorLayout === 'arrangement'} class:layout-roll={editorLayout === 'roll'} class:with-lower-mixer={lowerMixerOpen}
           bind:clientHeight={editorHeight} style:--arrangement-height={`${arrangementHeight}px`} style:--lower-mixer-height={`${lowerMixerSize}px`}>
           {#if editorLayout !== 'roll'}
             <div class="panel arrangement-dock">
-              <Arrangement bind:this={arrangement} bind:camera={arrangementCamera} {rollRange} bind:picked playing={transport.playing} loopback={snapshot.loopback} assets={snapshot.assets} project={snapshot.project} tracks={projectTracks} peaks={trackPeaks} end={snapshot.project.end} timelineLimit={snapshot.project.timelineEnd} tick={transport.tick} trackId={selection.track} {loopRange} onLoopRange={changeLoopRange}
+              <Arrangement task={preferences.musicTask} onTask={chooseTask} onPhrase={focusPhrase} previewClips={arrangementPreview} {mixLocked} {mixTracks} bind:this={arrangement} bind:camera={arrangementCamera} {rollRange} bind:picked playing={transport.playing} loopback={snapshot.loopback} assets={snapshot.assets} project={snapshot.project} tracks={projectTracks} peaks={trackPeaks} end={snapshot.project.end} timelineLimit={snapshot.project.timelineEnd} tick={transport.tick} trackId={selection.track} {loopRange} onLoopRange={changeLoopRange}
                 {sections} {sectionId} onSection={selectSection} clipId={selection.clip} busy={busy || recording} pluginParameters={snapshot.pluginParameters}
                 {timeline}
                 onSelect={(track, clip) => { sectionId = null; select(track, clip); }} onAct={act} onMixPreview={previewMix} onImport={importMedia}
@@ -1579,13 +1681,14 @@
           {#if editorLayout === 'split'}
             <SplitHandle axis="y" label="调整编排区高度（双击切换专注布局）"
               onDragStart={() => { arrangementDragStart = arrangementRatio; }}
-              onCancel={() => { if (arrangementDragStart !== null) { arrangementRatio = arrangementDragStart; arrangementDragStart = null; } }}
-              onDragEnd={() => { arrangementDragStart = null; }}
+              onCancel={() => { resizingRatio = null; }}
+              onDragEnd={cancelled => { if (!cancelled) saveSplit(); arrangementDragStart = null; }}
               onReset={cycleEditorLayout}
               onDelta={(delta) => {
                 const usable = Math.max(1, editorHeight - lowerMixerHeight);
                 const next = Math.max(arrangementMinimum, Math.min(arrangementLimit, arrangementHeight + delta));
-                arrangementRatio = next / usable;
+                resizingRatio = next / usable;
+                if (arrangementDragStart === null) saveSplit();
               }} />
           {/if}
           {#if editorLayout !== 'arrangement'}
@@ -1600,11 +1703,11 @@
                       {#if follow.choices.length > 1}
                         <select aria-label="候选片段" value={follow.current.clip.id} onchange={event => follow.choose(Number(event.currentTarget.value), openTake)}>
                           {#each follow.choices as take}
-                            <option value={take.clip.id}>#{take.group} · {take.title}</option>
+                            <option value={take.clip.id}>{takeName(take)}</option>
                           {/each}
                         </select>
                       {/if}
-                      <span class="follow-title" title={follow.current.title}>{follow.current.title}</span>
+                      {#if follow.choices.length < 2}<span class="follow-title" title={follow.current.title}>{takeName(follow.current)}</span>{/if}
                       {#if follow.total}<span class="mono">{follow.count}/{follow.total}</span>{/if}
                       {#if follow.paused}<button type="button" class="plain" onclick={resumeFollow}>继续跟随</button>{/if}
                       <button type="button" class="plain" aria-label="返回工程" use:hint={{title:'返回工程',detail:'停止跟随并回到之前的编辑位置'}} onclick={() => follow.stop(true)}><Icon name="back" /></button>
@@ -1618,7 +1721,7 @@
                 {#if follow.choices.length > 1}
                   <select aria-label="候选片段" value={follow.current.clip.id} onchange={event => follow.choose(Number(event.currentTarget.value), openTake)}>
                     {#each follow.choices as take}
-                      <option value={take.clip.id}>#{take.group} · {take.title}</option>
+                      <option value={take.clip.id}>{takeName(take)}</option>
                     {/each}
                   </select>
                 {/if}
@@ -1726,14 +1829,22 @@
               onDragEnd={() => { lowerMixerDragStart = null; }}
               onReset={() => { lowerMixerSize = DEFAULT_LOWER_MIXER_HEIGHT; }}
               onDelta={(delta) => resizeLowerMixer(lowerMixerSize - delta)} />
-            <QuickMixer tracks={projectTracks} peaks={trackPeaks} trackId={selection.track} {transport} masterDb={snapshot.project.masterDb}
-              revision={snapshot.project.revision} plugins={snapshot.plugins} pluginInfo={snapshot.pluginInfo} parameters={snapshot.pluginParameters}
-              busy={busy || recording}
-              onSelect={(track) => { sectionId = null; select(track.id, track.clips[0]?.id ?? null); }}
-              onInspect={(track) => { sectionId = null; select(track.id, track.clips[0]?.id ?? null); showEditor('inspector'); }}
-              onAct={act} onMixPreview={previewMix}
+            {#if fileAudition}
+          {@render audioMonitor()}
+        {:else if mixMaster}
+          {#key auditionMode}
+            <QuickMixer source={mixSwitch} {originalGains} tracks={mixTracks} peaks={trackPeaks} trackId={mixTrack?.id ?? null} {transport} masterDb={mixMaster.masterDb}
+              revision={snapshot.project.revision} plugins={snapshot.plugins} pluginInfo={snapshot.pluginInfo} parameters={candidateMix ? null : snapshot.pluginParameters}
+              busy={busy || recording || mixLocked}
+              onSelect={(track) => selectMixTrack(track.id)}
+              onInspect={(track) => { selectMixTrack(track.id); showEditor('inspector'); sidebarOpen = true; }}
+              onAct={mixAction} onMixPreview={previewMix}
               onOpenMixer={() => { mode.view = 'mixer'; }}
               onClose={() => { lowerMixerOpen = false; }} />
+          {/key}
+        {:else}
+          <p role="status">候选已变化，请停止试听后重新选择</p>
+        {/if}
           {/if}
         </main>
       {/if}
@@ -1783,10 +1894,14 @@
             <div class="inspector-scroll">{@render review(false)}</div>
           {:else if mode.view === 'mixer'}
             <div class="inspector-scroll">
-              {#key activeTrack?.id}
-                <TrackInspector onResources={() => openAppSettings('resources')} track={activeTrack} tracks={projectTracks} peaks={trackPeaks} {trackNumber} plugins={snapshot.plugins} pluginInfo={snapshot.pluginInfo} scanFailures={snapshot.scanFailures} instrumentProfiles={snapshot.instrumentProfiles} parameters={snapshot.pluginParameters}
-                  tick={transport.tick} {timeline} masterDb={snapshot.project.masterDb}
-                  showMix={false} busy={busy || recording} {transport} onAct={act} onMixPreview={previewMix} onInstrumentPreview={controlInstrumentPreview} />
+              {#key (mixTrack?.id ?? 0) + ':' + auditionMode}
+                {#if fileAudition}<p class="file-note">{mixSource} · 独立音频</p>
+                {:else if mixMaster}
+                  {#if candidateMix}<div class="preview-note">B 候选 · 只读</div>{/if}
+                  <TrackInspector onResources={() => openAppSettings('resources')} track={mixTrack} tracks={mixTracks} peaks={trackPeaks} trackNumber={mixTrack ? mixTracks.indexOf(mixTrack) + 1 : 0} plugins={snapshot.plugins} pluginInfo={snapshot.pluginInfo} scanFailures={snapshot.scanFailures} instrumentProfiles={snapshot.instrumentProfiles} parameters={candidateMix ? null : snapshot.pluginParameters}
+                  tick={transport.tick} {timeline} masterDb={mixMaster.masterDb}
+                  showMix={false} busy={busy || recording || mixLocked} {transport} onAct={mixAction} onMixPreview={previewMix} onInstrumentPreview={controlInstrumentPreview} />
+                {/if}
               {/key}
             </div>
           {:else if mode.view === 'editor'}
@@ -1823,10 +1938,14 @@
                       {busy} pending={candidate !== null} onAct={act} />
                   {/key}
                 {:else}
-                  {#key activeTrack?.id}
-                    <TrackInspector onResources={() => openAppSettings('resources')} track={activeTrack} tracks={projectTracks} peaks={trackPeaks} {trackNumber} plugins={snapshot.plugins} pluginInfo={snapshot.pluginInfo} scanFailures={snapshot.scanFailures} instrumentProfiles={snapshot.instrumentProfiles} parameters={snapshot.pluginParameters}
-                      tick={transport.tick} {timeline} masterDb={snapshot.project.masterDb} busy={busy || recording} {transport}
-                      onAct={act} onMixPreview={previewMix} onInstrumentPreview={controlInstrumentPreview} />
+                  {#key (mixTrack?.id ?? 0) + ':' + auditionMode}
+                    {#if fileAudition}<p class="file-note">{mixSource} · 独立音频</p>
+                {:else if mixMaster}
+                  {#if candidateMix}<div class="preview-note">B 候选 · 只读</div>{/if}
+                  <TrackInspector onResources={() => openAppSettings('resources')} track={mixTrack} tracks={mixTracks} peaks={trackPeaks} trackNumber={mixTrack ? mixTracks.indexOf(mixTrack) + 1 : 0} plugins={snapshot.plugins} pluginInfo={snapshot.pluginInfo} scanFailures={snapshot.scanFailures} instrumentProfiles={snapshot.instrumentProfiles} parameters={candidateMix ? null : snapshot.pluginParameters}
+                      tick={transport.tick} {timeline} masterDb={mixMaster.masterDb} busy={busy || recording || mixLocked} {transport}
+                      onAct={mixAction} onMixPreview={previewMix} onInstrumentPreview={controlInstrumentPreview} />
+                {/if}
                   {/key}
                 {/if}
               </div>
@@ -2022,6 +2141,10 @@
       {#if mode.view === 'editor'}
         <div class="status-editor-controls" role="group" aria-label="编辑器布局">
           <span class="tool-sep" aria-hidden="true"></span>
+          {#if editorLayout==='roll'}
+            <button onclick={() => chooseTask('arrange')}>编曲</button>
+            <button onclick={() => chooseTask('perform')}>奏法</button>
+          {/if}
           <div class="seg-group status-layout-seg">
             <button type="button" aria-pressed={editorLayout === 'split'}
               use:hint={{ title: '双栏视图', detail: '同时显示编排区与钢琴卷帘', shortcut: 'Alt+1' }}
@@ -2054,6 +2177,23 @@
 <ToastStack />
 
 <style>
+  .mix-source,.gain-pair,.file-monitor { display:flex; align-items:center; gap:7px; min-width:0; }
+  .mix-source { flex:none; gap:2px; }
+  .mix-source button { padding:2px 8px; min-height:26px; font-size:12px; }
+  .mix-source strong,.preview-note,.audition-source { font-size:12px; color:var(--brand-text); padding:4px 7px; white-space:nowrap; }
+  .gain-pair { overflow:hidden; font-size:12px; }
+  .gain-pair b { max-width:145px; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }
+  .gain-pair .mono { flex:none; color:var(--brand-text); }
+  .desktop-shell.previewing :global(:is(.channel,.master,.qm-body,.inspector) :is(input:disabled,select:disabled,.knob-cell.disabled)) { opacity:.9; cursor:default; }
+  .preview-note { margin:8px 12px 0; background:var(--selection); }
+  .file-monitor { justify-content:center; flex-wrap:wrap; gap:12px; color:var(--subtle); }
+  .file-monitor strong { color:var(--ink); }
+  .monitor-pair { display:grid; flex:0 1 270px; gap:3px; }
+  @media (min-width:1121px) and (max-width:1350px) {
+    :global(html[lang=en]) .topbar .switcher button { padding-inline:5px; gap:3px; }
+    :global(html[lang=en]) .topbar .switcher button :global(svg) { display:none; }
+    .topbar .file-controls { flex:none; }
+  }
   .desktop-shell { height: 100dvh; display: grid; grid-template-columns: minmax(0,1fr); grid-template-rows: auto minmax(0, 1fr) auto; }
   .topbar { position: relative; z-index: 20; display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; min-height: 44px; padding: 5px 12px; background: var(--glass); backdrop-filter: blur(12px); border-bottom: 1px solid var(--line-soft); }
   .topbar > :global(button),
@@ -2177,10 +2317,16 @@
   .record-keyboard-btn { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; text-align: left; }
   .record-keyboard-btn small { color: var(--subtle); font-size: 11px; }
   .record-keyboard-btn[aria-pressed="true"] small { color: var(--brand-text); }
+  @media (min-width:1121px) and (max-width:1430px) {
+    .topbar .switcher button { padding-inline:7px; }
+    .topbar .transport,.topbar .file-controls { gap:3px; padding-left:4px; }
+    .topbar .audition-source { font-size:11px; padding-inline:2px; }
+    .topbar .lcd-cell { padding-inline:6px; }
+  }
   @media (max-width: 1310px) {
     .wordmark span { display: none; }
     .topbar { gap: 5px; padding-inline: 8px; }
-    .topbar :global(.project-trigger) { max-width: 134px; }
+    .topbar :global(.project-trigger) { max-width: 122px; }
   }
   @media (max-width: 1120px) {
     .transport { order: 1; flex-basis: 100%; padding-left: 0; border-left: 0; justify-content: center; }

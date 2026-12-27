@@ -19,7 +19,8 @@
     onCompare: () => void;
   } = $props();
 
-  const canApply = $derived(!busy && candidate.fresh && candidate.groups.some((group) => group.enabled));
+  const included = $derived(candidate.groups.filter(g => g.enabled).length);
+  const canApply = $derived(!busy && candidate.fresh && included > 0);
   const canAudition = $derived(canApply && transport.deviceReady);
   const source = $derived(auditionSource(audition));
 </script>
@@ -30,7 +31,7 @@
       <BrandMark agent size={20} {audition} {transport} />
       {#if source === 'difference'}<span class="status-chip" role="status">{transport.playing ? '正在试听差分' : '差分已暂停'}</span>{/if}
     {/if}
-    <strong>{barSpan(candidate.start, candidate.end, timeline)} · {candidate.groups.length} 组改动</strong>
+    <strong>{barSpan(candidate.start, candidate.end, timeline)} · 已选 {included}/{candidate.groups.length} 组</strong>
     {#if !candidate.fresh}<span class="status-chip warning">需复核</span>{/if}
     {#if controls}{@render controls()}{/if}
   </div>
@@ -72,7 +73,7 @@
     <button type="button" class="primary act-btn" disabled={!canApply}
       use:hint={{ title: '应用修改', detail: '将勾选的候选改动整体提交到正式工程（可一键撤销）' }}
       onclick={() => onAct({ kind: 'accept' })}>
-      <Icon name="check" size={13} />应用修改
+      <Icon name="check" size={13} />应用 {included} 组
     </button>
   </div>
 </section>

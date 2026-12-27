@@ -7,7 +7,7 @@
     | 'clip-add' | 'lock' | 'unlock' | 'automation' | 'magnet' | 'scissors'
     | 'pencil' | 'cursor' | 'music-note' | 'octave-down' | 'octave-up' | 'fit'
     | 'eye' | 'chat-dock' | 'instrument' | 'library' | 'plug' | 'snowflake'
-    | 'team' | 'layers' | 'chords' | 'offbeat' | 'shorter' | 'taller' | 'back' | 'copy' | 'media' | 'organize'
+    | 'follow' | 'team' | 'layers' | 'chords' | 'offbeat' | 'shorter' | 'taller' | 'back' | 'copy' | 'media' | 'organize'
     | 'power' | 'trash' | 'sparkle' | 'minus' | 'check' | 'diff';
 </script>
 
@@ -28,7 +28,10 @@
   class={`studio-icon ${className}`.trim()}
   aria-hidden="true"
 >
-  {#if name === 'team'}
+  {#if name === 'follow'}
+    <path d="M2 3h5L4.5 6zM4.5 6v8" stroke="currentColor" stroke-width={strokeWidth} fill="currentColor" stroke-linejoin="round"/>
+    <path d="M7 9h7m-3-3 3 3-3 3" stroke="currentColor" stroke-width={strokeWidth} stroke-linecap="round" stroke-linejoin="round"/>
+  {:else if name === 'team'}
     <g stroke="currentColor" stroke-width={strokeWidth} stroke-linecap="round" stroke-linejoin="round">
       <circle cx="6.6" cy="5" r="2.5"/><path d="M1.9 13.2c.1-2.6 1.9-4.1 4.7-4.1s4.6 1.5 4.7 4.1M11 2.9a2.3 2.3 0 0 1 .1 4.4m1.2 2a4.2 4.2 0 0 1 2.1 3.7"/>
     </g>

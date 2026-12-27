@@ -154,7 +154,7 @@
   .send-range { width: 100%; min-width: 0; margin: 0; }
   .send-item select { width: 100%; min-width: 0; min-height: 24px; font-size: 11.5px; padding: 1px 22px 1px 6px; background-position: right 10px center, right 6px center; }
   .strip { border-top: 1px solid var(--line); padding-top: 8px; }
-  .strip .field-caption { font-size: 10.5px; }
+  .strip .field-caption { font-size: 11.5px; }
   .strip .output select { min-height: 24px; padding: 1px 22px 1px 6px; font-size: 11.5px; background-position: right 10px center, right 6px center; }
   .strip .send { flex-wrap: wrap; }
   .strip .send select { flex-basis: 100%; }

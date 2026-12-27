@@ -5,7 +5,8 @@
   import Icon from './ui/Icon.svelte';
   import { hint } from './ui/hint.svelte';
 
-  let { preflight, review, goalReview, revision, bounceTrack, exportJob, exportPath = $bindable(), projectName, timeline, projectEnd = 0, loopRange = null, busy, canExport, canExportMidi, onAct, error }: {
+  let { projectTracks, candidate, candidateMix, preflight, review, goalReview, revision, bounceTrack, exportJob, exportPath = $bindable(), projectName, timeline, projectEnd = 0, loopRange = null, busy, canExport, canExportMidi, onAct, error }: {
+    projectTracks: Snapshot['project']['tracks']; candidate: Snapshot['candidate']; candidateMix: boolean;
     preflight:Snapshot['preflight'];review?:string|null;goalReview:boolean;revision:number;
     bounceTrack?: number; exportJob: Snapshot['exportJob']; exportPath: string; projectName: string; timeline: Timeline;
     projectEnd?: number; loopRange?: { start: number; end: number } | null;
@@ -16,6 +17,33 @@
   let openedReview=$state<string|null>();
   let openedRevision=$state(0);
   let overwrite = $state(false);
+  let preview = $state(false);
+  let previewFile = $state('');
+  let previewFolder = $state('');
+  const expired = $derived(preview && (!openedReview || !candidate?.fresh || !candidate.groups.some(group => group.enabled)
+    || openedReview !== review || revision !== openedRevision));
+  const receipt = $derived(preview ? !!openedReview && exportJob?.preview_review_id === openedReview : !exportJob?.preview_review_id);
+  const content = $derived.by(() => {
+    const tracks = preview ? candidate?.previewTracks ?? [] : projectTracks;
+    let notes = 0, audio = 0, end = 0;
+    for (const track of tracks) for (const clip of track.clips) {
+      if (clip.audio) audio++;
+      notes += clip.notes.length;
+      end = Math.max(end, clip.start + clip.length);
+    }
+    return { notes, audio, end };
+  });
+  const sourceEnd = $derived(preview ? content.end : projectEnd);
+  function setSource(candidateFile: boolean) {
+    if (candidateFile === preview || choosing || exportJob?.running) return;
+    preview = candidateFile;
+    overwrite = selection = false;
+    exactLoop = null;
+    checked = pickerError = '';
+    if (preview && format === 'midi') format = 'wav';
+    firstBar = 1;
+    lastBar = finalBar;
+  }
 
   let format = $state<'wav' | 'midi' | 'stems'>('wav');
   let stemsDirectory = $state('');
@@ -29,6 +57,7 @@
     codec = next;
     overwrite = false;
     if (next === 'flac' && depth === 32) depth = 24;
+    if (previewFile) previewFile = previewFile.replace(/\.(?:wav|flac)$/i, '') + '.' + next;
     if (exportPath) exportPath = exportPath.replace(/\.(?:wav|flac)$/i, '') + '.' + next;
   }
   let depth = $state(24);
@@ -49,14 +78,23 @@
   ] as const;
   const exportingMidi = $derived(format === 'midi');
   const exportingStems = $derived(format === 'stems');
-  const path = $derived(exportingMidi ? midiPath : exportingStems ? stemsDirectory : exportPath);
+  const path = $derived(exportingMidi ? midiPath : exportingStems
+    ? (preview ? previewFolder : stemsDirectory) : (preview ? previewFile : exportPath));
+  function changePath(next: string) {
+    if (exportingMidi) midiPath = next;
+    else if (exportingStems) {
+      if (preview) previewFolder = next;
+      else stemsDirectory = next;
+    } else if (preview) previewFile = next;
+    else exportPath = next;
+  }
   let exactLoop = $state<{ start: number; end: number } | null>(null);
-  const finalBar = $derived(barNumber(Math.max(0, projectEnd - 1), timeline));
+  const finalBar = $derived(barNumber(Math.max(0, sourceEnd - 1), timeline));
   const startTick = $derived(exactLoop?.start ?? barStart(firstBar, timeline));
-  const endTick = $derived(exactLoop?.end ?? Math.min(projectEnd, barStart(lastBar + 1, timeline)));
+  const endTick = $derived(exactLoop?.end ?? Math.min(sourceEnd, barStart(lastBar + 1, timeline)));
   const invalidRange = $derived(selection && !exportingMidi && !(
     Number.isInteger(firstBar) && Number.isInteger(lastBar) && firstBar >= 1 && lastBar >= firstBar &&
-    lastBar <= finalBar && startTick >= 0 && startTick < endTick && endTick <= projectEnd));
+    lastBar <= finalBar && startTick >= 0 && startTick < endTick && endTick <= sourceEnd));
 
   function displayPath(raw: string) {
     if (raw.startsWith('\\\\?\\UNC\\')) return `\\\\${raw.slice(8)}`;
@@ -66,14 +104,19 @@
   export function show() {
     openedReview=review;
     openedRevision=revision;
+    preview = !!review && (candidateMix || !!exportJob?.running && exportJob.preview_review_id === review);
+    selection = false;
     format = 'wav';
     codec = /\.flac$/i.test(exportPath) ? 'flac' : 'wav';
     if (codec === 'flac' && depth === 32) depth = 24;
     overwrite = false;
     exportPath = displayPath(exportPath);
+    const base = exportPath.replace(/\.(?:wav|flac)$/i, '');
+    previewFile = base ? base + '-' + t('候选试听') + '.' + codec : '';
+    previewFolder = base ? base + '-' + t('候选分轨') : '';
     midiPath = exportPath.replace(/(?:\.[^\\/.]+)?$/, '.mid');
     midiExported = pickerError = '';
-    if (loopRange && loopRange.end > loopRange.start) {
+    if (!preview && loopRange && loopRange.end > loopRange.start) {
       applyLoopRange();
     } else {
       firstBar = 1;
@@ -98,9 +141,8 @@
       const folder = await studio.chooseStemsDirectory();
       if (!folder) return;
       const base = displayPath(folder).replace(/[\\/]+$/, '');
-      if (exportingStems) stemsDirectory = `${base}\\${projectName}-分轨`;
-      else if (exportingMidi) midiPath = `${base}\\${projectName}.mid`;
-      else exportPath = `${base}\\${projectName}.${codec}`;
+      const name = projectName + (preview ? '-' + t('候选试听') : '');
+      changePath(base + '\\' + name + (exportingStems ? '-' + t('分轨') : exportingMidi ? '.mid' : '.' + codec));
     } catch (cause) {
       pickerError = String(cause);
     } finally {
@@ -125,7 +167,14 @@
   const remedies: Record<string,string> = { retry_read:'关闭占用程序后重试', restore_folder:'恢复素材', refresh_assets:'刷新素材', restore_plugin:'授权插件槽', relink_plugin:'重定位插件', install:'安装音色包' };
   async function start(deliver=false) {
     const target = path.trim().replace(/^"(.*)"$/, '$1');
-    if (!target || invalidRange) return;
+    if (!target || invalidRange || busy || choosing || exportJob?.running || (exportingStems && !taps.length)) return;
+    if (preview) {
+      if (expired || !openedReview || deliver || exportingMidi) return;
+      await onAct({kind:'start_candidate_preview', path:target, review_id:openedReview, revision:openedRevision,
+        stems:exportingStems, spec:{...settings(),stems:exportingStems?taps:[]}});
+      return;
+    }
+    if (!deliver && (exportingMidi ? !canExportMidi : !canExport)) return;
     if (format === 'midi') {
       midiExported = '';
       if (await onAct({ kind: 'export_midi', path: target, overwrite })) midiExported = target;
@@ -152,17 +201,37 @@
 <dialog bind:this={dialog} class="studio-dialog" aria-labelledby="export-title">
   <header class="section-heading"><h2 id="export-title">导出文件</h2><form method="dialog"><button>关闭</button></form></header>
   <form class="export-form" onsubmit={event => { event.preventDefault(); void start(); }}>
+    {#if openedReview}
+      <div class="source-select seg-group" role="group" aria-label="导出来源">
+        <button type="button" disabled={busy || choosing || exportJob?.running} aria-pressed={!preview} onclick={() => setSource(false)}>A 正式工程</button>
+        <button type="button" disabled={busy || choosing || exportJob?.running} aria-pressed={preview} onclick={() => setSource(true)}>B 候选试听</button>
+      </div>
+      <div class="source-info" role="status" class:empty={expired || !content.notes && !content.audio}>
+        {#if expired}
+          候选或工程已变化，请重新打开导出窗口
+        {:else}
+          <strong>{preview ? t('候选试听') : t('正式工程')} · {content.notes} {t('音符')} · {content.audio} {t('音频片段')}</strong>
+          {#if preview}
+            <span>{exportingStems ? t('生成待审总混和分轨，不采纳改动。请另选新目录。') : t('生成独立试听文件，不采纳候选，不覆盖原文件')}</span>
+          {:else if !content.notes && !content.audio}
+            <span>工程没有音符或音频片段。要听见待审改动，请选择候选试听。</span>
+          {:else}
+            <span>仅导出已写入工程的内容，不含待审改动</span>
+          {/if}
+        {/if}
+      </div>
+    {/if}
     <div class="format-bar" role="group" aria-label="导出格式">
       <div class="seg-group">
-        <button type="button" aria-pressed={format === 'wav'} disabled={busy || exportJob?.running}
+        <button type="button" aria-pressed={format === 'wav'} disabled={busy || choosing || exportJob?.running}
           onclick={() => { format = 'wav'; overwrite = false; }}>
           <Icon name="audio" size={13} /> 立体声
         </button>
-        <button type="button" aria-pressed={format === 'midi'} disabled={busy || exportJob?.running || !canExportMidi}
+        <button type="button" aria-pressed={format === 'midi'} disabled={preview || busy || choosing || exportJob?.running || !canExportMidi}
           onclick={() => { format = 'midi'; overwrite = false; }}>
           <Icon name="midi" size={13} /> 标准 MIDI
         </button>
-        <button type="button" aria-pressed={format === 'stems'} disabled={busy || exportJob?.running}
+        <button type="button" aria-pressed={format === 'stems'} disabled={busy || choosing || exportJob?.running}
           onclick={() => { format = 'stems'; overwrite = false; }}>
           <Icon name="bus" size={13} /> 分轨
         </button>
@@ -177,14 +246,14 @@
       </div>
     {:else if exportingStems}
       <div class="path-row">
-        <label>分轨文件夹 <input bind:value={stemsDirectory} spellcheck="false" placeholder="输入新建文件夹的完整路径" disabled={busy || exportJob?.running} required /></label>
+        <label>分轨文件夹 <input value={path} oninput={event => changePath(event.currentTarget.value)} spellcheck="false" placeholder="输入新建文件夹的完整路径" disabled={busy || choosing || exportJob?.running} required /></label>
         <button type="button" class="dir-icon-btn" aria-label="选择目录" disabled={busy || choosing || exportJob?.running}
           use:hint={{ title: '选择导出目录', detail: '选择存放多轨分轨音频 的父文件夹' }}
           onclick={() => void chooseDirectory()}><Icon name="folder" size={14} /></button>
       </div>
     {:else}
       <div class="path-row">
-        <label>{codec.toUpperCase()} 路径 <input bind:value={exportPath} spellcheck="false" placeholder={`输入 .${codec} 完整路径`} disabled={exportJob?.running} required /></label>
+        <label>{codec.toUpperCase()} 路径 <input value={path} oninput={event => changePath(event.currentTarget.value)} spellcheck="false" placeholder={`输入 .${codec} 完整路径`} disabled={exportJob?.running} required /></label>
         <button type="button" class="dir-icon-btn" aria-label="选择目录" disabled={busy || choosing || exportJob?.running}
           use:hint={{ title: '选择导出目录', detail: '打开系统目录选择器并自动填入音频文件路径' }}
           onclick={() => void chooseDirectory()}><Icon name="folder" size={14} /></button>
@@ -194,7 +263,7 @@
       <small class="output-name mono" title={path}>{path.split(/[\\/]/).filter(Boolean).at(-1)}</small>
     {/if}
     {#if !exportingMidi}
-      <fieldset disabled={busy || exportJob?.running}>
+      <fieldset disabled={busy || choosing || exportJob?.running}>
         <legend>音频质量</legend>
         <div>
           <label>格式 <select value={codec} onchange={e => setCodec(e.currentTarget.value === 'flac' ? 'flac' : 'wav')}>
@@ -245,10 +314,10 @@
         {/if}
       </fieldset>
     {/if}
-    {#if !exportingStems}<label class="check"><input type="checkbox" bind:checked={overwrite} disabled={exportJob?.running} /> 允许覆盖同名文件{exportingMidi ? '' : '与清单'}</label>{/if}
-    {#if !exportingMidi && !exportJob?.running}
+    {#if !preview && !exportingStems}<label class="check"><input type="checkbox" bind:checked={overwrite} disabled={exportJob?.running} /> 允许覆盖同名文件{exportingMidi ? '' : '与清单'}</label>{/if}
+    {#if !preview && !exportingMidi && !exportJob?.running}
       <button type="button" disabled={busy || invalidRange || (exportingStems && !taps.length)} onclick={check}>检查正式工程依赖</button>
-      {#if preflight && (preflight.review_id ? preflight.review_id===review : checked===fingerprint)}
+      {#if preflight && (preflight.review_id ? preflight.review_id===review && goalReview : checked===fingerprint)}
         <div role="status">
           {#if preflight.review_id}<p>本次候选交付预检 · 未采纳</p>{/if}
           <strong>{preflight.ready?'未发现阻断项':'请先处理导出依赖'}</strong>
@@ -269,14 +338,14 @@
       {#if pickerError || error}<p class="error-text" role="alert">{pickerError || error}</p>
       {:else if exportingMidi}
         {#if midiExported}<p class="success-text" role="status">已导出 {midiExported}</p>{/if}
-      {:else if exportJob?.error}<p class="error-text" role="alert">{exportJob.error}</p>
-      {:else if exportJob && exportJob.progress >= 1}
+      {:else if receipt && exportJob?.error}<p class="error-text" role="alert">{exportJob.error}</p>
+      {:else if receipt && exportJob && exportJob.progress >= 1}
         <p class="success-text" role="status">{exportJob.bounce_clip ? `已并轨到静音新轨 · 片段 #${exportJob.bounce_clip}` : '已导出 ' + exportJob.path}</p>
         {#if exportJob.reused_files}<p>实际渲染 {exportJob.rendered_files} · 同批复用 {exportJob.reused_files}</p>{/if}
         {#if exportJob.manifest}<p>清单 {exportJob.manifest}</p>{/if}
         {#each exportJob.warnings ?? [] as warning}<p>{warning}</p>{/each}
       {/if}
-      {#if format === 'wav' && codec === 'wav' && bounceTrack}
+      {#if !preview && format === 'wav' && codec === 'wav' && bounceTrack}
         <div>
           <button type="button" disabled={busy || !canExport || invalidRange || (tail === 'fixed' && (!Number.isInteger(duration) || duration < 1 || duration > 60000))}
             onclick={() => bounceTrack && void onAct({kind:'bounce_track',track:bounceTrack,spec:{
@@ -287,23 +356,25 @@
           <small>按当前范围和尾音生成静音新轨。含轨道效果与推子，不经过发送与主输出效果链，保留原轨。</small>
         </div>
       {/if}
-      {#if (format === 'wav' || exportingStems) && openedReview}
-        <p>{exportingStems ? t('生成待审总混和分轨，不采纳改动。请另选新目录。') : t('试听文件使用当前候选，不采纳改动。请另选新文件名。')}</p>
-        <button type="button" disabled={busy || choosing || invalidRange || !path.trim() || (exportingStems && !taps.length) || review!==openedReview || revision!==openedRevision}
-          onclick={()=>openedReview && void onAct({kind:'start_candidate_preview',path:path.trim(),review_id:openedReview,revision:openedRevision,stems:exportingStems,spec:{...settings(),stems:exportingStems?taps:[]}})}>导出候选试听</button>
-      {/if}
-      {#if exportingStems && openedReview && goalReview}
+      {#if !preview && exportingStems && openedReview && goalReview}
         <p>采纳后会保存正式工程并导出带主链的总混及分轨。若导出失败，已采纳的修订仍保留。</p>
         <button type="button" disabled={busy || choosing || invalidRange || !path.trim() || !taps.length || review!==openedReview || revision!==openedRevision}
           onclick={()=>void start(true)}>确认采纳当前 Goal 并交付</button>
       {/if}
-      <button class="primary" type="submit" disabled={busy || choosing || !(exportingMidi ? canExportMidi : canExport) || invalidRange || !path.trim() || (exportingStems && !taps.length)}>开始导出</button>
+      <button class="primary" type="submit" disabled={busy || choosing || (preview ? expired : !(exportingMidi ? canExportMidi : canExport)) || invalidRange || !path.trim() || (exportingStems && !taps.length)}>
+        {preview ? t('导出候选试听') : exportingMidi ? t('导出正式 MIDI') : t('导出正式工程')}
+      </button>
     {/if}
   </form>
 </dialog>
 
 <style>
   .export-trigger { display: inline-flex; align-items: center; justify-content: center; gap: 5px; }
+  .source-select button { flex:1; min-height:30px; }
+  .source-info { display:grid; gap:4px; font-size:12px; background:var(--canvas); padding:9px 12px; border-radius:5px; color:var(--subtle); }
+  .source-info strong { font-size:13px; color:var(--ink); }
+  .source-info.empty { color:var(--warning); }
+  .export-form > .primary { justify-self:end; min-width:148px; min-height:32px; }
   .format-bar { display: flex; align-items: center; }
   .format-bar .seg-group { width: 100%; }
   .format-bar .seg-group > button { flex: 1 1 0; min-height: 28px; }

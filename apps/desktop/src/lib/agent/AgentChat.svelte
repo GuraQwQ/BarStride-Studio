@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { useDisplay } from '../playback.svelte';
   import { t, assistText } from '../i18n.svelte';
   import { onDestroy, tick as afterUpdate } from 'svelte';
   import { cubicOut } from 'svelte/easing';
@@ -24,7 +25,7 @@
 
   type Anchor = NonNullable<Entry['target']>;
   type ScopeTarget = { kind: 'section'; sectionId: number } | { kind: 'clip'; trackId: number; clipId: number } | { kind: 'project' };
-  type ProjectSummary = { name: string; bpm: number; meter: string; playing: boolean; canPlay: boolean };
+  type ProjectSummary = { name: string; source: string; end: number; preview?: Track[]; audioOnly: boolean; audition: { start:number; end:number } | null; bpm: number; meter: string; playing: boolean; canPlay: boolean };
   let { language = 'zh-CN', predictInput = false, showStarterPrompts = false, paletteShortcut = 'Ctrl+K', recoverable = false,
     conversation, clip, protectedTarget, trackNumber, tracks = [], profiles=[], section, sections, canCreate, pending, busy, timeline, selectedIds, docked = false,
     draft = $bindable(), useSelection = $bindable(), knownClips, agentSelection, agentConnections, review,
@@ -106,6 +107,23 @@
   const isEmptyProject = $derived(tracks.length === 0);
   const starterCards = $derived(isEmptyProject ? emptyStarterCards : existingStarterCards);
 
+  const display = useDisplay();
+  const overviewTracks = $derived(projectSummary?.audioOnly ? null : projectSummary?.preview ?? tracks);
+  const duration = $derived(projectSummary?.end ?? 0);
+  // 每格统计实际起音与音频片段覆盖，避免把音符密度误作输出电平。
+  const overview = $derived.by(() => {
+    if (docked || !duration || !overviewTracks) return '';
+    const bins = new Uint32Array(80);
+    const index = (at: number) => Math.min(bins.length - 1, Math.floor(at * bins.length / duration));
+    for (const track of overviewTracks) for (const part of track.clips) {
+      if (part.audio) {
+        for (let i = index(part.start); i <= index(part.start + part.length - 1); i++) bins[i]++;
+      } else for (const note of part.notes) bins[index(part.start + note.start)]++;
+    }
+    const max = Math.max(1, ...bins);
+    return Array.from(bins, (value, i) => value ? `M${i * 2 + 1} 20v-${Math.ceil(19 * Math.sqrt(value/max))}` : '').join('');
+  });
+
   type Turn = { id: number; pass?: number; request: Entry | null; entries: Entry[] };
   const turns = $derived.by(() => {
     const grouped: Turn[] = [];
@@ -127,10 +145,10 @@
         grouped.push(latest);
         return;
       }
-      const turn = (entry.task == null ? null : byTask.get(entry.task)) ?? latest;
+      const pass = entry.task == null ? undefined : passes.get(entry.task);
+      const turn = pass ? null : (entry.task == null ? null : byTask.get(entry.task)) ?? latest;
       if (turn) turn.entries.push(entry);
       else {
-        const pass = entry.task == null ? undefined : passes.get(entry.task);
         const tail = grouped.at(-1);
         if (tail && !tail.request && tail.pass === pass && entry.role === 'activity'
             && tail.entries.at(-1)?.role === 'activity') tail.entries.push(entry);
@@ -139,6 +157,9 @@
     });
     return grouped;
   });
+  let historyMode = $state(false);
+  const showWork = $derived(!docked && pending && !!review && !historyMode && !conversation.question && !conversation.recovery);
+  $effect(() => { if (!pending) historyMode = false; });
   const reviewTurn = $derived(pending ? turns.find(turn => turn.id === conversation.pendingTask)?.id ?? null : null);
   const selectedConnection = $derived(agentConnections.connections.find(connection => connection.id === agentSelection.connection)
     ?? agentConnections.connections.find(connection => connection.id === agentConnections.defaultConnection));
@@ -893,6 +914,29 @@
         <h1 title={activeThread?.title}>{activeThread?.title ?? '制作对话'}</h1>
         <span class="heading-meta">{activeThread?.scopeHint || (scope ? describe(scope) : '整个工程')}</span>
       </div>
+      {#if pending && review && !conversation.question && !conversation.recovery}
+        <div class="seg-group review-tabs" role="group" aria-label="会话视图">
+          <button aria-pressed={showWork} onclick={() => historyMode=false}>候选作品</button>
+          <button aria-pressed={!showWork} onclick={() => historyMode=true}>制作记录</button>
+        </div>
+      {/if}
+      {#if projectSummary && duration > 0 && (overview || projectSummary.audition || display.playing)}
+        <button type="button" class="song-position" class:playing={display.playing} onclick={onEditor}
+          aria-label={t(projectSummary.source) + ' · ' + t('从播放位置概览打开编辑器')}
+          use:hint={{title:'播放位置', detail:projectSummary.audioOnly ? '显示试听范围，点击打开编辑器' : '显示起音分布与音频片段，点击打开编辑器'}}>
+          <span>{t(projectSummary.source)}</span>
+          <svg width="160" height="20" viewBox="0 0 160 20" aria-hidden="true">
+            <path d="M0 19.5H160M40 0v20M80 0v20M120 0v20" stroke="var(--line)" />
+            {#if projectSummary.audition}
+              {@const range = projectSummary.audition}
+              <rect x={160 * range.start / duration} width={160 * (range.end - range.start) / duration}
+                height="20" fill="currentColor" opacity=".16"/>
+            {/if}
+            <path class="onsets" d={overview} stroke="currentColor" stroke-width="1.35"/>
+            <path d="M1 0v20" transform={'translate(' + 158 * Math.min(1, Math.max(0, display.tick / duration)) + ' 0)'} stroke="var(--ink)" stroke-width="1.6"/>
+          </svg>
+        </button>
+      {/if}
       {#if onPalette}
         <button type="button" class="palette-trigger" title="打开全局命令面板" onclick={onPalette}>
           <span>命令</span>
@@ -902,7 +946,8 @@
     </header>
   {/if}
   <div class="conversation-region">
-    <div class="conversation-scroll" bind:this={history}
+    {#if showWork && review}<div class="review-work">{@render review()}</div>{/if}
+    <div class="conversation-scroll" hidden={showWork} bind:this={history}
       onwheel={() => { smoothScrollingToBottom = false; }}
       onscroll={({ currentTarget }) => handleHistoryScroll(currentTarget)}>
       <div class="chat-column" class:empty-column={turns.length === 0 && !pending && !docked}>
@@ -965,7 +1010,7 @@
         {#each turns as turn, turnIndex (turn.id)}
           {@const steps = turn.entries.filter((entry) => entry.role === 'activity' || entry.role === 'error')}
           {@const isActiveTurn = running && turnIndex === turns.length - 1}
-          <article class="turn">
+          <article class="turn" class:team-turn={!!turn.pass}>
             {#if turn.request}
               <div class="user-block">
                 <div class="user-message">
@@ -989,7 +1034,13 @@
             {/if}
             {#if steps.length}
               <details class="step-details" open={isActiveTurn}>
-                <summary>{#if turn.pass}<span class="pass-label">{t('协作轮次')} {turn.pass}</span>{/if}{isActiveTurn ? `正在执行 · ${steps.length} 个步骤` : `已完成 ${steps.length} 个步骤`}{steps.some((step) => step.role === 'error') ? ' · 有错误' : ''}</summary>
+                <summary>
+                  {#if turn.pass}
+                    {@const pass = conversation.team?.pass_usage[turn.pass - 1]}
+                    <span class="pass-index mono">{String(turn.pass).padStart(2,'0')}</span>
+                    <span class="pass-label" title={pass?.title ?? undefined}>{pass?.title || (pass?.kind === 'start' ? t('初次协作') : t('协作轮次'))}</span>
+                  {/if}
+                  {isActiveTurn ? `正在执行 · ${steps.length} 个步骤` : `已完成 ${steps.length} 个步骤`}{steps.some((step) => step.role === 'error') ? ' · 有错误' : ''}</summary>
                 <ol class="step-timeline">
                   {#each steps as step, stepIndex}
                     {@const isStepActive = isActiveTurn && stepIndex === steps.length - 1 && step.role !== 'error'}
@@ -1042,7 +1093,8 @@
               </div>
             {/each}
             {#if turn.id === reviewTurn}
-              {#if !docked && review}{@render review()}
+              {#if !docked && review && !conversation.question && !conversation.recovery}
+                <button class="review-link" onclick={() => historyMode=false}>查看待审作品</button>
               {:else}<button class="review-link" onclick={onReview}>审查这组候选</button>{/if}
             {/if}
           </article>
@@ -1052,7 +1104,8 @@
         {/if}
         {#if pending && reviewTurn === null}
           <div class="turn">
-            {#if !docked && review}{@render review()}
+            {#if !docked && review && !conversation.question && !conversation.recovery}
+                <button class="review-link" onclick={() => historyMode=false}>查看待审作品</button>
             {:else}<button class="review-link" onclick={onReview}>审查这组候选</button>{/if}
           </div>
         {/if}
@@ -1088,7 +1141,7 @@
         {/if}
       </div>
     </div>
-    {#if !atBottom}
+    {#if !atBottom && !showWork}
       <button type="button" class="newest" transition:fly={{ y: 8, duration: motionDuration(150), easing: cubicOut }} onclick={() => newest(true)}>回到最新</button>
     {/if}
   </div>
@@ -1406,6 +1459,9 @@
   .palette-trigger { flex-shrink: 0; display: inline-flex; align-items: center; gap: 6px; min-height: 26px; padding: 2px 8px; font-size: 12px; color: var(--subtle); background: transparent; border-color: transparent; }
   .palette-trigger:hover:enabled { color: var(--ink); background: var(--canvas); border-color: transparent; }
   .palette-trigger kbd { font-size: 10.5px; color: var(--subtle); background: var(--canvas); border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; }
+  .review-tabs { flex:none; }
+  .review-tabs button { min-height:28px; padding-inline:9px; }
+  .review-work { position:absolute; inset:0; min-width:0; overflow:auto; }
   .conversation-region { position: relative; min-height: 0; }
   .conversation-scroll { height: 100%; overflow: auto; padding: 16px 18px; overscroll-behavior: contain; }
   .chat-column { width: min(100%, 720px); margin-inline: auto; }
@@ -1415,7 +1471,15 @@
   .empty-stage:has(:global(.team[open])) .composer-region { padding-bottom:12px; }
   .empty-column:has(:global(.team[open])) :global(.team > summary) { margin-inline:auto; width:fit-content; display:flex; }
   .empty-column:has(:global(.team[open])) :global(.team > .team-body) { max-width:100%; }
-  .pass-label { color:var(--ink); font-weight:550; }
+  .song-position { display:flex; gap:10px; align-items:center; padding:3px 9px; margin-left:auto; color:var(--subtle); background:var(--canvas); border-color:var(--line-soft); font-size:11.5px; flex:none; }
+  .song-position.playing { color:var(--brand-text); }
+  .song-position svg { display:block; }
+  .turn.team-turn + .turn.team-turn { margin-top:2px; }
+  .team-turn .step-details > summary { display:flex; padding:6px 8px; gap:10px; white-space:nowrap; }
+  .pass-index { color:var(--brand-text); letter-spacing:.04em; font-size:11px; }
+  .pass-label { flex:1; overflow:hidden; text-overflow:ellipsis; color:var(--ink); font-weight:550; }
+  .team-turn .step-details[open] > summary { background:var(--selection); }
+  .team-turn .step-timeline { margin:8px 0 14px 14px; }
   .empty-column { min-height: 100%; display: grid; align-content: center; }
   /* 空态启动台与底部输入框收紧为居中视觉整体，消除大屏纵向撕裂感 */
   .empty-stage .empty-column { align-content: end; }

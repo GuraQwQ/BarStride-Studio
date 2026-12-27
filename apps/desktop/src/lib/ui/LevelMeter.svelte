@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { meterDb, meterEnvelope } from '../playback.svelte';
   let {
     value = 0,
     peakHold = 0,
@@ -15,14 +16,17 @@
 
   const clamped = $derived(Math.min(1, Math.max(0, Number.isFinite(value) ? value : 0)));
   const holdClamped = $derived(Math.min(1, Math.max(0, Number.isFinite(peakHold) ? peakHold : 0)));
-  const litCount = $derived(Math.round(clamped * segments));
-  const holdIndex = $derived(holdClamped > 0.01 ? Math.min(segments - 1, Math.max(0, Math.round(holdClamped * segments) - 1)) : -1);
+  const envelope = meterEnvelope(() => clamped);
+  // 最后一格专用于达到满刻度，弱信号按分贝点亮。
+  const count = (db: number) => db >= 0 ? segments : Math.ceil((db + 60) / 60 * (segments - 1));
+  const litCount = $derived(count(envelope()));
+  const holdIndex = $derived(count(meterDb(holdClamped)) - 1);
   const idle = $derived(litCount === 0 && holdIndex < 0);
   const items = $derived(Array.from({ length: segments }, (_, i) => i));
 
   function zone(index: number): 'ok' | 'warn' | 'clip' {
     const pos = (index + 1) / segments;
-    if (pos >= 0.92) return 'clip';
+    if (index === segments - 1) return 'clip';
     if (pos >= 0.76) return 'warn';
     return 'ok';
   }
@@ -37,7 +41,8 @@
   aria-label={label}
   aria-valuemin={0}
   aria-valuemax={1}
-  aria-valuenow={Number(clamped.toFixed(3))}
+  aria-valuenow={clamped}
+  aria-valuetext={clamped >= 1 ? '0 dBFS' : clamped <= .001 ? '≤ −60 dBFS' : Math.min(-.01, meterDb(clamped)).toFixed(2) + ' dBFS'}
 >
   {#each items as idx (idx)}
     {@const active = idx < litCount}
@@ -75,11 +80,12 @@
     flex: 1 1 0;
     border-radius: 1.5px;
     background: color-mix(in srgb, var(--line) 55%, transparent);
-    transition: background-color 60ms linear;
+    transition: background-color 70ms linear;
   }
   .led-meter.idle .seg {
     opacity: 0.35;
   }
+  .seg.lit { transition-duration: 0ms; }
   .seg.ok.lit {
     background: var(--meter-ok);
     box-shadow: 0 0 4px color-mix(in srgb, var(--meter-ok) 45%, transparent);

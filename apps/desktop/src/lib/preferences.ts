@@ -19,6 +19,9 @@ export interface AppPreferences {
   theme: ThemePreference;
   motion: MotionPreference;
   density: DensityPreference;
+  musicTask: 'arrange' | 'perform';
+  arrangeHeight: number;
+  performHeight: number;
 }
 
 const STORAGE_KEY = 'barstride.preferences.v1';
@@ -37,6 +40,9 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
   theme: 'dark',
   motion: 'system',
   density: 'comfortable',
+  musicTask: 'arrange',
+  arrangeHeight: 69,
+  performHeight: 34,
 };
 
 function clampInt(value: unknown, min: number, max: number, fallback: number): number {
@@ -62,6 +68,9 @@ export function normalizePreferences(raw: unknown): AppPreferences {
     predictInput: data.predictInput === true,
     showStarterPrompts: data.showStarterPrompts === true,
     shortcuts: normalizeShortcuts(data.shortcuts),
+    musicTask: data.musicTask === 'perform' ? 'perform' : 'arrange',
+    arrangeHeight: clampInt(data.arrangeHeight, 10, 90, DEFAULT_PREFERENCES.arrangeHeight),
+    performHeight: clampInt(data.performHeight, 10, 90, DEFAULT_PREFERENCES.performHeight),
     defaultView,
     keyboardOctave: clampInt(data.keyboardOctave, 0, 6, DEFAULT_PREFERENCES.keyboardOctave),
     keyboardVelocity: clampInt(data.keyboardVelocity, 1, 127, DEFAULT_PREFERENCES.keyboardVelocity),

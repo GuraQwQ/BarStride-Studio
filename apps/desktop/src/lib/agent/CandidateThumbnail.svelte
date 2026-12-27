@@ -1,13 +1,15 @@
 <script lang="ts">
+  import { useDisplay } from '../playback.svelte';
+  const display = useDisplay();
+  import RollHead from '../editor/RollHead.svelte';
   import { layoutRoll, paintRoll } from '../editor/piano-roll';
   import { barNumber, barSpan, barStart } from '../studio';
   import type { Candidate, Track, Timeline } from '../studio';
   import { alignClips, compareNotes } from './candidate';
 
-  let { candidate, tracks, tick, timeline, loopRange }: {
+  let { candidate, tracks, timeline, loopRange }: {
     candidate: Candidate;
     tracks: Track[];
-    tick: number;
     timeline: Timeline;
     loopRange: { start: number; end: number } | null;
   } = $props();
@@ -53,19 +55,21 @@
     return () => window.removeEventListener('barstride-theme', onTheme);
   });
 
+  const layout = $derived(excerpt && width >= 96
+    ? layoutRoll(width, height, excerpt.view, excerpt.original.length, timeline, excerpt.original.start) : null);
+
   $effect(() => {
     void themeTick;
-    if (!canvas || width < 96 || !excerpt) return;
+    if (!canvas || !layout || !excerpt) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-    const ratio = window.devicePixelRatio || 1;
+    const ratio = display.ratio;
     if (canvas.width !== Math.round(width * ratio)) canvas.width = Math.round(width * ratio);
     if (canvas.height !== Math.round(height * ratio)) canvas.height = Math.round(height * ratio);
-    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-    const { original, edits, view } = excerpt;
-    const layout = layoutRoll(width, height, view, original.length, timeline, original.start);
+    ctx.setTransform(canvas.width / width, 0, 0, canvas.height / height, 0, 0);
+    const { original, edits } = excerpt;
     paintRoll(ctx, layout, {
-      clip: original, tick, edits, focus: null, selected, preview: [], ghosts: [], scale: null, step: layout.beat, marquee: null, loopRange,
+      clip: original, edits, focus: null, selected, preview: [], ghosts: [], scale: null, step: layout.beat, marquee: null, loopRange,
     });
   });
 </script>
@@ -73,10 +77,11 @@
 {#if excerpt}
   <div class="thumbnail" bind:clientWidth={width} role="img" aria-label={`原版和候选的部分音符 · ${barSpan(excerpt.original.start + excerpt.view.start, excerpt.original.start + excerpt.view.start + excerpt.view.span, timeline)}`}>
     <canvas bind:this={canvas} aria-hidden="true"></canvas>
+    {#if layout}<RollHead {layout} origin={excerpt.original.start} />{/if}
   </div>
 {/if}
 
 <style>
-  .thumbnail { min-width: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 6px; }
+  .thumbnail { position:relative; min-width: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 6px; }
   canvas { display: block; width: 100%; height: 144px; }
 </style>

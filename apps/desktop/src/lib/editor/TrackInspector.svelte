@@ -265,7 +265,7 @@
   {#if track}
     <div class="inspection-group">
       <div class="section-heading">
-        <h2><i></i>{track.name || `${track.kind === 'bus' ? 'Bus' : track.kind === 'audio' ? '音频轨' : 'MIDI 轨'} ${trackNumber}`}</h2>
+        <h2><i></i><span class="number mono">{String(trackNumber).padStart(2,'0')}</span>{track.name || `${track.kind === 'bus' ? 'Bus' : track.kind === 'audio' ? '音频轨' : 'MIDI 轨'} ${trackNumber}`}</h2>
         {#if track.kind !== 'bus' && (track.frozen || track.clips.length)}
           <button type="button" class="compact-tool" disabled={busy}
             aria-label={track.frozen ? '解冻轨道' : '冻结轨道'} aria-pressed={track.frozen}
@@ -420,7 +420,7 @@
         {/if}
       </div>{/if}
       <div class="plugin-slot">
-        <h3>效果链</h3>
+        <div class="chain-title"><h3>效果链</h3><span>{track.effects.length} FX</span></div>
         {#if track.effects.length}
           <ol class="effect-chain">
             {#each track.effects as effect, index (effect.id)}
@@ -463,6 +463,7 @@
                   dropInspectorFx(track, index, event.clientY >= rect.top + rect.height / 2);
                 }}>
                 <div class="fx-head">
+                  <span class="fx-order mono">{String(index+1).padStart(2,'0')}</span>
                   <button type="button" class="fx-power" disabled={busy || missing} aria-label={bypassed ? '启用效果' : '旁路效果'} aria-pressed={!bypassed}
                     use:hint={{ title: bypassed ? '已旁路（点击启用）' : '点击旁路效果', detail: '就地开关当前效果器处理' }}
                     onclick={() => toggleBypass(track, effect.id)}>
@@ -578,18 +579,24 @@
   .instrument-macros { display: grid; min-width: 0; gap: 8px; margin: 2px 0 0; padding: 8px; border: 1px solid var(--line-soft); border-radius: 8px; background: var(--canvas); }
   .instrument-macros legend { padding-inline: 4px; color: var(--subtle); font-size: 11px; font-weight: 600; }
   .macro-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px 4px; }
-  .effect-chain { display: grid; gap: 5px; margin: 0; padding: 0; list-style: none; }
-  .fx-slot { display: grid; gap: 4px; padding: 6px 8px; border: 1px solid var(--line-soft); border-radius: 7px; background: var(--canvas); }
+  .inspector .section-heading h2 { font-size:15px; overflow-wrap:anywhere; }
+  .number { color:var(--track-accent); font-size:12px; }
+  .chain-title { display:flex; align-items:center; justify-content:space-between; }
+  .chain-title span,.fx-order { color:var(--subtle); font-size:11.5px; }
+  .chain-title h3,.inspection-group h3 { font-size:13.5px; font-weight:600; }
+  .effect-chain { display: grid; gap: 1px; margin: 0; padding: 0; list-style: none; }
+  .fx-slot { display: grid; gap: 4px; padding:7px 4px; border-block-end:1px solid var(--line); background:var(--canvas); }
   .fx-slot.bypassed { opacity: 0.62; border-style: dashed; }
   .fx-slot.bypassed .effect-name { text-decoration: line-through; color: var(--subtle); }
   .fx-slot.dragging { opacity: 0.45; }
   .fx-slot.drop-before { box-shadow: 0 -2px 0 var(--focus); }
   .fx-slot.drop-after { box-shadow: 0 2px 0 var(--focus); }
   .fx-head { display: flex; align-items: center; gap: 5px; min-width: 0; cursor: grab; }
+  .fx-slot:focus-within,.fx-slot:hover { background:var(--surface-hover); }
   .fx-head:active { cursor: grabbing; }
-  .fx-power { flex: 0 0 auto; width: 18px; height: 18px; min-height: 0; padding: 0; border: 0; background: transparent; display: grid; place-items: center; }
+  .fx-power { flex: 0 0 auto; width: 24px; height: 24px; min-height: 0; padding: 0; border: 0; background: transparent; display: grid; place-items: center; }
   .fx-power:hover:enabled { background: var(--surface-hover); border-color: transparent; }
-  .fx-led { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto; background: var(--success); box-shadow: 0 0 4px color-mix(in srgb, var(--success) 55%, transparent); }
+  .fx-led { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 auto; background: var(--success);  }
   .fx-led.warn { background: var(--danger); box-shadow: none; }
   .fx-led.off { background: transparent; border: 1.5px solid var(--subtle); box-shadow: none; opacity: 0.65; }
   .effect-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; font-weight: 500; }

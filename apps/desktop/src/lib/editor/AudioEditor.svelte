@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { useDisplay } from '../playback.svelte';
+  const display = useDisplay();
   import { beatPosition, millisecondsAt, tickAtMilliseconds, type AudioWaveform, type NoteCorrection, type Snapshot, type Clip, type StudioAction, type Timeline } from '../studio';
   import { untrack } from 'svelte';
   import ClipWaveform from './ClipWaveform.svelte';
@@ -226,8 +228,8 @@
     </svg>
     <i class="shade" style:width={pos(first) + '%'}></i>
     <i class="shade tail" style:width={100 - pos(last) + '%'}></i>
-    {#if tick >= clip.start && tick < clip.start + clip.length}
-      <i class="cursor" style:left={pos(tick - clip.start) + '%'}></i>
+    {#if display.tick >= clip.start && display.tick < clip.start + clip.length}
+      <i class="cursor" style:left={pos(display.tick - clip.start) + '%'}></i>
     {/if}
   </button>
   <input class="handle fade" type="range" aria-label="波形淡入" min="0" max={limit} disabled={busy} value={leftFade}

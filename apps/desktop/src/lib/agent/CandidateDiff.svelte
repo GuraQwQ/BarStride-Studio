@@ -82,6 +82,8 @@
   const controllerCount = $derived(controllerDiffs.reduce((sum, item) => sum + item.changes.length, 0));
   const layeredEdits = $derived(original && alternate
     ? compareNotes(original, alternate).sort((a, b) => a.after.start - b.after.start || a.after.pitch - b.after.pitch) : []);
+  let expandEmpty = $state(false);
+  const foldEmpty = $derived(original && !original.notes.length && !original.midiControls?.length && alternate?.notes.length && !activeLane);
   const changeCount = $derived(activeLane?.changes.length ?? layeredEdits.length);
   let octaveOffset = $state(0);
   let cursor = $state(0);
@@ -252,7 +254,7 @@
   {#if changeCount && focalTick != null}
     <nav class="change-nav" aria-label="定位改动">
       <button type="button" aria-label="上一处改动" use:hint={'上一处改动'} disabled={changeCount < 2} onclick={() => navigate(-1)}>‹</button>
-      <span class="mono">{index + 1} / {changeCount}</span>
+      <span class="mono">本片段第 {index + 1} / {changeCount} 处</span>
       <button type="button" aria-label="下一处改动" use:hint={'下一处改动'} disabled={changeCount < 2} onclick={() => navigate(1)}>›</button>
       <span class="mono">{beatPosition(original.start + focalTick, timeline)}</span>
       <span class="change-label" aria-live="polite" class:deletion={focal?.deleted || (point && point.after == null)}>
@@ -280,7 +282,12 @@
       </ul>
     </details>
   {/if}
-  <div class="comparison" class:compact aria-label="原版与候选对比">
+  {#if foldEmpty && !compact}
+    <button class="empty-original" aria-expanded={expandEmpty} onclick={() => expandEmpty = !expandEmpty}>
+      <Icon name="chevron-down" size={12}/> 原版片段为空 · {expandEmpty ? '收起空白卷帘' : '展开双栏对比'}
+    </button>
+  {/if}
+  <div class="comparison" class:compact class:single={!!foldEmpty && !expandEmpty} aria-label="原版与候选对比">
     {#if compact}
       <section class="panel diff-pane">
         <header class="diff-pane-head">
@@ -292,6 +299,7 @@
           {drumKeys} comparisonController={activeLane?.controller} comparisonOriginal={activeLane?.before} comparisonPoints={activeLane?.after} />
       </section>
     {:else}
+      {#if !foldEmpty || expandEmpty}
       <section class="panel diff-pane">
         <header class="diff-pane-head">
           <h2>原版</h2>
@@ -300,6 +308,7 @@
         <PianoRoll clip={original} {tick} edits={layeredEdits} focus={focal} selectedIds={[]} onSelect={ignore} onEdit={onAct}
           readOnly comparisonRole="original" {comparison} {timeline} {loopRange} {onLoopRange} {drumKeys} comparisonController={activeLane?.controller} />
       </section>
+      {/if}
       <section class="panel diff-pane">
         <header class="diff-pane-head">
           <h2>候选版</h2>
@@ -324,6 +333,9 @@
   .diff-viewport-controls { display: inline-flex; align-items: center; flex-wrap: wrap; min-width: 0; gap: 5px; padding-left: 8px; border-left: 1px solid var(--selection-line); }
   .diff-viewport-controls select, .diff-viewport-controls button { max-width: 100%; min-height: 24px; padding: 1px 7px; font-size: 12px; }
   .diff-target { font-size: 12px; color: var(--brand-text); opacity: 0.85; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .empty-original { display:flex; align-items:center; gap:6px; color:var(--subtle); font-size:12px; border-color:var(--line); }
+  .empty-original:not([aria-expanded=true]) :global(svg) { transform:rotate(-90deg); }
+  .comparison.single { grid-template-columns:minmax(0,1fr); }
   .comparison { display: grid; flex: 1; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 8px; min-width: 0; min-height: 160px; }
   .comparison.compact { grid-template-columns: minmax(0, 1fr); min-height: 166px; }
   .comparison.compact :global(.piano-roll.readonly .canvas-frame) { min-height: 108px; }

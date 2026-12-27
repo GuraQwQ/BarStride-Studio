@@ -8,7 +8,9 @@
   import InstrumentMacroControl from './InstrumentMacroControl.svelte';
   import { hint } from '../ui/hint.svelte';
 
-  let { tracks, trackId, transport, masterDb, revision = 0, plugins = [], pluginInfo = [], parameters = null, peaks, busy, onSelect, onInspect, onAct, onMixPreview, onOpenMixer, onClose }: {
+  let { source, originalGains, tracks, trackId, transport, masterDb, revision = 0, plugins = [], pluginInfo = [], parameters = null, peaks, busy, onSelect, onInspect, onAct, onMixPreview, onOpenMixer, onClose }: {
+    source: import('svelte').Snippet;
+    originalGains: Map<number,number> | null;
     tracks: Track[];
     trackId: number | null;
     transport: Transport;
@@ -362,9 +364,10 @@
         <Icon name="plug" size={12} />设备链
       </button>
     </div>
-    {#if tab === 'mixer'}
+    {@render source()}
+    {#if tab === 'mixer' && !originalGains}
       <span class="qm-count">{tracks.length} 条轨道</span>
-    {:else if activeTrack}
+    {:else if tab==='devices' && activeTrack}
       <span class="qm-count">{activeTrackLabel} · {activeTrack.effects.length} 效果</span>
     {/if}
     <div class="qm-actions">
@@ -388,7 +391,7 @@
           <div class="qm-strip" class:selected={track.id === trackId} class:bus={track.kind === 'bus'} data-track-color={index % 6}
             style:--track-accent={trackAccent(track.color)}>
             <div class="qm-accent" aria-hidden="true"></div>
-            <button type="button" class="qm-name" title={label} onclick={() => onSelect(track)}>
+            <button type="button" class="qm-name" title={originalGains ? label + ' · A ' + (originalGains.get(track.id) ?? '—') + ' · B ' + db + ' dB' : label} onclick={() => onSelect(track)}>
               <span>{label}</span>
               <small class="mono">{track.kind === 'bus' ? 'BUS' : track.kind === 'audio' ? 'AUD' : 'MID'}</small>
             </button>
@@ -665,11 +668,12 @@
   .qm-strip { position: relative; flex: 0 0 144px; display: grid; gap: 5px; padding: 7px 8px 6px; border: 1px solid var(--line-soft); border-radius: 6px; background: var(--panel); align-content: start; }
   .qm-strip.bus { background: var(--canvas); }
   .qm-strip.selected { border-color: var(--selection-line); background: var(--selection); }
+  .qm-body .qm-strip.selected { box-shadow:inset 2px 0 var(--track-accent); background:color-mix(in srgb,var(--track-accent) 10%,var(--panel)); }
   .qm-accent { position: absolute; inset: 0 0 auto 0; height: 2.5px; border-radius: 6px 6px 0 0; background: var(--track-accent, var(--brand)); opacity: 0.82; }
   .qm-name { display: flex; align-items: center; justify-content: space-between; gap: 4px; min-height: 22px; padding: 0; border: 0; background: transparent; font-size: 12px; font-weight: 600; text-align: left; }
   .qm-name:hover:enabled { background: transparent; border-color: transparent; color: var(--brand-text); }
   .qm-name span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .qm-name small { flex: none; font-size: 9.5px; color: var(--subtle); padding: 0 3px; border-radius: 3px; background: var(--canvas); border: 1px solid var(--line-soft); }
+  .qm-name small { flex: none; font-size: 11px; color: var(--subtle); padding: 0 3px; border-radius: 3px; background: var(--canvas); border: 1px solid var(--line-soft); }
   .qm-fader-row { display: grid; grid-template-columns: minmax(0, 1fr) 42px; align-items: center; gap: 5px; }
   .qm-fader-row output { font-size: 11px; color: var(--subtle); text-align: right; white-space: nowrap; }
   .qm-controls { display: flex; align-items: center; gap: 4px; }
@@ -681,7 +685,7 @@
   .qm-master { position: relative; flex: 1; display: grid; align-content: center; gap: 6px; padding: 7px 9px 6px; border: 1px solid var(--line-soft); border-radius: 6px; background: var(--panel); }
   .qm-master-accent { position: absolute; inset: 0 0 auto 0; height: 2.5px; border-radius: 6px 6px 0 0; background: linear-gradient(90deg, color-mix(in srgb, var(--brand) 78%, #9cb6d4), color-mix(in srgb, var(--subtle) 58%, #9cb6d4)); opacity: 0.9; }
   .qm-master-head { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; font-size: 12px; }
-  .qm-master-head span { font-size: 10.5px; color: var(--subtle); }
+  .qm-master-head span { font-size: 11.5px; color: var(--subtle); }
   .qm-stereo { display: grid; gap: 3px; }
   .qm-strip :global(.led-meter.horizontal), .qm-stereo :global(.led-meter.horizontal) { height: 5px; padding: 1px; gap: 1px; }
 
@@ -704,7 +708,7 @@
   .dev-led { width: 7px; height: 7px; border-radius: 50%; background: var(--success); }
   .dev-led.warn { background: var(--warning); }
   .dev-led.off { background: transparent; border: 1.5px solid var(--subtle); opacity: 0.65; }
-  .dev-mini { flex: none; min-height: 18px; padding: 0 4px; font-size: 10px; color: var(--subtle); display: inline-flex; align-items: center; justify-content: center; }
+  .dev-mini { flex: none; min-height: 18px; padding: 0 4px; font-size: 11px; color: var(--subtle); display: inline-flex; align-items: center; justify-content: center; }
   .dev-del { border-color: transparent; background: transparent; padding: 0 2px; }
   .dev-del:hover:enabled { color: var(--danger); }
   .device-body { padding: 5px 8px; display: flex; align-items: center; min-height: 0; }
@@ -714,7 +718,7 @@
   .fx-knob-wrap { width: 52px; min-width: 52px; }
   .device-meta { display: flex; flex-direction: column; gap: 6px; width: 100%; font-size: 11.5px; color: var(--subtle); }
   .device-fx-fallback { display: flex; flex-direction: column; justify-content: space-between; gap: 6px; width: 100%; height: 100%; }
-  .device-status { display: flex; align-items: center; justify-content: space-between; font-size: 10.5px; color: var(--subtle); }
+  .device-status { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; color: var(--subtle); }
   .dev-btn { min-height: 22px; padding: 1px 7px; font-size: 11px; align-self: flex-start; }
   .device-add-card { flex: 0 0 176px; display: grid; align-content: center; gap: 5px; padding: 6px 8px; border: 1px dashed var(--line); border-radius: 6px; background: color-mix(in srgb, var(--panel) 65%, transparent); }
   .device-add-title { font-size: 11px; color: var(--subtle); font-weight: 600; }

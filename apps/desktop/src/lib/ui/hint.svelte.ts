@@ -89,7 +89,7 @@ export function hint(node: HTMLElement, input: string | HintSpec | null | undefi
     if (text) node.setAttribute('aria-description',text);
     else node.removeAttribute('aria-description');
   };
-  describe();
+  $effect(describe);
 
   const onEnter = () => { if (spec) hintStore.enter(node, spec, true); };
   const onLeave = () => { hintStore.leave(node); };

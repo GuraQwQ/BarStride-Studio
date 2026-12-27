@@ -32,6 +32,7 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
 输入和输出为 UTF-8 JSONL。回执包含 version、id、ok，以及 data 或 error。
 
 发现：{"op":"capabilities"} 列出操作，command 指定 op、dispatch.<kind>、agent_control.<op> 或 propose_batch.<tool> 获取参数。
+      完整候选快照的 previewTracks 和 previewMaster 分别给出勾选后的轨道与主输出，无法预览时主输出为 null。
       snapshot、dispatch、import_midi、propose_batch 可加顶层 "reply":"compact" 省略完整快照。
       capabilities 返回 registry_id、context_id，可按 access 和 available_only 过滤。
       dispatch.regenerate_candidate 沿用原制作任务、连接与选区。目标变化时请重新选择并发起新的编辑任务。

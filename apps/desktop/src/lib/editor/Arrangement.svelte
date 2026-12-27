@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { notePath } from './piano-roll';
+  import { useDisplay, followOffset } from '../playback.svelte';
+  const display = useDisplay();
   import { SvelteSet } from 'svelte/reactivity';
   import MediaPool from './MediaPool.svelte';
   import ArrangementTools from './ArrangementTools.svelte';
@@ -18,9 +21,15 @@
   type QuickAction = 'add_midi' | 'add_audio' | 'open_media_pool' | 'import_midi' | 'import_audio' | 'apply_template';
 
   let {
-    camera = $bindable({width:66, fit:false, left:0, top:0}), rollRange, picked = $bindable([]), project, playing, loopback, assets, tracks, peaks, end, timelineLimit, tick, trackId, clipId, busy, onSelect, onAct, onMixPreview, timeline = defaultTimeline,
+    task, onTask, onPhrase, previewClips, mixLocked, mixTracks, camera = $bindable({width:66, fit:false, left:0, top:0}), rollRange, picked = $bindable([]), project, playing, loopback, assets, tracks, peaks, end, timelineLimit, tick, trackId, clipId, busy, onSelect, onAct, onMixPreview, timeline = defaultTimeline,
     loopRange = null, onLoopRange, sections, sectionId, onSection, onImport, onQuickAction, canHum, canTranscribe, pluginParameters,
   }: {
+    task: 'arrange' | 'perform';
+    onTask: (task: 'arrange' | 'perform') => void;
+    onPhrase: (clip: number, at: number) => void;
+    previewClips: Map<number, Clip> | null;
+    mixLocked: boolean;
+    mixTracks: Track[];
     camera?: {width:number; fit:boolean; left:number; top:number};
     rollRange?: LoopRange | null;
     picked?:number[];
@@ -71,7 +80,7 @@
   const projectPath = $derived(project.path);
   $effect(()=>{ void projectPath; picked=[]; layers=undefined; poolClip=undefined; volumePreview={}; });
   function dropMedia(event:DragEvent, track:Track) {
-    if (!poolClip || track.kind!=='audio'||track.frozen||busy || event.dataTransfer?.getData('text/x-barstride-clip')!==String(poolClip)) return;
+    if (display.ratio !== window.devicePixelRatio || !poolClip || track.kind!=='audio'||track.frozen||busy || event.dataTransfer?.getData('text/x-barstride-clip')!==String(poolClip)) return;
     event.preventDefault();
     const x=event.clientX-(event.currentTarget as HTMLElement).getBoundingClientRect().left;
     const pos=clamp(x/tickWidth,0,timelineLimit-1), step=effectiveSnap(event.altKey);
@@ -92,6 +101,7 @@
   let firstBar = $state(1);
   let lengthBars = $state(4);
   let automationTrack = $state<number>();
+  let automationEditor = $state<AutomationLane>();
   let viewportTicksWidth = $state(0);
   let snap = $state<'bar' | 'beat' | 'off'>('bar');
   let drag = $state<Drag | null>(null);
@@ -165,7 +175,7 @@
     const target = clamp(barNumber(tick,timeline) + delta, 1, barNumber(ticks - 1,timeline));
     const start = barStart(target,timeline);
     if (viewport && (start*tickWidth < scrollLeft || start*tickWidth > scrollLeft + viewportTicksWidth - 20)) {
-      viewport.scrollLeft = Math.max(0, start*tickWidth - viewportTicksWidth / 2);
+      scrollToTickOffset(Math.max(0, start*tickWidth - viewportTicksWidth / 2));
     }
     seek(start);
   }
@@ -202,9 +212,14 @@
     });
     return map;
   });
-  let trackDensity = $state<'compact' | 'normal' | 'tall'>('normal');
-  const trackRowHeight = $derived(trackDensity === 'compact' ? 48 : trackDensity === 'tall' ? 84 : 62);
+  let trackDensity = $state<'map' | 'compact' | 'normal' | 'tall' | null>(null);
+  let viewportHeight = $state(0);
+  const overview = $derived(trackDensity === 'map' || (!trackDensity && task === 'arrange' && camera.fit && tracks.length >= 8));
   const visibleTracks = $derived(tracks.filter(t=>!hidden.has(t.id)));
+  const trackRowHeight = $derived(overview
+    ? Math.max(18, Math.min(30, Math.floor((viewportHeight - (sections.length ? 58 : 27)) / Math.max(1, visibleTracks.length))))
+    : trackDensity === 'compact' ? 48 : trackDensity === 'tall' ? 84 : 62);
+  const mixById = $derived(new Map(mixTracks.map(t => [t.id, t.mix])));
   // 保留各行的网格位置和拖放目标。只在视口附近挂载密集控件、波形和乐谱缩略图。
   const distant = new SvelteSet<number>();
   let observer: IntersectionObserver | undefined;
@@ -242,7 +257,8 @@
     const saved = untrack(() => ({left: camera.left, top: camera.top}));
     void rendered().then(() => {
       if (element !== viewport) return;
-      element.scrollLeft = saved.left;
+      if (!playing || !display.follow || display.paused) element.scrollLeft = saved.left;
+      expectedLeft = element.scrollLeft;
       element.scrollTop = saved.top;
     });
     const size = new ResizeObserver(() => { viewportTicksWidth = element.clientWidth - headWidth(); });
@@ -256,11 +272,43 @@
     };
   });
 
+  $effect(() => {
+    void display.ratio;
+    untrack(() => { cancelDrag(); cancelRuler(); poolClip = undefined; });
+  });
+
+  let expectedLeft = 0;
+  function scrollToTickOffset(left: number) {
+    if (!viewport) return;
+    viewport.scrollLeft = left;
+    expectedLeft = viewport.scrollLeft;
+  }
+  function rememberScroll(event: Event) {
+    const node = event.currentTarget as HTMLElement;
+    const left = node.scrollLeft;
+    if (playing && display.follow && !camera.fit && !drag && left !== scrollLeft && Math.abs(left - expectedLeft) > 1) {
+      display.paused = true;
+    }
+    if (left !== scrollLeft) expectedLeft = left;
+    camera.left = scrollLeft = left;
+    camera.top = node.scrollTop;
+  }
+
+  $effect(() => {
+    if (!viewport || !playing || !display.follow || display.paused || camera.fit || drag || rulerDrag || poolClip || automationEditor?.editing() || !viewportTicksWidth) return;
+    const left = viewport.scrollLeft;
+    const next = followOffset(left, viewportTicksWidth, tick * tickWidth, ticks * tickWidth);
+    if (Math.abs(next - left) > 1) {
+      scrollToTickOffset(next);
+    }
+  });
+
   function headWidth(): number {
     return viewport?.querySelector('.track-title')?.getBoundingClientRect().width ?? 152;
   }
 
   function zoomAround(factor: number, anchorOffset?: number) {
+    if (automationEditor?.editing() || poolClip || rulerDrag || drag) return;
     const scroll = viewport;
     const next = clamp(barWidth * factor, Math.min(fitWidth, 24), 500);
     if (next === barWidth) return;
@@ -275,18 +323,20 @@
     camera.fit = false;
     camera.width = next;
     void rendered().then(() => {
-      if (viewport) viewport.scrollLeft = Math.max(0, anchor * tickWidth - offset);
+      scrollToTickOffset(Math.max(0, anchor * tickWidth - offset));
     });
   }
 
   export function fitTimeline() {
+    if (automationEditor?.editing() || poolClip || rulerDrag || drag) return;
     camera.fit = true;
     camera.left = 0;
-    if (viewport) viewport.scrollLeft = 0;
+    scrollToTickOffset(0);
   }
 
   function wheel(event: WheelEvent) {
     if (!viewport || rulerDrag) return;
+    if (automationEditor?.editing()) { event.preventDefault(); return; }
     const scroll = viewport;
     const multiplier = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? scroll.clientWidth : 1;
     const step = (event.deltaX || event.deltaY) * multiplier;
@@ -294,7 +344,9 @@
       event.preventDefault();
       const offset = clamp(event.clientX - scroll.getBoundingClientRect().left - headWidth(), 0, scroll.clientWidth);
       zoomAround(Math.exp(-step / 350), offset);
-    } else if (event.shiftKey || (drag && step !== 0)) {
+      return;
+    }
+    if (event.shiftKey || (drag && step !== 0)) {
       event.preventDefault();
       scroll.scrollLeft += step;
       if (drag) updateDrag(drag, drag.x, drag.y, event.altKey);
@@ -385,6 +437,7 @@
 
   function rulerUp(event: PointerEvent) {
     if (!ruler || rulerDrag?.gesture.pointerId !== event.pointerId) return;
+    if (display.ratio !== window.devicePixelRatio) { cancelRuler(); return; }
     const at = Math.abs(event.clientX - rulerDrag.x) <= 2 ? rulerDrag.label : undefined;
     const range = rulerDrag.gesture.update(at ?? rulerTick(event), event.timeStamp, seek, true);
     cancelRuler();
@@ -569,6 +622,8 @@
     return drag.kind === 'resize' || drag.kind === 'loop' ? drag.start + drag.length : drag.start;
   });
 
+  const destination = $derived(drag && tracks.find(track => track.id === drag?.target));
+  const collision = $derived(!!(drag && destination && overlaps(destination, drag.clip, drag.start, drag.length)));
   const dragHud = $derived.by(() => {
     if (!drag) return null;
     if (drag.fade) {
@@ -584,7 +639,8 @@
     const text = drag.kind === 'move'
       ? `${pos} · ${dur}`
       : `${pos}–${beatPosition(drag.start + drag.length, timeline)} · ${dur}`;
-    return { x: drag.x, y: drag.y, text };
+    const name = destination ? trackName(destination, tracks.indexOf(destination)) : '';
+    return { x: drag.x, y: drag.y, name, text };
   });
 
   function triggerQuickAction(action: QuickAction, template?: StudioTemplate) {
@@ -602,6 +658,7 @@
 
   function finishDrag(event: PointerEvent) {
     if (!drag || drag.pointer !== event.pointerId) return;
+    if (display.ratio !== window.devicePixelRatio) { cancelDrag(); return; }
     const active = drag;
     updateDrag(active, event.clientX, event.clientY, event.altKey);
     cancelDrag();
@@ -615,6 +672,8 @@
       onAct({ kind: 'resize_clip', clip: active.clip.id, length: active.length });
     } else if (active.kind === 'move' && active.target !== active.source) {
       onAct({ kind: 'move_clip_to_track', clip: active.clip.id, track: active.target, start: active.start });
+    } else if (active.kind === 'move' && !active.clip.audio && active.start === active.clip.start && Math.abs(event.clientX - active.originX) < 3 && ruler) {
+      onPhrase(active.clip.id, rulerTick(event));
     } else if (active.kind === 'move' && active.start !== active.clip.start) {
       onAct({ kind: 'move_clip', clip: active.clip.id, start: active.start });
     }
@@ -628,21 +687,7 @@
     if (active?.capture.hasPointerCapture(active.pointer)) active.capture.releasePointerCapture(active.pointer);
   }
 
-  const thumbnails = new WeakMap<Clip['notes'], string>();
-  function notePath(notes: Clip['notes']) {
-    const saved = thumbnails.get(notes);
-    if (saved !== undefined) return saved;
-    let low = 127;
-    let high = 0;
-    for (const note of notes) {
-      low = Math.min(low, note.pitch);
-      high = Math.max(high, note.pitch);
-    }
-    const span = Math.max(12, high - low);
-    const path = notes.map(n => `M${n.start} ${17 - Math.round((n.pitch - low) * 16 / span)}h${n.length}`).join('');
-    thumbnails.set(notes, path);
-    return path;
-  }
+
 
   function overlaps(track: Track, clip: Clip, start: number, length: number) {
     return track.clips.some(other => other.id !== clip.id && start < other.start + other.length && start + length > other.start);
@@ -806,9 +851,12 @@
     if (addClipOpen && !target?.closest('.add-clip-anchor')) addClipOpen = false;
   }} />
 
-<section class="arrangement" aria-label="编排">
+<section class="arrangement" class:overview aria-label="编排">
   <header class="arrangement-tools">
-    <h2>编排</h2>
+    <div class="seg-group task-picker" role="group" aria-label="制作布局">
+      <button aria-pressed={task === 'arrange'} use:hint={{title:'编曲布局',detail:'总览全曲，单击片段查看附近八小节'}} onclick={() => { trackDensity=null; onTask('arrange'); }}>编曲</button>
+      <button aria-pressed={task === 'perform'} use:hint={{title:'奏法布局',detail:'扩大卷帘，记住这套布局的分隔位置'}} onclick={() => { trackDensity=null; onTask('perform'); }}>奏法</button>
+    </div>
     {#key project.path}<MediaPool {project} {assets} {trackId} {tick} {busy} {onAct} bind:dragging={poolClip} bind:open={mediaPoolOpen}/>
     <ArrangementTools {loopback} bind:picked {project} {tick} {trackId} {clipId} loop={loopRange} {busy} {onAct}/>{/key}
     <div class="add-clip-anchor add-track-anchor">
@@ -950,6 +998,12 @@
         <option value="bar">小节</option><option value="beat">拍</option><option value="off">自由</option>
       </select>
     </label>
+    <button type="button" class="tool-icon-btn" aria-label="播放跟随" aria-pressed={display.follow && !display.paused}
+      class:suspended={display.paused}
+      use:hint={{title:display.paused ? '恢复播放跟随' : '播放跟随', detail:'编排和卷帘随播放头翻页，手动横滚时暂停跟随'}}
+      onclick={() => { display.follow = display.paused || !display.follow; display.paused = false; }}>
+      <Icon name="follow" size={15}/>
+    </button>
     <div class="zoom-seg" role="group" aria-label="时间线缩放">
       <button type="button" class="zoom-btn" aria-label="缩小时间线" disabled={barWidth <= Math.min(fitWidth,24)}
         use:hint={{ title: '缩小时间线', detail: '以视口中心为锚点缩小每小节宽度，纵览更多曲式段落' }}
@@ -968,18 +1022,18 @@
       </button>
     </div>
     <div class="zoom-seg" role="group" aria-label="轨道行高">
-      <button type="button" class="zoom-btn" aria-label="减小轨道高度" disabled={trackDensity === 'compact'}
+      <button type="button" class="zoom-btn" aria-label="减小轨道高度" disabled={overview}
         use:hint={{ title: '收窄轨道高度', detail: '切换更紧凑的轨道行高以同屏浏览更多轨道' }}
-        onclick={() => { trackDensity = trackDensity === 'tall' ? 'normal' : 'compact'; }}><Icon name="shorter"/></button>
+        onclick={() => { trackDensity = trackDensity === 'tall' ? 'normal' : trackDensity === 'compact' ? 'map' : 'compact'; }}><Icon name="shorter"/></button>
       <button type="button" class="zoom-btn" aria-label="增大轨道高度" disabled={trackDensity === 'tall'}
         use:hint={{ title: '加高轨道高度', detail: '切换更高轨道行以更清晰地查看波形与音符预览' }}
-        onclick={() => { trackDensity = trackDensity === 'compact' ? 'normal' : 'tall'; }}><Icon name="taller"/></button>
+        onclick={() => { trackDensity = overview ? 'compact' : trackDensity === 'compact' ? 'normal' : 'tall'; }}><Icon name="taller"/></button>
     </div>
     {#if selectedMidi}<span class="arrangement-hint">双击轨道空白处快速新建</span>{/if}
   </header>
 
   {#if tracks.length > 0 || sections.length > 0}
-    <div class="timeline-scroll" bind:this={viewport} onscroll={event => { camera.left = scrollLeft = event.currentTarget.scrollLeft; camera.top = event.currentTarget.scrollTop; }}>
+    <div class="timeline-scroll" bind:clientHeight={viewportHeight} bind:this={viewport} onscroll={rememberScroll}>
       <div class="timeline" style:--timeline-width={ticks * tickWidth + 'px'} style:--lane-grid={laneGrid} style:--track-row-h={trackRowHeight + 'px'}>
         {#if sections.length}
           <div class="track-title section-label">曲式</div>
@@ -993,7 +1047,7 @@
             {/each}
           </div>
         {/if}
-        <div class="track-title">轨道 <span>{tracks.length}</span></div>
+        <div class="track-title">轨道 <span>{tracks.length}</span>{#if previewClips}<span class="preview-label">B 候选轮廓</span>{/if}</div>
         <div class="ruler" aria-label="全曲小节" bind:this={ruler} style:--ruler-cursor={rulerCursor}
           title={onLoopRange ? '拖动定位，Shift 拖动设置循环区间' : '拖动定位'}>
           {#each labels as { bar, start, end } (bar)}
@@ -1016,8 +1070,8 @@
             <div class="loop-bracket" aria-hidden="true" style:left={shownLoop.start / ticks * 100 + '%'}
               style:width={(shownLoop.end - shownLoop.start) / ticks * 100 + '%'}></div>
           {/if}
-          {#if tick >= 0 && tick <= ticks}
-            <div class="ruler-playhead" aria-hidden="true" style:left={tick / ticks * 100 + '%'}></div>
+          {#if display.tick >= 0 && display.tick <= ticks}
+            <div class="ruler-playhead" aria-hidden="true" style:transform={'translateX(' + display.tick * tickWidth + 'px)'}></div>
           {/if}
         </div>
         {#each visibleTracks as track, index (track.id)}
@@ -1025,7 +1079,8 @@
           {@const tint = trackAccent(track.color)}
           {@const dim = !track.routed}
           {@const folder = folderByTrack.get(track.id)}
-          {@const volDb = volumePreview[track.id] ?? track.mix.db}
+          {@const shownMix = mixById.get(track.id)}
+          {@const volDb = mixLocked ? shownMix?.db ?? -60 : volumePreview[track.id] ?? track.mix.db}
           {@const trackPeak = peaks !== undefined ? (peaks[track.id] ?? 0) : track.peak}
           <div class="track-head" role="group" class:chosen={trackId === track.id} class:in-folder={Boolean(folder)} data-track-color={index % 6} style:--track-tint={tint}
             ondragover={e => { if (poolClip && track.kind === 'audio' && !track.frozen) e.preventDefault(); }}
@@ -1033,6 +1088,7 @@
             {#if show}
             {#if folder}<span class="folder-rail" title={`文件夹：${folder.name}`} aria-hidden="true"></span>{/if}
             <div class="track-head-line">
+              {#if overview}<span class="track-index mono">{String(index + 1).padStart(2,'0')}</span>{/if}
               <input type="color" class="track-color" aria-label={trackName(track, index) + ' 颜色'}
                 value={rgb(track.color || palette[index % palette.length])}
                 onchange={event => updateTrack(track, track.name, parseInt(event.currentTarget.value.slice(1), 16))} disabled={busy} />
@@ -1063,44 +1119,43 @@
                 aria-expanded={automationTrack === track.id} onclick={() => void toggleAutomation(track.id)}>
                 <Icon name="automation" size={12} />
               </button>
-              <button type="button" class="track-toggle mute" disabled={busy} aria-label={trackName(track, index) + ' 静音'}
+              <button type="button" class="track-toggle mute" disabled={busy || mixLocked} aria-label={trackName(track, index) + ' 静音'}
                 use:hint={{ title: '静音 (M)', detail: '暂时关闭该轨道的声音输出' }}
-                aria-pressed={track.mix.muted} onclick={() => adjustMix(track, { muted: !track.mix.muted })}>M</button>
-              <button type="button" class="track-toggle solo" disabled={busy} aria-label={trackName(track, index) + ' 独奏'}
+                aria-pressed={shownMix?.muted} onclick={() => adjustMix(track, { muted: !track.mix.muted })}>M</button>
+              <button type="button" class="track-toggle solo" disabled={busy || mixLocked} aria-label={trackName(track, index) + ' 独奏'}
                 use:hint={{ title: '独奏 (S)', detail: '仅聆听当前独奏轨道（其余非独奏轨自动静音）' }}
-                aria-pressed={track.mix.solo} onclick={() => adjustMix(track, { solo: !track.mix.solo })}>S</button>
+                aria-pressed={shownMix?.solo} onclick={() => adjustMix(track, { solo: !track.mix.solo })}>S</button>
             </div>
             <div class="track-sliders" style:--slider-accent={tint || 'var(--track-accent, var(--brand))'}>
               <span class="slider-pair">
                 <input type="range" class="fill-range" min="-60" max="6" step="1" value={volDb} aria-label={trackName(track, index) + ' 音量'}
                   style:--fill={`${Math.min(100, Math.max(0, ((volDb + 60) / 66) * 100)).toFixed(1)}%`}
                   use:hint={{ title: '轨道音量', detail: '拖动实时试听电平，双击归零至 0 dB' }}
-                  title={`${volDb} dB · 双击归零`} disabled={busy}
+                  title={`${volDb} dB · 双击归零`} disabled={busy || mixLocked}
                   oninput={event => previewVolume(track, event.currentTarget)}
                   onchange={event => commitVolume(track, event.currentTarget)}
                   onpointercancel={() => cancelVolumePreview(track)}
                   onkeydown={event => { if (event.key === 'Escape') { event.preventDefault(); cancelVolumePreview(track); event.currentTarget.blur(); } }}
-                  ondblclick={() => resetVolume(track)} />
-                <span class="slider-val mono" aria-hidden="true">{volDb} dB</span>
+                  ondblclick={() => !mixLocked && resetVolume(track)} />
+                <span class="slider-val mono" aria-hidden="true">{shownMix ? volDb + ' dB' : '—'}</span>
               </span>
               {#if trackPeak !== undefined}
                 <div class="mini-track-meter">
-                  <LevelMeter value={trackPeak > 0 ? clamp(1 + Math.log10(trackPeak) / 3, 0, 1) : 0} orientation="horizontal" segments={8} label={trackName(track, index) + ' 电平'} />
+                  <LevelMeter value={trackPeak} orientation="horizontal" segments={8} label={trackName(track, index) + ' 电平'} />
                 </div>
               {/if}
             </div>
             {/if}
           </div>
-          <div class="lane" role="group" use:observeLane={track.id} aria-label={trackName(track,index)}
+          <div class="lane" class:landing={drag?.target === track.id && drag.source !== track.id} role="group" use:observeLane={track.id} aria-label={trackName(track,index)}
             ondragover={e=>{if(poolClip && track.kind==='audio' && !track.frozen)e.preventDefault()}} ondrop={e=>dropMedia(e,track)}
             class:dim data-track={track.id} data-midi={track.kind === 'midi' ? '' : undefined} data-track-color={index % 6} style:--track-tint={tint}>
             {#if show}
             <button type="button" class="lane-target" aria-label={trackName(track, index) + ' 编排空白'}
               title={track.kind === 'midi' ? '双击新建四小节片段' : undefined} onclick={() => onSelect(track.id, null)} ondblclick={event => addAt(event, track)}></button>
-            {#if tick >= 0 && tick <= ticks}
-              <div class="playhead" style:left={tick / ticks * 100 + '%'}></div>
-            {/if}
             {#each track.clips as clip (clip.id)}
+              {@const projected = previewClips?.get(clip.id)}
+              {@const contour = projected && projected.start === clip.start && projected.length === clip.length ? projected.notes : null}
               {@const moving = drag?.clip.id === clip.id ? drag : null}
               {@const start = moving?.target === track.id ? moving.start : clip.start}
               {@const length = moving?.length ?? clip.length}
@@ -1136,7 +1191,11 @@
                   {/if}
                 {:else}
                   <svg class="mini-notes" aria-hidden="true" viewBox={`0 0 ${length} 18`} preserveAspectRatio="none">
-                    <path d={notePath(clip.notes)} vector-effect="non-scaling-stroke" />
+                    {#if contour && !moving}
+                      <path class="candidate-contour" d={notePath(contour)} vector-effect="non-scaling-stroke" />
+                    {:else}
+                      <path d={notePath(clip.notes)} vector-effect="non-scaling-stroke" />
+                    {/if}
                   </svg>
                 {/if}
               </button>
@@ -1160,7 +1219,7 @@
               {/if}
             {/each}
             {#if drag?.target === track.id && drag.source !== track.id}
-              <div class="clip drag-ghost" class:conflict={overlaps(track, drag.clip, drag.start, drag.length)}
+              <div class="clip drag-ghost" class:conflict={collision}
                 style:left={drag.start / ticks * 100 + '%'} style:width={drag.length / ticks * 100 + '%'}><span>MIDI</span></div>
             {/if}
             {/if}
@@ -1197,14 +1256,17 @@
             {/each}
           {/if}
           {#if automationTrack === track.id}
-            <AutomationLane {playing} projectPath={project.path} {track} {tracks} clips={project.automationClips} name={trackName(track, index)} parameters={pluginParameters} {timeline} {ticks} {tick} {snap} {busy} {onAct} />
+            <AutomationLane bind:this={automationEditor} {playing} projectPath={project.path} {track} {tracks} clips={project.automationClips} name={trackName(track, index)} parameters={pluginParameters} {timeline} {ticks} {tick} {snap} busy={busy || mixLocked} {onAct} />
           {/if}
         {/each}
         {#if automationTrack === 0}
-          <AutomationLane {playing} projectPath={project.path} track={master} {tracks} clips={project.automationClips} name="主输出" parameters={pluginParameters} {timeline} {ticks} {tick} {snap} {busy} {onAct} />
+          <AutomationLane bind:this={automationEditor} {playing} projectPath={project.path} track={master} {tracks} clips={project.automationClips} name="主输出" parameters={pluginParameters} {timeline} {ticks} {tick} {snap} busy={busy || mixLocked} {onAct} />
+        {/if}
+        {#if display.tick >= 0 && display.tick <= ticks}
+          <div class="playhead" aria-hidden="true" style:transform={'translateX(' + display.tick * tickWidth + 'px)'}></div>
         {/if}
         {#if dragGuideTick !== null}
-          <div class="snap-guide" aria-hidden="true" style:left={`calc(var(--track-head) + ${dragGuideTick * tickWidth}px)`}></div>
+          <div class="snap-guide" class:collision aria-hidden="true" style:left={`calc(var(--track-head) + ${dragGuideTick * tickWidth}px)`}></div>
         {/if}
       </div>
     </div>
@@ -1242,10 +1304,11 @@
   {/if}
 
   {#if dragHud}
-    <div class="drag-hud mono" aria-hidden="true"
-      style:left={`${clamp(dragHud.x + 14, 12, (typeof window !== 'undefined' ? window.innerWidth : 1280) - 188)}px`}
+    <div class="drag-hud mono" class:collision aria-hidden="true"
+      style:left={`${clamp(dragHud.x + 14, 12, (typeof window !== 'undefined' ? window.innerWidth : 1280) - 392)}px`}
       style:top={`${clamp(dragHud.y - 34, 8, (typeof window !== 'undefined' ? window.innerHeight : 720) - 34)}px`}>
-      {dragHud.text}
+      {#if dragHud.name}<span>{dragHud.name}</span>{/if}
+      {dragHud.text}{#if collision} · 片段重叠{/if}
     </div>
   {/if}
 
@@ -1282,7 +1345,6 @@
   .arrangement { display: flex; flex-direction: column; height: 100%; min-width: 0; min-height: 0; overflow: hidden; }
   .arrangement-tools, .add-clip-popover, label { display: flex; align-items: center; gap: 6px; }
   .arrangement-tools { position: relative; z-index: 12; flex: 0 0 auto; flex-wrap: wrap; gap: 4px 6px; padding: 5px 12px; background: var(--panel); }
-  .arrangement-tools h2 { font-size: 13px; margin-right: 6px; }
   .arrangement-tools button, .arrangement-tools input { min-height: 25px; padding: 2px 7px; font-size: 12px; }
   .arrangement-tools select { min-height: 25px; padding: 2px 22px 2px 7px; font-size: 12px; background-position: right 10px center, right 6px center; }
   .tool-icon-btn { display: inline-flex; align-items: center; justify-content: center; gap: 3px; min-width: 27px; padding-inline: 6px; }
@@ -1341,8 +1403,22 @@
   .timeline-scroll::-webkit-scrollbar-button:horizontal { display: none; }
   .timeline-scroll::-webkit-scrollbar-track:horizontal { background: var(--panel); margin-inline: 5px; }
   .timeline-scroll::-webkit-scrollbar-thumb:horizontal { min-width: 32px; border-width: 4px 0; background-color: color-mix(in srgb, var(--scroll-thumb) 80%, var(--subtle)); }
+  .timeline-scroll::-webkit-scrollbar-corner { background:var(--paper); }
   .timeline-scroll::-webkit-scrollbar-thumb:horizontal:hover { border-width: 3px 0; background-color: var(--scroll-thumb-hover); }
   .timeline-scroll::-webkit-scrollbar-thumb:horizontal:active { background-color: var(--brand); }
+  .task-picker { flex:none; }
+  .task-picker button { min-height:26px; font-size:12px; padding:2px 8px; }
+  .track-title .preview-label { color:var(--brand-text); margin-left:10px; }
+  .track-index { color:var(--track-accent); font-size:11px; padding-inline:3px; }
+  .overview .track-head { padding-block:0; height:var(--track-row-h); background:var(--panel); border-inline-start:3px solid var(--track-accent); }
+  .overview .track-head.chosen { background:color-mix(in srgb,var(--track-accent) 17%,var(--panel)); }
+  .overview .track-sliders,.overview .track-kind-ico,.overview .track-color,.overview .clip span { display:none; }
+  .overview .track-head button { height:calc(var(--track-row-h) - 1px); min-height:0; font-size:11.5px; padding-block:0; }
+  .overview .track-head .track-toggle { border-color:transparent; }
+  .overview .clip:not(.conflict) { inset-block:0; border-radius:2px; border-color:transparent; background:color-mix(in srgb, var(--accent) 7%, var(--paper)); }
+  .overview .clip.chosen:not(.conflict) { border-color:var(--accent); background:color-mix(in srgb,var(--accent) 17%,var(--paper)); }
+  .overview .clip.conflict { inset-block:0; }
+  .overview .clip .mini-notes { inset-block:1px; height:calc(100% - 2px); stroke-width:1.4; }
   .timeline { position: relative; --track-head: clamp(160px, 17vw, 188px); display: grid; align-content: start; grid-template-columns: var(--track-head) var(--timeline-width); width: calc(var(--track-head) + var(--timeline-width)); min-height: 100%; }
   .track-head, .track-title { position: sticky; left: 0; z-index: 3; text-align: left; background: var(--paper); border-right: 1px solid var(--line); border-bottom: 1px solid var(--line-soft); }
   .track-title { z-index: 6; top: 0; padding: 4px 10px; color: var(--subtle); font-size: 11.5px; font-weight: 600; background: var(--panel); }
@@ -1387,7 +1463,8 @@
   .loop-bracket::before, .loop-bracket::after { content: ''; position: absolute; bottom: -2px; width: 5px; height: 7px; border-radius: 2px; background: currentColor; }
   .loop-bracket::before { left: -2px; }
   .loop-bracket::after { right: -2px; }
-  .ruler-playhead { position: absolute; top: 0; bottom: 0; width: 1.5px; background: var(--focus); pointer-events: none; z-index: 2; }
+  .tool-icon-btn.suspended { color:var(--warning); }
+  .ruler-playhead { position: absolute; left:0; top: 0; bottom: 0; width: 1.5px; background: var(--focus); pointer-events: none; z-index: 2; }
   .ruler-playhead::before {
     content: '';
     position: absolute;
@@ -1401,7 +1478,7 @@
     border-top: 6px solid var(--focus);
   }
   .lane { position: relative; min-height: var(--track-row-h, 62px); height: 100%; background: var(--lane-grid); border-bottom: 1px solid var(--line-soft); }
-  .lane-target { position: absolute; inset: 0; border: 0; background: transparent; border-radius: 0; }
+  .lane-target { position: absolute; inset: 0; min-height: 0; border: 0; background: transparent; border-radius: 0; }
   .lane-target:hover:enabled { background: transparent; }
   .clip { position: absolute; inset-block: 4px; min-height: 0; min-width: 1px; overflow: hidden; padding: 2px 5px; border-radius: 5px;
     --accent: var(--track-tint, var(--track-accent, var(--brand)));
@@ -1439,11 +1516,15 @@
   .fade-handle[aria-disabled="true"] { opacity: .6; cursor: default; }
   .mini-notes { position: absolute; pointer-events: none; left: 0; top: 16px; bottom: 4px; width:100%; height:calc(100% - 20px);
     stroke:var(--accent); fill: none; stroke-width: 2; stroke-linecap: round; }
-  .playhead { position: absolute; z-index: 2; inset-block: 0; width: 1.5px; background: var(--focus); pointer-events: none; }
+  .playhead { position: absolute; left:var(--track-head); z-index:2; inset-block:0; width: 1.5px; background: var(--focus); pointer-events: none; }
   .snap-guide { position: absolute; z-index: 2; top: 0; bottom: 0; width: 1px; pointer-events: none;
     background: color-mix(in srgb, var(--focus) 68%, transparent);
     box-shadow: 0 0 0 1px color-mix(in srgb, var(--focus) 14%, transparent); }
-  .drag-hud { position: fixed; z-index: 65; pointer-events: none; padding: 3px 8px; border-radius: 6px; font-size: 11px; font-weight: 600;
+  .lane.landing { background-color:var(--selection); box-shadow:inset 0 0 0 1px var(--selection-line); }
+  .snap-guide.collision { background:var(--warning); }
+  .drag-hud.collision { color:var(--warning); border-color:currentColor; }
+  .drag-hud span { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+  .drag-hud { display:flex; gap:7px; position: fixed; max-width:min(380px,calc(100% - 16px)); overflow:hidden; text-overflow:ellipsis; z-index: 65; pointer-events: none; padding: 3px 8px; border-radius: 6px; font-size: 11px; font-weight: 600;
     color: var(--ink); background: var(--glass); backdrop-filter: blur(12px);
     border: 1px solid var(--selection-line); box-shadow: var(--shadow-popover); white-space: nowrap; }
   .arrangement-menu { position: fixed; z-index: 31; display: grid; width: 172px; padding: 4px; background: var(--glass); backdrop-filter: blur(14px); border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--shadow-popover); animation: studio-pop-down 120ms var(--ease-out) both; transform-origin: top left; }

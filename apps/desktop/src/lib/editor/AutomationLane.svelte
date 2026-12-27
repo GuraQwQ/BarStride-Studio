@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { useDisplay } from '../playback.svelte';
   import { hint } from '../ui/hint.svelte';
   import { pluginValue } from '../studio';
   import AutomationClips from './AutomationClips.svelte';
@@ -268,6 +269,14 @@
     }
   }
 
+  const display = useDisplay();
+  export function editing() { return !!(drag || box); }
+
+  $effect(() => {
+    void display.ratio;
+    drag = box = undefined;
+  });
+
   function position(at: number, free = false): number {
     const raw = clamp(at, 0, ticks);
     return free || snap === 'off' ? Math.round(raw) : clamp(gridTick(Math.round(gridPosition(raw, snap, timeline)), snap, timeline), 0, ticks);
@@ -336,6 +345,7 @@
   }
 
   function endPoint(event: PointerEvent) {
+    if (display.ratio !== window.devicePixelRatio) { drag = box = undefined; return; }
     if (box?.pointer === event.pointerId) {
       movePoint(event);
       box = undefined;
@@ -481,7 +491,6 @@
     <svg class:empty={!preview.length} aria-hidden="true" viewBox="0 0 1000 100" preserveAspectRatio="none">
       <path d={path} vector-effect="non-scaling-stroke" />
     </svg>
-    <div class="cursor" aria-hidden="true" style:left={clamp(tick / ticks, 0, 1) * 100 + '%'}></div>
     {#if box}
       <div class="selection-box" style:left={Math.min(box.start, box.end) / ticks * 100 + '%'} style:width={Math.abs(box.end - box.start) / ticks * 100 + '%'}
         style:top={Math.min(box.top, box.bottom) + 'px'} style:height={Math.abs(box.bottom - box.top) + 'px'}></div>
@@ -511,7 +520,6 @@
   .automation-lane svg { position: absolute; inset: 6px 0; width: 100%; height: calc(100% - 12px); overflow: visible; pointer-events: none; }
   .automation-lane path { fill: none; stroke: var(--brand-text); stroke-width: 1.5px; }
   .automation-lane .empty path { stroke: var(--subtle); stroke-dasharray: 5 4; }
-  .automation-lane .cursor { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--selection-line); pointer-events: none; }
   .automation-point { position: absolute; transform: translate(-50%, -50%); display: grid; place-content: center; width: 22px; height: 22px; min-width: 0; min-height: 0; padding: 0; font-size: 0; border: 0; background: transparent; cursor: grab; touch-action: none; }
   .automation-point[aria-pressed="true"] { background: transparent; }
   .automation-point::after { content: ''; width: 8px; height: 8px; border: 1px solid var(--brand-text); border-radius: 50%; background: var(--paper); }

@@ -343,6 +343,10 @@ impl StudioSession {
                     "start": range.start, "end": range.end, "groups": null,
                     "variant": workbench.variant, "variants": workbench.variants.iter().enumerate().map(|(id, (title, _))| json!({"id": id, "title": title})).collect::<Vec<_>>(),
                     "previewRouting": preview.as_ref().ok().map(|song| song.routing_view()),
+                    "previewMaster": preview.as_ref().ok().map(|song| json!({
+                        "masterDb":song.master_db, "masterEffects":song.master_effects,
+                        "masterMixAutomation":song.master_mix_automation,
+                    })),
                     "previewTracks": null,
                 });
                 if let Some(note) = &workbench.note_review

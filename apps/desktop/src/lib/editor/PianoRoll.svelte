@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { useDisplay, followOffset } from '../playback.svelte';
+  import RollHead from './RollHead.svelte';
   import { onDestroy, untrack } from 'svelte';
   import { barNumber, barStart, beatPosition, defaultTimeline, pitchName, TICKS_PER_BEAT } from '../studio';
   import type { CandidateEdit, Clip, CopiedNote, MidiControlPoint, MidiController, Note, NoteOperation, Section, StudioAction, Timeline, Track } from '../studio';
@@ -6,7 +8,7 @@
   import {
     DEFAULT_LOW_PITCH, VISIBLE_PITCHES, changeVelocity, containsPitch, controlPointAt, dragVelocity, drumRowCapacity, focusPitch, focusTime, hitControlPoint, hitNote, hitVelocity, initialRoll,
     insertAt, layoutRoll, marqueeNotes, moveNotes, paintRoll, parseChordPitches, pitchAt, referenceNotes, resizeNote, rollZone, tickAt,
-    velocityAt, zoomTime,
+    velocityAt, xAt, zoomTime,
   } from './piano-roll';
   import type { ChordSpan, NoteEdge, Point, RollHover, RollMemory, RollWindow } from './piano-roll';
   import { loopHandle, RulerDrag } from './timeline-ruler';
@@ -79,7 +81,10 @@
     canEditControls = true, canEditNotes = true, clipboard = [], onCopy, onGhost, drumKeys, comparisonController = null, comparisonOriginal, comparisonPoints, onCreateClip,
   }: Props = $props();
   let canvas = $state<HTMLCanvasElement>();
-  let size = $state({ width: 0, height: 0, ratio: 1 });
+  let size = $state({ width: 0, height: 0 });
+  const display = useDisplay();
+  const ratio = $derived(display.ratio);
+  let pitchZoom = $state(false);
   let view = $state<RollWindow>({ start: 0, span: 1, bottom: DEFAULT_LOW_PITCH, rows: VISIBLE_PITCHES });
   let gesture = $state<Gesture | null>(null);
   let rulerDrag: RulerDrag | null = null;
@@ -90,7 +95,7 @@
   let lastLength = $state(TICKS_PER_BEAT / 2);
   let showGhosts = $state(false);
   let showChords = $state(true);
-  let follow = $state(false);
+  const follow = $derived(display.follow && !display.paused);
   let scale = $state('');
   let viewMenuOpen = $state(false);
   let noteMenuOpen = $state(false);
@@ -178,7 +183,7 @@
   const describePitch = (pitch: number) => drumMap?.get(pitch) ? `${drumMap.get(pitch)} ${pitch}` : pitchName(pitch);
   function remember() {
     if (previousClip !== null && !readOnly) {
-      rememberedViews.set(previousClip, { view: { ...view }, tool, lane, snap, drumScroll, showGhosts, showChords });
+      rememberedViews.set(previousClip, { view: { ...view }, tool, lane, snap, drumScroll, showGhosts, showChords, pitchZoom });
     }
   }
   onDestroy(() => { remember(); onRange?.(null); });
@@ -201,6 +206,20 @@
         rightPadding: comparison ? 8 : 0,
       })
     : null);
+  // 短卷帘保留可命中的行高，只在切换片段或实际改变高度时重新取景。
+  $effect(() => {
+    const height = size.height;
+    const id = clip?.id;
+    if (!id || readOnly || !height || drumMap || pitchZoom) return;
+    untrack(() => {
+      const rows = height < 230 ? clamp(Math.floor((height - 80) / 6), 10, 24) : VISIBLE_PITCHES;
+      if (rows === view.rows) return;
+      const center = view.bottom + view.rows / 2;
+      view.bottom = clamp(Math.round(center - rows / 2), 0, 128 - rows);
+      view.rows = rows;
+      if (focus) view.bottom = focusPitch(view.bottom, focus, rows);
+    });
+  });
   const selected = $derived(new Set(selectedIds));
   const selectedNotes = $derived(clip?.notes.filter(note => selected.has(note.id)) ?? []);
   const canVaryPitch = $derived.by(() => {
@@ -216,6 +235,16 @@
     return new Set(intervals.map(interval => (interval + Number(tonic)) % 12));
   });
   const preview = $derived(gesture ? gestureNotes(gesture) : []);
+  const guide = $derived.by(() => {
+    if (!layout) return null;
+    let at = controlDrag?.next.tick;
+    if (gesture && preview.length && (gesture.kind === 'note' || gesture.kind === 'draw')) {
+      if (Math.hypot(gesture.point.x - gesture.origin.x, gesture.point.y - gesture.origin.y) < 2) return null;
+      const note = preview[0];
+      at = note.start + (gesture.kind === 'draw' || gesture.edge === 'right' ? note.length : 0);
+    }
+    return at !== undefined && at >= layout.start && at <= layout.end ? xAt(layout, at) : null;
+  });
 
   $effect(() => {
     const active = clip;
@@ -231,8 +260,15 @@
             const span = Math.min(saved.view.span, active.length);
             view = { ...saved.view, span, start: clamp(saved.view.start, 0, active.length - span) };
             ({ tool, lane, snap, showGhosts, showChords } = saved);
-          } else view = initialRoll(active);
+          } else {
+            view = initialRoll(active);
+            if (!readOnly && active.length > timeline.barTicks * 8) {
+              const here = tick >= active.start && tick < active.start + active.length ? tick : active.start;
+              Object.assign(view, phrase(active, here));
+            }
+          }
         }
+        pitchZoom = saved?.pitchZoom ?? false;
         drumScroll = saved?.drumScroll ?? 0;
       }
       const target = requested?.after ?? requested?.before;
@@ -256,11 +292,11 @@
   $effect(() => {
     const active = clip;
     const playTick = tick;
-    if (!follow || !active || readOnly) return;
+    if (!follow || !display.playing || !active || readOnly) return;
     untrack(() => {
       if (gesture || controlDrag || rulerDrag || view.span >= active.length) return;
       const local = playTick - active.start;
-      if (local >= 0 && local < active.length) view = focusTime(view, local, active.length);
+      if (local >= 0 && local < active.length) view.start = followOffset(view.start, view.span, local, active.length);
     });
   });
 
@@ -270,8 +306,8 @@
     const measure = () => {
       const { width, height } = surface.getBoundingClientRect();
       // 窗口或停靠区改变了行高时，旧手势不再对应同一组音符。
-      if (gesture && (size.width !== width || size.height !== height)) cancelGesture();
-      size = { width, height, ratio: window.devicePixelRatio || 1 };
+      if (size.width !== width || size.height !== height) cancelGesture();
+      size = { width, height };
     };
     const observer = new ResizeObserver(measure);
     observer.observe(surface);
@@ -291,6 +327,11 @@
     };
   });
 
+  $effect(() => {
+    void ratio;
+    untrack(cancelGesture);
+  });
+
   let themeTick = $state(0);
 
   $effect(() => {
@@ -301,15 +342,15 @@
 
   function renderCanvas() {
     if (!canvas || !clip || !layout) return;
-    const width = Math.round(layout.width * size.ratio);
-    const height = Math.round(layout.height * size.ratio);
+    const width = Math.round(layout.width * ratio);
+    const height = Math.round(layout.height * ratio);
     if (canvas.width !== width) canvas.width = width;
     if (canvas.height !== height) canvas.height = height;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     ctx.setTransform(width / layout.width, 0, 0, height / layout.height, 0, 0);
     paintRoll(ctx, layout, {
-      clip, tick, edits, focus, selected, preview, ghosts, scale: scaleTones, chords: activeChords, step: snap,
+      clip, edits, focus, selected, preview, ghosts, scale: scaleTones, chords: activeChords, step: snap,
       marquee: gesture?.kind === 'marquee' ? gesture : null,
       ramp: gesture?.kind === 'velocity' && gesture.mode === 'ramp' && ramp ? { ...gesture, shape: ramp } : undefined,
       comparisonRole, loopRange: loopPreview ?? loopRange, drumMap, hover: readOnly ? null : hover,
@@ -325,16 +366,15 @@
     });
   }
 
-  // 使用 requestAnimationFrame 合批高频 pointermove / tick 重绘，避免单帧内重复绘制 Canvas
+  // 只合批乐谱和手势绘制，播放头在独立图层上移动。
   $effect(() => {
     void themeTick;
     void size.width;
     void size.height;
-    void size.ratio;
+    void ratio;
     void canvas;
     void clip;
     void layout;
-    void tick;
     void edits;
     void focus;
     void selected;
@@ -398,6 +438,29 @@
     return { x: event.clientX - (bounds?.left ?? 0), y: event.clientY - (bounds?.top ?? 0) };
   }
 
+  function phrase(active: Clip, at: number) {
+    const first = Math.max(active.start, Math.min(active.start + active.length - 1, at));
+    const bar = barNumber(first, timeline);
+    const startBar = Math.max(1, Math.min(bar, barNumber(active.start + active.length - 1, timeline) - 7));
+    const start = Math.max(active.start, barStart(startBar, timeline));
+    const end = Math.min(active.start + active.length, barStart(startBar + 8, timeline));
+    const span = Math.min(active.length, Math.max(1, end - start));
+    return { start: Math.min(start - active.start, active.length - span), span };
+  }
+
+  export function focusPhrase(at: number) {
+    if (!clip || readOnly || gesture || controlDrag || rulerDrag) return;
+    const block = phrase(clip, at);
+    view.span = block.span;
+    navigate(block.start);
+  }
+
+  function navigate(start: number) {
+    if (start === view.start) return;
+    if (display.playing && display.follow) display.paused = true;
+    view.start = start;
+  }
+
   function wheel(event: WheelEvent) {
     if (!clip || !layout || readOnly || gesture || controlDrag || rulerDrag) return;
     const point = eventPoint(event);
@@ -417,12 +480,13 @@
     if (event.ctrlKey || event.metaKey) {
       view = { ...view, ...zoomTime(layout, point.x, Math.exp(vertical / 360), clip.length) };
     } else if (event.altKey && !drumMap) {
-      const rows = clamp(view.rows + Math.sign(vertical) * 3, 12, 72);
+      pitchZoom = true;
+      const rows = clamp(view.rows + Math.sign(vertical) * 3, 10, 72);
       const ratio = clamp((layout.top - pitchAt(layout, point.y)) / view.rows, 0, 1);
       const pitch = pitchAt(layout, point.y);
       view = { ...view, rows, bottom: clamp(roundDelta(pitch - (1 - ratio) * rows + 1), 0, 128 - rows) };
     } else if (event.shiftKey || Math.abs(horizontal) > Math.abs(vertical)) {
-      view.start = clamp(layout.start + (horizontal || vertical) / layout.tickWidth, 0, Math.max(0, clip.length - view.span));
+      navigate(clamp(layout.start + (horizontal || vertical) / layout.tickWidth, 0, Math.max(0, clip.length - view.span)));
     } else if (drumMap) {
       drumScroll = clamp(drumOffset + Math.sign(vertical), 0, drumScrollLimit);
     } else {
@@ -655,7 +719,7 @@
     current.point = point;
     current.alt = alt;
     if (current.kind === 'pan' && clip) {
-      view.start = clamp(current.startView.start + (current.origin.x - point.x) / layout.tickWidth, 0, Math.max(0, clip.length - current.startView.span));
+      navigate(clamp(current.startView.start + (current.origin.x - point.x) / layout.tickWidth, 0, Math.max(0, clip.length - current.startView.span)));
       if (drumMap) {
         drumScroll = clamp(current.startDrumScroll + roundDelta((current.origin.y - point.y) / layout.row), 0, drumScrollLimit);
       } else {
@@ -824,6 +888,7 @@
   }
 
   function pointerUp(event: PointerEvent) {
+    if (ratio !== window.devicePixelRatio) { cancelGesture(event); return; }
     if (rulerDrag?.pointerId === event.pointerId) {
       const range = clip && layout ? rulerDrag.update(clip.start + tickAt(layout, eventPoint(event).x), event.timeStamp, seek, true) : null;
       cancelRuler();
@@ -1045,7 +1110,8 @@
         : clamp(index + (event.key === 'ArrowLeft' ? -1 : 1), 0, notes.length - 1);
       const note = notes[next];
       revealDrumRow(note.pitch);
-      view = { ...focusTime(view, note.start, clip.length), bottom: focusPitch(view.bottom, { before: null, after: note }, view.rows) };
+      navigate(focusTime(view, note.start, clip.length).start);
+      view.bottom = focusPitch(view.bottom, { before: null, after: note }, view.rows);
       onSelect(event.shiftKey ? [...new Set([...selectedIds, note.id])] : [note.id]);
     } else {
       return;
@@ -1086,6 +1152,12 @@
     onpointerleave={() => { cursor = 'default'; hover = null; }} ondblclick={locateGhost} oncontextmenu={contextMenu}>
     MIDI 音符与力度
   </canvas>
+  {#if layout && clip}
+    <RollHead {layout} origin={clip.start} />
+    {#if guide !== null}
+      <i class="note-guide" aria-hidden="true" style:left={guide + 'px'}></i>
+    {/if}
+  {/if}
 {/snippet}
 
 <section class="piano-roll" class:readonly={readOnly} class:drum-roll={Boolean(drumMap)} aria-label={drumMap ? '鼓组卷帘' : '钢琴卷帘'}>
@@ -1226,7 +1298,7 @@
                     {/each}
                   </select>
                 </label>{/if}
-                <label class="view-check"><input type="checkbox" bind:checked={follow} /> 播放跟随</label>
+                <label class="view-check"><input type="checkbox" checked={follow} onchange={event => { display.follow = event.currentTarget.checked; display.paused = false; }} /> 播放跟随</label>
               </div>
             {/if}
           </div>
@@ -1301,7 +1373,7 @@
           else {
             const point = controlPoints.find(item => item.tick === Number(value));
             selectControlPoint(point);
-            if (point && clip) view = focusTime(view, point.tick, clip.length);
+            if (point && clip) navigate(focusTime(view, point.tick, clip.length).start);
           }
         }}>
           <option value="">新控制点</option>
@@ -1353,8 +1425,10 @@
   .piano-roll { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; min-height: 0; background: var(--paper); }
   .roll-tools, .roll-actions, .roll-title { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
   .roll-tools { position: relative; z-index: 10; justify-content: space-between; padding: 5px 12px; border-bottom: 1px solid var(--line); background: var(--panel); }
-  .roll-title { gap: 8px; }
-  .roll-actions { margin-left: auto; }
+  .roll-title { gap:8px; min-width:0; }
+  .roll-title h2 { font-size:14px; }
+  .roll-title .clip-meta { max-width:min(36vw,450px); overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+  .roll-actions { margin-left: auto; column-gap:5px; }
   h2 { margin: 0; font-size: 13px; font-weight: 650; }
   .clip-meta { color: var(--subtle); font-size: 12px; }
   .shared { font-weight: 600; color: var(--brand-text); background: var(--selection); border: 1px solid var(--selection-line); border-radius: 4px; padding: 1px 6px; font-size: 11px; }
@@ -1381,7 +1455,7 @@
   .roll-actions button[aria-pressed="true"], .roll-actions button.has-active, .roll-actions button[aria-expanded="true"] { color: var(--brand-text); background: var(--selection); border-color: var(--selection-line); }
   .view-anchor { position: relative; }
   .view-anchor > button { display: inline-flex; align-items: center; gap: 4px; }
-  .view-badge { min-width: 15px; height: 15px; padding: 0 4px; border-radius: 999px; background: var(--brand); color: var(--on-brand); font-size: 10px; font-weight: 600; line-height: 15px; text-align: center; }
+  .view-badge { position:absolute; top:-3px; right:-3px; pointer-events:none; width:13px; height:13px; border-radius: 999px; background: var(--brand); color: var(--on-brand); font-size: 10px; font-weight: 600; line-height: 13px; text-align: center; }
   .view-popover { position: absolute; top: calc(100% + 4px); right: 0; z-index: 25; display: grid; gap: 8px; min-width: 192px; padding: 10px; background: var(--glass); backdrop-filter: blur(14px); border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--shadow-popover); animation: studio-pop-down 140ms var(--ease-out) both; transform-origin: top right; }
   .view-popover label { justify-content: space-between; }
   .note-actions button { text-align: left; }
@@ -1392,7 +1466,9 @@
   .selection-actions.empty { visibility: hidden; }
   .selection-count { width: 5ch; overflow: hidden; text-overflow: ellipsis; color: var(--brand-text); font-size: 11.5px; font-weight: 600; text-align: right; }
   .roll-actions select[aria-label] { max-width: 148px; text-overflow: ellipsis; }
-  .canvas-frame { position: relative; flex: 1 1 0; min-height: 120px; }
+  .note-guide { position:absolute; inset-block:0; border-left:1px dashed var(--ink); opacity:.78; pointer-events:none; }
+  .note-guide::before { content:''; position:absolute; top:0; left:-3px; width:5px; height:5px; background:var(--ink); }
+  .canvas-frame { position: relative; overflow:clip; flex: 1 1 0; min-height: 120px; }
   .piano-roll { overflow: auto; }
   .roll-tools, .control-editor { flex-shrink: 0; }
   @media (max-height: 680px) {
