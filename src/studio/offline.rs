@@ -51,9 +51,48 @@ enum Work {
 }
 
 struct SlotWorker {
+    input: fs::File,
+    sequence: u64,
+    reloading: Option<Instant>,
     child: Child,
     _lease: fs::File,
 }
+impl SlotWorker {
+    fn spawn(folder: &Path, input: &mut fs::File) -> Result<Child> {
+        input.rewind()?;
+        Ok(Command::new(std::env::current_exe()?)
+            .arg("--barstride-offline")
+            .current_dir(folder)
+            .stdin(input.try_clone()?)
+            .stdout(std::process::Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()?)
+    }
+
+    fn poll_restart(&mut self, engine: &Engine, folder: &Path) -> Result<()> {
+        let Ok(file) = fs::File::open(folder.join("restart.json")) else {
+            return Ok(());
+        };
+        let seq: u64 = serde_json::from_reader(file.take(64))?;
+        if seq != self.sequence + 1 {
+            return Ok(());
+        }
+        if self.child.try_wait()?.is_none() {
+            if let Err(e) = self.child.kill()
+                && self.child.try_wait()?.is_none()
+            {
+                return Err(e.into());
+            }
+            return Ok(());
+        }
+        engine.reset_slot_worker()?;
+        self.sequence = seq;
+        self.child = Self::spawn(folder, &mut self.input)?;
+        self.reloading = Some(Instant::now());
+        Ok(())
+    }
+}
+
 impl Drop for SlotWorker {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -138,20 +177,17 @@ fn start_slot(
     lease.try_lock()?;
     let mut input = tempfile::tempfile_in(folder)?;
     serde_json::to_writer(&mut input, &Work::Slot(req))?;
-    input.rewind()?;
-    let child = Command::new(std::env::current_exe()?)
-        .arg("--barstride-offline")
-        .current_dir(folder)
-        .stdin(input)
-        .stdout(std::process::Stdio::null())
-        .creation_flags(0x0800_0000)
-        .spawn()?;
+    let child = SlotWorker::spawn(folder, &mut input)?;
     let mut worker = SlotWorker {
+        input,
+        sequence: 0,
+        reloading: None,
         child,
         _lease: lease,
     };
     let start = Instant::now();
     while !engine.slot_ready()? {
+        ensure(!folder.join("stop-slot").is_file(),"已取消隔离槽加载")?;
         ensure(
             worker.child.try_wait()?.is_none(),
             "隔离槽加载失败，请核对双声道布局、参数和插件状态",
@@ -505,12 +541,17 @@ fn probe_graph(
     let mut moved = Instant::now();
     let mut blocks = 0;
     let mut isolation = serde_json::Value::Null;
+    let mut routed = false;
     let mut last_progress = Instant::now();
     let mut deadline = last_progress;
     let period = Duration::from_secs_f64(256. / 48000.);
     let mut pacing_misses = 0u64;
     let mut max_lag = 0u128;
     for index in 0..if virtual_transport { u64::MAX } else { 375u64 } {
+        // 主图退出前先回收它持有的效果进程，避免关闭后仍占用工作目录。
+        if isolated.is_some() && index % 4 == 0 && folder.join("stop-slot").is_file() {
+            return Ok(());
+        }
         blocks = index + 1;
         let (rms, right, nanos) = engine.hosted_block();
         let elapsed = Duration::from_nanos(nanos);
@@ -536,7 +577,15 @@ fn probe_graph(
                 previous = now;
             }
             if let Some((track, slot, worker)) = &mut isolated {
+                let restart_error = if virtual_transport {
+                    worker.poll_restart(engine, folder).err()
+                } else {
+                    None
+                };
                 let mut stats = engine.plugin_info(*track, *slot)?["isolation"].clone();
+                if stats["worker_ready"] == 1 {
+                    worker.reloading = None;
+                }
                 if stats["processed"] != isolation["processed"]
                     || stats["sent"] == stats["processed"]
                 {
@@ -545,8 +594,16 @@ fn probe_graph(
                 stats["max_callback_us"] = json!(max_us);
                 stats["pacing_misses"] = json!(pacing_misses);
                 stats["max_lag_us"] = json!(max_lag);
-                stats["status"] = json!(if worker.child.try_wait()?.is_some() {
+                stats["status"] = json!(if restart_error.is_some() {
+                    "restart_failed"
+                } else if worker.child.try_wait()?.is_some() {
                     "exited"
+                } else if let Some(started) = worker.reloading {
+                    if started.elapsed() > Duration::from_secs(15) {
+                        "stalled"
+                    } else {
+                        "loading"
+                    }
                 } else if stats["slot_latency"].as_u64().unwrap_or_default() + 256
                     > stats["total_latency"].as_u64().unwrap_or_default()
                 {
@@ -556,6 +613,7 @@ fn probe_graph(
                 } else {
                     "active"
                 });
+                routed |= stats["sent"].as_u64().is_some_and(|n|n>0);
                 isolation = stats;
             }
             if let Some(report) = &mut progress {
@@ -610,7 +668,7 @@ fn probe_graph(
     engine.play(false, None)?;
     if isolated.is_some() {
         ensure(
-            isolation["sent"].as_u64().is_some_and(|n| n > 0),
+            routed,
             "音频未流经隔离槽",
         )?;
     }
@@ -726,27 +784,24 @@ impl Probe {
                 && slot.revision == wb.project.revision
                 && matches!(
                     self.status["isolation"]["status"].as_str(),
-                    Some("stalled" | "exited" | "latency_exceeded")
+                    Some("stalled" | "exited" | "latency_exceeded" | "restart_failed")
                 ),
             "请检查故障槽、授权和工程修订",
         )?;
-        let at = self.status["seek_tick"]
-            .as_u64()
-            .filter(|_| self.status["seek_sequence"] != self.status["seek_ack"])
-            .or_else(|| self.status["tick"].as_f64().map(|t| t as u64))
-            .ok_or("尚未取得播放位置")? as u32;
-        ensure(at < wb.project.end(), "播放已经结束")?;
-        let restarts = self.status["restarts"].as_u64().unwrap_or_default() + 1;
-        let previous = self.status["isolation"].clone();
-        let prior_dry = self.status["prior_dry_frames"]
-            .as_u64()
-            .unwrap_or_default()
-            .saturating_add(previous["dry_frames"].as_u64().unwrap_or_default());
-        self.cancel();
-        self.start(wb, at, false, true, Some(slot), None, true)?;
-        self.status["last_failure"] = previous;
-        self.status["prior_dry_frames"] = json!(prior_dry);
-        self.status["restarts"] = json!(restarts);
+        let count = self.status["restarts"].as_u64().unwrap_or_default();
+        ensure(
+            self.status["isolation"]["restart_ack"].as_u64() == Some(count),
+            "上次单槽重启仍在执行",
+        )?;
+        let (worker, _) = self.worker.as_ref().ok_or("隔离播放已结束")?;
+        let seq = count + 1;
+        crate::project::write_file(&worker.folder.path().join("restart.json"), |file| {
+            serde_json::to_writer(file, &seq)?;
+            Ok(())
+        })?;
+        self.status["last_failure"] = self.status["isolation"].clone();
+        self.status["prior_dry_frames"] = self.status["isolation"]["dry_frames"].clone();
+        self.status["restarts"] = json!(seq);
         Ok(())
     }
 
@@ -839,6 +894,8 @@ impl Probe {
             {
                 json!({"state":"error","error":"隔离播放在定位生效前结束"})
             }
+            Ok(Some(v)) if self.status["restarts"].as_u64().unwrap_or_default() > v["isolation"]["restart_ack"].as_u64().unwrap_or_default() =>
+                json!({"state":"error","error":"隔离播放在效果重启生效前结束","isolation":v["isolation"]}),
             Ok(Some(mut v)) => {
                 for key in [
                     "restarts",
@@ -872,6 +929,19 @@ pub(in crate::studio) struct Worker {
 }
 impl Drop for Worker {
     fn drop(&mut self) {
+        let owner = self.folder.path().join("slot-owner");
+        if let Ok(lease) = fs::File::open(owner)
+            && listener_present(&lease)
+        {
+            let _ = fs::File::create_new(self.folder.path().join("stop-slot"));
+            let until = Instant::now() + Duration::from_millis(200);
+            while Instant::now() < until
+                && listener_present(&lease)
+                && !matches!(self.child.try_wait(), Ok(Some(_)))
+            {
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        }
         if !matches!(self.child.try_wait(), Ok(Some(_))) {
             let _ = self.child.kill();
             let _ = self.child.wait();

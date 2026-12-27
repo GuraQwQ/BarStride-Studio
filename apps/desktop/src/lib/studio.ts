@@ -252,6 +252,10 @@ export interface Conversation {
   context?: { compactions: number; has_history: boolean; summary?: string | null; sources?: unknown };
   plan?: AgentPlan | null;
   team?: {
+    billing:{reviewer:boolean;connection:string|null;model:string|null;input:number|null;output:number|null;cache_read:number|null;cache_write:number|null;attempts:number;requests:number;interrupted:number;unknown:number;known_cost_usd:number;cost_usd:number|null}[];
+    versions:{id:string;tasks:number;summary:string;measured:boolean}[];
+    locked_tracks:number[];
+    patch?:[number,[number,number]] | null;
     attempts:{slot:number;reviewer:boolean;usage?:(number|null)[]|null;tokens:number;cost_usd:number|null;status:string}[];
     batch_size:number|null;render_budget:number|null;group_count:number;review_selection:{connection:string|null;model:string|null}|null;
     id: string; revision:number; status: 'running' | 'paused' | 'ready' | 'staged' | 'goal' | 'cancelled'; error: string | null;
@@ -260,7 +264,7 @@ export interface Conversation {
     cost_unknown:number; cost_usd:number|null; known_cost_usd:number; renders:number;
     parts: (import('./agent/controls').TeamPart & {group:number;instrument?:string|null;points:number|null;summary:string|null; notes:number|null; db:number|null})[];
     review: {summary:string; revise:boolean;targets:number[]} | null;
-    meter: {overlaps?:{bar:number;overlap_ticks:number;first:{track:number;pitch:number};second:{track:number;pitch:number}}[];windows:{first_bar:number;last_bar:number;true_peak_dbtp:number|null;integrated_lufs:number|null}[]; first_bar:number; last_bar:number; track_gains:{track:number;before_db:number;after_db:number;delta_db:number}[]; true_peak_dbtp:number|null; integrated_lufs:number|null} | null;
+    meter: {controllers?:{task:number;track:number;controller:string;instrument:string|null;declared:boolean|null}[];overlaps?:{interval?:number;together?:boolean;bar:number;overlap_ticks:number;first:{track:number;pitch:number};second:{track:number;pitch:number}}[];windows:{first_bar:number;last_bar:number;true_peak_dbtp:number|null;integrated_lufs:number|null}[]; first_bar:number; last_bar:number; track_gains:{track:number;before_db:number;after_db:number;delta_db:number}[]; true_peak_dbtp:number|null; integrated_lufs:number|null} | null;
   } | null;
   goal?: AgentGoal | null;
   past_goals?: AgentGoal[];
@@ -363,7 +367,7 @@ export interface Snapshot {
     runtime_slots:{track:number;slot:number}[]} | null;
   packageCheck:{preview_review_id?:string|null;warnings?:string[];reopen?:{tracks:number;threads:number;undo:number;redo:number}|null;matched_by_content?:{id:string;file:string}[];directory?:string;kind?:string;complete:boolean;checked?:number;issues?:{path:string;status:string}[];restored?:string[];unresolved?:{id:string;reason:string}[];plugins?:{name:string;track:number;slot:number}[];resource_packs?:string[]}|null;
   loopback:{tick:number;spread_frames:number|null;inputs:{track:number;clip:number;channel:number;delta_frames:number|null}[]}|null;
-  probe:{state:string;bridge?:boolean;restarts?:number;isolated_slot?:[number,number]|null;prior_dry_frames?:number;last_failure?:{status:string};isolation?:{status:string;max_process_us:number;pacing_misses:number;max_lag_us:number;processed:number;dry_frames:number;total_latency:number;queue_full:number;latency_changes:number}|null;audible?:boolean;seek_sequence?:number;seek_ack?:number;revision?:number;max_callback_us?:number;overruns?:number;changes?:unknown[];silent?:boolean;fallback?:unknown[];error?:string}|null;
+  probe:{state:string;bridge?:boolean;restarts?:number;isolated_slot?:[number,number]|null;prior_dry_frames?:number;last_failure?:{status:string};isolation?:{status:string;restart_ack?:number;max_process_us:number;pacing_misses:number;max_lag_us:number;processed:number;dry_frames:number;total_latency:number;queue_full:number;latency_changes:number}|null;audible?:boolean;seek_sequence?:number;seek_ack?:number;revision?:number;max_callback_us?:number;overruns?:number;changes?:unknown[];silent?:boolean;fallback?:unknown[];error?:string}|null;
   collection: { plugins?:{name:string;track:number;slot:number}[];resource_packs?:string[];complete: boolean; skipped: { path: string; status: 'missing' | 'mismatch' | 'unreadable' }[]; copied: number; session_included: boolean } | null;
   differenceJob: { mode: 'raw' | 'enhanced'; levels: { peak_dbfs: number; rms_dbfs: number; audition_gain_db: number } | null; running: boolean; autoplay: boolean; cached: boolean; renders: number; hits: number; error: string | null };
   stretchError?: string | null;
@@ -373,6 +377,7 @@ export interface Snapshot {
   project: { layout:Layout; name: string; path: string; revision: number; tracks: Track[]; end: number; timelineEnd: number; autosave: boolean; keySignature: string; sections: Section[]; memory: string[]; memoryEnabled: boolean; memorySources: (string | null)[]; creativeRules: CreativeRule[]; masterDb: number; masterEffects: TrackEffect[]; masterAutomation: Track['automation']; masterMixAutomation: Track['mixAutomation']; masterDetachedAutomation: Track['detachedAutomation']; automationClips: AutomationClip[]; dirty?: boolean } & Timeline;
   transport: Transport;
   saving:boolean;
+  autosaving:boolean;
   saveError:string|null;
   syncError: string | null;
   playbackRevision: number | null;
@@ -486,6 +491,7 @@ export type StudioAction =
       | {op:'save_template';track:number;name:string} | {op:'load_template'|'delete_template';name:string;template?:unknown} | {op:'import_articulations';track:number;entries:Record<string,number[]>}
       | {op:'midi_channel'; track:number; channel:number|null} | {op:'articulation';clip:number;tick:number;name:string;bank:[number,number,number]}
       | {op:'finish_expression'; clip:number; tick:number}
+      | {op:'loop_selection';clips:number[];end:number}
       | {op:'warp_selection';clips:number[];crossfade_with?:number[];markers:[number,number][]}
       | {op:'crossfade_selection'; clips:number[]}
       | {op:'map_articulation'; clips:number[]; at:number; name:string}
@@ -672,7 +678,7 @@ export const studio = {
   audioWaveform: (clip: number) => invoke<AudioWaveform | null>('studio_audio_waveform', { clip }),
   effectParameters: (track: number) => invoke<Record<string, NonNullable<Snapshot['pluginParameters']>>>('studio_effect_parameters', { track }),
   analyzeSectionHarmony: (section: number) => invoke<SectionHarmony>('studio_analyze_section_harmony', { section }),
-  activity: () => invoke<{revision:number; active_thread:string; team:Conversation['team']}>('studio_activity'),
+  activity: () => invoke<{revision:number; saving:boolean; active_thread:string; team:Conversation['team']}>('studio_activity'),
   transport: () => invoke<Transport>('studio_transport'),
   dispatch: async (action: StudioAction, reviewId?: string | null, previous?: Snapshot | null) => {
     const reply = await invoke<{ snapshot: Snapshot; created: number | null }>('studio_dispatch', {

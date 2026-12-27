@@ -376,7 +376,7 @@ fn execute(session: &mut StudioSession, request: Request, compact: bool, target:
             measure_audio,
         )?)?),
         Request::Quit{save_changes} => {
-            ensure(session.request_close(||save_changes)?, "工程有未保存的修改，请指定 save_changes 或取消退出")?;
+            ensure(session.close_with_choice(save_changes==Some(false),||save_changes)?, "工程有未保存的修改，请指定 save_changes 或取消退出")?;
             Ok(Value::Null)
         },
     }

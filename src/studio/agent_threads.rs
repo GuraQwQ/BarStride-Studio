@@ -513,7 +513,7 @@ impl Conversations {
                     Control::Compact
                         | Control::PlanRevise { .. }
                         | Control::PlanExecute { .. }
-                        | Control::TeamStart { .. } | Control::TeamResume { .. } | Control::TeamStage { .. } | Control::TeamGoal { .. } | Control::TeamRestore { .. } | Control::TeamRebase { .. }
+                        | Control::TeamLock { .. } | Control::TeamStart { .. } | Control::TeamResume { .. } | Control::TeamStage { .. } | Control::TeamGoal { .. } | Control::TeamRestore { .. } | Control::TeamRebase { .. }
                         | Control::GoalStart { .. }
                         | Control::GoalResume { .. }
                         | Control::GoalRedoPart { .. }

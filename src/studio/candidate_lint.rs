@@ -139,7 +139,7 @@ pub(super) fn review_overlaps(song:&Song, window:std::ops::Range<u32>, clips:&st
     }
     let mut hits:Vec<_>=hits.into_iter().collect();
     hits.sort_by_key(|(bar,(len,_,_))|(std::cmp::Reverse(*len),*bar));
-    hits.into_iter().take(8).map(|(bar,(len,a,b))|(bar,serde_json::json!({"bar":bar,"overlap_ticks":len,"first":a,"second":b}))).collect()
+    hits.into_iter().take(8).map(|(bar,(len,a,b))|(bar,serde_json::json!({"bar":bar,"overlap_ticks":len,"interval":a.pitch.abs_diff(b.pitch),"together":a.start==b.start,"first":a,"second":b}))).collect()
 }
 
 fn outside(pitch: u32, [low, high]: [u8; 2]) -> bool {

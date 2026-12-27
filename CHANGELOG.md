@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Editing across production passes
+
+- Revise a range within a phrase, keep manual additions, lock a track's assignments and revisit up to six earlier reviews.
+- Inspect usage by role and connection, instrument controller support and possible note collisions.
+- Combine eligible MIDI autosaves and playback updates. Report published revisions separately from playback.
+- Replace one failed test effect while the virtual graph continues, check media before publishing a delivery and extend aligned audio loops together.
+
 ### Multi-pass production
 
 - Continue a reviewed score with new instrument, expression and mix assignments. Track production and review costs separately.

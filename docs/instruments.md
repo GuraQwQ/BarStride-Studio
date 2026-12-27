@@ -1,5 +1,7 @@
 # Instruments and resource packs
 
+For a saved preset, `list_personal_presets` accepts a MIDI `phrase`. Its report separates missing samples, unmapped pitch and velocity pairs, and notes outside the preferred range. Check the actual sound when a playable range is unknown. Use `match_timbre` to compare installed sounds on the same passage.
+
 ## Match a personal preset to a MIDI phrase
 
 Pass a MIDI clip as `phrase` to `list_personal_presets`. Results prioritize note coverage, including repeated notes and sample-pad velocity layers. Check `unavailable_pads` and `pack_changed` before loading. Range coverage estimates playability. It cannot guarantee that the timbre suits the arrangement.

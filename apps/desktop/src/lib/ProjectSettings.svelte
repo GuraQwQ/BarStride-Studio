@@ -222,7 +222,11 @@
             <h3>保存与修订历史</h3>
             <label class="check">
               <input type="checkbox" checked={project.autosave} disabled={busy}
-                onchange={(event) => void onAct({ kind: 'set_autosave', enabled: event.currentTarget.checked })} />
+                onchange={async (event) => {
+                  const input=event.currentTarget;
+                  const enabled=input.checked;
+                  if (!await onAct({kind:'set_autosave',enabled})) input.checked=!enabled;
+                }} />
               自动保存工程修订
             </label>
             {#if history?.undo.length || history?.redo.length}
@@ -334,12 +338,12 @@
               {#if probe.fallback?.length}<small>部分音色不可用，已使用替代音色</small>{/if}
             {:else if probe?.error}<p role="alert">{probe.error}</p>{/if}
             {#if probe?.isolation}
-              {#if probe.isolation.status!=='active' || probe.state==='degraded'}
-                <p role="alert">效果回退到干声，请重新诊断 · {probe.isolation.status}</p>
+              {#if probe.isolation.status!=='active'}
+                <p role="alert">效果回退到干声 · {probe.isolation.status}</p>
               {/if}
               {#if probe.last_failure}<p>上次故障 {probe.last_failure.status} · 之前回退 {probe.prior_dry_frames} 帧</p>{/if}
               <p>插件最慢 {probe.isolation.max_process_us} μs · 调度超时 {probe.isolation.pacing_misses} · 重启 {probe.restarts??0}</p>
-              <p>处理块 {probe.isolation.processed} · 干声回退 {probe.isolation.dry_frames} 帧 · 延迟 {probe.isolation.total_latency} 帧 · 槽延迟变化 {probe.isolation.latency_changes} · 队列满 {probe.isolation.queue_full}</p>
+              <p>处理块 {probe.isolation.processed} · 累计干声回退 {probe.isolation.dry_frames} 帧 · 本轮 {Math.max(0,probe.isolation.dry_frames-(probe.prior_dry_frames??0))} 帧 · 延迟 {probe.isolation.total_latency} 帧 · 槽延迟变化 {probe.isolation.latency_changes} · 队列满 {probe.isolation.queue_full}</p>
             {/if}
           </div>
           <div class="card-block">

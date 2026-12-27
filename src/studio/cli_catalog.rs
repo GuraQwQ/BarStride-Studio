@@ -239,7 +239,7 @@ fn contract(name: &str, access: &str) -> Value {
         _ => ("project", 0, None),
     };
     let dependencies = match name {
-        "poll_activity" => vec!["saving","saved_revision","save_error","revision","active_thread","busy","task","team","probe","export"],
+        "poll_activity" => vec!["saving","autosaving","saved_revision","save_error","revision","active_thread","busy","task","team","probe","export"],
         "agent_tool" => vec!["context_id","name","args"],
         "dispatch.replay_music_script" | "dispatch.cancel_script_replay" => vec!["change_set_id"],
         "dispatch.stage_script_replay" => vec!["preview_id"],

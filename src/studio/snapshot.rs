@@ -123,7 +123,7 @@ impl StudioSession {
     pub fn activity(&self) -> Value {
         let wb=&self.workbench;
         let thread=self.conversations.active();
-        json!({"revision":wb.project.revision,"active_thread":self.conversations.active_id(),"saving":wb.saving(),"save_error":wb.save_error,"saved_revision":wb.saved_revision,
+        json!({"revision":wb.project.revision,"active_thread":self.conversations.active_id(),"saving":wb.saving(),"autosaving":wb.autosaving(),"save_error":wb.save_error,"saved_revision":wb.saved_revision,
             "busy":self.conversations.busy(),"task":{"running":thread.is_running() || thread.goal_running(),"error":thread.error},
             "team":thread.team_view(),"probe":self.probe.status,"export":self.export_job.as_ref().map(|j|j.activity()),
             "long_analysis_running":self.long_analysis.running(),"separation":self.separation.status(),
@@ -165,7 +165,7 @@ impl StudioSession {
             "memory_enabled": self.conversations.memory_enabled(),
             "creative_rules":wb.project.creative_rules, "group_limits":wb.group_limits, "project_path":wb.path.to_string_lossy(),
             "context_id":self.context_id()?,
-            "revision":wb.project.revision, "saved_revision":wb.saved_revision,"saving":wb.saving(),
+            "revision":wb.project.revision, "saved_revision":wb.saved_revision,"saving":wb.saving(),"autosaving":wb.autosaving(),
             "playback_revision":wb.playback_revision, "save_error":wb.save_error,"sync_error":wb.sync_error,
             "candidate_review_id":wb.review_id()?, "candidate_version":wb.candidate_version_id()?, "candidate_thread":wb.candidate_thread,
             "thread_id":id, "active_thread":active, "perception":self.conversations.perception(id)?,
@@ -381,6 +381,7 @@ impl StudioSession {
             "instrumentProfiles": super::instrument::installed_profiles(&workbench.engine),
         });
         snapshot["saving"]=json!(workbench.saving());
+        snapshot["autosaving"]=json!(workbench.autosaving());
         snapshot["saveError"]=json!(workbench.save_error);
         snapshot["project"]["layout"] = serde_json::to_value(&song.layout).expect("编排数据可序列化");
         snapshot["trackInputs"] = json!(workbench.inputs);

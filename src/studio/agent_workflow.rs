@@ -61,9 +61,10 @@ pub enum PerceptionAssist {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Control {
     TeamStart { plan: super::agent::team::TeamPlan },
-    TeamRestore { id:String },
-    TeamRebase { id:String, revision:u32, review_selection:Option<ModelSelection>, render_budget:Option<u32>, batch_size:Option<usize>, #[serde(default)] refresh:Vec<usize>, #[serde(default)] clear_cost_budget:bool, selection: Option<ModelSelection>, token_budget: Option<u64>, cost_budget_usd: Option<f64> },
-    TeamResume { id: String, #[serde(default)] append:Vec<super::agent::team::Part>, review_selection:Option<ModelSelection>,render_budget:Option<u32>,batch_size:Option<usize>, #[serde(default)] clear_cost_budget:bool, redo: Option<usize>, guidance:Option<String>, selection: Option<ModelSelection>, token_budget: Option<u64>, cost_budget_usd: Option<f64> },
+    TeamLock {id:String,track:u32,locked:bool},
+    TeamRestore { id:String, version:Option<String> },
+    TeamRebase { id:String, revision:u32, #[serde(default)] preserve:Vec<usize>, review_selection:Option<ModelSelection>, render_budget:Option<u32>, batch_size:Option<usize>, #[serde(default)] refresh:Vec<usize>, #[serde(default)] clear_cost_budget:bool, selection: Option<ModelSelection>, token_budget: Option<u64>, cost_budget_usd: Option<f64> },
+    TeamResume { id: String, window:Option<[u32;2]>, #[serde(default)] append:Vec<super::agent::team::Part>, review_selection:Option<ModelSelection>,render_budget:Option<u32>,batch_size:Option<usize>, #[serde(default)] clear_cost_budget:bool, redo: Option<usize>, guidance:Option<String>, selection: Option<ModelSelection>, token_budget: Option<u64>, cost_budget_usd: Option<f64> },
     TeamStage { id: String },
     TeamGoal {id:String},
     TeamCancel { id: String },
@@ -576,6 +577,7 @@ pub(super) enum GoalStatus {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Checkpoint {
+    #[serde(default,skip_serializing_if="Option::is_none")] pub team_stamp:Option<String>,
     pub id: u32,
     pub parent: Option<u32>,
     pub milestone: usize,
@@ -874,6 +876,7 @@ impl Goal {
         let empty = candidate.groups.is_empty();
         let arrangement_style = self.next_arrangement_style.take();
         self.checkpoints.push(Checkpoint {
+            team_stamp:None,
             id,
             parent: self.active,
             milestone,

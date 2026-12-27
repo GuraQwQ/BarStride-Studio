@@ -680,7 +680,8 @@ impl StudioSession {
             Err(error) => return Err(error.into()),
         };
         let lock = lock_project(&path)?;
-        let workbench = if create == Some(true) {
+        Workbench::clean_unpublished(&path)?;
+        let mut workbench = if create == Some(true) {
             ensure(!path.try_exists()? && !path.with_extension("json").try_exists()? && !path.with_extension("xml").try_exists()?, "该工程名称已存在，请换一个文件名")?;
             let workbench = Workbench::open(path.clone(), false)?;
             let mut staged = tempfile::NamedTempFile::new_in(path.parent().ok_or("工程缺少目录")?)?;
@@ -691,6 +692,7 @@ impl StudioSession {
         } else {
             Workbench::open_with_policy(path, false, create == Some(false))?
         };
+        workbench.enable_edit_polling();
         let mut conversations = Conversations::open(&workbench.path);
         conversations.reconcile_goals(&workbench);
         Ok(Self {
@@ -846,7 +848,11 @@ impl StudioSession {
     }
 
     pub fn poll(&mut self) {
-        self.workbench.poll_save(false);
+        self.workbench.advance_edits();
+        self.poll_tasks();
+    }
+
+    fn poll_tasks(&mut self) {
         if self.workbench.gesture.as_ref().is_some_and(|g|!g.failed) && self.workbench.transport().playing==0
             && let Err(error)=self.workbench.finish_automation(false) {
             self.workbench.sync_error=Some(error.to_string());
@@ -1005,25 +1011,13 @@ impl StudioSession {
 
     pub fn project_file(&self) -> &Path { &self.workbench.path }
 
-    fn prepare_leave(&mut self, switching: bool, decide: impl FnOnce() -> Option<bool>) -> Result<bool> {
-        self.workbench.finish_automation(false)?;
-        if self.workbench.recording.is_some() {
-            self.workbench.stop_recording()?;
-        }
-        self.poll();
-        ensure(!self.conversations.busy(), "请先结束正在运行的制作任务")?;
-        ensure(!self.conversations.goal_busy(),"请先关闭制作目标的审查。CLI 可用带当前 if_review 的 discard 关闭试听并保留存档")?;
-        ensure(!self.workbench.recording_pending(), "有未保存的录音，请重试保存或明确放弃录音")?;
-        ensure(!self.separation.running() && !self.workbench.humming_processing() && !self.workbench.stretch_processing(), "请等待当前音频处理完成")?;
-        ensure(!self.export_job.as_ref().is_some_and(|job| job.running), "请等待导出完成或取消导出")?;
-        if switching {
-            ensure(self.workbench.candidate.is_none(), "请先处理当前待审候选")?;
-        } else if self.workbench.candidate.is_some() {
-            self.conversations.candidate_owner_mut(&self.workbench).save_draft(&self.workbench)?;
-        }
-        self.workbench.poll_save(true);
-        self.persist_windows()?;
-        // 收尾和插件捕获都能产生新修订，最后再询问。
+    fn prepare_leave(&mut self, switching: bool, discard: bool, decide: impl FnOnce() -> Option<bool>) -> Result<bool> {
+        // 显式放弃时，收尾录音、自动化和插件窗口都不能顺带发布未保存修订。
+        let autosave = self.workbench.autosave;
+        if discard { self.workbench.autosave = false; }
+        let result = self.settle_edits(switching, discard);
+        self.workbench.autosave = autosave;
+        result?;
         if self.workbench.project.revision != self.workbench.saved_revision {
             match decide() {
                 Some(true) => self.workbench.save()?,
@@ -1034,12 +1028,36 @@ impl StudioSession {
         Ok(true)
     }
 
+    fn settle_edits(&mut self, switching: bool, discard: bool) -> Result<()> {
+        self.workbench.finish_automation(false)?;
+        if self.workbench.recording.is_some() {
+            self.workbench.stop_recording()?;
+        }
+        self.poll_tasks();
+        ensure(!self.conversations.busy(), "请先结束正在运行的制作任务")?;
+        ensure(!self.conversations.goal_busy(),"请先关闭制作目标的审查。CLI 可用带当前 if_review 的 discard 关闭试听并保留存档")?;
+        ensure(!self.workbench.recording_pending(), "有未保存的录音，请重试保存或明确放弃录音")?;
+        ensure(!self.separation.running() && !self.workbench.humming_processing() && !self.workbench.stretch_processing(), "请等待当前音频处理完成")?;
+        ensure(!self.export_job.as_ref().is_some_and(|job| job.running), "请等待导出完成或取消导出")?;
+        if switching {
+            ensure(self.workbench.candidate.is_none(), "请先处理当前待审候选")?;
+        } else if self.workbench.candidate.is_some() {
+            self.conversations.candidate_owner_mut(&self.workbench).save_draft(&self.workbench)?;
+        }
+        if !discard { self.workbench.poll_save(true); }
+        self.persist_windows()
+    }
+
     pub fn prepare_project_switch(&mut self, save_changes: Option<bool>) -> Result<()> {
-        ensure(self.prepare_leave(true, || save_changes)?, "工程有未保存的修改，请选择保存或放弃")
+        ensure(self.prepare_leave(true, save_changes==Some(false), || save_changes)?, "工程有未保存的修改，请选择保存或放弃")
     }
 
     pub fn request_close(&mut self, decide: impl FnOnce() -> Option<bool>) -> Result<bool> {
-        if !self.prepare_leave(false, decide)? { return Ok(false); }
+        self.close_with_choice(false,decide)
+    }
+
+    pub(super) fn close_with_choice(&mut self, discard:bool, decide:impl FnOnce()->Option<bool>)->Result<bool>{
+        if !self.prepare_leave(false, discard, decide)? { return Ok(false); }
         self.finish_leave()?;
         Ok(true)
     }
@@ -1047,6 +1065,7 @@ impl StudioSession {
     // 切换工程时等新工程成功打开才执行放弃，避免打开失败时丢掉录音恢复文件。
     pub fn finish_leave(&mut self) -> Result<()> {
         self.workbench.clear_saved_takes()?;
+        self.workbench.cancel_save();
         self.plugin_windows.clear();
         self.close();
         Ok(())
@@ -1097,6 +1116,7 @@ impl StudioSession {
     }
 
     pub fn close(&mut self) {
+        self.workbench.poll_save(true);
         self.probe.cancel();
         self.separation.cancel();
         self.workbench.difference.cancel();

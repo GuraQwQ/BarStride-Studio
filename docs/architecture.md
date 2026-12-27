@@ -2,9 +2,9 @@
 
 The Rust session owns team assignments, validated member responses, project quotas and proposal groups. Each member process sees one assignment and short context from declared dependencies. A read-only reviewer receives score evidence and up to three mix readings. Approved scopes and checkpoints are stored with the conversation. The desktop polls team activity separately from large editing snapshots. No worker can accept the combined candidate. See [production teams](agent.md).
 
-A production batch limits calls. Candidate groups determine review granularity. Goal checkpoints record dependency levels, with a second final checkpoint when a compatible earlier revision exists. The Rust session validates the controller, clip, tick range and inherited MIDI state. It reserves mix measurements before dispatch and checks media again at handoff. See the [CLI contract](cli.md).
+A production batch limits calls. Candidate groups determine review granularity. Goal checkpoints record dependency levels, with separate final alternatives for compatible reviews. The Rust session validates the controller, clip, tick range and inherited MIDI state. It reserves mix measurements before dispatch and checks media again at handoff. See the [CLI contract](cli.md).
 
-Pattern and timing data use shared immutable snapshots with copy-on-write edits. The engine compares clip position, timing generation and notes before updating a MIDI sequence. Background saves serialize patterns directly into a temporary file. The session checks the revision and cancellation before publishing. A pending save and an audio sync issue have separate status fields.
+Pattern and timing data use shared immutable snapshots with copy-on-write edits. The engine compares clip position, timing generation and notes before updating a MIDI sequence. Background saves serialize patterns directly into a temporary file. The session checks the revision and cancellation before publishing. The session queues the newest eligible MIDI revision behind one active automatic save. During playback it batches score updates, except near the end of the song. Recording, automation monitoring and candidate playback have priority. The project, disk and playback revisions can differ.
 
 ~~~mermaid
 flowchart LR

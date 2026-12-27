@@ -23,7 +23,7 @@ struct Link
     HANDLE mapping{}, event{};
     Shared* data{};
     unsigned track{}, slot{}, fixedDelay{};
-    std::atomic<unsigned> epoch{1}, sent{0}, missed{0}, dropped{0}, late{0};
+    std::atomic<unsigned> epoch{1}, restarts{0}, sent{0}, missed{0}, dropped{0}, late{0};
     explicit Link(juce::String id) : key(std::move(id)) {}
     bool open(bool create)
     {
@@ -50,8 +50,8 @@ class Insert final : public te::Plugin
 {
     struct Frame {uint64_t at{}; unsigned epoch{}; float left{}, right{};};
     std::array<Frame,history> wet{}, dry{};
-    unsigned next{}, generation{};
-    uint64_t clock{};
+    unsigned next{}, generation{}, worker{};
+    uint64_t clock{}, wetFrom{};
 public:
     std::shared_ptr<Link> link;
     static inline const juce::String xmlTypeName = "barstride_isolated_insert";
@@ -72,7 +72,9 @@ public:
         auto& pipe = *link->data;
         const auto epoch = link->epoch.load();
         const auto delay = link->fixedDelay;
-        if (epoch != generation) {generation = epoch; clock = 0;}
+        if (epoch != generation) {generation = epoch; clock = 0; wetFrom=0;}
+        if (const auto n=link->restarts.load(); n!=worker){worker=n;next=0;wetFrom=clock+delay;}
+        const bool loading=worker && !pipe.ready.load();
         for (auto& b : pipe.blocks)
         {
             if (b.state.load(std::memory_order_acquire) != 2) continue;
@@ -97,7 +99,7 @@ public:
         for (int pos=0; pos<ctx.bufferNumSamples;)
         {
             auto& block = pipe.blocks[next%capacity];
-            const bool free = block.state.load(std::memory_order_acquire)==0;
+            const bool free = !loading && block.state.load(std::memory_order_acquire)==0;
             const int size=std::min(testBlock,ctx.bufferNumSamples-pos);
             if (free) {block.start=clock;block.epoch=epoch;block.length=static_cast<unsigned>(size);}
             for (int j=0;j<size;++j,++clock,++pos)
@@ -108,13 +110,13 @@ public:
                 dry[play%history]={play,epoch,a,b};
                 const auto& sample=wet[clock%history];
                 const auto& fallback=dry[clock%history];
-                const bool available=sample.epoch==epoch && sample.at==clock;
+                const bool available=clock>=wetFrom && sample.epoch==epoch && sample.at==clock;
                 const bool original=fallback.epoch==epoch && fallback.at==clock;
                 if (!available && original) ++link->missed;
                 l[pos]=available?sample.left:original?fallback.left:0.f;
                 if (r) r[pos]=available?sample.right:original?fallback.right:0.f;
             }
-            if (!free) {++link->dropped;continue;}
+            if (!free) {if (!loading) ++link->dropped;continue;}
             ++next;
             ++link->sent;
             block.state.store(1,std::memory_order_release);

@@ -2903,6 +2903,20 @@ extern "C" __declspec(dllexport) const char* ma_slot_create(Session* s, unsigned
     catch (...) {return nullptr;}
 }
 
+// 旧子进程已退出，虚拟走带在两次回调之间重置通信队列，保留播放图和干声延迟线。
+extern "C" __declspec(dllexport) unsigned ma_slot_reset_worker(Session* s) noexcept
+{
+    auto& link=s->project->isolated;
+    if (!s->hosted || !link || !link->fixedDelay) return 0;
+    auto& pipe=*link->data;
+    pipe.ready=0;
+    pipe.processed=0;
+    for (auto& block:pipe.blocks) block.state=0;
+    link->sent=0;
+    ++link->restarts;
+    return 1;
+}
+
 extern "C" __declspec(dllexport) unsigned ma_slot_ready(Session* s) noexcept
 {
     auto& link=s->project->isolated;
@@ -4386,6 +4400,7 @@ extern "C" __declspec(dllexport) const char* ma_plugin_info(
             info->setProperty("latencySamples", static_cast<int>(link.fixedDelay));
             juce::DynamicObject::Ptr stats(new juce::DynamicObject());
             const auto set=[&](auto key, unsigned v){stats->setProperty(key,static_cast<juce::int64>(v));};
+            set("worker_ready",shared.ready.load());set("restart_ack",link.restarts.load());
             set("sent",link.sent.load()); set("processed",shared.processed.load());
             set("dry_frames",link.missed.load()); set("queue_full",link.dropped.load());
             set("late_blocks",link.late.load()); set("latency_changes",shared.changes.load());

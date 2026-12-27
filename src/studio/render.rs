@@ -612,10 +612,10 @@ impl ExportJob {
 
     pub(super) fn export_wav(wb: &Workbench, output: &Path) -> Result<()> {
         Workbench::validate_wav_output(output)?;
-        let mut job = Self::start(wb, output.to_owned(), RenderSpec::default(), false, true, None, None)?;
+        let mut job = Self::start(wb, output.to_owned(), RenderSpec::default(), false, true, None, None, None)?;
         while job.running {
             wb.engine.pump_messages();
-            if let Err(error) = job.step(&wb.engine) {
+            if let Err(error) = job.step(wb) {
                 job.abort(&wb.engine, error.to_string());
                 return Err(error);
             }
@@ -631,6 +631,7 @@ impl ExportJob {
         overwrite: bool,
         bounce_track: Option<u32>,
         preview: Option<(&Song, String)>,
+        mut delivery: Option<serde_json::Value>,
     ) -> Result<Self> {
         let path = std::path::absolute(path)?;
         let parent = path.parent().ok_or("请选择有效的输出目录")?;
@@ -767,6 +768,17 @@ impl ExportJob {
             index: 0,
             options,
         };
+        // 先绑定实际渲染副本，再复核确认过的完整依赖。失败时还没有启动引擎任务。
+        if let Some(receipt)=&mut delivery {
+            receipt["projection_id"]=json!(content_id("project",&serde_json::to_vec(&pending.source)?));
+            receipt["render_media_stamp"]=json!(super::workbench::MixJob::team_stamp(wb,&pending.source)?);
+            if receipt["spec_id"]!=content_id("render",&serde_json::to_vec(&spec)?)
+                || receipt["project_id"]!=content_id("project",&serde_json::to_vec(&wb.project)?)
+                || receipt["media_stamp"]!=super::workbench::MixJob::team_stamp(wb,&wb.project)? {
+                delivery=None;
+                warnings.push("工程、依赖或导出规格与上次确认不同，本次不附原交付回执。".into());
+            }
+        }
         pending.worker=offline::Worker::start(&wb.engine,&pending.source,pending.staged.path().join(&files[0].file),&mut pending.options,files.len() as u64)?;
         if pending.worker.is_some() {warnings.push("含 VST3 的离线任务在独立进程中渲染。".into());}
         if pending.worker.is_none() && resolve_size && let Err(error) = check_size(pending.options.tail_ms) {
@@ -790,11 +802,12 @@ impl ExportJob {
             revision: pending.source.revision,
             spec,
             files,
-            delivery:None, preview_review_id:preview.map(|(_,id)|id), pending: Some(pending), bounce_track, bounce_clip: None,
+            delivery, preview_review_id:preview.map(|(_,id)|id), pending: Some(pending), bounce_track, bounce_clip: None,
         })
     }
 
-    fn step(&mut self, engine: &Engine) -> Result<()> {
+    fn step(&mut self, wb: &Workbench) -> Result<()> {
+        let engine=&wb.engine;
         let Some(pending) = &mut self.pending else {
             return Ok(());
         };
@@ -875,6 +888,10 @@ impl ExportJob {
             self.running = false;
             self.progress = 1.0;
             return Ok(());
+        }
+        if let Some(receipt)=&self.delivery {
+            ensure(receipt["render_media_stamp"]==super::workbench::MixJob::team_stamp(wb,&pending.source)?,
+                "交付期间素材、音色或插件已改变，本次未发布，请重新复核")?;
         }
         let mut report = json!({
             "version":1,"revision":self.revision,"delivery":self.delivery,"preview_review_id":self.preview_review_id,
@@ -968,7 +985,7 @@ impl StudioSession {
         let folder = self.workbench.path.with_extension("barstride-audio");
         fs::create_dir_all(&folder)?;
         let name = tempfile::Builder::new().prefix("import-").suffix(".part").rand_bytes(12).tempfile_in(folder)?;
-        self.export_job = Some(ExportJob::start(&self.workbench, name.path().with_extension("wav"), spec, false, false, Some(track), None)?);
+        self.export_job = Some(ExportJob::start(&self.workbench, name.path().with_extension("wav"), spec, false, false, Some(track), None, None)?);
         Ok(())
     }
 
@@ -991,7 +1008,7 @@ impl StudioSession {
             let tracks = preview.tracks.iter().filter(|t| t.id >= wb.project.next_id).map(|t| t.id).collect();
             Workbench::isolate_tracks(&mut preview, &tracks);
         }
-        let mut job = ExportJob::start(wb,path,spec,stems,false,None,Some((&preview,review_id)))?;
+        let mut job = ExportJob::start(wb,path,spec,stems,false,None,Some((&preview,review_id)),None)?;
         if isolated { job.warnings.push("仅导出复刻声部，未叠加原录音。".into()); }
         job.warnings.push("此文件为待审候选试听，尚未采纳到正式工程。".into());
         self.export_job=Some(job);
@@ -1050,22 +1067,8 @@ impl StudioSession {
             "已有导出任务",
         )?;
         self.persist_windows()?;
-        let include_receipt = stems && spec.include_master;
-        let mut job = ExportJob::start(&self.workbench, path, spec, stems, overwrite, None, None)?;
-        if include_receipt {
-            if let Some(receipt)=self.conversations.approved_delivery(&self.workbench){
-                let mut receipt=receipt;
-                if receipt["spec_id"]==content_id("render",&serde_json::to_vec(&job.spec)?)
-                    && receipt["project_id"]==content_id("project",&serde_json::to_vec(&self.workbench.project)?)
-                    && receipt["media_stamp"]==super::workbench::MixJob::team_stamp(&self.workbench,&self.workbench.project)? {
-                    let source=&job.pending.as_ref().ok_or("缺少交付渲染副本")?.source;
-                    receipt["projection_id"]=json!(content_id("project",&serde_json::to_vec(source)?));
-                    job.delivery=Some(receipt);
-                }else{
-                    job.warnings.push("工程内容或导出规格与上次确认不同，本次不附原交付回执。".into());
-                }
-            }
-        }
+        let receipt = if stems && spec.include_master { self.conversations.approved_delivery(&self.workbench) } else { None };
+        let job = ExportJob::start(&self.workbench, path, spec, stems, overwrite, None, None, receipt)?;
         self.export_job = Some(job);
         if wait {
             while self.export_job.as_ref().is_some_and(|j| j.running) {
@@ -1080,7 +1083,7 @@ impl StudioSession {
     }
     pub(super) fn poll_render(&mut self) {
         if let Some(job) = self.export_job.as_mut().filter(|j| j.running)
-            && let Err(error) = job.step(&self.workbench.engine).and_then(|_| job.finish_bounce(&mut self.workbench))
+            && let Err(error) = job.step(&self.workbench).and_then(|_| job.finish_bounce(&mut self.workbench))
         {
             job.abort(&self.workbench.engine, error.to_string());
         }

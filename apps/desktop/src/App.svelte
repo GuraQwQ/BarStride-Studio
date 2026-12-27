@@ -574,7 +574,7 @@
     }
   }
 
-  async function refreshTeam() {
+  async function refreshProgress() {
     if (!snapshot || busy || projectSwitching || readingSnapshot) return;
     readingSnapshot = true;
     const stamp = mutation;
@@ -582,10 +582,10 @@
     try {
       const next = await studio.activity();
       if (stamp !== mutation || busy) return;
-      if (next.team?.status === 'running' && next.team.id === snapshot.conversation.team?.id
-          && next.revision === snapshot.project.revision) {
+      if (next.revision !== snapshot.project.revision || next.saving !== snapshot.saving) reload = true;
+      else if (next.team?.status === 'running' && next.team.id === snapshot.conversation.team?.id) {
         snapshot = {...snapshot, conversation:{...snapshot.conversation, team:next.team}};
-      } else reload = true;
+      } else if (!snapshot.saving || next.team?.status !== snapshot.conversation.team?.status) reload = true;
     } catch { reload = true; }
     finally { readingSnapshot = false; }
     if (reload) await refresh();
@@ -916,13 +916,14 @@
         void refresh();
         return;
       }
-      if (!snapshot?.saving && snapshot?.conversation.team?.status==='running' && !snapshot.exportJob?.running && !snapshot.automationWrite && !recording
+      if (snapshot && (snapshot.conversation.team?.status==='running' || (snapshot.autosaving && !snapshot.conversation.running && !snapshot.conversation.script_replay?.running && snapshot.conversation.goal?.status!=='running'
+          && !snapshot.conversations?.items.some(item=>item.running) && (!transport.playing || snapshot.playbackRevision===snapshot.project.revision))) && !snapshot.exportJob?.running && !snapshot.automationWrite && !recording
           && !snapshot.stretchProcessing && !snapshot.hummingProcessing && !snapshot.conversation.settings?.running
           && !['running','cancelling'].includes(snapshot.longAnalysis?.state??'') && snapshot.separation?.state!=='running' && snapshot.probe?.state!=='running' && !snapshot.differenceJob.running) {
-        void refreshTeam();
+        void refreshProgress();
         return;
       }
-      if (snapshot?.saving || snapshot?.automationWrite || snapshot?.conversation.script_replay?.running || snapshot?.differenceJob.running || snapshot?.conversation.running || snapshot?.conversation.settings?.running || snapshot?.conversation.goal?.status === 'running'
+      if (snapshot?.saving || (snapshot && transport.playing && !auditionMode && !snapshot.syncError && snapshot.playbackRevision !== snapshot.project.revision) || snapshot?.automationWrite || snapshot?.conversation.script_replay?.running || snapshot?.differenceJob.running || snapshot?.conversation.running || snapshot?.conversation.settings?.running || snapshot?.conversation.goal?.status === 'running'
         || snapshot?.conversations?.items.some(item => item.running)
         || ['running','cancelling'].includes(snapshot?.longAnalysis?.state??'') || snapshot?.probe?.state==='running'
         || snapshot?.separation?.state === 'running' || snapshot?.exportJob?.running || snapshot?.hummingProcessing || snapshot?.stretchProcessing || recording) void refresh();
@@ -1205,7 +1206,7 @@
       <BrandMark size={20} />
       <span>BarStride Studio</span>
     </div>
-    <ProjectPicker project={snapshot?.project} busy={busy || projectSwitching} onSwitch={switchProject}
+    <ProjectPicker project={snapshot?.project} busy={busy || projectSwitching || !!snapshot?.saving} onSwitch={switchProject}
       onOpenSettings={snapshot ? () => projectSettings?.show() : undefined} />
     <nav class="switcher" aria-label="工作区">
       <button aria-pressed={mode.view === 'agent'} onclick={() => { mode.view = 'agent'; }}>
@@ -1768,8 +1769,8 @@
       {#if plugin.slot!==0}
         <button disabled={busy || recording || snapshot?.probe?.state==='running'}
           onclick={() => snapshot && void act({kind:'probe_playback',start:0,isolate:true,authorize:{...plugin,revision:snapshot.project.revision}})}>单槽隔离诊断</button>
-        {#if snapshot?.probe?.state==='running' && snapshot.probe.isolated_slot?.[0]===plugin.track && snapshot.probe.isolated_slot[1]===plugin.slot && snapshot.probe.isolation && snapshot.probe.isolation.status!=='active'}
-          <button disabled={busy || recording} onclick={()=>snapshot && void act({kind:'restart_probe_slot',authorize:{...plugin,revision:snapshot.project.revision}})}>从当前位置重启诊断</button>
+        {#if snapshot?.probe?.state==='running' && snapshot.probe.isolated_slot?.[0]===plugin.track && snapshot.probe.isolated_slot[1]===plugin.slot && snapshot.probe.isolation && ['exited','stalled','latency_exceeded','restart_failed'].includes(snapshot.probe.isolation.status) && (snapshot.probe.restarts??0)===(snapshot.probe.isolation.restart_ack??0)}
+          <button disabled={busy || recording} onclick={()=>snapshot && void act({kind:'restart_probe_slot',authorize:{...plugin,revision:snapshot.project.revision}})}>只重启故障效果</button>
         {:else}
           <button disabled={busy || recording || snapshot?.probe?.state==='running'} onclick={()=>snapshot && void act({kind:'probe_playback',start:0,isolate:true,bridge:true,authorize:{...plugin,revision:snapshot.project.revision}})}>持续单槽诊断</button>
         {/if}
@@ -1803,7 +1804,7 @@
       {/if}
       <span class="tool-sep" aria-hidden="true"></span>
       <span>工程修订 {snapshot.project.revision} · {snapshot.project.autosave ? '自动保存' : '手动保存'}</span>
-      {#if snapshot.saving}<button disabled={busy} onclick={()=>void act({kind:'cancel_save'})}>正在保存 · 取消</button>{:else if snapshot.project.dirty}<span class="unsaved">* 未保存</span>{/if}
+      {#if snapshot.autosaving}<span>正在自动保存</span>{:else if snapshot.saving}<button disabled={busy} onclick={()=>void act({kind:'cancel_save'})}>正在保存 · 取消</button>{:else if snapshot.project.dirty}<span class="unsaved">* 未保存</span>{/if}
       <span class:sync-warning={Boolean(snapshot.syncError) || !transport.deviceReady} class="sync-state">
         <i></i>{!transport.deviceReady ? '音频设备未就绪' : auditionMode ? `${transport.playing ? '正在试听' : '已暂停试听'}${auditionNames[auditionMode]}` : snapshot.syncError ? '播放同步失败' : snapshot.playbackRevision === snapshot.project.revision ? '播放已同步' : '播放待同步'}
       </span>

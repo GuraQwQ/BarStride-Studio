@@ -87,8 +87,9 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
       preflight_export（spec、stems?）检查当前工程的素材、外部插件授权、音色和历史缺件，不加载新插件。读取 preflight.ready 与 issues。
       verify_package（directory）校验归集或分轨目录。归集包复读工程、历史及可选会话，返回 reopen。restore_folder（directory）先按原名再按同层 WAV 的长度和内容摘要找回，返回 matched_by_content。
       归集工程默认隔离外部插件，逐槽 restore_plugin 或 relink_plugin。probe_playback（start?）默认虚拟诊断，audible:true 使用独立进程和当前设备试听。seek_probe（tick）在原进程定位，poll_activity.probe.seek_ack 回报序号。cancel_probe 停止。
+      连续 MIDI 编辑可合并自动保存，autosaving 表示正在处理，saved_revision 仅报告实际落盘修订。播放中播放图按批次同步。
       start_save 后台保存当前修订，poll_activity 查看 saving、saved_revision、save_error，cancel_save 取消未发布的写入。save 仍同步等待。
-      restart_probe_slot（authorize）使用同一槽授权重启故障虚拟走带，保留位置。检查 isolation.max_process_us、pacing_misses 和 max_lag_us。
+      restart_probe_slot（authorize）使用同一授权仅重建故障效果进程，保留虚拟走带和干声延迟。用 isolation.restart_ack 核对重启代次。检查 isolation.max_process_us、pacing_misses 和 max_lag_us。
       probe_playback 指定 isolate:true、authorize:{track,slot,path,revision} 使用单效果槽隔离，仅限虚拟立体声。诊断结果见 probe.isolation。
       probe_playback 可传 bridge:true 接管走带、定位、回到开头与停止。audible:false 为虚拟回调，bypass:{track,slot,path,revision} 仅在副本旁通一个 VST3 效果，不能与 authorize 同用。
       安全模式可用 authorize:{track,slot,path,revision} 仅为本次诊断或试听授权一个已跳过的槽。
@@ -165,6 +166,7 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
   arrange 支持 crossfade_selection(clips) 每轨选两个重叠片段，map_articulation(clips,at,name) 按全局 tick 插入各轨已保存的同名演奏法。
   arrange 还支持 region_gain(clip,start,end,gain_db,linked_clips? 同步切分的其他音频片段 ID)、tag_media(clip,tags)、place_media(clip,track,start)
   save_template(track,name)、load_template(name)、delete_template(name)、midi_channel(track,channel 1..16 或 null)
+  loop_selection(clips,end) 同步延长选中录音的循环至工程 tick，要求每轨一段并对齐。
   warp_selection(clips,markers,crossfade_with?) 多轨同步对拍，使用相同的绝对源帧和相对 tick 锚点，要求录音已对齐。
   finish_expression(clip,tick) 在片段内松开正在按下的 CC64/66/67 并复位弯音。
   articulation(clip,tick 片段内位置,name,bank:[MSB,LSB,Program])，三值均 0..127
@@ -250,9 +252,10 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
     role 为 melody/chords/bass/drums（空白范围，notes 可传相对窗口的 [start,length,pitch,velocity] 列表）或 mix（整轨静态增益）。
     expression 仅编辑 controller，points?:[{tick,value}] 使用任务内相对位置。batch_size 每批制作调用数，render_budget 累计抽测次数，review_selection 只读复核模型，续跑与重算均可设置三项。
     复核后 team_resume 可单独传 append:[任务] 续作，使用全局任务序号。instrument 从 choices 的 1–8 个内置音色中选择，mix 须排在该轨最后。配器和混音自动跟随同轨任务。attempts.usage 为输入、输出、缓存读、缓存写，缺失时为 null。
+    team_lock {id,track,locked} 保护复核后的待审声部。team_resume 的 redo 可附 window:[lo,hi]，单位为相对该任务开头的 tick，仅替换完全落在区间内的音符，不含终点。
     conversation.team 给出三窗抽测、复核目标及用量。team_resume {id,append?,redo?,guidance?,selection?,token_budget?,cost_budget_usd?} 重做指定成员及依赖它的后续成员。
-    team_resume 默认沿用原连接。clear_cost_budget:true 显式解除费用上限，保留未知费用。team_restore {id} 恢复重做前已复核版本。
-    team_rebase {id,revision,refresh:[]} 比对手改，refresh 须列出所有直接失效的序号。续作和重算都可传 selection 和预算，切换时须同时指定连接与模型。team_goal {id} 保存分批里程碑，goal_review 打开最终审查。
+    team_resume 默认沿用原连接。clear_cost_budget:true 显式解除费用上限，保留未知费用。team_restore {id,version?} 按 versions[].id 恢复，缺省为最近版本。累计用量不回退，billing 按职责和连接分列。
+    team_rebase {id,revision,refresh:[],preserve?:[]} 使用 preserve 指定需保留手工插音的非替换写谱任务。refresh 须列出所有直接失效的序号。续作和重算都可传 selection 和预算，切换时须同时指定连接与模型。team_goal {id} 保存分批里程碑，goal_review 打开最终审查。
     team_cancel {id} 放弃，team_stage {id} 仅送入待审候选。
     goal_start 和 goal_resume 可传 one_step:true 完成下一里程碑后暂停，goal_resume 可用 selection:{connection,model,thinking?} 明确换连接和模型。attempts[].peak_window 为最高实测总混窗 [起点,终点,dBTP]。
     goal_start 和 goal_resume 可传累计 render_budget；goal_steer 可传 guidance 或 protect_clip。

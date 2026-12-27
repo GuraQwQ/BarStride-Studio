@@ -128,6 +128,7 @@ pub enum Edit {
         bank: [u8; 3],
     },
     CrossfadeSelection {clips: Vec<u32>},
+    LoopSelection {clips:Vec<u32>,end:u32},
     WarpSelection {clips: Vec<u32>, markers: Vec<(u64,u32)>, #[serde(default)] crossfade_with:Vec<u32>},
     MapArticulation {clips:Vec<u32>, at:u32, name:String},
     FinishExpression { clip: u32, tick: u32 },
@@ -275,7 +276,7 @@ impl Workbench {
                 "请先选择有效且不重复的轨道",
             )?;
         }
-        let moving = matches!(edit, Bars {..} | Shift { .. } | WarpSelection { .. } | RegionGain { .. } | PlaceMedia { .. });
+        let moving = matches!(edit, Bars {..} | Shift { .. } | WarpSelection { .. } | LoopSelection { .. } | RegionGain { .. } | PlaceMedia { .. });
         let action = match edit {
             Bars {action,first_bar,last_bar,before_bar} => {
                 bar_edit::edit(&mut draft, action, first_bar, last_bar, before_bar)?;
@@ -542,6 +543,22 @@ impl Workbench {
                 }
                 if draft==self.project {return Ok(None)}
                 "多轨同步对拍"
+            }
+            LoopSelection {clips,end} => {
+                ensure((2..=128).contains(&clips.len()),"请选择 2–128 个同起点录音")?;
+                let mut tracks=HashSet::new();
+                let mut anchor=None;
+                let time=draft.timing();
+                for id in &clips{
+                    let (t,c)=draft.audio_clip(*id).ok_or("请选择音频片段")?;
+                    let key=(c.start,c.start_remainder,c.offset,c.frames,c.sample_rate,c.stretch_ticks,&c.warp,c.loop_phase_frames);
+                    ensure(t.frozen.is_none() && tracks.insert(t.id) && *anchor.get_or_insert(key)==key,
+                        "同步循环需要每轨一段、源帧与相位一致且未冻结的录音")?;
+                    ensure(u64::from(end)>=u64::from(c.start)+c.length(&time).max(c.cycle_length(&time)),"同步循环不能缩短录音或已有循环")?;
+                }
+                for clip in clips{draft.apply(Change::SetAudioClipLoop{clip,end})?;}
+                if draft==self.project{return Ok(None)}
+                "多轨同步循环"
             }
             CrossfadeSelection {clips} => {
                 crossfade_pairs(&mut draft,clips)?;

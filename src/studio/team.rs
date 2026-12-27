@@ -25,6 +25,8 @@ pub struct Part {
     #[serde(default)]
     replace: bool,
     #[serde(default)]
+    overlay: bool,
+    #[serde(default)]
     depends_on: Vec<usize>,
     #[serde(default)]
     instruction: String,
@@ -75,6 +77,10 @@ struct Attempt {
     #[serde(default)]
     reviewer: bool,
     #[serde(default)]
+    dispatched: bool,
+    #[serde(default)]
+    window: Option<[u32; 2]>,
+    #[serde(default)]
     issue: Option<String>,
     #[serde(default)]
     usage: Option<[Option<u64>; 4]>,
@@ -93,6 +99,14 @@ struct Attempt {
 #[derive(Clone, Serialize, Deserialize)]
 struct Reviewed {
     #[serde(default)]
+    key: String,
+    #[serde(default)]
+    parts: Vec<Part>,
+    #[serde(default)]
+    inputs: Vec<String>,
+    #[serde(default)]
+    mix_tracks: std::collections::BTreeMap<u32, u32>,
+    #[serde(default)]
     imported: Vec<usize>,
     results: Vec<Option<Answer>>,
     review: Review,
@@ -104,6 +118,12 @@ struct Reviewed {
 pub(super) struct Team {
     #[serde(default)]
     previous: Option<Reviewed>,
+    #[serde(default)]
+    history: Vec<Reviewed>,
+    #[serde(default)]
+    locked_tracks: std::collections::BTreeSet<u32>,
+    #[serde(default)]
+    patch: Option<(usize, [u32; 2])>,
     #[serde(default)]
     stamp: Option<String>,
     id: String,
@@ -149,6 +169,7 @@ pub(super) struct Live {
     started: usize,
     overlaps: Vec<Value>,
     gains: Vec<Value>,
+    controllers: Vec<Value>,
     render: Option<MixJob>,
 }
 
@@ -400,7 +421,11 @@ impl TeamPlan {
                     r.start.checked_sub(c.start).ok_or("片段位置已变化")?
                         ..r.end.checked_sub(c.start).ok_or("片段位置已变化")?
                 };
-                let read = ClipRead::capture(song, p.clip, local)?;
+                let mut read = ClipRead::capture(song, p.clip, local)?;
+                // 保留的手工音符不属于生成结果，投影时仍对原乐谱做完整复查。
+                if p.overlay {
+                    read.notes.clear();
+                }
                 let sections = song
                     .sections
                     .iter()
@@ -515,6 +540,10 @@ impl TeamPlan {
                 (p.role == Job::Instrument) == !p.choices.is_empty() && p.choices.len() <= 8,
                 "配器需指定 1–8 个内置音色，其他任务不接受音色列表",
             )?;
+            ensure(
+                !p.overlay || (!p.replace && !p.role.whole() && p.controller.is_none()),
+                "仅新增音符任务可保留手工插音",
+            )?;
             if let Some(controller) = p.controller {
                 ensure(
                     p.notes.is_none()
@@ -567,6 +596,9 @@ impl TeamPlan {
                     let start = clip.start + n.start;
                     let end = start + n.length;
                     if start < range.end && end > range.start {
+                        if p.overlay {
+                            continue;
+                        }
                         ensure(p.replace, "选区内存在音符，请明确授权局部改编")?;
                         ensure(
                             start >= range.start && end <= range.end,
@@ -668,6 +700,16 @@ impl TeamPlan {
                     "同音高的音符发生重叠",
                 )?;
                 let start = range.start - clip.start + start;
+                if p.overlay {
+                    ensure(
+                        !wb.project.pattern(clip).notes.iter().any(|n| {
+                            n.pitch == pitch
+                                && n.start < start + length
+                                && start < n.start + n.length
+                        }),
+                        "新音与手工同音重叠，请调整返工内容或范围",
+                    )?;
+                }
                 ops.push(if let Some(n)=old.next(){
                     json!({"kind":"edit","id":n.id,"start":start,"length":length,"pitch":pitch,"velocity":velocity})
                 }else{json!({"kind":"insert","note":{"id":0,"start":start,"length":length,"pitch":pitch,"velocity":velocity}})});
@@ -725,7 +767,57 @@ impl TeamPlan {
     }
 }
 
+impl Attempt {
+    fn requested(&self) -> bool { self.dispatched || self.usage.is_some() }
+}
+
 impl Team {
+    fn track_result(&self, song: &Song, track: u32) -> Result<Vec<u8>> {
+        let parts: Vec<_> = self
+            .plan
+            .parts
+            .iter()
+            .zip(&self.results)
+            .filter(|(p, _)| song.clip(p.clip).is_some_and(|(t, _)| t.id == track))
+            .map(|(p, a)| (p.clip, p.role, p.controller, self.plan.span(p), a))
+            .collect();
+        ensure(!parts.is_empty(), "锁定声部的轨道已变化")?;
+        Ok(serde_json::to_vec(&parts)?)
+    }
+
+    fn merge_patch(&self, slot: usize, answer: &mut Answer) -> Result<()> {
+        let Some((_, [lo, hi])) = self.patch.filter(|(target, _)| *target == slot) else {
+            return Ok(());
+        };
+        let old = self
+            .previous
+            .as_ref()
+            .and_then(|v| v.results.get(slot))
+            .and_then(|r| r.as_ref())
+            .and_then(|r| r.notes.as_ref())
+            .ok_or("缺少局部返工的原始乐谱")?;
+        let notes = answer.notes.as_mut().ok_or("局部返工缺少音符")?;
+        ensure(
+            lo < hi
+                && notes.len() <= 128
+                && notes
+                    .iter()
+                    .all(|n| n[1] > 0 && n[0].checked_add(n[1]).is_some_and(|end| end <= hi - lo)),
+            "返工音符超出指定窗口，原稿已保留",
+        )?;
+        for n in notes.iter_mut() {
+            n[0] += lo;
+        }
+        // 仅替换完整落在窗口内的音符。穿过任一边界的延音保持原样。
+        notes.extend(
+            old.iter()
+                .copied()
+                .filter(|n| n[0] < lo || n[0].saturating_add(n[1]) > hi),
+        );
+        notes.sort_by_key(|n| (n[0], n[2]));
+        Ok(())
+    }
+
     pub(super) fn owns(&self, task: usize) -> bool {
         self.attempts.iter().any(|a| a.task == task)
     }
@@ -779,7 +871,17 @@ impl Team {
 
     fn remember_review(&mut self) {
         if let Some(review) = self.review.take() {
+            if let Some(last) = self.previous.take() {
+                self.history.push(last);
+                if self.history.len() > 5 {
+                    self.history.remove(0);
+                }
+            }
             self.previous = Some(Reviewed {
+                key: self.id.clone(),
+                parts: self.plan.parts.clone(),
+                inputs: self.inputs.clone(),
+                mix_tracks: self.mix_tracks.clone(),
                 imported: self
                     .plan
                     .parts
@@ -815,6 +917,26 @@ impl Team {
         self.stamp = None;
     }
 
+    fn billing(&self) -> Vec<Value> {
+        let mut groups = std::collections::BTreeMap::new();
+        for a in &self.attempts {
+            groups
+                .entry((a.reviewer, &a.selection.connection, &a.selection.model))
+                .or_insert_with(Vec::new)
+                .push(a);
+        }
+        groups.into_iter().map(|((reviewer,connection,model),attempts)|{
+            let requests=attempts.iter().filter(|a|a.requested()).count();
+            let sum=|i:usize|attempts.iter().filter(|a|a.requested()).try_fold(0u64,|n,a|n.checked_add(a.usage?[i]?));
+            let unknown=attempts.iter().filter(|a|a.cost_usd.is_none()).count();
+            let known=attempts.iter().filter_map(|a|a.cost_usd).sum::<f64>();
+            json!({"reviewer":reviewer,"connection":connection,"model":model,"attempts":attempts.len(),"requests":requests,
+                "input":sum(0),"output":sum(1),"cache_read":sum(2),"cache_write":sum(3),
+                "interrupted":attempts.iter().filter(|a|a.status=="interrupted").count(),
+                "unknown":unknown,"known_cost_usd":known,"cost_usd":(unknown==0).then_some(known)})
+        }).collect()
+    }
+
     pub(super) fn view(&self) -> Value {
         let (tokens, cost, unknown) = self.totals();
         let batches = self.plan.batches();
@@ -840,8 +962,9 @@ impl Team {
                 })
             })
             .collect();
-        json!({"id":self.id,"revision":self.plan.revision,"group_count":batches.len(),"batch_size":self.plan.batch_size,
-              "render_budget":self.plan.render_budget,"review_selection":self.plan.review_selection,"prompt":self.plan.prompt,"parts":parts,"selection":self.plan.selection,"can_restore":self.previous.is_some(),"status":self.status,"error":self.error,
+        let versions:Vec<_>=self.previous.iter().chain(self.history.iter().rev()).map(|v|json!({"id":v.key,"tasks":v.results.len(),"summary":v.review.summary,"measured":v.stamp.is_some()})).collect();
+        json!({"id":self.id,"billing":self.billing(),"versions":versions,"locked_tracks":self.locked_tracks,"patch":self.patch,"revision":self.plan.revision,"group_count":batches.len(),"batch_size":self.plan.batch_size,
+              "render_budget":self.plan.render_budget,"review_selection":self.plan.review_selection,"prompt":self.plan.prompt,"parts":parts,"selection":self.plan.selection,"can_restore":!versions.is_empty(),"status":self.status,"error":self.error,
               "first_bar":self.plan.first_bar,"last_bar":self.plan.last_bar,"attempts":self.attempts,"review":self.review,
               "meter":self.meter,"renders":self.renders,"render_in_progress":self.render_in_progress,"interrupted_renders":self.interrupted_renders,"tokens_used":tokens,"token_budget":self.plan.token_budget,
               "cost_usd":(unknown==0).then_some(cost),"known_cost_usd":cost,"cost_unknown":unknown,"cost_budget_usd":self.plan.cost_budget_usd})
@@ -878,16 +1001,29 @@ impl Team {
         MixJob::team_stamp(wb, &song)
     }
 
-    fn prior_candidate(&self, wb: &Workbench) -> Result<Option<(Candidate, String)>> {
-        let Some(old) = self.previous.as_ref().filter(|v| v.stamp.is_some()) else {
+    fn prior_candidate(
+        &self,
+        wb: &Workbench,
+        old: &Reviewed,
+    ) -> Result<Option<(Candidate, String)>> {
+        if old.stamp.is_none() {
             return Ok(None);
         };
         let mut prior = self.clone();
         prior.results = old.results.clone();
+        if !old.parts.is_empty() {
+            prior.plan.parts = old.parts.clone();
+        }
         prior.plan.parts.truncate(prior.results.len());
+        for &track in &self.locked_tracks {
+            if Some(self.track_result(&wb.project, track)?) != prior.track_result(&wb.project, track).ok() {
+                return Ok(None);
+            }
+        }
         if old.stamp != prior.media_stamp(wb).ok() {
             return Ok(None);
         }
+        prior.plan.validate(&wb.project)?;
         let candidate = prior.assemble(wb)?;
         wb.candidate_preview(&candidate)?;
         Ok(Some((
@@ -950,6 +1086,52 @@ impl Team {
             .collect();
         let task = if let Some(p) = plan.parts.get(slot) {
             let (t, c) = song.clip(p.clip).unwrap();
+            if let Some((_, [lo, hi])) = self.patch.filter(|(i, _)| *i == slot) {
+                let old = self
+                    .previous
+                    .as_ref()
+                    .and_then(|v| v.results.get(slot))
+                    .and_then(|a| a.as_ref())
+                    .and_then(|a| a.notes.as_ref());
+                let inside: Vec<_> = old
+                    .into_iter()
+                    .flatten()
+                    .filter(|n| n[0] >= lo && n[0].saturating_add(n[1]) <= hi)
+                    .map(|n| [n[0] - lo, n[1], n[2], n[3]])
+                    .collect();
+                let fixed: Vec<_> = old
+                    .into_iter()
+                    .flatten()
+                    .filter(|n| {
+                        n[0] < hi
+                            && n[0].saturating_add(n[1]) > lo
+                            && (n[0] < lo || n[0].saturating_add(n[1]) > hi)
+                    })
+                    .collect();
+                let manual: Vec<_> = song
+                    .pattern(c)
+                    .notes
+                    .iter()
+                    .filter(|n| {
+                        n.start + c.start < start + hi && n.start + c.start + n.length > start + lo
+                    })
+                    .map(|n| [n.start + c.start, n.length, n.pitch, n.velocity])
+                    .take(32)
+                    .collect();
+                return format!(
+                    "仅改写 {} 声部的一小段，音色 {}。全曲要求 {}，原分工 {}。从工程 tick {} 起，窗口长度 {} tick。窗口内原谱 {}。跨界保留音（任务内坐标）{}，窗口起点在任务内 {}。手工音符（工程坐标）{}。只返回窗口内新谱，不重复保留音。格式 {{\"notes\":[[起点,长度,音高,力度]],\"summary\":\"简述\"}}。新起点相对窗口从0计算，长度为正，结束不得超过窗口，同键不可重叠。仅输出 JSON。",
+                    json!(p.role),
+                    json!(t.builtin_instrument),
+                    json!(plan.prompt),
+                    json!(p.instruction),
+                    start + lo,
+                    hi - lo,
+                    json!(inside),
+                    json!(fixed),
+                    lo,
+                    json!(manual)
+                );
+            }
             if let Some(controller) = p.controller {
                 let lane = song
                     .pattern(c)
@@ -1174,7 +1356,7 @@ impl Team {
                 "[起音数,首次起音tick,音级集合(C=0，鼓组为原始键)]。摘要不能证明具体时值和碰撞"
             };
             format!(
-                "你是独立只读复核员。按乐谱与小节边界检查节奏、和声和角色冲突。按任务序号对应的轨道 ID 为 {}。overlaps 是 MIDI 同音或相邻半音的抽样线索，可能为有意加倍；不得据此断言存在听觉遮挡或必须删除。没有起音可能是延音或留白。只针对实际数据判断，允许省略根音与转位。测量为 windows 抽测，不能推断全长。编曲阶段低电平不等于失败，不声称听过音频。仅输出 {{\"summary\":\"具体证据与建议\",\"revise\":布尔值,\"targets\":[建议返工的零基序号]}}。各项[序号,角色,起始小节,末小节,MIDI范围,分小节{layout}]，mix 只改整轨电平，核对 track_gains。乐谱 {}。测量 {}。",
+                "你是独立只读复核员。按乐谱与小节边界检查节奏、和声和角色冲突。按任务序号对应的轨道 ID 为 {}。controllers.declared 仅代表音源配置是否列出该控制器，未声明的响应须实际试听。overlaps 是 MIDI 同音或相邻半音的抽样线索，可能为有意加倍；不得据此断言存在听觉遮挡或必须删除。没有起音可能是延音或留白。只针对实际数据判断，允许省略根音与转位。测量为 windows 抽测，不能推断全长。编曲阶段低电平不等于失败，不声称听过音频。仅输出 {{\"summary\":\"具体证据与建议\",\"revise\":布尔值,\"targets\":[建议返工的零基序号]}}。各项[序号,角色,起始小节,末小节,MIDI范围,分小节{layout}]，mix 只改整轨电平，核对 track_gains。乐谱 {}。测量 {}。",
                 json!(assignments),
                 json!(scores),
                 json!(self.meter)
@@ -1231,19 +1413,20 @@ impl Conversation {
             .as_ref()
             .filter(|t| t.status == "goal")
             .ok_or("团队存档已变化")?;
+        let goal = self.transcript.goal.as_ref().ok_or("缺少制作目标")?;
+        let step = goal.checkpoint(id).ok_or("制作存档不存在")?;
+        let latest = goal.checkpoints.last().is_some_and(|c| c.id == id);
+        let expected = step.team_stamp.as_ref().or_else(|| {
+            if latest {
+                t.stamp.as_ref()
+            } else {
+                t.previous.as_ref()?.stamp.as_ref()
+            }
+        });
+        let projected = wb.candidate_preview(&step.candidate)?;
         ensure(
             t.source == source(&wb.project)?
-                && if self
-                    .transcript
-                    .goal
-                    .as_ref()
-                    .and_then(|g| g.checkpoints.last())
-                    .is_some_and(|c| c.id == id)
-                {
-                    t.stamp == Some(t.media_stamp(wb)?)
-                } else {
-                    t.prior_candidate(wb)?.is_some()
-                },
+                && Some(&MixJob::team_stamp(wb, &projected)?) == expected,
             "工程或素材已变化，请取消制作目标，回到协作复查并接续",
         )
     }
@@ -1331,12 +1514,7 @@ impl Conversation {
                     cost_usd: a.cost_usd.unwrap_or_default(),
                     cost_unknown: a.cost_usd.is_none(),
                     billing_pending: false,
-                    requests: self
-                        .transcript
-                        .usage
-                        .iter()
-                        .filter(|u| u["task_id"] == a.task)
-                        .count() as u64,
+                    requests: u64::from(a.requested()),
                     peak_window: None,
                     stop_reason: Some(match a.status.as_str() {
                         "done" => StopReason::Completed,
@@ -1345,20 +1523,24 @@ impl Conversation {
                     }),
                 });
             }
-            if level == depth
-                && let Some((prior, summary)) = t.prior_candidate(wb)?
-            {
+            if level == depth {
                 let parent = goal.active;
-                let count = prior.groups.len();
-                goal.record(prior, revision, summary);
-                if let Some(old) = goal.checkpoints.last_mut() {
-                    old.title = format!("上一轮 · 共 {count} 组");
-                    // 旧版使用当时的授权与任务，不能挂在新一轮的中间存档下。
-                    old.parent = None;
+                for (n, v) in t.history.iter().chain(&t.previous).enumerate() {
+                    if let Some((prior, summary)) = t.prior_candidate(wb, v)? {
+                        let count = prior.groups.len();
+                        goal.record(prior, revision, summary);
+                        let old = goal.checkpoints.last_mut().unwrap();
+                        old.title = format!("历史版 {} · 共 {count} 组", n + 1);
+                        old.team_stamp = v.stamp.clone();
+                        old.parent = None;
+                        goal.active = parent;
+                    }
                 }
-                goal.active = parent;
             }
             goal.record(partial, revision, evidence);
+            if level == depth {
+                goal.checkpoints.last_mut().unwrap().team_stamp = t.stamp.clone();
+            }
         }
         goal.tokens_used = t.totals().0;
         goal.renders_used = t.renders.into();
@@ -1399,6 +1581,7 @@ impl Conversation {
             self.transcript.draft.is_none() && !self.load_failed,
             "请先恢复或清理会话草稿",
         )?;
+        let unlocking = matches!(&op, Control::TeamLock {locked:false, ..});
         let mut t = match op {
             Control::TeamStart { mut plan } => {
                 plan.expand()?;
@@ -1460,6 +1643,9 @@ impl Conversation {
                     status: String::new(),
                     error: None,
                     previous: None,
+                    history: Vec::new(),
+                    locked_tracks: Default::default(),
+                    patch: None,
                     stamp: None,
                     attempts: vec![],
                     review: None,
@@ -1475,6 +1661,7 @@ impl Conversation {
                 id,
                 revision,
                 refresh,
+                preserve,
                 review_selection,
                 render_budget,
                 batch_size,
@@ -1506,6 +1693,18 @@ impl Conversation {
                     cost_budget_usd,
                     clear_cost_budget,
                 )?;
+                for &slot in &preserve {
+                    let p = t
+                        .plan
+                        .parts
+                        .get_mut(slot)
+                        .ok_or("保留手工音符的任务不存在")?;
+                    ensure(
+                        t.results.get(slot).is_some_and(Option::is_some),
+                        "请先完成目标任务",
+                    )?;
+                    p.overlay = true;
+                }
                 t.plan.validate(&wb.project)?;
                 let mut linked = t.plan.clone();
                 linked.link(&wb.project, 0)?;
@@ -1521,7 +1720,14 @@ impl Conversation {
                 let changed: Vec<_> = inputs
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, input)| (t.inputs.get(i) != Some(input)).then_some(i))
+                    .filter_map(|(i, input)| {
+                        let conflict = t.plan.parts[i].overlay
+                            && t.results
+                                .get(i)
+                                .and_then(|a| a.as_ref())
+                                .is_some_and(|a| t.plan.group(wb, i, a).is_err());
+                        (t.inputs.get(i) != Some(input) || conflict).then_some(i)
+                    })
                     .collect();
                 ensure(
                     changed == refresh,
@@ -1531,18 +1737,74 @@ impl Conversation {
                 t.source = latest;
                 if !changed.is_empty() {
                     t.previous = None;
-                } else if let Some(old) = t.previous.as_mut() {
-                    old.meter = None;
-                    old.stamp = None;
+                    t.history.clear();
+                } else {
+                    for old in t.previous.iter_mut().chain(&mut t.history) {
+                        old.meter = None;
+                        old.stamp = None;
+                        for p in &mut old.parts {
+                            if t.plan.parts.iter().any(|cur| {
+                                cur.overlay
+                                    && cur.clip == p.clip
+                                    && cur.first_bar == p.first_bar
+                                    && cur.last_bar == p.last_bar
+                                    && cur.role == p.role
+                            }) && !p.replace
+                            {
+                                p.overlay = true;
+                            }
+                        }
+                    }
                 }
                 t.redo_guidance = None;
                 t.focus = changed.first().copied();
+                ensure(
+                    t.patch.is_none()
+                        || t.results
+                            .get(t.patch.unwrap().0)
+                            .is_some_and(Option::is_some),
+                    "局部返工未完成，请先恢复已复核版",
+                )?;
+                t.patch = None;
                 t.invalidate(&changed);
                 t
             }
-            Control::TeamRestore { id } => {
+            Control::TeamLock { id, track, locked } => {
                 let mut t = current(&id)?.clone();
-                let old = t.previous.take().ok_or("没有可恢复的协作版本")?;
+                if locked {
+                    ensure(t.status == "ready" && t.source == source(&wb.project)?, "请先复核当前修订")?;
+                    t.locked_tracks.insert(track);
+                } else {
+                    ensure(t.locked_tracks.remove(&track),"该声部未锁定")?;
+                }
+                t
+            }
+            Control::TeamRestore { id, version } => {
+                let mut t = current(&id)?.clone();
+                let old = if let Some(key) = version
+                    && !t.previous.as_ref().is_some_and(|v| v.key == key)
+                {
+                    let i = t
+                        .history
+                        .iter()
+                        .position(|v| v.key == key)
+                        .ok_or("该版本已不在团队历史中")?;
+                    t.history.remove(i)
+                } else {
+                    t.previous.take().or_else(|| t.history.pop()).ok_or("没有可恢复的协作版本")?
+                };
+                let current_source = t.source == source(&wb.project)?;
+                t.remember_review();
+                if !old.inputs.is_empty() {
+                    t.inputs = old.inputs;
+                    t.mix_tracks = old.mix_tracks;
+                } else {
+                    ensure(old.results.len() <= t.inputs.len(), "缺少原版本的授权记录，请重新分工")?;
+                }
+                t.patch = None;
+                if !old.parts.is_empty() {
+                    t.plan.parts = old.parts;
+                }
                 t.results = old.results;
                 t.plan.parts.truncate(t.results.len());
                 t.inputs.truncate(t.results.len());
@@ -1564,6 +1826,19 @@ impl Conversation {
                     part.notes = answer.notes.clone();
                     part.points = answer.points.clone();
                 }
+                if current_source {
+                    t.plan.validate(&wb.project)?;
+                    ensure(t.plan.inputs(&wb.project)? == t.inputs && t.mix_tracks.iter().all(|(clip,id)| wb.project.clip(*clip).is_some_and(|(track,_)|track.id==*id)),
+                        "原版本的片段或轨道已变化，请重新分工")?;
+                    t.mix_tracks = t
+                        .plan
+                        .parts
+                        .iter()
+                        .filter(|p| p.role.whole())
+                        .map(|p| (p.clip, wb.project.clip(p.clip).unwrap().0.id))
+                        .collect();
+                    wb.candidate_preview(&t.assemble(wb)?)?;
+                }
                 t.review = old.stamp.as_ref().map(|_| old.review);
                 t.meter = old.meter;
                 t.stamp = old.stamp;
@@ -1571,6 +1846,7 @@ impl Conversation {
             }
             Control::TeamResume {
                 id,
+                window,
                 append,
                 review_selection,
                 render_budget,
@@ -1597,6 +1873,10 @@ impl Conversation {
                             && team.status == "ready"),
                     "请在复核完成后单独追加下一轮任务",
                 )?;
+                ensure(
+                    window.is_none() || (redo.is_some() && team.review.is_some()),
+                    "局部范围只能用于已复核的写谱任务",
+                )?;
                 let stale = append.is_empty()
                     && redo.is_none()
                     && team
@@ -1615,6 +1895,7 @@ impl Conversation {
                         "追加轮次仅接受制作任务",
                     )?;
                     team.remember_review();
+                    team.patch = None;
                     let from = team.plan.parts.len();
                     team.plan.parts.extend(append);
                     team.plan.link(&wb.project, from)?;
@@ -1647,6 +1928,20 @@ impl Conversation {
                         team.review.is_some() || team.results.get(i).is_some_and(Option::is_none),
                         "请先继续未完成的协作，复核后再替换已完成声部",
                     )?;
+                    if team.review.is_some() {
+                        team.patch = None;
+                        if let Some([lo, hi]) = window {
+                            let p = &team.plan.parts[i];
+                            let (a, b) = team.plan.span(p);
+                            ensure(
+                                lo < hi
+                                    && (hi as usize) <= wb.project.timing().bars(a, b).len()
+                                    && team.results[i].as_ref().is_some_and(|r| r.notes.is_some()),
+                                "返工需要写谱任务内的有效 tick 半开区间",
+                            )?;
+                            team.patch = Some((i, [lo, hi]));
+                        }
+                    }
                     team.remember_review();
                     ensure(
                         guidance.as_ref().is_none_or(|v| valid_text(v, 500)),
@@ -1695,23 +1990,38 @@ impl Conversation {
                     "测量依赖已变化，请重新复核",
                 )?;
                 let current = team.candidate(wb)?;
-                if let Some((previous, _)) = team.prior_candidate(wb)? {
-                    wb.install_variants(
-                        vec![("返工后".into(), current), ("返工前".into(), previous)],
-                        false,
-                    )?;
+                let mut variants = vec![("当前版".into(), current)];
+                for (n, v) in team.history.iter().chain(&team.previous).enumerate() {
+                    if let Some((previous, _)) = team.prior_candidate(wb, v)? {
+                        variants.push((format!("历史版 {}", n + 1), previous));
+                    }
+                }
+                if variants.len() > 1 {
+                    wb.install_variants(variants, false)?;
                 } else {
-                    wb.stage_batch(current)?;
+                    wb.stage_batch(variants.remove(0).1)?;
                 }
                 self.transcript.team.as_mut().unwrap().status = "staged".into();
                 return self.save_draft(wb);
             }
             _ => unreachable!(),
         };
+        if !unlocking && !t.locked_tracks.is_empty() {
+            let base = self.transcript.team.as_ref().ok_or("没有待核对的团队")?;
+            for track in &t.locked_tracks {
+                ensure(
+                    t.track_result(&wb.project, *track)?
+                        == base.track_result(&wb.project, *track)?,
+                    "该声部已锁定，操作会更改锁定结果，请先解锁",
+                )?;
+            }
+        }
         t.id = fresh_id()?;
-        let restoring = t.review.is_some();
-        t.status = if restoring { "ready" } else { "running" }.into();
-        t.error = None;
+        let restoring = t.review.is_some() || unlocking;
+        if !unlocking {
+            t.status = if restoring { "ready" } else { "running" }.into();
+            t.error = None;
+        }
         ensure(
             t.results.len() == t.plan.parts.len(),
             "协作记录不完整，请重新分工",
@@ -1771,7 +2081,10 @@ impl Conversation {
         if failures > 0 && !review {
             let p = &t.plan.parts[slot];
             let (first, last) = t.plan.span(p);
-            let len = wb.project.timing().bars(first, last).len();
+            let len = t.patch.filter(|(i, _)| *i == slot).map_or_else(
+                || wb.project.timing().bars(first, last).len(),
+                |(_, r)| r[1].saturating_sub(r[0]) as usize,
+            );
             prompt.push_str(&format!(
                 " 本段长度 {len} tick，最大起点 {}，起点加长度不得超过 {len}。",
                 len - 1
@@ -1832,6 +2145,8 @@ impl Conversation {
         t.attempts.push(Attempt {
             task,
             reviewer: review,
+            dispatched: false,
+            window: t.patch.filter(|(i, _)| *i == slot).map(|(_, w)| w),
             usage: None,
             issue: None,
             elapsed_ms: 0,
@@ -1906,6 +2221,7 @@ impl Conversation {
                         t.plan.selection = selection.clone();
                     }
                     t.attempts[m.index].selection = selection;
+                    t.attempts[m.index].dispatched = true;
                     self.save()?;
                 }
                 Event::Usage { data } => {
@@ -1933,16 +2249,21 @@ impl Conversation {
                             "复核指定了无效的声部",
                         )?;
                         t.review = Some(review);
+                        t.patch = None;
                         t.redo_guidance = None;
                     } else {
-                        let answer = serde_json::from_str(&m.reply).map_err(|e| {
+                        let mut answer: Answer = serde_json::from_str(&m.reply).map_err(|e| {
                             format!(
                                 "声部格式错误，第 {} 行第 {} 列，请单独重试",
                                 e.line(),
                                 e.column()
                             )
                         })?;
+                        t.merge_patch(slot, &mut answer)?;
                         t.plan.group(wb, slot, &answer)?;
+                        if t.patch.is_some_and(|(i,_)|i==slot) && t.previous.as_ref().is_some_and(|v|v.imported.contains(&slot)) {
+                            t.plan.parts[slot].notes = answer.notes.clone();
+                        }
                         t.results[slot] = Some(answer);
                     }
                     return Ok(true);
@@ -2013,6 +2334,7 @@ impl Conversation {
             meter["overlaps"] = json!(live.overlaps);
             meter["focus_task"] = json!(t.focus);
             meter["track_gains"] = json!(std::mem::take(&mut live.gains));
+            meter["controllers"] = json!(std::mem::take(&mut live.controllers));
             t.meter = Some(meter);
             self.save()?;
         }
@@ -2065,6 +2387,13 @@ impl Conversation {
             }
             if t.meter.is_none() {
                 let song = wb.candidate_preview(&t.candidate(wb)?)?;
+                live.controllers=t.plan.parts.iter().enumerate().filter_map(|(slot,p)|{
+                    let controller=p.controller?;
+                    let (track,_)=song.clip(p.clip)?;
+                    let profile=crate::studio::instrument::track_profile(track);
+                    Some(json!({"task":slot,"track":track.id,"controller":controller,"instrument":profile.map(|v|v.id),
+                        "declared":profile.map(|v|v.supports_cc.contains(&controller))}))
+                }).collect();
                 live.gains=t.plan.parts.iter().filter(|p|p.role==Job::Mix).filter_map(|p|{
                     let (after,_)=song.clip(p.clip)?;
                     let before=wb.project.clip(p.clip)?.0.mix.db;
@@ -2088,10 +2417,19 @@ impl Conversation {
                     song.timing().bars(first, last),
                     &clips,
                 );
-                let bar = hits
-                    .first()
-                    .map(|h| h.0)
-                    .or_else(|| focused.map(|_| (first + last) / 2));
+                let bar = t
+                    .patch
+                    .and_then(|(i, [lo, _])| {
+                        t.plan.parts.get(i).map(|part| {
+                            song.timing()
+                                .bar_at(song.timing().before_bar(t.plan.span(part).0) + lo)
+                        })
+                    })
+                    .or_else(|| {
+                        hits.first()
+                            .map(|h| h.0)
+                            .or_else(|| focused.map(|_| (first + last) / 2))
+                    });
                 live.overlaps = hits.into_iter().map(|(_, row)| row).collect();
                 let windows = t.plan.windows(&song, bar)?;
                 ensure(

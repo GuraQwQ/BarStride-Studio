@@ -1,11 +1,11 @@
 <script lang="ts">
-  import type { Conversation, StudioAction, Track } from '../studio';
+  import { barStart, type Timeline, type Conversation, type StudioAction, type Track } from '../studio';
   import type { TeamPart, AgentControl } from './controls';
   import { t } from '../i18n.svelte';
 
-  let { conversation, tracks, profiles, selection, blocked, onAct }: {
+  let { conversation, tracks, timeline, profiles, selection, blocked, onAct }: {
     profiles: import('../studio').InstrumentProfile[];
-    conversation:Conversation; tracks:Track[]; blocked:boolean;
+    timeline:Timeline; conversation:Conversation; tracks:Track[]; blocked:boolean;
     selection:{connection:string; model:string; thinking?:string};
     onAct:(action:StudioAction)=>Promise<boolean>;
   } = $props();
@@ -24,6 +24,15 @@
   }
   let guidance=$state('');
   let refreshSlots=$state<number[]>([]);
+  let preserve=$state<number[]>([]);
+  let localSlot=$state<number>();
+  let lo=$state(0),hi=$state(0);
+  function editWindow(i:number,part:TeamPart) {
+    if(localSlot===i){localSlot=undefined;return;}
+    localSlot=i;
+    lo=0;
+    hi=barStart(part.first_bar!+1,timeline)-barStart(part.first_bar!,timeline);
+  }
   const outdated=$derived(team && team.revision!==conversation.script_limits.revision);
   let switchConnection = $state(false);
   let clearLimit = $state(false);
@@ -62,11 +71,11 @@
     }
   }
   const control = (operation:AgentControl) => onAct({kind:'agent_control',operation});
-  const resume = (id:string,redo?:number) => control({op:'team_resume',id,redo,...limits,guidance:redo==null?undefined:guidance.trim()||undefined,
+  const resume = (id:string,redo?:number) => control({op:'team_resume',id,redo,window:redo!=null&&redo===localSlot?[lo,hi]:undefined,...limits,guidance:redo==null?undefined:guidance.trim()||undefined,
     selection:switchConnection ? selection : undefined, token_budget:budget, clear_cost_budget:clearLimit});
   $effect(()=>{ if(team?.token_budget) budget=team.token_budget; });
   let prior = $state('');
-  $effect(()=>{ if(team?.id && prior!==team.id) {prior=team.id; appending=false; reviewer=undefined; batch=team.batch_size??256; renders=team.render_budget??Math.max(12,team.renders+3); switchConnection=false; clearLimit=false; refreshSlots=[]; guidance='';} });
+  $effect(()=>{ if(team?.id && prior!==team.id) {prior=team.id; appending=false; reviewer=undefined; batch=team.batch_size??256; renders=team.render_budget??Math.max(12,team.renders+3); switchConnection=false; clearLimit=false; refreshSlots=[]; preserve=[]; localSlot=undefined; guidance='';} });
 </script>
 
 {#if options.length || active}
@@ -87,22 +96,61 @@
       {/if}
       <section class="members">
       {#each team.parts as part, i}
+        {@const track=tracks.find(tr=>tr.clips.some(c=>c.id===part.clip))}
+        {@const locked=!!track && team.locked_tracks.includes(track.id)}
+        {@const length=barStart(part.last_bar!+1,timeline)-barStart(part.first_bar!,timeline)}
         <div>
           {#if outdated}<input type="checkbox" aria-label={t('允许重算')+' '+i} value={i} bind:group={refreshSlots}/>{/if}
           <span><strong>G{part.group} · {team.review?.targets?.includes(i)?'⚑ ':''}{i} · {part.first_bar}–{part.last_bar}</strong> {t(roles[part.role])} #{part.clip} · {part.summary ?? '…'} {part.instrument ?? part.controller ?? ''} {part.points ?? part.notes ?? ''} {part.db == null ? '' : part.db+' dB'}</span>
-          <button disabled={blocked || outdated || team.status!=='ready'} onclick={()=>resume(team.id,i)}>重做此声部</button>
+          {#if outdated && part.notes!=null && !part.replace}
+            <label><input type="checkbox" value={i} bind:group={preserve}/>保留插音</label>
+          {/if}
+          {#if track && !outdated && team.status==='ready'}
+            <button disabled={blocked} aria-pressed={locked} onclick={()=>control({op:'team_lock',id:team.id,track:track.id,locked:!locked})}>{locked?t('解锁声部'):t('锁定声部')} · {track.name || '#'+track.id}</button>
+            {#if !locked && part.notes!=null}
+              <button disabled={blocked} aria-pressed={localSlot===i} onclick={()=>editWindow(i,part)}>局部返工</button>
+              {#if localSlot===i}
+                <label>{t('按小节选择')}
+                  <select value="" onchange={e=>{
+                    if(!e.currentTarget.value)return;
+                    const n=Number(e.currentTarget.value),offset=barStart(part.first_bar!,timeline);
+                    lo=barStart(n,timeline)-offset;hi=barStart(n+1,timeline)-offset;
+                  }}>
+                    <option value="">{t('自定义范围')}</option>
+                    {#each Array.from({length:part.last_bar!-part.first_bar!+1},(_,n)=>n+part.first_bar!) as n}
+                      <option value={n}>{n}</option>
+                    {/each}
+                  </select>
+                </label>
+                <label>{t('任务内起点')} <input type="number" min="0" max={length-1} bind:value={lo}/></label>
+                <label>{t('终点（不含）')} <input type="number" min={lo+1} max={length} bind:value={hi}/></label>
+                <span>tick · 0–{length}</span>
+                <small>只替换完全落在范围内的音符，跨界延音保留。</small>
+              {/if}
+            {/if}
+            <button disabled={blocked || locked || (localSlot===i && (!Number.isInteger(lo) || !Number.isInteger(hi) || lo<0 || lo>=hi || hi>length))}
+              onclick={()=>resume(team.id,i)}>{localSlot===i?t('重做此范围'):t('重做此声部')}</button>
+          {/if}
         </div>
       {/each}
       </section>
       <p>{team.tokens_used} / {team.token_budget} tokens · ${team.known_cost_usd.toFixed(4)} · {team.cost_unknown} {t('未报价请求')}</p>
-      {#each [false,true] as review}
-        {@const calls=team.attempts.filter(a=>a.reviewer===review)}
-        {@const counted=calls.filter(a=>a.usage)}
-        <p>{review?t('独立复核'):t('制作')} · {calls.length} {t('次请求')} · {calls.reduce((s,a)=>s+a.tokens,0)} tokens
-        · {t('有明细')} {counted.length} · {t('输入 / 输出 / 缓存读 / 写')} { [0,1,2,3].map(i=>!counted.length || counted.some(a=>a.usage?.[i]==null)?'—':counted.reduce((s,a)=>s+(a.usage?.[i]??0),0)).join(' / ') }</p>
+      {#if outdated || team.status==='paused'}
+        {#each team.locked_tracks as id}
+          <button disabled={blocked || team.status==='running'} onclick={()=>control({op:'team_lock',id:team.id,track:id,locked:false})}>{t('解锁声部')} · #{id}</button>
+        {/each}
+      {/if}
+      {#each team.billing as row}
+        <p>{row.reviewer?t('独立复核'):t('制作')} · {row.connection ?? '—'} / {row.model ?? '—'} · {row.attempts} {t('次尝试')} · {row.requests} {t('次请求')}
+          · {t('输入 / 输出 / 缓存读 / 写')} {[row.input,row.output,row.cache_read,row.cache_write].map(n=>n??'—').join(' / ')}
+          · {row.cost_usd==null?t('报价不完整'):'$'+row.cost_usd.toFixed(4)}
+          {#if row.interrupted} · {t('中断')} {row.interrupted}{/if}</p>
       {/each}
       {#if team.meter}
         {@const m = team.meter}
+        {#each m.controllers ?? [] as cc}
+          {#if !cc.declared}<p>#{cc.track} · {cc.controller} · {t('当前音源尚未声明支持，请试听确认')}</p>{/if}
+        {/each}
         {#each m.overlaps ?? [] as hit}
           <p>{t('同音或邻音重叠')} · {hit.bar} · #{hit.first.track} ({hit.first.pitch}) / #{hit.second.track} ({hit.second.pitch}) · {hit.overlap_ticks} ticks</p>
         {/each}
@@ -196,7 +244,7 @@
         <button disabled={blocked || outdated || invalid || team.status!=='ready'} onclick={()=>control({op:'team_resume',id:team.id,append:assignments,...limits,selection:switchConnection?selection:undefined,token_budget:budget,clear_cost_budget:clearLimit})}>开始下一轮</button>
       {:else if active && team}
         {#if outdated}
-          <button disabled={blocked} onclick={()=>control({op:'team_rebase',...limits,id:team.id,revision:conversation.script_limits.revision,selection:switchConnection ? selection : undefined,token_budget:budget,clear_cost_budget:clearLimit,refresh:[...refreshSlots].sort((a,b)=>a-b)})}>复查并接续</button>
+          <button disabled={blocked} onclick={()=>control({op:'team_rebase',...limits,id:team.id,revision:conversation.script_limits.revision,selection:switchConnection ? selection : undefined,token_budget:budget,clear_cost_budget:clearLimit,preserve,refresh:[...refreshSlots].sort((a,b)=>a-b)})}>复查并接续</button>
         {:else if team.status==='paused'}
           <button disabled={blocked} onclick={()=>resume(team.id)}>继续未完成任务</button>
         {:else if team.status==='ready'}
@@ -206,7 +254,15 @@
           <button disabled={blocked} onclick={()=>control({op:'team_stage',id:team.id})}>合并到待审候选</button>
         {/if}
         {#if team.can_restore && team.status!=='running'}
-          <button disabled={blocked} onclick={()=>control({op:'team_restore',id:team.id})}>恢复上次复核版</button>
+          <details>
+            <summary>{t('历史版本')} · {team.versions.length}</summary>
+            {#each team.versions as version,i}
+              <div>
+                <span>{team.versions.length-i} · {version.tasks} {t('制作任务数')} · {version.summary}</span>
+                <button disabled={blocked} onclick={()=>control({op:'team_restore',id:team.id,version:version.id})}>{version.measured?t('恢复此版'):t('恢复并复核')}</button>
+              </div>
+            {/each}
+          </details>
         {/if}
         <button onclick={()=>control({op:'team_cancel',id:team.id})}>放弃协作</button>
       {:else}

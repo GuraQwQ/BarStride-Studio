@@ -516,16 +516,17 @@ pub(super) fn search(wb: &Workbench, q: Search) -> Result<Value> {
         ensure(count>0,"乐句没有音符")?;
     }
     let mut verified = BTreeMap::new();
-    let coverage = |item: &Preset,unavailable:&[&u8]| pitches.iter()
-        .filter(|&(&(pitch,velocity),_)| if item.sound.pads.is_empty() {
-            (item.range[0]..=item.range[1]).contains(&pitch)
+    let covers = |item: &Preset,unavailable:&[&u8],pitch:u8,velocity:u8| if item.sound.pads.is_empty() {
+            instrument::PROFILES.iter().find(|p|p.id==item.sound.profile).and_then(|p|p.playable_range)
+                .is_none_or(|[lo,hi]|(lo..=hi).contains(&pitch))
         } else {item.sound.pads.iter().any(|(key,pad)|{
             if unavailable.contains(&key){return false;}
             let key=*key;
             let s=&pad.settings;
             let keys=if s.chromatic {s.low_key..=s.high_key} else {key..=key};
             keys.contains(&pitch) && (s.low_velocity..=s.high_velocity).contains(&velocity)
-        })})
+        })};
+    let coverage = |item: &Preset,unavailable:&[&u8]| pitches.iter().filter(|&(&(p,v),_)|covers(item,unavailable,p,v))
         .map(|(_,n)|*n).sum::<usize>();
     if count>0 { items.sort_by_cached_key(|item| std::cmp::Reverse(coverage(item,&[]))); }
     let start = q.offset.unwrap_or(0);
@@ -556,7 +557,11 @@ pub(super) fn search(wb: &Workbench, q: Search) -> Result<Value> {
                     *verified.entry(hash.clone()).or_insert_with(||folder().and_then(|p|pad_bytes(&p.join(format!("{hash}.wav"))))
                         .map_or(true, |wav|digest(&wav)!=*hash))
                 }).collect();
-                row["phrase"]=json!({"clip":clip,"notes":count,"covered":coverage(x,&[]),"playable_with_present_pads":coverage(x,&unavailable),"unavailable_pads":unavailable,
+                let gaps:Vec<_>=pitches.iter().filter(|&(&(p,v),_)|!covers(x,&unavailable,p,v)).take(16)
+                    .map(|(&(p,v),n)|json!({"pitch":p,"velocity":v,"notes":n,
+                        "reason":if covers(x,&[],p,v){"missing_sample"}else{"unmapped"}})).collect();
+                let outside:usize=pitches.iter().filter(|&(&(p,_),_)|!(x.range[0]..=x.range[1]).contains(&p)).map(|(_,n)|*n).sum();
+                row["phrase"]=json!({"clip":clip,"notes":count,"outside_preferred_range":outside,"gaps":gaps,"covered":coverage(x,&[]),"playable_with_present_pads":coverage(x,&unavailable),"unavailable_pads":unavailable,
                     "pack_changed":x.sound.pack.is_some() && version(x.sound.pack.as_deref()).ok().as_ref()!=Some(&x.sound.version)});
             }
             row

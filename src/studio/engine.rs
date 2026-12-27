@@ -1676,6 +1676,10 @@ impl Engine {
         let create=unsafe{self._dll.get::<unsafe extern "C" fn(Handle,u32,u32)->*const c_char>(b"ma_slot_create")?};
         native_response(unsafe{create(self.handle.as_ptr(),track,slot)},"无法建立隔离槽缓冲区")
     }
+    pub(super) fn reset_slot_worker(&self)->Result<()>{
+        let reset=unsafe{self._dll.get::<unsafe extern "C" fn(Handle)->u32>(b"ma_slot_reset_worker")?};
+        ensure(unsafe{reset(self.handle.as_ptr())}==1,"隔离效果队列重置失败")
+    }
     pub(super) fn slot_ready(&self)->Result<bool>{
         let ready=unsafe{self._dll.get::<unsafe extern "C" fn(Handle)->u32>(b"ma_slot_ready")?};
         Ok(unsafe{ready(self.handle.as_ptr())}!=0)

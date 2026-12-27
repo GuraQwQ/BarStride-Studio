@@ -108,6 +108,9 @@
     {#if clips.length>1}
       <div class="row">
         <button disabled={busy} onclick={()=>apply({op:'crossfade_selection',clips})}>按轨交叉淡化</button>
+        {#if loop}
+          <button disabled={busy} onclick={()=>loop && apply({op:'loop_selection',clips,end:loop.end})}>同步循环至选区末尾</button>
+        {/if}
         <button disabled={busy || !name.trim()} onclick={()=>apply({op:'map_articulation',clips,at:Math.round(tick),name})}>按轨映射演奏法</button>
       </div>
     {/if}

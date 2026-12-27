@@ -140,6 +140,7 @@ enum TakeFile {
 }
 
 struct SaveJob{
+    automatic:bool,
     revision:u32,
     cancel:std::sync::Arc<std::sync::atomic::AtomicBool>,
     task:std::thread::JoinHandle<std::result::Result<tempfile::NamedTempFile,String>>,
@@ -194,6 +195,8 @@ pub struct Workbench {
     pub sync_error: Option<String>,
     pub(super) save_error: Option<String>,
     save_job:Option<SaveJob>,
+    polled_edits: bool,
+    live_edit:Option<(std::time::Instant,std::time::Instant)>,
     pub variants: Vec<(String, Candidate)>,
     pub variant: usize,
     pub loop_range: Option<Range<u32>>,
@@ -257,6 +260,8 @@ impl Workbench {
             sync_error: None,
             save_error: None,
             save_job:None,
+            polled_edits:false,
+            live_edit:None,
             project,
             engine,
             recording: None,
@@ -321,10 +326,36 @@ impl Workbench {
 
     pub(super) fn saving(&self)->bool{self.save_job.is_some()}
 
-    pub(super) fn start_save(&mut self)->Result<()> {
+    fn save_prefix(path:&Path)->String{
+        let id=super::analysis::content_id("save",path.file_name().unwrap_or_default().as_encoded_bytes());
+        format!(".barstride-{id}-")
+    }
+
+    // 工程独占锁拿到后，遗留的临时副本尚未经会话确认，不能用于恢复。
+    pub(super) fn clean_unpublished(path:&Path)->Result<()>{
+        let parent=path.parent().ok_or("缺少工程目录")?;
+        let prefix=Self::save_prefix(path);
+        let entries=match std::fs::read_dir(parent){
+            Ok(entries)=>entries,
+            Err(e)=>{eprintln!("无法查找未发布的保存副本：{e}");return Ok(())}
+        };
+        for entry in entries.flatten() {
+            let name=entry.file_name();
+            if name.to_str().and_then(|s|s.strip_prefix(&prefix)).is_some_and(|tail|tail.len()==12 && tail.bytes().all(|b|b.is_ascii_alphanumeric())) && entry.file_type().is_ok_and(|kind|kind.is_file()){
+                if let Err(e)=std::fs::remove_file(entry.path()){eprintln!("清理未发布的保存副本失败：{e}");}
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn autosaving(&self)->bool{self.save_job.as_ref().is_some_and(|job|job.automatic && !job.cancel.load(std::sync::atomic::Ordering::Relaxed))}
+
+    pub(super) fn start_save(&mut self)->Result<()> { self.launch_save(false) }
+
+    fn launch_save(&mut self,automatic:bool)->Result<()> {
         ensure(!self.saving(),"已有后台保存任务")?;
         let parent=self.path.parent().ok_or("缺少工程目录")?;
-        let mut tmp=tempfile::NamedTempFile::new_in(parent)?;
+        let mut tmp=tempfile::Builder::new().prefix(&Self::save_prefix(&self.path)).rand_bytes(12).tempfile_in(parent)?;
         let (song,undo,redo,portable)=(self.project.clone(),self.undo.clone(),self.redo.clone(),self.portable);
         let cancel=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag=cancel.clone();
@@ -342,7 +373,7 @@ impl Workbench {
             };
             write().map_err(|e|e.to_string())
         })?;
-        self.save_job=Some(SaveJob{revision:self.project.revision,cancel,task});
+        self.save_job=Some(SaveJob{automatic,revision:self.project.revision,cancel,task});
         self.save_error=None;
         Ok(())
     }
@@ -352,20 +383,41 @@ impl Workbench {
     }
 
     pub(super) fn poll_save(&mut self,wait:bool){
+        loop {
         if !self.save_job.as_ref().is_some_and(|j|wait||j.task.is_finished()){return;}
-        let SaveJob{revision,cancel,task}=self.save_job.take().unwrap();
+        let SaveJob{automatic,revision,cancel,task}=self.save_job.take().unwrap();
         if cancel.load(std::sync::atomic::Ordering::Relaxed){let _=task.join();return;}
         let finish=||->Result<()>{
             let tmp=task.join().map_err(|_|"后台保存线程退出")??;
-            if self.project.revision!=revision{
+            if automatic && revision<=self.saved_revision {return Ok(());}
+            if !automatic && self.project.revision!=revision{
                 ensure(self.project.revision==self.saved_revision,"保存期间工程已变化，请保存最新修订")?;
                 return Ok(())
             }
             tmp.persist(&self.path)?;
             self.saved_revision=revision;
-            self.clear_saved_takes()
+            if revision==self.project.revision{self.clear_saved_takes()?;}
+            Ok(())
         };
-        if let Err(e)=finish(){self.save_error=Some(format!("后台保存失败，请重试：{e}"));}
+        if let Err(e)=finish(){self.save_error=Some(format!("后台保存失败，请重试：{e}"));return;}
+        // 同一时刻只有一份副本在写。发布后若有新编辑，直接取最新修订。
+        if !automatic || !self.autosave || self.project.revision==self.saved_revision{return;}
+        if let Err(e)=self.launch_save(true){self.save_error=Some(e.to_string());return;}
+        }
+    }
+
+    /// 仅由能持续调用 advance_edits 且关闭前等待落盘的宿主启用。
+    pub fn enable_edit_polling(&mut self) { self.polled_edits=true; }
+
+    /// 由拥有播放图的会话线程轮询。连续 MIDI 手势共享一次播放图更新。
+    pub fn advance_edits(&mut self) {
+        self.poll_save(false);
+        if self.live_edit.is_some_and(|(first,last)|first.elapsed().as_millis()>=150 || last.elapsed().as_millis()>=75){
+            self.live_edit=None;
+            if self.playback_revision!=Some(self.project.revision) && self.audition.is_none() && self.recording.is_none() && self.gesture.is_none(){
+                let _=self.sync_committed();
+            }
+        }
     }
 
     pub fn save(&mut self) -> Result<()> {
@@ -423,6 +475,7 @@ impl Workbench {
                 Err(error) => return Err(error.into()),
             }
         } else {
+            self.poll_save(true);
             write_file(&path, |_| Ok(()))?;
         }
         self.autosave = enabled;
@@ -432,6 +485,7 @@ impl Workbench {
     pub fn dispatch(&mut self, command: Command) -> Result<Option<u32>> {
         ensure(self.recording.is_none(), "请先停止录音")?;
         ensure(!self.stretch_processing(), "请等待音频拉伸完成")?;
+        self.poll_save(false);
         let (pending, history) = match command {
             Command::CreateFirstClip(track) => {
                 ensure(self.project.end() == 0, "请在编辑器中选取现有片段")?;
@@ -589,25 +643,29 @@ impl Workbench {
                 .and_then(|()| super::vst3::check_loaded(&self.engine, &self.project, &pending));
             self.restore_on_error(result)?;
         }
-        if self.autosave
+        let midi_only=self.polled_edits && !check_plugin && self.candidate.is_none() && self.recording.is_none()
+            && self.audition.is_none() && self.inputs.is_empty() && !self.recording_pending()
+            && self.project.vst3_slots().next().is_none() && pending.vst3_slots().next().is_none()
+            && self.project.tracks.len()==pending.tracks.len() && self.project.patterns.len()==pending.patterns.len()
+            && {
+                let mut old=self.project.clone();
+                old.revision=pending.revision;
+                old.next_id=pending.next_id;
+                for (a,b) in old.tracks.iter_mut().zip(&pending.tracks){
+                    for (x,y) in a.clips.iter_mut().zip(&b.clips){x.start=y.start;}
+                }
+                old.patterns.clone_from(&pending.patterns);
+                old==pending
+            };
+        let background=self.autosave && midi_only && (!self.saving() || self.autosaving());
+        if self.autosave && !background
             && let Err(error) = self.save_project(&pending, Some(&history))
         {
             return if check_plugin { self.restore_on_error(Err(error)) } else { Err(error) };
         }
         self.difference.invalidate();
         let prior = std::mem::replace(&mut self.project, pending);
-        // 停止时平移 MIDI 片段不改变监听路由。播放或录音前按修订号同步最新位置。
-        let moved_only=!check_plugin && self.project.vst3_slots().next().is_none() && self.recording.is_none() && self.audition.is_none()
-            && self.inputs.is_empty() && self.engine.status().playing==0 && prior.tracks.len()==self.project.tracks.len()
-            && prior.tracks.iter().zip(&self.project.tracks).any(|(a,b)|a.clips.iter().zip(&b.clips).any(|(x,y)|x.start!=y.start))
-            && {
-                let mut old=prior.clone();
-                old.revision=self.project.revision;
-                for (a,b) in old.tracks.iter_mut().zip(&self.project.tracks){
-                    for (x,y) in a.clips.iter_mut().zip(&b.clips){x.start=y.start;}
-                }
-                old==self.project
-            };
+        let prior_end=prior.end();
         let previous_inputs = self.inputs.len();
         self.inputs.retain(|r| self.project.tracks.iter().any(|t| t.id == r.track && t.kind == TrackKind::Audio && t.frozen.is_none()));
         if prior.timing() != self.project.timing() {
@@ -616,7 +674,8 @@ impl Workbench {
             self.loop_range = self.loop_range.take().filter(|range| range.end <= end);
             self.audition_window = self.audition_window.take().filter(|range| range.end <= end);
         }
-        if self.autosave {
+        if self.autosave && !background {
+            self.cancel_save();
             self.saved_revision = self.project.revision;
             self.save_error = None;
         }
@@ -628,13 +687,25 @@ impl Workbench {
             History::Undo(index) => navigate_history(&mut self.undo, &mut self.redo, prior, index),
             History::Redo(index) => navigate_history(&mut self.redo, &mut self.undo, prior, index),
         }
+        if background && !self.saving() && let Err(e)=self.launch_save(true){
+            self.save_error=Some(format!("自动保存未启动，请重试：{e}"));
+        }
         if check_plugin {
             self.mark_synced();
             if let Err(error) = self.engine.set_metronome(self.metronome).and_then(|_| self.refresh_loop()) {
                 self.playback_revision = None;
                 self.sync_error = Some(error.to_string());
             }
-        } else if !moved_only {
+        } else if midi_only && self.engine.status().playing!=0 {
+            let timing=self.project.timing();
+            let tick=self.engine.status().tick as u32;
+            if timing.seconds(self.project.end().min(prior_end)) - timing.seconds(tick) < 0.3 {
+                let _=self.sync_committed();
+                return Ok(());
+            }
+            let now=std::time::Instant::now();
+            self.live_edit.get_or_insert((now,now)).1=now;
+        } else if !midi_only {
             let _ = self.sync_committed();
         }
         if previous_inputs != self.inputs.len() { self.resume_inputs(); }
@@ -662,6 +733,7 @@ impl Workbench {
 
     // 工程和历史已独立落盘。播放图失败只恢复最近可用投影，下一次播放重试当前修订。
     pub(super) fn sync_committed(&mut self) -> Result<()> {
+        self.live_edit=None;
         self.difference.cancel();
         let previous = self.playback_revision.take();
         self.clear_audition();

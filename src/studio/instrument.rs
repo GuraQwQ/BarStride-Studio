@@ -78,7 +78,7 @@ pub(super) struct InstrumentProfile {
     source_bank: &'static str,
     #[serde(skip)]
     pub(super) sfz: Option<&'static str>,
-    supports_cc: &'static [MidiController],
+    pub(super) supports_cc: &'static [MidiController],
     timbre_tags: &'static [&'static str],
     macros: &'static [MacroProfile],
     polyphony: &'static str,

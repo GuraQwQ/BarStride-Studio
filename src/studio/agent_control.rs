@@ -206,7 +206,7 @@ impl Conversation {
             | Control::ThreadRename { .. } | Control::ThreadPin { .. } | Control::ThreadDelete { .. } => {
                 unreachable!("工程会话管理器已处理此动作")
             }
-            op @ (Control::TeamStart { .. } | Control::TeamGoal { .. } | Control::TeamStage { .. } | Control::TeamRestore { .. } | Control::TeamRebase { .. } | Control::TeamResume { .. } | Control::TeamCancel { .. }) => {
+            op @ (Control::TeamLock { .. } | Control::TeamStart { .. } | Control::TeamGoal { .. } | Control::TeamStage { .. } | Control::TeamRestore { .. } | Control::TeamRebase { .. } | Control::TeamResume { .. } | Control::TeamCancel { .. }) => {
                 if !matches!(op, Control::TeamCancel { .. }) { self.require_goal_slot(workbench)?; }
                 self.team_control(workbench, op)
             }
@@ -931,6 +931,7 @@ impl Conversation {
         let id = goal.checkpoints.last().map_or(1, |item| item.id + 1);
         let title = format!("{} · 重做{}", before.section(section)?.name, part.label());
         let saved = Checkpoint {
+            team_stamp:None,
             id,
             parent: Some(checkpoint),
             milestone: source.milestone,
