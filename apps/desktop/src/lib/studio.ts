@@ -230,6 +230,7 @@ export interface ScriptRecord {
   read_set: { id: string }[];
 }
 
+type TeamReview = {summary:string; revise:boolean; targets:number[]; bars?:[number,number]; improved?:boolean};
 type PassPreview = {id:string;revision:number;ready:boolean;conflicts:{index:number|null;task:number|null;reason:string}[];windows:number[][];refresh:number[];requests:number;remaining_tokens:number;remaining_renders:number|null;remaining_usd:number|null;cost_unknown:number};
 export interface Conversation {
   scripts?: ScriptRecord[];
@@ -259,7 +260,7 @@ export interface Conversation {
     pass_usage:{id:string;kind:string;title:string|null;sources:string[];attempts:number;requests:number;tokens:number;failed:number;renders:number;cost_usd:number|null;known_cost_usd:number}[];
     merge_preview:PassPreview|null;
     rebase_preview:(PassPreview & {changed:number[];note_conflicts:{task:number;clip:number;manual_note_ids:number[];candidate_notes_removed:number;can_keep:boolean}[]})|null;
-    versions:{id:string;pinned:boolean;title:string|null;changed:number[];tasks:number;summary:string;measured:boolean}[];
+    versions:{id:string;pinned:boolean;title:string|null;changed:number[];tasks:number;summary:string;measured:boolean;audio?:{windows:[number,number][];delivered:number;reason:string|null}|null}[];
     locked_tracks:number[];
     patch?:[number,[number,number]] | null;
     attempts:{slot:number;reviewer:boolean;usage?:(number|null)[]|null;tokens:number;cost_usd:number|null;status:string}[];
@@ -269,7 +270,9 @@ export interface Conversation {
     prompt: string; review_audio:boolean; palette?:string; distinct_instruments?:boolean; first_bar:number; last_bar:number; tokens_used:number; token_budget:number;
     cost_unknown:number; cost_usd:number|null; known_cost_usd:number; renders:number;
     parts: (import('./agent/controls').TeamPart & {group:number;instrument?:string|null;points:number|null;summary:string|null; notes:number|null; db:number|null; pan:number|null})[];
-    review: {summary:string; revise:boolean;targets:number[]} | null;
+    review: TeamReview | null;
+    auto_rework:boolean;
+    rework:{status:'running'|'revised'|'kept'|'skipped'; task?:number; first_bar?:number; last_bar?:number; reason?:string; first_review?:TeamReview} | null;
     meter: {audio_delivered?:boolean; delivered_windows?:string[]; audio_reason?:string; controllers?:{task:number;track:number;controller:string;instrument:string|null;declared:boolean|null}[];overlaps?:{interval?:number;together?:boolean;in_review_window?:boolean;bar:number;overlap_ticks:number;first:{track:number;pitch:number};second:{track:number;pitch:number}}[];windows:{first_bar:number;last_bar:number;true_peak_dbtp:number|null;integrated_lufs:number|null}[]; first_bar:number; last_bar:number; track_gains:{track:number;before_db:number;after_db:number;delta_db:number;before_pan?:number;after_pan?:number;delta_pan?:number}[]; true_peak_dbtp:number|null; integrated_lufs:number|null} | null;
   } | null;
   goal?: AgentGoal | null;

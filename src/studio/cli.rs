@@ -257,9 +257,11 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
   agent_control（operation.op：set_perception_assist、compact、answer、plan_revise、plan_approve、plan_execute、
     goal_start、goal_pause、goal_resume、goal_redo_part、goal_steer、goal_review、goal_cancel、connection、auth_open、auth_reply、connection_cancel）
     全工程或限定小节计划可提交 audio_plan 里程碑，参数同 propose_audio_plan。冲突查看 resume_milestone。
-    team_start {plan:{revision,prompt,first_bar,last_bar,parts:[{clip,role,choices?,controller?,points?,notes?,first_bar?,last_bar?,replace?,depends_on?,instruction?}],selection,review_selection?,batch_size?,render_budget?,token_budget,cost_budget_usd?}} 支持 1–128 小节、最多 16 轨、256 项，超过 64 项后自动合并相邻同授权写谱（组上限仍生效）。
+    team_start {plan:{revision,prompt,first_bar,last_bar,parts:[{clip,role,choices?,controller?,points?,notes?,first_bar?,last_bar?,replace?,depends_on?,instruction?}],selection,review_selection?,review_audio?,auto_rework?,batch_size?,render_budget?,token_budget,cost_budget_usd?}} 支持 1–128 小节、最多 16 轨、256 项，超过 64 项后自动合并相邻同授权写谱（组上限仍生效）。
     默认鼓组按 4 小节、和弦按 8 小节、其他至多 16 小节自动切分；导入和替换按密度选择安全边界，每项至多 128 音。自动分段时最多两个任务并行。显式分段时每个写谱任务最多 16 小节，同轨同类写入不重叠。depends_on 为前序任务的零基序号，replace:true 允许改编范围内已有 MIDI。
     role 为 melody/chords/bass/drums（空白范围，notes 可传相对窗口的 [start,length,pitch,velocity] 列表）或 mix（整轨静态增益，allow_pan:true 可授权声像移动至多 25）。
+    plan.auto_rework:true 授权首轮复核后至多一次局部返工，默认关闭。review.revise=true 时仅取 targets[0] 和 bars:[首,末]，限任务内 1–4 小节，连带同窗依赖写谱。复用原预算，保留首稿，不自动采纳。
+    team.rework.status 为 running、revised、kept 或 skipped。meter.phrasing 提供留白、三音窗、声部交织与底鼓对位线索。
     plan.review_audio:true 在模型支持且连接已授权时附复核窗口。meter.audio_delivered 和 delivered_windows 记录实际附带情况。
     expression 仅编辑 controller，points?:[{tick,value}] 使用任务内相对位置。batch_size 每批制作调用数，render_budget 累计抽测次数，review_selection 只读复核模型，续跑与重算均可设置三项。
     复核后 team_resume 可单独传 append:[任务] 续作，使用全局任务序号。instrument 从 choices 的 1–8 个内置音色中选择，mix 须排在该轨最后。配器和混音自动跟随同轨任务。attempts.usage 为输入、输出、缓存读、缓存写，缺失时为 null。
@@ -267,7 +269,7 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
     team_pin {id,version,pinned} 最多固定五个历史版本。team_merge {id,version,task,window?,title?,additional?:[{version,task,window?}],preview?} 最多合并 64 项。写谱须传任务相对 tick [lo,hi) 且同任务选区不交叠，保留当前跨界音。表情、配器和混音按整项取用。
     preview:true 不派发，读取 team.merge_preview 的 conflicts、refresh、windows、requests 和剩余预算。去掉冲突项后重新预演。执行时重查并整批合入待审版，pass_usage 分轮记录请求、失败、token、费用及渲染。
     team_lock {id,track,locked} 保护复核后的待审声部。team_resume 的 redo 可附 window:[lo,hi]，单位为相对该任务开头的 tick，仅替换完全落在区间内的音符，不含终点。
-    conversation.team 给出三窗抽测、复核目标及用量。team_resume {id,append?,redo?,guidance?,selection?,token_budget?,cost_budget_usd?} 重做指定成员及依赖它的后续成员。
+    conversation.team 给出至多三窗抽测、复核目标及用量。team_resume {id,append?,redo?,guidance?,selection?,token_budget?,cost_budget_usd?} 重做指定成员及依赖它的后续成员。
     team_resume 默认沿用原连接。clear_cost_budget:true 显式解除费用上限，保留未知费用。team_restore {id,version?} 按 versions[].id 恢复，缺省为最近版本。累计用量不回退，billing 按职责、连接和模型分列失败、缺失回执、缓存、token、累计耗时与费用。
     team_rebase {id,revision,refresh:[],preserve?:[],manual_priority?:[],preview?} 可用 preview:true 查看 team.rebase_preview.changed 及含后继的 refresh。 使用 preserve 指定需保留手工插音的非替换写谱任务。预演查看 note_conflicts，manual_priority 仅填同时列入 preserve 且可保留的任务，移除重叠候选音后再预演。refresh 须列出所有直接失效的序号。续作和重算都可传 selection 和预算，切换时须同时指定连接与模型。team_goal {id} 保存分批里程碑，goal_review 打开最终审查。
     team_cancel {id} 放弃，team_stage {id} 仅送入待审候选。

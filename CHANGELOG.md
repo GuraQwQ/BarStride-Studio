@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Inspect phrase endings, motif changes and instrumental responses during team review. Optionally let the team revise one passage and review both takes before approval.
 - Split dense writing assignments by score and role. Share per-bar evidence, protect the sound of locked tracks and offer audio excerpts to authorized reviewers.
 - Record multiple automation targets in one pass, draw CC, velocity and MPE curves, and import two MPE zones as separate tracks.
 - Route shared inputs and cue pairs, move or copy complete linked takes, and restore eligible stereo effects in isolated workers for regular playback.

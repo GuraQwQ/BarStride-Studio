@@ -4,7 +4,7 @@ This is a developer preview. The following objectives are open work. There are n
 
 | Area | Next verification |
 | --- | --- |
-| Production teams | Review competing edits on the same notes, check branch recovery after asset changes and compare more styles with independent listeners. |
+| Production teams | Review competing edits on the same notes, check branch recovery after asset changes and measure how often a local revision wins a blind comparison across repeated briefs, styles and longer works. |
 | Arrangement quality | Compare orchestration, dynamics and expression using labeled intentional doublings and masking examples. Measure false alarms per passage. |
 | Long tasks | Check real-provider costs, cancellation during requests and recovery after manual edits. |
 | Audio host | Extend virtual fault tests to longer sessions and physical devices. Verify wet recovery and track alignment on hardware. |

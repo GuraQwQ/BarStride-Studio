@@ -45,6 +45,8 @@ Press **Ctrl+,** and choose **English** in the first language menu. Select **Res
 
 ## Work with the Agent
 
+Check how instruments trade phrases and where the melody leaves space. You can allow one local revision and compare it with the first take after a second review.
+
 Try two arrangements from the same reviewed version. Pin a take, collect phrases from several tasks and choose which expression and mix settings to keep. Check conflicts, dependent tasks and remaining budgets before merging. Audition the result before approving it. See the [production guide](docs/agent.md).
 
 Use a [production team](docs/agent.md) for up to 128 bars and 16 tracks. Write in batches, edit by hand, arrange the existing score and add instrument, expression and mix passes. Review the versions and hand off a mix and stems for approval.

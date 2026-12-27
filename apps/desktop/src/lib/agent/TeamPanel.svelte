@@ -12,6 +12,7 @@
   const roles = {melody:'主旋律', chords:'和弦', bass:'贝斯', drums:'鼓组', expression:'MIDI 表情', instrument:'配器（整轨音色）', mix:'混音（整轨）'};
   const panLabel=(value:number)=>value===0?'居中':value<0?'左 '+Math.abs(value):'右 '+value;
   const states = {goal:'已转入制作目标',running:'协作中', ready:'复核完成', paused:'已暂停', staged:'已暂存', cancelled:'已取消'};
+  const reworkStates = {running:'自动返工中',revised:'修订版待审',kept:'返工后沿用首稿',skipped:'已跳过自动返工'};
   const audioReasons:Record<string,string> = {
     missing_windows:'本次没有可发送的音频片段', permission_disabled:'未启用音频听评',
     permission_changed:'音频听评授权已变更', unsupported:'当前模型或连接不支持音频输入'
@@ -47,6 +48,7 @@
   let palette = $state('');
   let distinct = $state(false);
   let reviewAudio = $state(false);
+  let autoRework = $state(false);
   let first = $state(1);
   let last = $state(4);
   let budget = $state(24000);
@@ -124,7 +126,7 @@
   const resume = (id:string,redo?:number) => control({op:'team_resume',id,redo,title:versionTitle.trim()||undefined,window:redo!=null&&redo===localSlot?[lo,hi]:undefined,...limits,guidance:redo==null?undefined:guidance.trim()||undefined,
     selection:switchConnection ? selection : undefined, token_budget:budget, clear_cost_budget:clearLimit});
   let prior = $state('');
-  $effect(()=>{ if(team?.id && prior!==team.id) {prior=team.id; budget=team.token_budget; picks=[]; previewed=''; appending=false; reviewer=undefined; reviewAudio=false; batch=team.batch_size??256; renders=team.render_budget??Math.max(12,team.renders+3); switchConnection=false; clearLimit=false; refreshSlots=[]; preserve=[]; manualPriority=[]; localSlot=undefined; guidance=''; versionTitle='';} });
+  $effect(()=>{ if(team?.id && prior!==team.id) {prior=team.id; budget=team.token_budget; picks=[]; previewed=''; appending=false; reviewer=undefined; reviewAudio=false; autoRework=false; batch=team.batch_size??256; renders=team.render_budget??Math.max(12,team.renders+3); switchConnection=false; clearLimit=false; refreshSlots=[]; preserve=[]; manualPriority=[]; localSlot=undefined; guidance=''; versionTitle='';} });
 </script>
 
 {#if options.length || active}
@@ -134,6 +136,21 @@
       {#if team.title}<strong>{team.title}</strong>{/if}
       {#if team.palette || team.distinct_instruments}<p>{team.palette ?? ''} {team.distinct_instruments ? t('配器声部音色不重复') : ''}</p>{/if}
       <p>{team.prompt} · {team.first_bar}–{team.last_bar} · {team.selection.connection ?? '—'} / {team.selection.model ?? '—'}</p>
+      {#if team.rework}
+        {@const r = team.rework}
+        <p role="status">
+          <strong>{r.status==='running' && team.status==='paused' ? '自动返工已暂停' : reworkStates[r.status]}</strong>
+          {#if r.task!=null} · #{r.task}{/if}
+          {#if r.first_bar!=null && r.last_bar!=null} · {r.first_bar}–{r.last_bar} 小节{/if}
+          {#if r.reason} · {t(r.reason)}{/if}
+          {#if outdated && r.status==='running'} · {t('工程已修改，接续时将放弃未复核的返工并从首稿开始')}{/if}
+        </p>
+        {#if r.first_review && r.first_review.summary!==team.review?.summary}
+          <p><strong>首稿复核</strong> · {r.first_review.summary}</p>
+        {/if}
+      {:else if team.auto_rework}
+        <p>已允许自动返工一次</p>
+      {/if}
       {#if team.status!=='running'}
         <label><input type="checkbox" bind:checked={switchConnection}/>续跑改用当前连接与模型</label>
         {#if team.cost_budget_usd != null}
@@ -155,7 +172,7 @@
           {#if outdated}<input type="checkbox" aria-label={t('允许重算')+' '+i} value={i} bind:group={refreshSlots}/>{/if}
           <span><strong>G{part.group} · {team.review?.targets?.includes(i)?'⚑ ':''}{i} · {part.first_bar}–{part.last_bar}</strong> {t(roles[part.role])} #{part.clip} · {part.summary ?? '…'} {part.instrument ?? part.controller ?? ''} {part.points ?? part.notes ?? ''} {part.db == null ? '' : part.db+' dB'}
             {#if part.allow_pan} · {part.pan == null ? '已授权声像' : '声像'+panLabel(part.pan)}{/if}</span>
-          {#if outdated && part.notes!=null && !part.replace}
+          {#if outdated && !part.replace && (part.notes!=null || (team.rework?.status==='running' && !whole(part) && part.role!=='expression'))}
             <label><input type="checkbox" value={i} bind:group={preserve}/>保留插音</label>
           {/if}
           {#if track && !outdated && team.status==='ready'}
@@ -228,8 +245,14 @@
       {#if team.meter}
         {@const m = team.meter}
         {#if team.review_audio}
-          <p>复核音频已送达 {m.delivered_windows?.length ?? 0} / {m.windows?.length ?? 1} 窗
+          <p>{#if team.rework}<strong>{team.rework.status==='revised'||team.rework.status==='running'?t('修订稿'):t('首稿')}</strong> · {/if}复核音频已送达 {m.delivered_windows?.length ?? 0} / {m.windows?.length ?? 1} 窗
             {#if !m.audio_delivered && m.audio_reason} · {audioReasons[m.audio_reason] ?? m.audio_reason}，仅依据谱面与测量复核{/if}</p>
+          {#if team.rework && team.versions[0]?.audio}
+            {@const previous=team.versions[0].audio}
+            <p><strong>{team.rework.status==='kept'?t('修订稿'):t('首稿')}</strong> · {t('复核音频已送达')} {previous.delivered} / {previous.windows.length}
+              · {previous.windows.map(([a,b])=>a+'–'+b).join(' / ')}
+              {#if !previous.delivered && previous.reason} · {audioReasons[previous.reason] ?? previous.reason}{/if}</p>
+          {/if}
         {/if}
         {#each m.controllers ?? [] as cc}
           {#if !cc.declared}<p>#{cc.track} · {cc.controller} · {t('当前音源尚未声明支持，请试听确认')}</p>{/if}
@@ -260,6 +283,9 @@
       <input aria-label="共同音色方向" placeholder="共同音色方向" maxlength="500" bind:value={palette} />
       <label><input type="checkbox" bind:checked={distinct} />配器声部音色不重复</label>
       <label><input type="checkbox" bind:checked={reviewAudio} />把抽测音频发给复核模型（需启用音频听评且提供方支持音频输入）</label>
+      <p><label><input type="checkbox" bind:checked={autoRework} />首轮复核明确建议时，允许自动返工一次
+        <br/><small>可重做一项写谱任务及依赖它的写谱任务。涉及导入、配器、表情或混音时需手动处理。沿用原预算再次复核，不自动采纳。</small>
+      </label></p>
       <div>
         <label>起始小节 <input type="number" min="1" bind:value={first}/></label>
         <label>结束小节 <input type="number" min={first} max={first+127} bind:value={last}/></label>
@@ -267,7 +293,7 @@
       <label><input type="checkbox" bind:checked={explicit}/>指定分段与依赖</label>
       {#if !explicit}<p>鼓组默认每 4 小节一段，预计超过 256 项时放宽到 8 小节。和弦每 8 小节，其余局部任务每 16 小节。改编时按原谱密度和延音调整，每段最多 128 音。后列声部参考前段和前面声部的同段乐谱。</p>{/if}
       {/if}
-      <p>{explicit?'':'预计'}{t('制作任务数')} {slots+(appending?team?.parts.length??0:0)} / 256 · {t("候选组上限")} {limit} · {t('另含一次独立复核')}</p>
+      <p>{explicit?'':'预计'}{t('制作任务数')} {slots+(appending?team?.parts.length??0:0)} / 256 · {t("候选组上限")} {limit} · {t(autoRework && !appending ? '另含一至两次独立复核' : '另含一次独立复核')}</p>
       {#if slots>limit}<p>{t('相邻同授权写谱可合组，开始前会核对组数。')}</p>{/if}
       <section class="members">
       {#each parts as part,i}
@@ -388,7 +414,7 @@
               <div>
                 <span>{version.title || team.versions.length-i} · {version.tasks} {t('制作任务数')} · {version.summary}</span>
                 {#if version.changed.length}<small>{t('结果不同的任务')} {version.changed.join(' / ')}</small>{/if}
-                <button disabled={blocked || !version.id} aria-pressed={version.pinned}
+                <button disabled={blocked || !version.id || team.rework?.status==='running'} aria-pressed={version.pinned}
                   onclick={()=>control({op:'team_pin',id:team.id,version:version.id,pinned:!version.pinned})}>{version.pinned?t('取消固定'):t('固定此版')}</button>
                 <button disabled={blocked} onclick={()=>control({op:'team_restore',id:team.id,version:version.id})}>{version.measured?t('恢复此版'):t('恢复并复核')}</button>
               </div>
@@ -399,7 +425,7 @@
       {:else}
         <button disabled={parts.length>=(explicit?256:16)} onclick={()=>parts.push({role:'bass',clip:0})}>添加成员</button>
         <button disabled={blocked || invalid || !prompt.trim() || !budget || !first || !last || !selection.model}
-          onclick={()=>control({op:'team_start',plan:{...limits,revision:conversation.script_limits.revision,prompt,palette:palette.trim()||undefined,distinct_instruments:distinct,review_audio:reviewAudio,first_bar:first,last_bar:last,parts:assignments,selection,token_budget:budget}})}>开始协作</button>
+          onclick={()=>control({op:'team_start',plan:{...limits,revision:conversation.script_limits.revision,prompt,palette:palette.trim()||undefined,distinct_instruments:distinct,review_audio:reviewAudio,auto_rework:autoRework||undefined,first_bar:first,last_bar:last,parts:assignments,selection,token_budget:budget}})}>开始协作</button>
       {/if}
     </div>
   </details>
