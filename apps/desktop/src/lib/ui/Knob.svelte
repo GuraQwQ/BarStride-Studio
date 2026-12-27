@@ -454,7 +454,7 @@
     white-space: nowrap;
   }
   .knob-val {
-    font-size: 10.5px;
+    font-size: 11px;
     color: var(--ink);
     line-height: 1.1;
   }

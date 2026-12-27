@@ -1,7 +1,8 @@
 import { t } from '../i18n.svelte';
-import { beatPosition, meterAt, meterSegments, pitchName } from '../studio';
+import { barNumber, beatPosition, meterAt, meterSegments, pitchName } from '../studio';
 import type { CandidateEdit, Clip, MidiControlPoint, MidiController, Note, Timeline } from '../studio';
 import { clamp, roundDelta } from './editor-grid';
+import { rulerStep } from './timeline-ruler';
 import type { LoopRange } from './timeline-ruler';
 import { curveRatio, midiControllers, type CurveShape } from './midi-controls';
 
@@ -54,6 +55,15 @@ export type NoteEdge = 'left' | 'right' | 'body';
 export type RollZone = 'ruler' | 'keys' | 'grid' | 'velocity';
 export type RollHover = { pitch: number | null; zone: RollZone | null; noteId: number | null; edge: NoteEdge | null };
 export type RollWindow = { start: number; span: number; bottom: number; rows: number };
+export interface RollMemory {
+  view: RollWindow;
+  tool: 'draw' | 'select';
+  lane: 'velocity' | MidiController;
+  snap: number;
+  drumScroll: number;
+  showGhosts: boolean;
+  showChords: boolean;
+}
 export type RollLayout = {
   width: number; height: number; bottom: number; top: number; start: number; end: number;
   row: number; tickWidth: number; gridTop: number; gridBottom: number; keyboardWidth: number; rightPadding: number; beat: number; timeline: Timeline;
@@ -689,7 +699,10 @@ export function paintRoll(ctx: CanvasRenderingContext2D, layout: RollLayout, sta
     if (from >= to) return;
     const { start: origin, beat, bar } = meterAt(from, timeline);
     if (tickWidth * beat >= 5) gridLines(from, to, origin, beat, palette.beat, tickWidth * beat >= 40, bar, 0.9);
-    gridLines(from, to, origin, bar, palette.barLine, tickWidth * beat < 40 && tickWidth * bar >= 26, bar, 1.2);
+    const stride = rulerStep(tickWidth * bar);
+    if (stride > 1 && tickWidth * bar >= 5) gridLines(from, to, origin, bar, palette.beat, false, bar, 0.75);
+    const offset = (stride - (barNumber(origin,timeline)-1) % stride) % stride;
+    gridLines(from, to, origin + offset * bar, bar * stride, palette.barLine, tickWidth * beat < 40, bar, 1.2);
   }
   const segments = meterSegments(timeline);
   segments.forEach((segment, index) => meterLines(Math.max(first, segment.start), Math.min(last, segments[index + 1]?.start ?? Infinity)));

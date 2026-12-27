@@ -1,3 +1,5 @@
+import { t } from '../i18n.svelte';
+
 export interface HintSpec {
   title: string;
   detail?: string;
@@ -82,10 +84,16 @@ function normalize(input: string | HintSpec | null | undefined): HintSpec | null
  */
 export function hint(node: HTMLElement, input: string | HintSpec | null | undefined) {
   let spec = normalize(input);
+  const describe = () => {
+    const text = spec && [spec.detail ? t(spec.detail) : '', spec.shortcut].filter(Boolean).join(' · ');
+    if (text) node.setAttribute('aria-description',text);
+    else node.removeAttribute('aria-description');
+  };
+  describe();
 
   const onEnter = () => { if (spec) hintStore.enter(node, spec, true); };
   const onLeave = () => { hintStore.leave(node); };
-  const onFocus = () => { if (spec) hintStore.enter(node, spec, false); };
+  const onFocus = () => { if (spec) hintStore.enter(node, spec, node.matches(':focus-visible')); };
   const onDown = () => { hintStore.dismissPopover(); };
 
   node.addEventListener('pointerenter', onEnter);
@@ -97,10 +105,12 @@ export function hint(node: HTMLElement, input: string | HintSpec | null | undefi
   return {
     update(next: string | HintSpec | null | undefined) {
       spec = normalize(next);
+      describe();
       hintStore.update(node, spec);
     },
     destroy() {
       hintStore.leave(node);
+      node.removeAttribute('aria-description');
       node.removeEventListener('pointerenter', onEnter);
       node.removeEventListener('pointerleave', onLeave);
       node.removeEventListener('pointerdown', onDown);

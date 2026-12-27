@@ -16,7 +16,7 @@ export function assistText(label: string) {
   return t(label);
 }
 
-const singular = /^(groups|changes|chats|notes|turns|points|packs|items|tracks|requests|files|steps|frames|samples|events)\b/;
+const singular = /^(groups|changes|chats|notes|turns|points|packs|items|tracks|requests|files|steps|frames|samples|events|plug-ins)\b/;
 function unit(text: string, count?: number) {
   return count === 1 ? text.replace(singular, word => word.slice(0,-1)) : text;
 }

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { barNumber, barStart, beatPosition, defaultTimeline, pitchName, TICKS_PER_BEAT } from '../studio';
   import type { CandidateEdit, Clip, CopiedNote, MidiControlPoint, MidiController, Note, NoteOperation, Section, StudioAction, Timeline, Track } from '../studio';
   import { clamp, DragSnap, roundDelta } from './editor-grid';
@@ -8,7 +8,7 @@
     insertAt, layoutRoll, marqueeNotes, moveNotes, paintRoll, parseChordPitches, pitchAt, referenceNotes, resizeNote, rollZone, tickAt,
     velocityAt, zoomTime,
   } from './piano-roll';
-  import type { ChordSpan, NoteEdge, Point, RollHover, RollWindow } from './piano-roll';
+  import type { ChordSpan, NoteEdge, Point, RollHover, RollMemory, RollWindow } from './piano-roll';
   import { loopHandle, RulerDrag } from './timeline-ruler';
   import type { LoopRange } from './timeline-ruler';
   import { compareControlPoints, curveRatio, curveShapes, describeControlValue, drawSegment, midiControllerIds, midiControllers, replaceControlPoint, takeControlPoints, type Brush } from './midi-controls';
@@ -19,6 +19,8 @@
   interface Props {
     clip: Clip | null;
     clipLabel?: string;
+    rememberedViews?: Map<number, RollMemory>;
+    onRange?: (range: { start: number; end: number } | null) => void;
     tick: number;
     edits: CandidateEdit[];
     focus: CandidateEdit | null;
@@ -52,6 +54,7 @@
     pointerId: number;
     clipId: number;
     origin: Point;
+    client: Point;
     point: Point;
     alt: boolean;
   } & (
@@ -71,7 +74,7 @@
   };
 
   let {
-    clip, clipLabel = '', tick, edits, focus, selectedIds, onSelect, onEdit, trackId = null, tracks = [], sections = [],
+    clip, clipLabel = '', rememberedViews = new Map<number, RollMemory>(), onRange, tick, edits, focus, selectedIds, onSelect, onEdit, trackId = null, tracks = [], sections = [],
     timeline = defaultTimeline, readOnly = false, comparison, comparisonRole, loopRange = null, onLoopRange, onDock, canVary = false,
     canEditControls = true, canEditNotes = true, clipboard = [], onCopy, onGhost, drumKeys, comparisonController = null, comparisonOriginal, comparisonPoints, onCreateClip,
   }: Props = $props();
@@ -173,7 +176,16 @@
     && (selectedPoint?.tick !== editTick || selectedPoint?.value !== editValue)
     && !controlPoints.some(point => point.tick === editTick && point.tick !== controlTick)));
   const describePitch = (pitch: number) => drumMap?.get(pitch) ? `${drumMap.get(pitch)} ${pitch}` : pitchName(pitch);
-  const rememberedViews = new Map<number, RollWindow>();
+  function remember() {
+    if (previousClip !== null && !readOnly) {
+      rememberedViews.set(previousClip, { view: { ...view }, tool, lane, snap, drumScroll, showGhosts, showChords });
+    }
+  }
+  onDestroy(() => { remember(); onRange?.(null); });
+
+  $effect(() => {
+    onRange?.(clip ? { start: clip.start + view.start, end: clip.start + Math.min(clip.length, view.start + view.span) } : null);
+  });
 
   const activeChords = $derived(!drumMap && showChords && chordSpans.length ? chordSpans : undefined);
   const selectedMidiTrack = $derived(tracks.find(track => track.id === trackId && track.kind === 'midi'));
@@ -211,9 +223,18 @@
     const requested = focus;
     if (clipId === previousClip && requested === previousFocus) return;
     untrack(() => {
-      if (previousClip !== null && previousClip !== clipId) rememberedViews.set(previousClip, { ...view });
-      if (active && previousClip !== clipId) view = rememberedViews.get(active.id) ?? initialRoll(active);
-      if (clipId !== previousClip) drumScroll = 0;
+      if (previousClip !== clipId) {
+        remember();
+        const saved = active && rememberedViews.get(active.id);
+        if (active) {
+          if (saved) {
+            const span = Math.min(saved.view.span, active.length);
+            view = { ...saved.view, span, start: clamp(saved.view.start, 0, active.length - span) };
+            ({ tool, lane, snap, showGhosts, showChords } = saved);
+          } else view = initialRoll(active);
+        }
+        drumScroll = saved?.drumScroll ?? 0;
+      }
       const target = requested?.after ?? requested?.before;
       if (active && requested && target) {
         revealDrumRow(target.pitch);
@@ -248,13 +269,15 @@
     if (!surface) return;
     const measure = () => {
       const { width, height } = surface.getBoundingClientRect();
+      // 窗口或停靠区改变了行高时，旧手势不再对应同一组音符。
+      if (gesture && (size.width !== width || size.height !== height)) cancelGesture();
       size = { width, height, ratio: window.devicePixelRatio || 1 };
     };
     const observer = new ResizeObserver(measure);
     observer.observe(surface);
     window.addEventListener('resize', measure);
     surface.addEventListener('wheel', wheel, { passive: false });
-    measure();
+    untrack(measure);
     return () => {
       observer.disconnect();
       window.removeEventListener('resize', measure);
@@ -364,6 +387,13 @@
   }
 
   function eventPoint(event: PointerEvent | WheelEvent): Point {
+    // 始终以按下点为原点，布局移动不应产生音乐编辑。
+    if (gesture && 'pointerId' in event && gesture.pointerId === event.pointerId) {
+      return {
+        x: gesture.origin.x + (event.clientX - gesture.client.x),
+        y: gesture.origin.y + (event.clientY - gesture.client.y),
+      };
+    }
     const bounds = canvas?.getBoundingClientRect();
     return { x: event.clientX - (bounds?.left ?? 0), y: event.clientY - (bounds?.top ?? 0) };
   }
@@ -433,6 +463,7 @@
     if (!canvas || !clip || !layout || gesture || controlDrag || rulerDrag) return;
     menu = null;
     const origin = eventPoint(event);
+    const client = { x: event.clientX, y: event.clientY };
     // 中键拖动画布平移
     if (event.button === 1 && !readOnly) {
       event.preventDefault();
@@ -442,6 +473,7 @@
       gesture = {
         pointerId: event.pointerId,
         clipId: clip.id,
+        client,
         origin,
         point: origin,
         alt: event.altKey,
@@ -473,7 +505,7 @@
       loopPreview = rulerDrag.update(position, event.timeStamp, seek);
       return;
     }
-    const base = { pointerId: event.pointerId, clipId: clip.id, origin, point: origin, alt: event.altKey };
+    const base = { pointerId: event.pointerId, clipId: clip.id, client, origin, point: origin, alt: event.altKey };
     if (zone === 'keys') {
       canvas.setPointerCapture(event.pointerId);
       hover = null;
@@ -812,6 +844,12 @@
     if (!gesture || gesture.pointerId !== event.pointerId) return;
     const current = gesture;
     const point = eventPoint(event);
+    const rect = canvas?.getBoundingClientRect();
+    if (!rect || rect.width !== size.width || rect.height !== size.height
+        || (current.kind === 'note' && Math.hypot(point.x-current.origin.x, point.y-current.origin.y) < 2)) {
+      cancelGesture(event);
+      return;
+    }
     updateGesture(current, point, event.altKey);
     const notes = gestureNotes(current);
     gesture = null;
@@ -921,7 +959,11 @@
     paste(copyNotes(), Math.ceil((clip.start + end) / snap) * snap - clip.start);
   }
 
-  function quantize() {
+  export function canQuantize() {
+    return !!clip && !readOnly && canEditNotes && selectedNotes.length > 0 && snap !== 1;
+  }
+  export function quantize() {
+    if (!canQuantize()) return;
     const active = clip;
     if (!active) return;
     submitEdits(selectedNotes, selectedNotes.map(note => ({ ...note,
@@ -1158,13 +1200,13 @@
               <Icon name="fit" size={13} />
             </button>
           </div>
-          <button type="button" class="roll-pill-btn" aria-pressed={showGhosts}
+          <button type="button" class="roll-icon-btn" aria-label="他轨" aria-pressed={showGhosts}
             use:hint={{ title: '他轨幽灵音符', detail: '在卷帘背景叠显其他轨道的音符，方便对齐和声与节奏' }}
-            onclick={() => { showGhosts = !showGhosts; }}>他轨</button>
+            onclick={() => { showGhosts = !showGhosts; }}><Icon name="layers"/></button>
           {#if chordSpans.length}
-            <button type="button" class="roll-pill-btn" aria-pressed={showChords}
+            <button type="button" class="roll-icon-btn" aria-label="和弦" aria-pressed={showChords}
               use:hint={{ title: '和弦内音高亮', detail: '按当前段落和弦标记在卷帘网格高亮对应和弦内音' }}
-              onclick={() => { showChords = !showChords; }}>和弦</button>
+              onclick={() => { showChords = !showChords; }}><Icon name="chords"/></button>
           {/if}
           <div class="view-anchor">
             <button type="button" class="roll-icon-btn" aria-label="视图" aria-expanded={viewMenuOpen} class:has-active={viewOptionCount > 0}
@@ -1188,23 +1230,23 @@
               </div>
             {/if}
           </div>
-          {#if selectedNotes.length}
+          <div class="selection-actions" class:empty={!selectedNotes.length} inert={!selectedNotes.length}>
             <span class="tool-sep" aria-hidden="true"></span>
-            <span class="selection-count mono" aria-live="polite">×{selectedNotes.length}</span>
+            <span class="selection-count mono" aria-live="polite" title={String(selectedNotes.length)}>×{selectedNotes.length}</span>
             <button type="button" class="roll-icon-btn" aria-label="向上变奏" disabled={!canVaryPitch}
               use:hint={{ title: '向上旋律变奏', detail: '基于所选音符生成向上一步的旋律候选变奏' }}
               onclick={() => onEdit({ kind: 'propose_melody_variation', clip: clip!.id, noteIds: selectedIds, steps: 1 })}>
               <Icon name="sparkle" size={13} />
             </button>
-            <button type="button" disabled={!canVary}
+            <button type="button" class="roll-icon-btn" aria-label="反拍" disabled={!canVary}
               use:hint={{ title: '移到反拍', detail: '将所选音符切分到反拍生成节奏变奏候选' }}
-              onclick={() => onEdit({ kind: 'propose_rhythm_variation', clip: clip!.id, noteIds: selectedIds })}>反拍</button>
+              onclick={() => onEdit({ kind: 'propose_rhythm_variation', clip: clip!.id, noteIds: selectedIds })}><Icon name="offbeat"/></button>
             <button type="button" class="roll-icon-btn danger-icon" aria-label="删除音符"
               use:hint={{ title: '删除所选音符', detail: '移除当前选中的所有音符', shortcut: 'Delete' }}
               onclick={deleteSelected}>
               <Icon name="trash" size={13} />
             </button>
-          {/if}
+          </div>
         {/if}
         {#if onDock}
           <span class="tool-sep" aria-hidden="true"></span>
@@ -1327,7 +1369,6 @@
   .tool-seg button:hover:enabled:not([aria-pressed="true"]) { color: var(--ink); background: var(--surface-hover); }
   .tool-seg button[aria-pressed="true"] { background: var(--paper); border-color: var(--line); color: var(--brand-text); font-weight: 600; }
   .roll-icon-btn { display: inline-flex; align-items: center; justify-content: center; gap: 3px; min-width: 26px; padding-inline: 6px; }
-  .roll-pill-btn { font-size: 11.5px; padding-inline: 8px; white-space: nowrap; }
   .icon-select { gap: 4px; color: var(--subtle); }
   .danger-icon:hover:enabled { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, transparent); }
   .roll-actions label { font-size: 12px; color: var(--subtle); white-space: nowrap; display: inline-flex; align-items: center; gap: 4px; }
@@ -1347,7 +1388,10 @@
   .roll-status { display: flex; align-items: center; gap: 6px; margin: 0; padding: 3px 8px; color: var(--subtle); font-size: 12px; animation: studio-fade-up 140ms var(--ease-out) both; }
   .view-check { justify-content: flex-start !important; gap: 7px !important; cursor: pointer; }
   .dock-inline { border-style: dashed; }
-  .selection-count { color: var(--brand-text); font-size: 11.5px; font-weight: 600; }
+  .selection-actions { display: flex; align-items: center; gap: 3px; }
+  .selection-actions.empty { visibility: hidden; }
+  .selection-count { width: 5ch; overflow: hidden; text-overflow: ellipsis; color: var(--brand-text); font-size: 11.5px; font-weight: 600; text-align: right; }
+  .roll-actions select[aria-label] { max-width: 148px; text-overflow: ellipsis; }
   .canvas-frame { position: relative; flex: 1 1 0; min-height: 120px; }
   .piano-roll { overflow: auto; }
   .roll-tools, .control-editor { flex-shrink: 0; }

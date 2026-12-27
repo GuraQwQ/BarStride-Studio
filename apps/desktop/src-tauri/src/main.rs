@@ -3,7 +3,7 @@
 use std::{cell::RefCell, path::PathBuf};
 
 use barstride_studio::studio::{
-    session::{Action, StudioSession, TransportView, installed_data_directory},
+    session::{Action, OpeningSession, StudioSession, TransportView, installed_data_directory},
     song::{InstrumentMacro, Mix},
 };
 use serde_json::{Value, json};
@@ -18,6 +18,7 @@ struct Desktop {
     bridge: Option<live::Bridge>,
     data: PathBuf,
     project: PathBuf,
+    opening: Option<OpeningSession>,
     opened: Option<StudioSession>,
     recent: projects::RecentProjects,
     window: window_state::WindowState,
@@ -36,14 +37,28 @@ fn with_desktop<T>(action: impl FnOnce(&mut Desktop) -> Result<T, String>) -> Re
 
 fn with_session<T>(action: impl FnOnce(&mut StudioSession) -> Result<T, String>) -> Result<T, String> {
     with_desktop(|desktop| {
-        if desktop.opened.is_none() {
-            let opened = StudioSession::open(desktop.project.clone()).map_err(|error| error.to_string())?;
-            let _ = desktop.recent.remember(opened.project_file());
-            desktop.project = opened.project_file().to_path_buf();
-            desktop.bridge = Some(live::Bridge::start(&desktop.app, &desktop.project));
-            desktop.opened = Some(opened);
+        action(desktop.opened.as_mut().ok_or("工程尚未完成加载")?)
+    })
+}
+
+// 分步打开，等待采样时把消息循环交还给窗口。
+#[tauri::command]
+fn studio_startup(inspect: bool) -> Result<Value, String> {
+    with_desktop(|desktop| {
+        let name = desktop.project.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        if !inspect && desktop.opened.is_none() {
+            if desktop.opening.is_none() {
+                desktop.opening = Some(OpeningSession::begin(desktop.project.clone()).map_err(|e| e.to_string())?);
+            }
+            if desktop.opening.as_ref().is_some_and(OpeningSession::ready) {
+                let opened = desktop.opening.take().ok_or("工程尚未打开")?.finish().map_err(|e|e.to_string())?;
+                let _ = desktop.recent.remember(opened.project_file());
+                desktop.project = opened.project_file().to_path_buf();
+                desktop.bridge = Some(live::Bridge::start(&desktop.app, &desktop.project));
+                desktop.opened = Some(opened);
+            }
         }
-        action(desktop.opened.as_mut().expect("工程已打开"))
+        Ok(json!({"name":name,"ready":desktop.opened.is_some()}))
     })
 }
 
@@ -133,6 +148,7 @@ fn studio_choose_project(window: tauri::WebviewWindow, create: bool) -> Result<O
 #[tauri::command]
 fn studio_switch_project(path: PathBuf, create: bool, save_changes: Option<bool>) -> Result<Value, String> {
     with_desktop(|desktop| {
+        if desktop.opening.is_some() {return Err("请等待当前工程打开".into());}
         if let Some(opened) = &mut desktop.opened {
             if !create && std::fs::canonicalize(&path).is_ok_and(|target| target == opened.project_file()) {
                 return Ok(opened.snapshot());
@@ -464,7 +480,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .setup(move |app| {
             SESSION.with(|slot| *slot.borrow_mut() = Some(Desktop {
                 app: app.handle().clone(), bridge: None,
-                data, project, opened: None, recent, window: saved_window,
+                data, project, opening: None, opened: None, recent, window: saved_window,
             }));
             let config = &app.config().app.windows[0];
             let min_logical = (config.min_width.unwrap_or(800.0), config.min_height.unwrap_or(560.0));
@@ -479,6 +495,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            studio_startup,
             studio_app_info,
             studio_open_reference,
             studio_notify,

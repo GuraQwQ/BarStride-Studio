@@ -43,7 +43,7 @@
   const ready = $derived(!!connection && !!model && connection.configured !== false);
   const canListen = $derived(ready && connection?.audioListening === true && input?.includes('audio') !== false);
   const levels = { note: '音符', clip: '片段', time_range: '时间范围', track: '整轨', bus: '总线', master: '主输出', project: '全工程' };
-  const trackName = (id: number) => id === 0 ? '主输出' : tracks.find(t => t.id === id)?.name ?? `轨道 ${id}`;
+  const trackName = (id: number) => id === 0 ? '主输出' : (tracks.find(t => t.id === id)?.name || candidate.previewTracks.find(t=>t.id===id)?.name || `轨道 ${id}`);
   const meter = (value: number | null) => value?.toFixed(2) ?? '—';
   let redoGroup = $state<number>();
   let redoFirst = $state<number>();
@@ -159,11 +159,18 @@
           onAct({ kind: 'toggle_candidate_group', group: group.id, enabled });
         }} />
         <details open={candidate.groups.length === 1}>
-        <summary onclick={() => { if (comparing && group.clip) onLocate(group); }}>
-          <span>{group.title} · {levels[group.impact.level]}</span>
+        <summary class="group-head" title={group.title} onclick={() => { if (comparing && group.clip) onLocate(group); }}>
+          <Icon name="chevron-down" size={12}/>
+          <span class="part-name">
+            {#if group.track && group.clip}
+              <strong>{trackName(group.track)}</strong>
+              <small>{barSpan(group.start,group.end,timeline)} · {levels[group.impact.level]}</small>
+            {:else}{group.title} · {levels[group.impact.level]}{/if}
+          </span>
           <span class="group-count">{!group.enabled ? '已排除' : !group.fresh ? '需复核' : group.edits.length ? `${group.edits.length} 音符` : '编排或混音'}</span>
         </summary>
         <div class="group-content">
+          {#if group.track && group.clip}<p>{group.title}</p>{/if}
           {#if impact.tracks.length || impact.range}
             <p>影响 {impact.tracks.map(trackName).join('、')}{#if impact.range}{impact.tracks.length ? ' · ' : ''}{barSpan(impact.range.start, impact.range.end, timeline)}{/if}</p>
           {/if}
@@ -382,7 +389,16 @@
   .summary { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 10px; color: var(--subtle); font-size: 12px; }
   .variant { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--subtle); }
   .variant select { flex: 1; min-width: 0; }
-  .groups { max-height: 280px; overflow: auto; border-block: 1px solid var(--line); }
+  .groups { max-height:min(62dvh,calc(100dvh - 275px)); overflow:auto; overscroll-behavior:contain; scrollbar-gutter:stable; border-block:1px solid var(--line); }
+  .inline .groups { max-height:min(40dvh,360px); }
+  .group-head { display:grid; grid-template-columns:14px minmax(0,1fr) auto; align-items:center; gap:5px; list-style:none; }
+  .group-head :global(svg) { color:var(--subtle); transform:rotate(-90deg); transition:transform 135ms var(--ease-out); }
+  details[open] > .group-head :global(svg) { transform:rotate(0); }
+  .part-name { min-width:0; overflow-wrap:anywhere; }
+  .part-name strong { display:block; font-weight:600; }
+  .part-name small { font-size:11.5px; color:var(--subtle); }
+  .group-head .group-count { white-space:nowrap; font-variant-numeric:tabular-nums; }
+  .group-toggle { margin-top:10px; }
   .section-toggle { display: flex; align-items: center; gap: 7px; padding: 6px 6px 6px 4px; background: var(--panel); border-block: 1px solid var(--line-soft); font-weight: 600; }
   .section-toggle input { flex: 0 0 auto; }
   .section-toggle small { margin-left: auto; color: var(--subtle); font-weight: 400; white-space: nowrap; }

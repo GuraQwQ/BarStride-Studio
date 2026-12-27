@@ -5,13 +5,14 @@
   import LevelMeter from '../ui/LevelMeter.svelte';
   import { hint } from '../ui/hint.svelte';
 
-  let { track, peak, busy, onAct, onMixPreview, strip = false }: {
+  let { track, peak, busy, onAct, onMixPreview, compact = false, strip = false }: {
     track: Track;
     peak?: number;
     busy: boolean;
     onAct: (action: StudioAction) => Promise<boolean>;
     onMixPreview: (track: number, mix: Mix) => void;
     strip?: boolean;
+    compact?: boolean;
   } = $props();
 
   let write = $state<'read'|'touch'|'latch'>('read');
@@ -89,7 +90,7 @@
   }
 </script>
 
-<div class="track-mix" class:strip>
+<div class="track-mix" class:strip class:compact>
   {#if strip}
     <select class="write-mode" aria-label="自动化录制模式" use:hint={{ title: '自动化录制模式', detail: 'Read 读取 · Touch 触控写入 · Latch 保持写入' }} bind:value={write} disabled={busy}>
       <option value="read">Read</option><option value="touch">Touch</option><option value="latch">Latch</option>
@@ -133,7 +134,7 @@
             onchange={(event) => void commit('db', event.currentTarget.valueAsNumber)} />
         </div>
       </div>
-      <PeakMeter peak={currentPeak} {held} label="轨道电平" />
+      <PeakMeter peak={currentPeak} {held} scale={!compact} label="轨道电平" />
     </div>
     <div class="readings mono">
       <output>{shownDb} dB</output>
@@ -276,4 +277,12 @@
   .readings .peak { background: var(--canvas); border-radius: 4px; min-height: 20px; padding: 2px 4px; color: var(--subtle); font: inherit; }
   .readings .limit { color: var(--danger); font-weight: 700; }
   .strip .ms-row { width: 100%; }
+  .strip.compact { gap: 6px; grid-template-columns:minmax(0,1fr); }
+  .compact .write-mode { padding-inline:3px; background-image:none; text-align:center; font-size:11px; cursor:pointer; }
+  .compact .strip-fader-area { gap:4px; }
+  .compact .readings { flex-direction:column; gap:2px; font-size:11px; }
+  .compact .readings output { white-space:nowrap; }
+  .compact .readings .peak { min-width:42px; }
+  .compact .ms-row { gap:3px; }
+  .compact .ms-btn { padding:0; min-width:24px; min-height:26px; font-size:11px; }
 </style>

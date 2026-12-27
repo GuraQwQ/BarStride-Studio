@@ -1,17 +1,18 @@
 <script lang="ts">
-  import { onDestroy, tick } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
   import { slide } from 'svelte/transition';
   import { motionDuration } from '../preferences';
   import TrackMix from './TrackMix.svelte';
   import EffectParameter from './EffectParameter.svelte';
   import TrackRouting from './TrackRouting.svelte';
   import Sidechain from './Sidechain.svelte';
-  import { createThrottledPreview, studio, builtinEffects, type BuiltinEffect, type Mix, type Snapshot, type StudioAction, type Track, type TrackEffect, type Transport } from '../studio';
+  import { trackAccent, createThrottledPreview, studio, builtinEffects, type BuiltinEffect, type Mix, type Snapshot, type StudioAction, type Track, type TrackEffect, type Transport } from '../studio';
   import Icon from '../ui/Icon.svelte';
   import PeakMeter from './PeakMeter.svelte';
   import { hint } from '../ui/hint.svelte';
 
-  let { tracks, trackId, transport, masterEffects, masterMixAutomation = [], masterDb, parameters, plugins, pluginInfo, peaks, busy, onAct, onMixPreview, onInspect, onSelect }: {
+  let { bank = $bindable({density:'normal',first:null,offset:0,track:null}), tracks, trackId, transport, masterEffects, masterMixAutomation = [], masterDb, parameters, plugins, pluginInfo, peaks, busy, onAct, onMixPreview, onInspect, onSelect }: {
+    bank?: {density:'compact'|'normal'|'expanded'; first:number|null; offset:number; track:number|null};
     tracks: Track[];
     trackId: number | null;
     transport: Transport;
@@ -25,7 +26,7 @@
     busy: boolean;
     onAct: (action: StudioAction) => Promise<boolean>;
     onMixPreview: (track: number, mix: Mix) => void;
-    onInspect: (track: Track) => void;
+    onInspect: (track: Track, target?: 'routing' | 'effects') => void;
     onSelect?: (trackId: number) => void;
   } = $props();
 
@@ -74,12 +75,14 @@
   }
 
   let channels = $state<HTMLDivElement>();
-  const widths = { compact: 110, normal: 154, expanded: 204 };
-  let density = $state<keyof typeof widths>('normal');
+  const density = $derived(bank.density);
   let viewportWidth = $state(0);
+  const column = $derived(density === 'compact'
+    ? Math.min(92, Math.max(62, Math.floor(viewportWidth / Math.min(16, Math.max(1, tracks.length)))))
+    : density === 'normal' ? 154 : 204);
   let expanded = $state<number[]>([]);
   const active = $derived(tracks.find(item => item.id === trackId) ?? tracks[0]);
-  const roomForDetails = $derived(viewportWidth - tracks.length * widths[density] >= 364);
+  const roomForDetails = $derived(viewportWidth - tracks.length * column >= 364);
   const buses = $derived(new Map(tracks.filter(t => t.kind === 'bus').map(t => [t.id, t.name || 'Bus ' + t.id])));
   const sendFill = (db: number) => `${Math.min(100, Math.max(0, ((db + 60) / 66) * 100)).toFixed(0)}%`;
   const formatPan = (pan: number) => {
@@ -200,25 +203,71 @@
   // 静音门限：低于 -90 dBFS 或 -70 LUFS 统一显示 −∞，避免显示极小底噪浮点值
   const level = (peak: number) => peak > 0.0000316 ? (20 * Math.log10(peak)).toFixed(1) : '−∞';
   const formatLufs = (lufs: number | null) => lufs != null && Number.isFinite(lufs) && lufs > -70 ? lufs.toFixed(1) : '−∞';
+  function rememberBank() {
+    if (!channels || !viewportWidth) return;
+    const index = Math.floor(channels.scrollLeft / column);
+    bank.first = tracks[index]?.id ?? null;
+    bank.offset = (channels.scrollLeft % column) / column;
+    bank.track = trackId;
+  }
+  let lastTrack: number | null | undefined;
   $effect(() => {
-    channels?.querySelector(`[data-mixer-track="${trackId}"]`)
-      ?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    const row = channels, width = column, selected = trackId;
+    if (!row || !viewportWidth) return;
+    untrack(() => {
+      const anchor = tracks.findIndex(t => t.id === bank.first);
+      if (anchor >= 0 && (lastTrack ?? bank.track) === selected) {
+        row.scrollLeft = Math.round((anchor + bank.offset) * width);
+      } else {
+        row.querySelector(`[data-mixer-track="${selected}"]`)?.scrollIntoView({ block:'nearest', inline:'nearest' });
+      }
+      lastTrack = selected;
+    });
   });
+
+  // 由首条通道的实际推子位置对齐主输出，避免按标题和效果行数猜高度。
+  function alignMaster(body: HTMLElement) {
+    const observer = new ResizeObserver(() => {
+      const rack = body.querySelector<HTMLElement>('.master-fader-rack');
+      const fader = body.querySelector('.strip-fader-area');
+      const master = body.querySelector('.master-fader-col');
+      if (!rack || !master) return;
+      const gap = fader ? fader.getBoundingClientRect().top - master.getBoundingClientRect().top
+        + parseFloat(getComputedStyle(rack).marginTop) : 0;
+      rack.style.marginTop = Math.max(0, Math.round(gap)) + 'px';
+    });
+    observer.observe(body);
+    const refresh = () => {
+      observer.disconnect();
+      observer.observe(body);
+      body.querySelectorAll('.channel:first-child > div,.master-head,.master-meters > div').forEach(el=>observer.observe(el));
+    };
+    const changes = new MutationObserver(events => {
+      if (events.some(e=>e.target instanceof HTMLElement && e.target.matches('.channels,.master-layout,.master-meters'))) refresh();
+    });
+    changes.observe(body,{childList:true,subtree:true});
+    refresh();
+    return {destroy(){ observer.disconnect(); changes.disconnect(); }};
+  }
 </script>
 
-<main class="mixer panel" data-density={density} style:--channel-width={widths[density] + 'px'} aria-labelledby="mixer-heading">
+<main class="mixer panel" data-density={density} style:--channel-width={column + 'px'} aria-labelledby="mixer-heading">
   <header class="section-heading">
     <h1 id="mixer-heading">调音台</h1>
     <div class="track-actions">
       <div class="seg-group" role="group" aria-label="通道宽度">
-        <button type="button" aria-pressed={density === 'compact'} onclick={() => density = 'compact'}>紧凑</button>
-        <button type="button" aria-pressed={density === 'normal'} onclick={() => density = 'normal'}>标准</button>
-        <button type="button" aria-pressed={density === 'expanded'} onclick={() => density = 'expanded'}>扩展</button>
+        <button type="button" aria-pressed={density === 'compact'} onclick={() => bank.density = 'compact'}>紧凑</button>
+        <button type="button" aria-pressed={density === 'normal'} onclick={() => bank.density = 'normal'}>标准</button>
+        <button type="button" aria-pressed={density === 'expanded'} onclick={() => bank.density = 'expanded'}>扩展</button>
       </div>
       <button type="button" class="mixer-add-btn" disabled={busy} aria-label="添加 MIDI 轨"
         use:hint={{ title: '添加 MIDI 轨道', detail: '新建 MIDI 乐器轨并加入调音台' }}
         onclick={() => onAct({ kind: 'add_track' })}>
         <Icon name="midi" size={14} /><Icon name="plus" size={11} />
+      </button>
+      <button type="button" class="mixer-add-btn" disabled={busy} aria-label="添加音频轨"
+        use:hint={{title:'新建音频轨',detail:'添加用于录音或波形素材的音频通道'}} onclick={() => onAct({kind:'add_audio_track'})}>
+        <Icon name="audio" size={14}/><Icon name="plus" size={11}/>
       </button>
       <button type="button" class="mixer-add-btn" disabled={busy} aria-label="添加 Bus"
         use:hint={{ title: '添加 Bus 总线', detail: '新建编组总线轨，汇聚多条通道做统一混音与公共效果' }}
@@ -227,15 +276,15 @@
       </button>
     </div>
   </header>
-  <div class="mixer-body" class:editing-master={showMasterChain}>
-    <div class="channels" aria-label="混音通道" bind:this={channels} bind:clientWidth={viewportWidth}>
+  <div class="mixer-body" use:alignMaster class:editing-master={showMasterChain}>
+    <div class="channels" onscroll={rememberBank} aria-label="混音通道" bind:this={channels} bind:clientWidth={viewportWidth}>
       {#each tracks as track, index (track.id)}
         {@const name = track.name || (track.kind === 'bus' ? 'Bus ' : track.kind === 'audio' ? '音频轨 ' : 'MIDI 轨 ') + (index + 1)}
-        {@const rackOpen = density === 'expanded' || expanded.includes(track.id)}
+        {@const rackOpen = density === 'expanded' || (density === 'normal' && expanded.includes(track.id))}
         <section class="channel" class:bus={track.kind === 'bus'} class:selected={track.id === trackId}
           class:drop-target={dropTrackId === track.id && dragFx?.trackId !== track.id}
           aria-label={name} data-mixer-track={track.id} data-track-color={index % 6}
-          style:--track-accent={track.color ? '#' + track.color.toString(16).padStart(6, '0') : undefined}
+          style:--track-accent={trackAccent(track.color)}
           onpointerdown={(event) => {
             if (event.button === 0 && !(event.target as HTMLElement | null)?.closest('button, input, select, a, [role="slider"]')) {
               onSelect?.(track.id);
@@ -251,8 +300,9 @@
           ondrop={(event) => { if (dragFx) { event.preventDefault(); dropFxOnTrack(track.id); } }}>
           <div class="channel-accent-bar" aria-hidden="true"></div>
           <div class="channel-heading">
-            <button type="button" class="channel-select-btn" title={name} aria-pressed={track.id === trackId}
+            <button type="button" class="channel-select-btn" aria-label={name} use:hint={{title:name, detail:'选择通道并查看混音状态'}} aria-pressed={track.id === trackId}
               onclick={() => onSelect?.(track.id)}>
+              {#if density === 'compact'}<span class="channel-no mono">{String(index+1).padStart(2,'0')}</span>{/if}
               <span class="channel-name">{name}</span>
               <span class="kind-tag mono">{track.kind === 'bus' ? 'BUS' : track.kind === 'audio' ? 'AUD' : 'MID'}</span>
             </button>
@@ -261,11 +311,11 @@
             <div class="rack-head">
               <button type="button" class="effects" aria-label={name + ' 效果链'}
                 use:hint={{ title: name + ' · 效果链', detail: '在右侧检查器打开该通道的音色与插入效果链' }}
-                onclick={() => onInspect(track)}>
+                onclick={() => onInspect(track, 'effects')}>
                 <Icon name="sliders" size={12} />
                 <span>FX{track.effects.length ? ' · ' + track.effects.length : ''}</span>
               </button>
-              {#if density !== 'expanded'}
+              {#if density === 'normal'}
                 <button type="button" class="rack-toggle" aria-expanded={rackOpen} aria-label={name + ' 效果与发送'}
                   onclick={() => expanded = rackOpen ? expanded.filter(id => id !== track.id) : [...expanded, track.id]}>
                   <Icon name={rackOpen ? 'chevron-up' : 'chevron-down'} size={12} />
@@ -311,16 +361,16 @@
                       onclick={() => toggleBypass(track.id, track.mixAutomation, effect.id)}>
                       <i class="slot-led" class:warn={missing} class:off={bypassed} aria-hidden="true"></i>
                     </button>
-                    <button class="slot" type="button" title={`${effectLabel(track, effect)}（可拖拽排序或跨轨复制）`} onclick={() => onInspect(track)}>
+                    <button class="slot" type="button" title={`${effectLabel(track, effect)}（可拖拽排序或跨轨复制）`} onclick={() => onInspect(track, 'effects')}>
                       <span>{effectLabel(track, effect)}</span>
                     </button>
                   </div>
                 {:else}
-                  <button type="button" class="slot slot-empty" onclick={() => onInspect(track)}>+ 添加效果</button>
+                  <button type="button" class="slot slot-empty" onclick={() => onInspect(track, 'effects')}>+ 添加效果</button>
                 {/each}
                 {#each track.sends as send (send.bus)}
                   <button type="button" class="send-pill" style:--send-fill={sendFill(send.db)}
-                    title={`${buses.get(send.bus) ?? 'Bus'} · ${send.db} dB`} onclick={() => onInspect(track)}>
+                    title={`${buses.get(send.bus) ?? 'Bus'} · ${send.db} dB`} onclick={() => onInspect(track, 'routing')}>
                     <span class="send-target">↗ {buses.get(send.bus)}</span>
                     <span class="mono">{send.db} dB</span>
                   </button>
@@ -328,12 +378,18 @@
               </div>
             {/if}
           </div>
-          <TrackMix {track} peak={trackPeak(track)} {busy} {onAct} {onMixPreview} strip />
-          <TrackRouting {track} {tracks} {busy} {onAct} strip showSends={rackOpen} />
+          <TrackMix {track} compact={density === 'compact'} peak={trackPeak(track)} {busy} {onAct} {onMixPreview} strip />
+          {#if density==='compact'}
+            <button type="button" class="mini-route" aria-label={name + ' 输出与发送'} use:hint={{title:name,detail:'在检查器查看输出与发送'}}
+              onclick={()=>onInspect(track, 'routing')}><Icon name="bus" size={13}/>{#if track.sends.length}{track.sends.length}{/if}</button>
+          {:else}
+            <TrackRouting {track} {tracks} {busy} {onAct} strip showSends={rackOpen} />
+          {/if}
         </section>
       {:else}
         <p class="empty">添加 MIDI 轨或 Bus 后即可开始混音。</p>
       {/each}
+      {#if density!=='compact' && roomForDetails}
       <div class="channel-add-slot" aria-label="快速新建通道">
         <span class="add-slot-title">新建通道</span>
         <button type="button" disabled={busy} aria-label="快速添加 MIDI 轨"
@@ -352,10 +408,11 @@
           <Icon name="bus" size={14} /><span>Bus</span>
         </button>
       </div>
+      {/if}
       {#if active && roomForDetails}
         {@const activeIndex = tracks.findIndex(item => item.id === active.id)}
         <aside class="signal" aria-label="选中通道信号链" data-track-color={Math.max(0, activeIndex) % 6}
-          style:--track-accent={active.color ? '#' + active.color.toString(16).padStart(6, '0') : undefined}>
+          style:--track-accent={trackAccent(active.color)}>
           <div class="signal-head">
             <div class="signal-title">
               <i class="signal-dot" aria-hidden="true"></i>
@@ -388,13 +445,13 @@
                     aria-pressed={!bypassed} onclick={() => toggleBypass(active.id, active.mixAutomation, fx.id)}>
                     <i class="slot-led" class:off={bypassed} aria-hidden="true"></i>
                   </button>
-                  <button class="slot" type="button" onclick={() => onInspect(active)}>
+                  <button class="slot" type="button" onclick={() => onInspect(active, 'effects')}>
                     <span class="mono slot-idx">{slotIndex + 1}</span>
                     <span>{effectLabel(active, fx)}</span>
                   </button>
                 </div>
               {:else}
-                <button type="button" class="slot slot-empty" onclick={() => onInspect(active)}>+ 添加效果</button>
+                <button type="button" class="slot slot-empty" onclick={() => onInspect(active, 'effects')}>+ 添加效果</button>
               {/each}
             </div>
           </div>
@@ -621,13 +678,19 @@
     min-width: 0;
     border-right: 1px solid var(--line);
   }
-  .mixer[data-density="compact"] .channel { padding-inline: 6px; }
+  .mixer[data-density="compact"] .channel { padding:7px 4px; gap:7px; }
+  .mixer[data-density="compact"] .channel-select-btn { flex-direction:column; gap:1px; padding:2px 0; text-align:center; }
+  .mixer[data-density="compact"] .channel-name { display:block; width:100%; flex:none; font-size:12px; }
+  .channel-no { font-size:11px; color:var(--subtle); }
+  .mini-route { display:flex; align-items:center; justify-content:center; gap:4px; padding-inline:2px; color:var(--subtle); }
+  .mixer[data-density="compact"] .effects { gap:2px; padding:0; font-size:11px; }
+  .mixer[data-density="compact"] .effects :global(svg) { display:none; }
+  .mixer[data-density="compact"] .channel.selected { background: color-mix(in srgb,var(--selection) 33%,var(--panel)); }
   .mixer[data-density="compact"] .kind-tag { display: none; }
   .mixer[data-density="expanded"], .mixer:has(.rack-list) { --fader-length: clamp(104px, calc(100vh - 592px), 540px); }
   .track-actions .seg-group button { padding-inline: 8px; font-size: 12px; }
   .rack { display: grid; grid-template-rows: auto minmax(0, 1fr); min-width: 0; overflow: hidden; }
   .mixer[data-density="compact"] .rack { height: 30px; }
-  .mixer[data-density="compact"]:has(.rack-list) .rack { height: 108px; }
   .mixer[data-density="normal"] .rack { height: 108px; }
   .mixer[data-density="expanded"] .rack { height: 132px; }
   .rack-head { display: flex; gap: 3px; }
@@ -688,7 +751,7 @@
   .channel-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .kind-tag { color: var(--subtle); font-size: 9.5px; padding: 1px 4px; border-radius: 3px; background: var(--canvas); border: 1px solid var(--line-soft); }
   .effects { display: inline-flex; align-items: center; justify-content: center; gap: 5px; font-size: 12px; }
-  .master { display: grid; grid-template-rows: auto minmax(0, 1fr); gap: 8px; padding: 12px; border-left: 1px solid var(--line); min-height: 0; overflow: hidden; }
+  .master { --track-accent: var(--brand); display: grid; grid-template-rows: auto minmax(0, 1fr); gap: 8px; padding: 12px; border-left: 1px solid var(--line); min-height: 0; overflow: hidden; }
   .master-head { display: grid; gap: 6px; }
   .master.expanded .master-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .master-head > button { width: 100%; }

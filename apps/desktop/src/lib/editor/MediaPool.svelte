@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from '../ui/Icon.svelte';
   import type {Snapshot,StudioAction} from '../studio';
   import { hint } from '../ui/hint.svelte';
   let {project,assets,trackId,tick,busy,onAct,dragging=$bindable(),open=$bindable(false)}:{
@@ -17,9 +18,9 @@
   })));
 </script>
 
-<button type="button" class="toolbar-ghost" aria-expanded={open}
+<button type="button" class="toolbar-ghost action-icon" aria-label="媒体池" aria-expanded={open}
   use:hint={{ title: '工程媒体池', detail: '浏览、检索与拖拽本工程中的音频素材片段' }}
-  onclick={()=>open=!open}>媒体池</button>
+  onclick={()=>open=!open}><Icon name="media" size={15}/></button>
 {#if open}
   <aside aria-label="工程媒体池" class:dragging={dragging!=null}>
     <header><strong>媒体池 · {items.length}</strong><button type="button" class="plain" onclick={()=>open=false}>关闭</button></header>

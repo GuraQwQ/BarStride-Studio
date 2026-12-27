@@ -82,6 +82,16 @@ export interface InstrumentProfile {
   drumMap?: [number, string][];
 }
 
+// 接近底色的自定义颜色只在当前主题借用轨道色，取色器仍保留原值。
+export function trackAccent(color: number) {
+  if (!color) return undefined;
+  const hex = '#' + color.toString(16).padStart(6, '0');
+  const rgb = [color >> 16, (color >> 8) & 255, color & 255];
+  if (Math.max(...rgb) < 64) return `light-dark(${hex}, var(--track-palette))`;
+  if (Math.min(...rgb) > 200) return `light-dark(var(--track-palette), ${hex})`;
+  return hex;
+}
+
 export interface Track {
   midiChannel: number|null;
   articulations: Record<string,[number,number,number]>;
@@ -263,7 +273,7 @@ export interface Conversation {
     versions:{id:string;pinned:boolean;title:string|null;changed:number[];tasks:number;summary:string;measured:boolean;audio?:{windows:[number,number][];delivered:number;reason:string|null}|null}[];
     locked_tracks:number[];
     patch?:[number,[number,number]] | null;
-    attempts:{slot:number;reviewer:boolean;usage?:(number|null)[]|null;tokens:number;cost_usd:number|null;status:string}[];
+    attempts:{task:number;slot:number;reviewer:boolean;usage?:(number|null)[]|null;tokens:number;cost_usd:number|null;status:string}[];
     batch_size:number|null;render_budget:number|null;group_count:number;review_selection:{connection:string|null;model:string|null}|null;
     id: string; revision:number; status: 'running' | 'paused' | 'ready' | 'staged' | 'goal' | 'cancelled'; error: string | null;
     selection:{connection:string|null;model:string|null}; can_restore:boolean; cost_budget_usd:number|null;
@@ -699,6 +709,7 @@ async function resolveSnapshot(view: Snapshot, previous?: Snapshot | null): Prom
 }
 
 export const studio = {
+  startup: (inspect: boolean) => invoke<{name: string; ready: boolean}>('studio_startup', {inspect}),
   appInfo: () => invoke<AppInfo>('studio_app_info'),
   openDataDirectory: () => invoke<string>('studio_open_data_directory'),
   presets: <T>(op: string, input: object) => invoke<T>('studio_presets', { op, input }),

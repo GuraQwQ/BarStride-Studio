@@ -200,7 +200,7 @@
                     <strong>{single ? '单批操作上限' : '单候选累计上限'}</strong>
                     <small>{single ? '单次候选可包含的改动组数。组数越少，越容易定位问题。' : '同一方案可累计的组数，含停用组。复杂编曲可调高，审查耗时也会增加。'}</small>
                   </span>
-                  <select disabled={busy} value={single ? limits.batch : limits.candidate}
+                  <select id={single ? 'batch-limit-select' : 'candidate-limit-select'} disabled={busy} value={single ? limits.batch : limits.candidate}
                     onchange={e => limits && setLimits({ ...limits, [key]: Number(e.currentTarget.value) })}>
                     {#each single ? [12,16,20,24] : [64,76,88,100] as n}
                       <option value={n}>{n} 组</option>

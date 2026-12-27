@@ -20,6 +20,7 @@
   import { formatCompactCount, formatPercent, summarizeTelemetry } from './telemetry';
   import BrandMark from '../ui/BrandMark.svelte';
   import Icon from '../ui/Icon.svelte';
+  import { hint } from '../ui/hint.svelte';
 
   type Anchor = NonNullable<Entry['target']>;
   type ScopeTarget = { kind: 'section'; sectionId: number } | { kind: 'clip'; trackId: number; clipId: number } | { kind: 'project' };
@@ -27,7 +28,7 @@
   let { language = 'zh-CN', predictInput = false, showStarterPrompts = false, paletteShortcut = 'Ctrl+K', recoverable = false,
     conversation, clip, protectedTarget, trackNumber, tracks = [], profiles=[], section, sections, canCreate, pending, busy, timeline, selectedIds, docked = false,
     draft = $bindable(), useSelection = $bindable(), knownClips, agentSelection, agentConnections, review,
-    activeThread, threadCommands = [], otherRunning, foreignCandidate, threadsOpen = false, projectSummary,
+    limitReached = false, onLimits, activeThread, threadCommands = [], otherRunning, foreignCandidate, threadsOpen = false, projectSummary,
     onBindScope, onAct, onReview, onEditor, onAnchor, onSettings, onUsage, onPalette, onToggleThreads, onSelectThread, onTogglePlay }: {
     conversation: Conversation;
     clip: Clip | null;
@@ -56,6 +57,8 @@
     review?: Snippet;
     activeThread?: ConversationSummary;
     threadCommands?: PaletteCommand[];
+    limitReached?: boolean;
+    onLimits?: () => void;
     otherRunning?: ConversationSummary;
     foreignCandidate?: ConversationSummary;
     threadsOpen?: boolean;
@@ -103,11 +106,20 @@
   const isEmptyProject = $derived(tracks.length === 0);
   const starterCards = $derived(isEmptyProject ? emptyStarterCards : existingStarterCards);
 
-  type Turn = { id: number; request: Entry | null; entries: Entry[] };
+  type Turn = { id: number; pass?: number; request: Entry | null; entries: Entry[] };
   const turns = $derived.by(() => {
     const grouped: Turn[] = [];
     const byTask = new Map<number, Turn>();
     let latest: Turn | null = null;
+    const passes = new Map<number,number>();
+    const team = conversation.team;
+    if (team) {
+      let offset = 0;
+      team.pass_usage.forEach((pass,index) => {
+        for (const attempt of team.attempts.slice(offset, offset + pass.attempts)) passes.set(attempt.task,index+1);
+        offset += pass.attempts;
+      });
+    }
     conversation.entries.forEach((entry, index) => {
       if (entry.role === 'user') {
         latest = { id: index, request: entry, entries: [] };
@@ -117,7 +129,13 @@
       }
       const turn = (entry.task == null ? null : byTask.get(entry.task)) ?? latest;
       if (turn) turn.entries.push(entry);
-      else grouped.push({ id: index, request: null, entries: [entry] });
+      else {
+        const pass = entry.task == null ? undefined : passes.get(entry.task);
+        const tail = grouped.at(-1);
+        if (tail && !tail.request && tail.pass === pass && entry.role === 'activity'
+            && tail.entries.at(-1)?.role === 'activity') tail.entries.push(entry);
+        else grouped.push({ id: index, pass, request: null, entries: [entry] });
+      }
     });
     return grouped;
   });
@@ -960,8 +978,10 @@
                   <div>{turn.request.text}</div>
                 </div>
                 <div class="msg-actions align-end">
-                  <button type="button" class="msg-action" onclick={() => void copyMessage(`u-${turn.id}`, turn.request!.text)}>
-                    {copiedKey === `u-${turn.id}` ? '已复制' : '复制'}
+                  <button type="button" class="msg-action action-icon" aria-label={copiedKey === `u-${turn.id}` ? '已复制' : '复制'}
+                    use:hint={{title:copiedKey === `u-${turn.id}` ? '已复制' : '复制',detail:'复制这条消息的完整文本'}}
+                    onclick={() => void copyMessage(`u-${turn.id}`, turn.request!.text)}>
+                    <Icon name={copiedKey === `u-${turn.id}` ? 'check' : 'copy'} size={13}/>
                   </button>
                   <button type="button" class="msg-action" disabled={busy || running} onclick={() => fill(turn.request!.text)}>编辑重填</button>
                 </div>
@@ -969,7 +989,7 @@
             {/if}
             {#if steps.length}
               <details class="step-details" open={isActiveTurn}>
-                <summary>{isActiveTurn ? `正在执行 · ${steps.length} 个步骤` : `已完成 ${steps.length} 个步骤`}{steps.some((step) => step.role === 'error') ? ' · 有错误' : ''}</summary>
+                <summary>{#if turn.pass}<span class="pass-label">{t('协作轮次')} {turn.pass}</span>{/if}{isActiveTurn ? `正在执行 · ${steps.length} 个步骤` : `已完成 ${steps.length} 个步骤`}{steps.some((step) => step.role === 'error') ? ' · 有错误' : ''}</summary>
                 <ol class="step-timeline">
                   {#each steps as step, stepIndex}
                     {@const isStepActive = isActiveTurn && stepIndex === steps.length - 1 && step.role !== 'error'}
@@ -1012,8 +1032,10 @@
                 </div>
                 {#if entry.role === 'assistant'}
                   <div class="msg-actions">
-                    <button type="button" class="msg-action" onclick={() => void copyMessage(`a-${turn.id}-${entryIndex}`, entry.text)}>
-                      {copiedKey === `a-${turn.id}-${entryIndex}` ? '已复制' : '复制'}
+                    <button type="button" class="msg-action action-icon" aria-label={copiedKey === `a-${turn.id}-${entryIndex}` ? '已复制' : '复制'}
+                    use:hint={{title:copiedKey === `a-${turn.id}-${entryIndex}` ? '已复制' : '复制',detail:'复制这条消息的完整文本'}}
+                    onclick={() => void copyMessage(`a-${turn.id}-${entryIndex}`, entry.text)}>
+                      <Icon name={copiedKey === `a-${turn.id}-${entryIndex}` ? 'check' : 'copy'} size={13}/>
                     </button>
                   </div>
                 {/if}
@@ -1035,7 +1057,11 @@
           </div>
         {/if}
         {#if recoverable && !running}
-          <button class="restore-link" disabled={busy} onclick={() => void onAct({kind: 'restore_candidate'})}>恢复上次待审候选</button>
+          {#if limitReached}
+            <button class="restore-link" disabled={busy} onclick={onLimits}>查看候选上限</button>
+          {:else}
+            <button class="restore-link" disabled={busy} onclick={() => void onAct({kind: 'restore_candidate'})}>恢复上次待审候选</button>
+          {/if}
         {/if}
         {#if running && !conversation.question}
           <div class="thinking-row" role="status" aria-live="polite">
@@ -1043,7 +1069,7 @@
             <span>{conversation.listening?.length ? '正在分析试听音频…' : latestActivity || '正在思考与处理制作请求…'}</span>
           </div>
         {/if}
-        <TeamPanel {conversation} {timeline} {tracks} {profiles} selection={{connection: selectedConnection?.id ?? '', model: currentModelId, thinking: agentSelection.thinking || undefined}}
+        <TeamPanel reviewing={!!pending || !!recoverable} {conversation} {timeline} {tracks} {profiles} selection={{connection: selectedConnection?.id ?? '', model: currentModelId, thinking: agentSelection.thinking || undefined}}
           blocked={busy || running || !!otherRunning || pending || !!foreignCandidate} {onAct} />
         <AgentWorkflow selection={{connection: selectedConnection?.id ?? '', model: currentModelId, thinking: agentSelection.thinking || undefined}} plan={conversation.plan} goal={conversation.goal} pastGoals={conversation.past_goals} question={conversation.question}
           selectedClip={protectedTarget ?? clip?.id} pending={pending || Boolean(foreignCandidate)} {busy} running={running || Boolean(otherRunning)} onAct={onAct} onReview={onReview} />
@@ -1134,7 +1160,7 @@
               {@const label = describe(scope) + (scope.noteIds?.length ? ` · ${scope.noteIds.length} 个音符` : '')}
               <button class="context-chip" type="button" title={docked ? `定位上下文 · ${label}` : '定位上下文'} onclick={() => onAnchor(scope!)}>{label}</button>
             {:else}<span class="context-chip muted">整个工程</span>{/if}
-            {#if clip || section}<button class="plain context-switch" type="button" onclick={() => { useSelection = !useSelection; }}>{scope ? '切到整个工程' : '绑定当前选区'}</button>{/if}
+            {#if clip || section}<button class="plain context-switch" type="button" onclick={() => { useSelection = !useSelection; }}>{scope ? '改为全部轨道' : '绑定当前选区'}</button>{/if}
           </div>
         {/if}
 
@@ -1383,6 +1409,13 @@
   .conversation-region { position: relative; min-height: 0; }
   .conversation-scroll { height: 100%; overflow: auto; padding: 16px 18px; overscroll-behavior: contain; }
   .chat-column { width: min(100%, 720px); margin-inline: auto; }
+  .empty-column :global(.team:not([open])) { justify-self:center; }
+  .empty-column:has(:global(.team[open])) .launchpad { display:none; }
+  .empty-stage:has(:global(.team[open])) .empty-column { align-content:start; }
+  .empty-stage:has(:global(.team[open])) .composer-region { padding-bottom:12px; }
+  .empty-column:has(:global(.team[open])) :global(.team > summary) { margin-inline:auto; width:fit-content; display:flex; }
+  .empty-column:has(:global(.team[open])) :global(.team > .team-body) { max-width:100%; }
+  .pass-label { color:var(--ink); font-weight:550; }
   .empty-column { min-height: 100%; display: grid; align-content: center; }
   /* 空态启动台与底部输入框收紧为居中视觉整体，消除大屏纵向撕裂感 */
   .empty-stage .empty-column { align-content: end; }
@@ -1444,9 +1477,7 @@
   .markdown code { font-size: 12px; padding: 1px 5px; border-radius: 4px; background: var(--panel); border: 1px solid var(--line-soft); color: var(--ink); }
   details { color: var(--subtle); font-size: 12px; }
   summary { display: inline-flex; align-items: center; gap: 6px; list-style: none; cursor: pointer; padding: 2px 6px 2px 2px; border-radius: 5px; transition: color 120ms var(--ease), background-color 120ms var(--ease); }
-  summary::-webkit-details-marker { display: none; }
-  summary::before { content: ''; width: 5px; height: 5px; border-right: 1.4px solid currentColor; border-bottom: 1.4px solid currentColor; transform: rotate(-45deg); transition: transform 140ms var(--ease-out); margin-inline: 3px 1px; }
-  details[open] > summary::before { transform: rotate(45deg); }
+  summary::before { margin:0 1px 0 3px; }
   summary:hover { color: var(--ink); background: var(--canvas); }
   .step-timeline { position: relative; list-style: none; margin: 6px 0 2px 6px; padding: 0 0 0 14px; display: grid; gap: 6px; border-left: 1px solid var(--line); }
   .step-timeline li { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; line-height: 1.45; }

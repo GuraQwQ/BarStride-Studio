@@ -659,6 +659,33 @@ fn migrate_project_path(path: &Path) -> Result<PathBuf> {
     Ok(target)
 }
 
+pub struct OpeningSession {
+    workbench: Workbench,
+    marker: Option<PathBuf>,
+    portable: bool,
+    lock: File,
+}
+
+impl OpeningSession {
+    pub fn begin(path: PathBuf) -> Result<Self> {
+        let (path,lock) = StudioSession::lock_path(path,None)?;
+        let (workbench, marker, portable) = Workbench::prepare_open(path,false,false)?;
+        // 涉及外部插件时保持原有同步加载标记和故障恢复边界。
+        if marker.is_none() {
+            workbench.engine.prepare_factory(Some(&workbench.project));
+        }
+        Ok(Self {workbench,marker,portable,lock})
+    }
+
+    pub fn ready(&self) -> bool { self.workbench.engine.prepare_factory(None) }
+
+    pub fn finish(self) -> Result<StudioSession> {
+        ensure(self.ready(), "请等待内置音色准备完成")?;
+        let workbench = self.workbench.finish_open(self.marker, self.portable)?;
+        StudioSession::from_workbench(workbench,self.lock)
+    }
+}
+
 impl StudioSession {
     pub fn open(path: PathBuf) -> Result<Self> {
         Self::open_path(path, None)
@@ -668,7 +695,7 @@ impl StudioSession {
         Self::open_path(path, Some(create))
     }
 
-    fn open_path(path: PathBuf, create: Option<bool>) -> Result<Self> {
+    fn lock_path(path: PathBuf, create: Option<bool>) -> Result<(PathBuf,File)> {
         let path = std::path::absolute(path)?;
         let path = if create == Some(true) {
             path.with_extension("bar")
@@ -690,7 +717,12 @@ impl StudioSession {
         };
         let lock = lock_project(&path)?;
         Workbench::clean_unpublished(&path)?;
-        let mut workbench = if create == Some(true) {
+        Ok((path,lock))
+    }
+
+    fn open_path(path: PathBuf, create: Option<bool>) -> Result<Self> {
+        let (path,lock) = Self::lock_path(path,create)?;
+        let workbench = if create == Some(true) {
             ensure(!path.try_exists()? && !path.with_extension("json").try_exists()? && !path.with_extension("xml").try_exists()?, "该工程名称已存在，请换一个文件名")?;
             let workbench = Workbench::open(path.clone(), false)?;
             let mut staged = tempfile::NamedTempFile::new_in(path.parent().ok_or("工程缺少目录")?)?;
@@ -701,6 +733,10 @@ impl StudioSession {
         } else {
             Workbench::open_with_policy(path, false, create == Some(false))?
         };
+        Self::from_workbench(workbench,lock)
+    }
+
+    fn from_workbench(mut workbench: Workbench, lock: File) -> Result<Self> {
         workbench.enable_edit_polling();
         let mut conversations = Conversations::open(&workbench.path);
         conversations.reconcile_goals(&workbench);

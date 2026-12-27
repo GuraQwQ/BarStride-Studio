@@ -519,6 +519,7 @@ pub struct Engine {
     render_window: unsafe extern "C" fn(Handle, *const TrackView, usize, ProjectClock, *const u16, *mut RenderOptions) -> u32,
     pump_messages: PumpMessages,
     hosted_block: HostedBlock,
+    prepare_factory: unsafe extern "C" fn(Handle, *const u32, usize) -> u32,
     check_factory_samples: unsafe extern "C" fn(u32, *const u16) -> u32,
     #[cfg(barstride_local_verify)]
     test_midi_block: TestMidiBlock,
@@ -768,6 +769,7 @@ impl Engine {
                 render_window,
                 pump_messages,
                 hosted_block,
+                prepare_factory: *library.get(b"ma_prepare_factory")?,
                 check_factory_samples,
                 #[cfg(barstride_local_verify)]
                 test_midi_block,
@@ -1764,6 +1766,16 @@ impl Engine {
                 == 1,
             "无法设置 插件参数",
         )
+    }
+
+    pub(super) fn prepare_factory(&self, project: Option<&Song>) -> bool {
+        let ids = project.map(|song| song.tracks.iter()
+            .filter(|t| t.kind == super::song::TrackKind::Midi && t.instrument.is_none() && t.frozen.is_none())
+            .map(|t| t.builtin_preset.map_or(t.builtin_instrument as u32, |v| v as u32))
+            .collect::<Vec<_>>());
+        let (ptr,len) = ids.as_ref().map_or((std::ptr::null(),0), |v|(v.as_ptr(),v.len()));
+        // 适配库只在本次调用中复制音色编号，空指针查询先前的预读。
+        unsafe { (self.prepare_factory)(self.handle.as_ptr(), ptr, len) != 0 }
     }
 
     pub(super) fn check_samples(&self, track: &super::song::Track, path:&Path) -> bool {

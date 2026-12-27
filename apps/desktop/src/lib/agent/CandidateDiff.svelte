@@ -1,4 +1,6 @@
 <script lang="ts">
+  import Icon from '../ui/Icon.svelte';
+  import { hint } from '../ui/hint.svelte';
   import { t } from '../i18n.svelte';
   import { untrack } from 'svelte';
   import CandidateInstruments from './CandidateInstruments.svelte';
@@ -199,10 +201,11 @@
               {#each controllerDiffs as item (item.controller)}<option value={item.controller}>{midiControllers[item.controller].label}</option>{/each}
             </select>
           {/if}
-          {#if changeCount || controllerDiffs.length}<button type="button" aria-pressed={whole} onclick={() => { whole = !whole; }}>{whole ? '定位区域' : '全片段'}</button>{/if}
+          {#if changeCount || controllerDiffs.length}<button type="button" aria-label={whole ? '定位区域' : '全片段'} class="action-icon" aria-pressed={whole}
+            use:hint={{title:whole?'定位区域':'全片段',detail:'在当前改动附近与完整片段之间切换'}} onclick={() => { whole = !whole; }}><Icon name="fit"/></button>{/if}
           {#if !drumKeys}
-            <button type="button" disabled={comparison?.pitchBottom === 0} onclick={() => { octaveOffset -= 12; }}>低八度</button>
-            <button type="button" disabled={comparison && comparison.pitchBottom + comparison.rows === 128} onclick={() => { octaveOffset += 12; }}>高八度</button>
+            <button type="button" class="action-icon" aria-label="低八度" use:hint={{title:'低八度',detail:'向下查看一个八度，音符保持原音高'}} disabled={comparison?.pitchBottom === 0} onclick={() => { octaveOffset -= 12; }}><Icon name="octave-down"/></button>
+            <button type="button" class="action-icon" aria-label="高八度" use:hint={{title:'高八度',detail:'向上查看一个八度，音符保持原音高'}} disabled={comparison && comparison.pitchBottom + comparison.rows === 128} onclick={() => { octaveOffset += 12; }}><Icon name="octave-up"/></button>
           {/if}
         </div>
       {/if}
@@ -248,9 +251,9 @@
 {:else if original && alternate}
   {#if changeCount && focalTick != null}
     <nav class="change-nav" aria-label="定位改动">
-      <button type="button" aria-label="上一处改动" disabled={changeCount < 2} onclick={() => navigate(-1)}>‹</button>
+      <button type="button" aria-label="上一处改动" use:hint={'上一处改动'} disabled={changeCount < 2} onclick={() => navigate(-1)}>‹</button>
       <span class="mono">{index + 1} / {changeCount}</span>
-      <button type="button" aria-label="下一处改动" disabled={changeCount < 2} onclick={() => navigate(1)}>›</button>
+      <button type="button" aria-label="下一处改动" use:hint={'下一处改动'} disabled={changeCount < 2} onclick={() => navigate(1)}>›</button>
       <span class="mono">{beatPosition(original.start + focalTick, timeline)}</span>
       <span class="change-label" aria-live="polite" class:deletion={focal?.deleted || (point && point.after == null)}>
         {#if focal}

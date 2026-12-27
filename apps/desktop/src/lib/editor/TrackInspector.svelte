@@ -8,7 +8,7 @@
   import TrackMix from './TrackMix.svelte';
   import TrackRouting from './TrackRouting.svelte';
   import Sidechain from './Sidechain.svelte';
-  import { createThrottledPreview, studio } from '../studio';
+  import { trackAccent, createThrottledPreview, studio } from '../studio';
   import { builtinEffects, type BuiltinEffect, type EffectSource, type InstrumentProfile, type Mix, type Snapshot, type StudioAction, type Track, type Timeline, type Transport } from '../studio';
   import Icon from '../ui/Icon.svelte';
   import { hint } from '../ui/hint.svelte';
@@ -137,7 +137,6 @@
   const instrumentPlugins = $derived(plugins.filter(plugin => plugin.instrument));
   const cleanPath = (path: string) => path.trim().replace(/^"(.*)"$/, '$1');
   const basename = (path: string) => path.split(/[\\/]/).at(-1) ?? path;
-  const color = $derived(track?.color ? `#${track.color.toString(16).padStart(6, '0')}` : undefined);
   const vst3Paths = $derived(JSON.stringify(track ? [...new Set([
     ...(track.instrument ? [track.instrument] : []),
     ...track.effects.flatMap(effect => effect.type === 'vst3' ? [effect.path] : []),
@@ -240,7 +239,7 @@
   }
 </script>
 
-<section class="inspector" aria-label="轨道检查器" data-track-color={Math.max(0, trackNumber - 1) % 6} style:--track-accent={color}>
+<section class="inspector" aria-label="轨道检查器" data-track-color={Math.max(0, trackNumber - 1) % 6} style:--track-accent={track && trackAccent(track.color)}>
   {#if showMix}
     {@const shownMaster = masterPreview ?? masterDb}
     <label class="gain-line">主输出
@@ -278,22 +277,20 @@
         {/if}
       </div>
       {#if track.frozen}<p class="browser-status" role="status">轨道已冻结。编辑轨道内容会自动解冻。</p>{/if}
-      {#if showMix}
-        {#if track.kind === 'midi'}
-          <TrackRouting {track} {tracks} {busy} {onAct}>
-            {#snippet companion()}
-              <label class="role-field">
-                <span class="field-caption">轨道用途</span>
-                <select aria-label="轨道用途" value={track.role ?? ''} disabled={busy}
-                  onchange={event => onAct({kind: 'set_track', track: track.id, name: track.name, color: track.color, role: event.currentTarget.value || null})}>
-                  <option value="">未设置</option><option value="lead">主旋律</option><option value="chords">和弦</option><option value="bass">贝斯</option><option value="drums">鼓组</option><option value="pad">铺底</option><option value="fx">效果</option><option value="other">其他</option>
-                </select>
-              </label>
-            {/snippet}
-          </TrackRouting>
-        {:else}
-          <TrackRouting {track} {tracks} {busy} {onAct} />
-        {/if}
+      {#if showMix && track.kind === 'midi'}
+        <TrackRouting {track} {tracks} {busy} {onAct}>
+          {#snippet companion()}
+            <label class="role-field">
+              <span class="field-caption">轨道用途</span>
+              <select aria-label="轨道用途" value={track.role ?? ''} disabled={busy}
+                onchange={event => onAct({kind: 'set_track', track: track.id, name: track.name, color: track.color, role: event.currentTarget.value || null})}>
+                <option value="">未设置</option><option value="lead">主旋律</option><option value="chords">和弦</option><option value="bass">贝斯</option><option value="drums">鼓组</option><option value="pad">铺底</option><option value="fx">效果</option><option value="other">其他</option>
+              </select>
+            </label>
+          {/snippet}
+        </TrackRouting>
+      {:else}
+        <TrackRouting {track} {tracks} {busy} {onAct} />
       {/if}
       {#if showMix}
         <TrackMix {track} peak={trackPeak} {busy} {onAct} {onMixPreview} />

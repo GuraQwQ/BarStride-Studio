@@ -78,6 +78,8 @@
 </section>
 
 <style>
+  .review-actions .discard-btn { margin-left: 6px; }
+  .review-actions .primary { margin-left: 5px; }
   .review-bar { flex: none; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 8px; min-height: 34px; padding: 4px 10px; border-bottom: 1px solid var(--selection-line); background: var(--glass-tint); backdrop-filter: blur(10px); color: var(--brand-text); animation: studio-pop-down 140ms var(--ease-out) backwards; transform-origin: top center; }
   .review-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 8px; min-width: 0; }
   .review-meta strong { font-size: 12px; white-space: nowrap; }

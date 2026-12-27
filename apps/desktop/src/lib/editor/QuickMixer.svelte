@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
-  import { builtinEffects, createThrottledPreview, pluginValue, studio, type BuiltinEffect, type EffectSource, type Mix, type PluginParameter, type Snapshot, type StudioAction, type Track, type TrackEffect, type Transport } from '../studio';
+  import { trackAccent, builtinEffects, createThrottledPreview, pluginValue, studio, type BuiltinEffect, type EffectSource, type Mix, type PluginParameter, type Snapshot, type StudioAction, type Track, type TrackEffect, type Transport } from '../studio';
   import { t } from '../i18n.svelte';
   import Icon from '../ui/Icon.svelte';
   import Knob from '../ui/Knob.svelte';
@@ -386,7 +386,7 @@
           {@const db = shownDb(track)}
           {@const label = track.name || (track.kind === 'bus' ? 'Bus ' : track.kind === 'audio' ? '音频轨 ' : 'MIDI 轨 ') + (index + 1)}
           <div class="qm-strip" class:selected={track.id === trackId} class:bus={track.kind === 'bus'} data-track-color={index % 6}
-            style:--track-accent={track.color ? '#' + track.color.toString(16).padStart(6, '0') : undefined}>
+            style:--track-accent={trackAccent(track.color)}>
             <div class="qm-accent" aria-hidden="true"></div>
             <button type="button" class="qm-name" title={label} onclick={() => onSelect(track)}>
               <span>{label}</span>
@@ -459,7 +459,7 @@
     <div class="device-chain-wrap" aria-label="当前轨道设备链">
       {#if activeTrack}
         <div class="device-chain" data-track-color={Math.max(0, activeTrackIndex) % 6}
-          style:--track-accent={activeTrack.color ? '#' + activeTrack.color.toString(16).padStart(6, '0') : undefined}>
+          style:--track-accent={trackAccent(activeTrack.color)}>
           {#if activeTrack.kind === 'midi'}
             {@const instrumentName = activeTrack.userSfz
               ? activeTrack.userSfz

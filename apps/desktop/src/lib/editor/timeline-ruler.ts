@@ -1,5 +1,10 @@
 import { clamp } from './editor-grid';
 
+// 每隔 2 的幂个小节编号，切换倍率时保持第 1、65 等锚点。
+export function rulerStep(barPixels: number) {
+  return barPixels >= 32 ? 1 : 2 ** Math.ceil(Math.log2(40 / Math.max(0.001, barPixels)));
+}
+
 export type LoopRange = { start: number; end: number };
 
 const seekIntervalMs = 80;

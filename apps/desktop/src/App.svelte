@@ -39,6 +39,7 @@
   import CandidateReview from './lib/agent/CandidateReview.svelte';
   import ReviewBar from './lib/agent/ReviewBar.svelte';
   import Arrangement from './lib/editor/Arrangement.svelte';
+  import type { RollMemory } from './lib/editor/piano-roll';
   import PianoRoll from './lib/editor/PianoRoll.svelte';
   import SectionHarmonyPanel from './lib/editor/SectionHarmonyPanel.svelte';
   import TrackInspector from './lib/editor/TrackInspector.svelte';
@@ -109,9 +110,27 @@
     else projectSettings?.show();
   }
   let picked = $state<number[]>([]);
+  let channelBank = $state<{density:'compact'|'normal'|'expanded'; first:number|null; offset:number; track:number|null}>({density:'normal',first:null,offset:0,track:null});
+  let arrangementCamera = $state({width:66, fit:false, left:0, top:0});
+  let arrangement = $state<Arrangement>();
+  let rollEditor = $state<PianoRoll>();
+  let exportControl = $state<ExportControl>();
+  let snapshot = $state.raw<Snapshot | null>(null);
+  const savedGroups = $derived(snapshot?.recoverableCandidate?.groups ?? 0);
+  const limitReached = $derived(Boolean(snapshot && savedGroups > snapshot.groupLimits.candidate));
+  async function showGroupLimits() {
+    openAppSettings('general');
+    await tick();
+    const field = document.getElementById('candidate-limit-select');
+    field?.focus({preventScroll:true});
+    field?.scrollIntoView({block:'center'});
+  }
+  let openingName = $state('');
+  let openingStage = $state('正在打开工程…');
+  let rollViews = $state.raw(new Map<number, RollMemory>());
+  let rollRange = $state.raw<{start:number;end:number} | null>(null);
   let selection = $state<Selection>({ track: null, clip: null, notes: [] });
   let sectionId = $state<number | null>(null);
-  let snapshot = $state.raw<Snapshot | null>(null);
   let isolatedSlots=$state<string[]>([]);
   function slotKey(p: Snapshot['skippedPlugins'][number]) {
     return JSON.stringify([snapshot?.project.path,snapshot?.project.revision,p.track,p.slot,p.path]);
@@ -388,10 +407,16 @@
     if (selection.track !== track.id) select(track.id, track.clips[0]?.id ?? null);
   }
 
-  function inspectMixTrack(track: Track) {
-    sectionId = null;
-    if (selection.track !== track.id) select(track.id, track.clips[0]?.id ?? null);
+  async function inspectMixTrack(track: Track, target?: 'routing' | 'effects') {
+    selectMixTrack(track.id);
     mixerInspectorOpen = true;
+    if (!target) return;
+    await tick();
+    const control = document.querySelector<HTMLElement>(target === 'routing'
+      ? '.inspector .routing .output select'
+      : '.inspector .effect-chain button:enabled, .inspector .fx-add-row select');
+    control?.scrollIntoView({block:'center'});
+    control?.focus({preventScroll:true});
   }
 
   function selectSection(section: Section) {
@@ -590,6 +615,19 @@
     readingSnapshot = true;
     const stamp = mutation;
     try {
+      if (!snapshot) {
+        let progress = await studio.startup(true);
+        openingName = progress.name;
+        openingStage = '正在读取工程与音频设备…';
+        await new Promise(resolve => setTimeout(resolve, 35));
+        while (!progress.ready) {
+          progress = await studio.startup(false);
+          if (progress.ready) break;
+          openingStage = '正在准备内置采样…';
+          await new Promise(resolve => setTimeout(resolve, 75));
+        }
+        openingStage = '正在恢复会话与工作区…';
+      }
       const next = await studio.snapshot(snapshot);
       if (stamp === mutation && !busy) {
         if (!recording) error = '';
@@ -700,6 +738,10 @@
       const next = await studio.switchProject(path, create, saveChanges);
       if (snapshot?.project.path !== next.project.path) {
         picked=[];
+        channelBank = {density:'normal',first:null,offset:0,track:null};
+        arrangementCamera = {width:66, fit:false, left:0, top:0};
+        rollViews = new Map();
+        rollRange = null;
         selection = { track: null, clip: null, notes: [] };
         sectionId = diffClip = null;
         focus = null;
@@ -828,7 +870,7 @@
       }
       const message = String(cause);
       error = message;
-      pushToast(message, { tone: 'error', dedupeKey: 'action-error' });
+      pushToast(message, { tone: 'error', dedupeKey: action.kind === 'restore_candidate' ? 'candidate-decision' : 'action-error' });
       return false;
     } finally {
       queuedActions -= 1;
@@ -968,7 +1010,7 @@
         || snapshot?.separation?.state === 'running' || snapshot?.exportJob?.running || snapshot?.hummingProcessing || snapshot?.stretchProcessing || recording) void refresh();
     }, 150);
     const slotTimer=setInterval(()=>{if(snapshot?.isolatedSlots.length || liveSlots.length)void refreshSlots()},750);
-    const idle = setInterval(() => { if (!transport.playing && !transport.countingIn && !transport.instrumentPreviewPlaying) void refreshTransport(); }, 600);
+    const idle = setInterval(() => { if (snapshot && !transport.playing && !transport.countingIn && !transport.instrumentPreviewPlaying) void refreshTransport(); }, 600);
     window.addEventListener('keydown', computerKeyDown, true);
     window.addEventListener('keyup', computerKeyUp, true);
     window.addEventListener('blur', releaseComputerKeys);
@@ -1181,7 +1223,21 @@
     const hasHistory = Boolean(current.conversation.context?.has_history || current.conversation.entries.some(entry => entry.role === 'user'));
     const canApplyCandidate = Boolean(candidate && !busy && candidate.fresh && candidate.groups.some(group => group.enabled));
     const playingAudition = Boolean(current.audition);
-    const items: PaletteCommand[] = [
+    const items: PaletteCommand[] = [];
+    if (mode.view !== 'agent') {
+      items.push(
+        {id:'edit-undo',group:'工程编辑',label:'撤销',shortcut:keys.undo,keywords:'undo',disabled:busy||!current.canUndo,run:()=>{void act({kind:'undo'});}},
+        {id:'edit-redo',group:'工程编辑',label:'重做',shortcut:keys.redo,keywords:'redo',disabled:busy||!current.canRedo,run:()=>{void act({kind:'redo'});}},
+        {id:'export-dialog',group:'工程编辑',label:'导出',keywords:'export WAV FLAC MIDI 分轨',disabled:busy||recording||(!current.project.end&&!candidate&&!current.exportJob),run:()=>exportControl?.show()},
+        {id:'toggle-metronome',group:'工程编辑',label:'节拍器',keywords:'metronome',active:metronome?.enabled,disabled:busy||recording||!metronome,run:()=>{if(metronome)void act({kind:'set_metronome',enabled:!metronome.enabled});}},
+      );
+      if (arrangement) items.push(
+        {id:'fit-song',group:'工程编辑',label:'适配全曲',keywords:'缩放 zoom fit 时间线',run:()=>arrangement?.fitTimeline()},
+        {id:'split-audio',group:'工程编辑',label:'拆分音频片段',keywords:'剪切 split cut',disabled:!arrangement.canSplitHere(),run:()=>arrangement?.splitHere()},
+      );
+      if (rollEditor) items.push({id:'quantize-notes',group:'工程编辑',label:'量化到吸附网格',keywords:'quantize 音符 对齐',disabled:!rollEditor.canQuantize(),run:()=>rollEditor?.quantize()});
+    }
+    items.push(
       ...threadCommands,
       { id: 'mode-edit', group: 'Agent 模式', label: '切换到编辑模式', slash: '/edit', keywords: 'edit 编辑', active: agentSelection.mode === 'edit', disabled: agentBusy, run: () => { agentSelection.mode = 'edit'; } },
       { id: 'mode-plan', group: 'Agent 模式', label: '切换到计划模式', slash: '/plan', keywords: 'plan 计划', active: agentSelection.mode === 'plan', disabled: agentBusy, run: () => { agentSelection.mode = 'plan'; } },
@@ -1192,7 +1248,7 @@
       { id: 'usage', group: '会话与模型', label: '查看用量与上下文', slash: '/stats', description: '缓存命中率、请求诊断与轨迹', keywords: 'stats usage 用量 缓存', run: () => { agentUsage?.show(); } },
       { id: 'settings', group: '会话与模型', label: '模型与连接设置', slash: '/settings', description: '配置模型提供方与音频听音', keywords: 'settings model 模型 连接', run: () => { agentSettings?.show(); } },
       { id: 'toggle-scope', group: '会话与模型', label: useSelection ? '上下文切到整个工程' : '上下文绑定当前选区', slash: '/scope', keywords: 'scope 选区 工程', run: () => { useSelection = !useSelection; } },
-    ];
+    );
     if (candidate) {
       items.push(
         { id: 'diff', group: '候选审查', label: mode.view === 'diff' ? '返回编辑器' : '打开候选对比视图', keywords: 'diff 对比 差异', run: () => { if (mode.view === 'diff') showEditor(); else showDiff(); } },
@@ -1404,7 +1460,7 @@
         {#if snapshot?.project.dirty}<i class="dirty-dot" transition:scale={{ duration: motionDuration(150), start: 0.35 }} aria-hidden="true"></i>{/if}
       </button>
       {#if snapshot}
-        <ExportControl preflight={snapshot.preflight} review={snapshot.candidate?.reviewId} goalReview={!!snapshot.conversation.goal?.review_open}
+        <ExportControl bind:this={exportControl} preflight={snapshot.preflight} review={snapshot.candidate?.reviewId} goalReview={!!snapshot.conversation.goal?.review_open}
           revision={snapshot.project.revision} bounceTrack={activeTrack?.id} exportJob={snapshot.exportJob} projectName={snapshot.project.name} {timeline}
           projectEnd={snapshot.project.end} loopRange={activeLoop ? snapshot.loop : null}
           bind:exportPath busy={busy || recording} canExport={snapshot.project.end > 0}
@@ -1478,10 +1534,10 @@
         {#if narrowThreads}
           <button class="thread-scrim" type="button" aria-label="收起制作会话列表" tabindex={-1} transition:fade={{ duration: motionDuration(150) }} onclick={closeNarrowThreads}></button>
           <div class="thread-drawer-overlay" transition:fly={{ x: -24, duration: motionDuration(180), easing: cubicOut }}>
-            <ThreadDrawer newThreadShortcut={keys.newThread} bind:this={threadDrawer} {conversations} busy={busy || recording} onControl={controlThread} />
+            <ThreadDrawer teamPasses={snapshot.conversation.team?.pass_usage.length ?? 0} newThreadShortcut={keys.newThread} bind:this={threadDrawer} {conversations} busy={busy || recording} onControl={controlThread} />
           </div>
         {:else}
-          <ThreadDrawer newThreadShortcut={keys.newThread} bind:this={threadDrawer} {conversations} busy={busy || recording} onControl={controlThread} />
+          <ThreadDrawer teamPasses={snapshot.conversation.team?.pass_usage.length ?? 0} newThreadShortcut={keys.newThread} bind:this={threadDrawer} {conversations} busy={busy || recording} onControl={controlThread} />
         {/if}
       {/if}
       {#if mode.view === 'diff' && candidate}
@@ -1496,7 +1552,7 @@
         <main class="agent-main panel">
           {#key activeThread?.id}
             <AgentChat profiles={snapshot.instrumentProfiles} language={preferences.language} predictInput={preferences.predictInput} showStarterPrompts={preferences.showStarterPrompts} paletteShortcut={keys.palette}
-                recoverable={Boolean(discarded || snapshot.recoverableCandidate) && !candidate} conversation={snapshot.conversation} clip={midiClip} protectedTarget={activeClip?.id} {trackNumber} tracks={snapshot.project.tracks} canCreate={snapshot.project.end === 0}
+                recoverable={Boolean(discarded || snapshot.recoverableCandidate) && !candidate} {limitReached} onLimits={showGroupLimits} conversation={snapshot.conversation} clip={midiClip} protectedTarget={activeClip?.id} {trackNumber} tracks={snapshot.project.tracks} canCreate={snapshot.project.end === 0}
               section={activeSection} {sections} {activeThread} {threadCommands} {otherRunning} {foreignCandidate} projectSummary={agentProjectSummary}
               pending={candidate !== null && !foreignCandidate} busy={busy || recording} bind:draft bind:useSelection review={pendingReview} {timeline}
               selectedIds={selection.notes} {knownClips} {agentSelection} {agentConnections} onSettings={() => agentSettings?.show()} onUsage={() => agentUsage?.show()}
@@ -1506,14 +1562,14 @@
           {/key}
         </main>
       {:else if mode.view === 'mixer'}
-        <Mixer plugins={snapshot.plugins} pluginInfo={snapshot.pluginInfo} tracks={projectTracks} peaks={trackPeaks} trackId={selection.track} {transport} masterEffects={snapshot.project.masterEffects}
+        <Mixer bind:bank={channelBank} plugins={snapshot.plugins} pluginInfo={snapshot.pluginInfo} tracks={projectTracks} peaks={trackPeaks} trackId={selection.track} {transport} masterEffects={snapshot.project.masterEffects}
           masterMixAutomation={snapshot.project.masterMixAutomation} masterDb={snapshot.project.masterDb} parameters={snapshot.pluginParameters} busy={busy || recording} onAct={act} onMixPreview={previewMix} onSelect={selectMixTrack} onInspect={inspectMixTrack} />
       {:else}
         <main class="editor-main" class:layout-arrangement={editorLayout === 'arrangement'} class:layout-roll={editorLayout === 'roll'} class:with-lower-mixer={lowerMixerOpen}
           bind:clientHeight={editorHeight} style:--arrangement-height={`${arrangementHeight}px`} style:--lower-mixer-height={`${lowerMixerSize}px`}>
           {#if editorLayout !== 'roll'}
             <div class="panel arrangement-dock">
-              <Arrangement bind:picked playing={transport.playing} loopback={snapshot.loopback} assets={snapshot.assets} project={snapshot.project} tracks={projectTracks} peaks={trackPeaks} end={snapshot.project.end} timelineLimit={snapshot.project.timelineEnd} tick={transport.tick} trackId={selection.track} {loopRange} onLoopRange={changeLoopRange}
+              <Arrangement bind:this={arrangement} bind:camera={arrangementCamera} {rollRange} bind:picked playing={transport.playing} loopback={snapshot.loopback} assets={snapshot.assets} project={snapshot.project} tracks={projectTracks} peaks={trackPeaks} end={snapshot.project.end} timelineLimit={snapshot.project.timelineEnd} tick={transport.tick} trackId={selection.track} {loopRange} onLoopRange={changeLoopRange}
                 {sections} {sectionId} onSection={selectSection} clipId={selection.clip} busy={busy || recording} pluginParameters={snapshot.pluginParameters}
                 {timeline}
                 onSelect={(track, clip) => { sectionId = null; select(track, clip); }} onAct={act} onMixPreview={previewMix} onImport={importMedia}
@@ -1551,7 +1607,7 @@
                       <span class="follow-title" title={follow.current.title}>{follow.current.title}</span>
                       {#if follow.total}<span class="mono">{follow.count}/{follow.total}</span>{/if}
                       {#if follow.paused}<button type="button" class="plain" onclick={resumeFollow}>继续跟随</button>{/if}
-                      <button type="button" class="plain" onclick={() => follow.stop(true)}>返回工程</button>
+                      <button type="button" class="plain" aria-label="返回工程" use:hint={{title:'返回工程',detail:'停止跟随并回到之前的编辑位置'}} onclick={() => follow.stop(true)}><Icon name="back" /></button>
                     </span>
                   {/if}
                 {/snippet}
@@ -1569,7 +1625,7 @@
                 <span>{follow.current.title}</span>
                 {#if follow.total}<span class="mono">{follow.count} / {follow.total}</span>{/if}
                 {#if follow.paused}<button class="plain" onclick={resumeFollow}>继续跟随</button>{/if}
-                <button class="plain" onclick={() => follow.stop(true)}>返回工程</button>
+                <button class="plain" aria-label="返回工程" use:hint={{title:'返回工程',detail:'停止跟随并回到之前的编辑位置'}} onclick={() => follow.stop(true)}><Icon name="back" /></button>
               </div>
             {/if}
             {#if !follow.current && activeTrack?.kind === 'audio'}
@@ -1651,7 +1707,7 @@
             {:else}
             {#if snapshot.recordingKind === 'midi' && snapshot.recording === activeTrack?.id}<p class="recording-note" role="status">{transport.countingIn ? '预备拍…' : '正在录弹'}</p>{/if}
             {#key follow.current ? 'candidate' : 'project'}
-            <PianoRoll clip={rollClip} drumKeys={rollTrack?.instrumentFallback?.drumMap ?? rollTrack?.instrumentProfile?.drumMap} clipLabel={rollClip ? `${rollTrack?.name || 'MIDI'} · 全曲${barSpan(rollClip.start, rollClip.start + rollClip.length, timeline)}` : ''}
+            <PianoRoll bind:this={rollEditor} clip={rollClip} rememberedViews={follow.current ? undefined : rollViews} onRange={(range) => {rollRange = range;}} drumKeys={rollTrack?.instrumentFallback?.drumMap ?? rollTrack?.instrumentProfile?.drumMap} clipLabel={rollClip ? `${rollTrack?.name || 'MIDI'} · 全曲${barSpan(rollClip.start, rollClip.start + rollClip.length, timeline)}` : ''}
               tick={transport.tick} edits={follow.current ? [] : editorEdits} focus={follow.current ? follow.focus : focus} selectedIds={follow.current ? follow.selected : selection.notes} {loopRange} onLoopRange={changeLoopRange}
               trackId={follow.current && !knownClips.has(follow.current.clip.id) ? null : selection.track} tracks={snapshot.project.tracks} {sections} {timeline}
               canEditControls={!follow.current && !busy && !recording && !activeTrack?.frozen} canEditNotes={!busy && !recording && !rollTrack?.frozen && !rollClip?.agentLocked}
@@ -1751,7 +1807,7 @@
               <div class="docked-chat">
                 {#key activeThread?.id}
                   <AgentChat profiles={snapshot.instrumentProfiles} language={preferences.language} predictInput={preferences.predictInput} showStarterPrompts={preferences.showStarterPrompts} paletteShortcut={keys.palette}
-                recoverable={Boolean(discarded || snapshot.recoverableCandidate) && !candidate} conversation={snapshot.conversation} clip={midiClip} protectedTarget={activeClip?.id} {trackNumber} tracks={snapshot.project.tracks} canCreate={snapshot.project.end === 0}
+                recoverable={Boolean(discarded || snapshot.recoverableCandidate) && !candidate} {limitReached} onLimits={showGroupLimits} conversation={snapshot.conversation} clip={midiClip} protectedTarget={activeClip?.id} {trackNumber} tracks={snapshot.project.tracks} canCreate={snapshot.project.end === 0}
                     section={activeSection} {sections} {activeThread} {threadCommands} {otherRunning} {foreignCandidate}
                     pending={candidate !== null && !foreignCandidate} busy={busy || recording} docked bind:draft bind:useSelection {timeline}
                     selectedIds={selection.notes} {knownClips} {agentSelection} {agentConnections} onSettings={() => agentSettings?.show()} onUsage={() => agentUsage?.show()}
@@ -1787,7 +1843,11 @@
         <p role="alert">{error}</p>
         <button onclick={() => { error = ''; void refresh(); }}>重新连接</button>
       {:else}
-        <p role="status">正在打开工程…</p>
+        <div class="startup-progress" role="status">
+          <Icon name="midi" size={24}/>
+          <div><strong>{openingName || 'BarStride Studio'}</strong><p>{t(openingStage)}</p></div>
+          <span aria-hidden="true" class="waiting"></span>
+        </div>
       {/if}
     </main>
   {/if}
@@ -1883,7 +1943,7 @@
         <button onclick={()=>void act({kind:'cancel_probe'})}>停止隔离试听</button>
       {/if}
       {#if snapshot.safePlugins}
-        <button onclick={() => {void refreshSlots();document.querySelector<HTMLDialogElement>('#safe-plugins')?.showModal()}}>安全模式 · 跳过 {snapshot.skippedPlugins.length}{slotFault?' · 隔离异常，请检查干声回退':''}</button>
+        <button class:limit-link={snapshot.skippedPlugins.length>0} use:hint={{title:'安全模式',detail:'查看跳过的外部插件和恢复选项'}} onclick={() => {void refreshSlots();document.querySelector<HTMLDialogElement>('#safe-plugins')?.showModal()}}>安全模式{#if snapshot.skippedPlugins.length} · 已跳过 {snapshot.skippedPlugins.length} {t('个插件',snapshot.skippedPlugins.length)} · 查看{/if}{slotFault?' · 隔离异常，请检查干声回退':''}</button>
       {/if}
       <button class="plain follow-switch" aria-pressed={preferences.followAgent}
         onclick={() => updatePreferences({ ...preferences, followAgent: !preferences.followAgent })}>跟随 Agent</button>
@@ -1900,7 +1960,14 @@
       {#if (discarded || snapshot?.recoverableCandidate) && !candidate}
         <span class="tool-sep" aria-hidden="true"></span>
         <span>{discarded ? '已放弃候选' : `待审候选 · ${snapshot?.recoverableCandidate?.groups} 组`}</span>
-        <button class="plain reconnect" disabled={busy} onclick={() => void act({kind: 'restore_candidate'})}>恢复候选</button>
+        {#if limitReached}
+          <button class="plain limit-link" disabled={busy} onclick={showGroupLimits}
+            use:hint={{title:'查看候选上限',detail:'在通用设置中调整单候选累计上限，然后返回恢复候选'}}>
+            超出上限 {snapshot?.groupLimits.candidate} · 查看上限
+          </button>
+        {:else}
+          <button class="plain reconnect" disabled={busy} onclick={() => void act({kind: 'restore_candidate'})}>恢复候选</button>
+        {/if}
         {#if snapshot?.recoverableCandidate}<button class="plain" disabled={busy} onclick={() => void act({kind: 'discard'})}>放弃存档</button>{/if}
       {/if}
       {#if mode.view !== 'mixer'}<div class="stereo" aria-label="主输出电平" use:hint={{ title: '主输出立体声电平', detail: '实时显示主输出左右声道电平' }}>
@@ -2030,6 +2097,9 @@
   .switcher { display: inline-flex; align-items: center; gap: 2px; padding: 2px; background: var(--canvas); border: 1px solid var(--line-soft); border-radius: 7px; }
   .switcher button { display: inline-flex; align-items: center; gap: 5px; min-height: 24px; padding: 2px 10px; border-color: transparent; background: transparent; color: var(--subtle); white-space: nowrap; border-radius: 5px; }
   .switcher button:hover:enabled { color: var(--ink); background: color-mix(in srgb, var(--paper) 65%, transparent); border-color: transparent; }
+  .switcher button { position:relative; }
+  .switcher button::after { content:''; pointer-events:none; position:absolute; height:2px; inset:auto 16% -1px; border-radius:2px; background:var(--brand); transform:scaleX(.35); opacity:0; transition:transform 145ms var(--ease-out), opacity 100ms var(--ease); }
+  .switcher button[aria-pressed="true"]::after { opacity:1; transform:scaleX(1); }
   .switcher button[aria-pressed="true"] { border-color: transparent; background: var(--paper); color: var(--ink); box-shadow: 0 1px 2px rgb(32 31 30 / 8%); }
   .transport, .file-controls { display: flex; align-items: center; gap: 6px; }
   .transport { flex: 1 0 max-content; min-width: max-content; padding-left: 8px; border-left: 1px solid var(--line-soft); }
@@ -2072,7 +2142,7 @@
     white-space: nowrap;
   }
   .lcd-cell small {
-    font-size: 9px;
+    font-size: 11px;
     font-weight: 700;
     letter-spacing: 0.08em;
     color: var(--subtle);
@@ -2222,7 +2292,8 @@
   .follow-strip { display: flex; gap: 10px; padding: 3px 10px; align-items: center; background: var(--paper); font-size: 12px; }
   .follow-strip span:first-of-type { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .roll-panel { flex: 1; display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
-  .sidebar { display: flex; flex-direction: column; overflow: hidden; }
+  .sidebar { display:flex; flex-direction:column; overflow:hidden; animation:studio-reveal 135ms var(--ease-out) both; }
+  .inspector-scroll > :global(section) { animation:studio-reveal 120ms var(--ease-out) backwards; }
   .project-context { display: grid; gap: 8px; padding: 14px; min-width: 0; border-bottom: 1px solid var(--line-soft); }
   .context-head { width: 100%; }
   .project-context > strong { max-width: 100%; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -2241,7 +2312,14 @@
   .dock-thread-bar button { display: grid; place-items: center; padding: 0; }
   .docked-chat { flex: 1; min-height: 0; }
   .inspector-scroll { overflow: auto; }
-  .startup { align-self: start; margin: 24px; padding: 20px; }
+  .startup { align-self: center; justify-self: center; max-width: min(490px, 90%); padding: 24px; }
+  .startup-progress { display:grid; grid-template-columns: auto minmax(210px,1fr); gap: 15px; align-items:center; color:var(--brand-text); }
+  .startup-progress strong { color: var(--ink); font-size: 16px; overflow-wrap:anywhere; }
+  .startup-progress p { margin:4px 0 0; color:var(--subtle); }
+  .waiting { grid-column:1/-1; height:3px; background:var(--line); border-radius:3px; overflow:hidden; }
+  .waiting::before { content:''; display:block; width:40%; height:100%; border-radius:inherit; background:var(--brand); animation:prepare 1.4s ease-in-out infinite alternate; }
+  @keyframes prepare { from {transform:translateX(0)} to {transform:translateX(150%)} }
+  .statusbar .limit-link { color:var(--warning); font-weight:600; }
   .statusbar { min-width: 0; display: flex; overflow-x: auto; align-items: center; gap: 12px; min-height: 28px; padding: 4px 12px; color: var(--subtle); background: var(--paper); border-top: 1px solid var(--line); font-size: 12px; }
   .statusbar > span, .statusbar > button { white-space: nowrap; }
   .statusbar > button { flex-shrink: 0; }

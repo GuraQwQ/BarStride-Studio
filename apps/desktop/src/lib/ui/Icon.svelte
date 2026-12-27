@@ -7,6 +7,7 @@
     | 'clip-add' | 'lock' | 'unlock' | 'automation' | 'magnet' | 'scissors'
     | 'pencil' | 'cursor' | 'music-note' | 'octave-down' | 'octave-up' | 'fit'
     | 'eye' | 'chat-dock' | 'instrument' | 'library' | 'plug' | 'snowflake'
+    | 'team' | 'layers' | 'chords' | 'offbeat' | 'shorter' | 'taller' | 'back' | 'copy' | 'media' | 'organize'
     | 'power' | 'trash' | 'sparkle' | 'minus' | 'check' | 'diff';
 </script>
 
@@ -27,7 +28,28 @@
   class={`studio-icon ${className}`.trim()}
   aria-hidden="true"
 >
-  {#if name === 'rewind'}
+  {#if name === 'team'}
+    <g stroke="currentColor" stroke-width={strokeWidth} stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="6.6" cy="5" r="2.5"/><path d="M1.9 13.2c.1-2.6 1.9-4.1 4.7-4.1s4.6 1.5 4.7 4.1M11 2.9a2.3 2.3 0 0 1 .1 4.4m1.2 2a4.2 4.2 0 0 1 2.1 3.7"/>
+    </g>
+  {:else if name === 'layers'}
+    <path d="M1.5 5 8 1.8 14.5 5 8 8.2zM1.5 8 8 11.2 14.5 8M1.5 11 8 14.2 14.5 11" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width={strokeWidth}/>
+  {:else if name === 'chords'}
+    <path d="M2 3h9M2 8h12M2 13h7" stroke="currentColor" stroke-linecap="round" stroke-width="2.3"/>
+  {:else if name === 'offbeat'}
+    <path d="M2 2v12m12-12v12M5 5h6L9 3m2 2L9 7" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width={strokeWidth}/>
+    <rect x="7" y="9" width="5" height="3" rx="1" fill="currentColor"/>
+  {:else if name === 'shorter' || name === 'taller'}
+    <path d={name==='shorter'?'M2 8h12M5 2l3 3 3-3M5 14l3-3 3 3':'M2 8h12M5 5l3-3 3 3M5 11l3 3 3-3'} stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width={strokeWidth}/>
+  {:else if name === 'back'}
+    <path d="M6 3 2 7l4 4M2 7h8a4 4 0 0 1 4 4v2" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width={strokeWidth}/>
+  {:else if name === 'copy'}
+    <g stroke="currentColor" stroke-width={strokeWidth}><rect x="5.5" y="5.5" width="8" height="8.5" rx="1.4"/><path d="M3 10H2V3q0-1 1-1h7v1"/></g>
+  {:else if name === 'media'}
+    <path d="M2 3h12M2 6h12M2 11h2m1-2v4m3-6v8m3-6v4m1-2h2" stroke="currentColor" stroke-width={strokeWidth} stroke-linecap="round"/>
+  {:else if name === 'organize'}
+    <path d="M2 3h12M2 6h7M2 9h4m2 1 3 3 3-3m-3-4v7" stroke="currentColor" stroke-width={strokeWidth} stroke-linecap="round" stroke-linejoin="round"/>
+  {:else if name === 'rewind'}
     <path d="M3.5 3.5v9" stroke="currentColor" stroke-width={strokeWidth} stroke-linecap="round" />
     <path d="M12.5 3.8L6.2 8l6.3 4.2V3.8Z" fill="currentColor" />
   {:else if name === 'play'}

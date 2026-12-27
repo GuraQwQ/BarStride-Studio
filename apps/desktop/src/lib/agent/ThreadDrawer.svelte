@@ -5,7 +5,8 @@
   import type { ConversationSummary, Conversations } from '../studio';
   import type { AgentControl } from './controls';
 
-  let { conversations, busy, onControl, newThreadShortcut }: {
+  let { conversations, busy, onControl, newThreadShortcut, teamPasses }: {
+    teamPasses: number;
     newThreadShortcut: string;
     conversations: Conversations;
     busy: boolean;
@@ -97,7 +98,11 @@
         <span class="thread-meta">
           {#if item.questionId}<span class="thread-state pending">待回复</span>{:else if item.running}<span class="thread-state running">运行中</span>{/if}
           {#if item.hasPendingCandidate}<span class="thread-state pending">待审查{item.pendingCandidateGroups == null ? '' : ` · ${item.pendingCandidateGroups} 组`}</span>{/if}
-          <span class="thread-scope">{item.scopeHint || `${item.turnCount} 轮`}</span>
+          <span class="thread-scope">
+            {#if conversations.activeId === item.id && !item.scopeHint && !item.turnCount && teamPasses}
+              协作轮次 {teamPasses}
+            {:else}{item.scopeHint || `${item.turnCount} 轮`}{/if}
+          </span>
         </span>
       </button>
       <button type="button" class="plain thread-menu" aria-label={`管理会话 ${item.title}`} title="管理会话" aria-expanded={menu === item.id}

@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cstdint>
 #include <iterator>
+#include <future>
 #include <limits>
 #include <map>
 #include <set>
@@ -969,6 +970,9 @@ bool portableSfz(const juce::File& file)
         && std::ranges::all_of(parser.getIncludedFiles(), [&](const std::string& entry) { return assets.contains(fs::u8path(entry)); });
 }
 
+using SampleSynth = std::unique_ptr<sfizz_synth_t, decltype(&sfizz_free)>;
+using SampleBank = std::map<BuiltinInstrument, std::vector<SampleSynth>>;
+
 class SfzInstrument final : public te::Plugin
 {
 public:
@@ -984,6 +988,8 @@ public:
     bool producesAudioWhenNoAudioInput() override { return true; }
     bool noTail() override { return false; }
     int getNumOutputChannelsGivenInputs(int) override { return 2; }
+
+    void adopt(SampleSynth prepared) { synth = std::move(prepared); }
 
     bool load(const juce::File& file, std::optional<std::size_t> sampleCount)
     {
@@ -1061,7 +1067,7 @@ public:
 
 private:
     static constexpr int blockSize = 1024;
-    std::unique_ptr<sfizz_synth_t, decltype(&sfizz_free)> synth{sfizz_create_synth(), sfizz_free};
+    SampleSynth synth{sfizz_create_synth(), sfizz_free};
     std::array<float, blockSize> right{};
     std::atomic_bool silence{true};
     double rate = 48000.0;
@@ -1416,9 +1422,21 @@ private:
     std::atomic_bool clearRequested{true};
 };
 
+static juce::File factoryFile(const juce::File& factory, FactorySfz spec)
+{
+    auto file = factory.getChildFile(spec.file);
+    if (!file.existsAsFile())
+    {
+        const auto runtime = juce::File::getSpecialLocation(juce::File::currentExecutableFile).getParentDirectory();
+        if (runtime.getChildFile("runtime-manifest.json").existsAsFile())
+            file = runtime.getChildFile("instruments").getChildFile(spec.file);
+    }
+    return file;
+}
+
 te::Plugin::Ptr createPlugin(te::Edit& edit, const juce::File& factory, const juce::String& path, bool instrument,
                             BuiltinInstrument builtin, BuiltinEffect effect,
-                            std::optional<BuiltinInstrument>& fallback, const juce::String& classUid = {})
+                            std::optional<BuiltinInstrument>& fallback, const juce::String& classUid = {}, SampleBank* prepared = nullptr)
 {
     if (path.isEmpty())
     {
@@ -1454,18 +1472,21 @@ te::Plugin::Ptr createPlugin(te::Edit& edit, const juce::File& factory, const ju
             return createDrumKit(edit);
         if (const auto sfz = factorySfz(builtin); sfz.file)
         {
-            auto file = factory.getChildFile(sfz.file);
-            if (!file.existsAsFile())
-            {
-                const auto runtime = juce::File::getSpecialLocation(juce::File::currentExecutableFile).getParentDirectory();
-                if (runtime.getChildFile("runtime-manifest.json").existsAsFile())
-                    file = runtime.getChildFile("instruments").getChildFile(sfz.file);
-            }
+            const auto file = factoryFile(factory, sfz);
             if (file.existsAsFile())
             {
                 auto plugin = edit.getPluginCache().createNewPlugin(SfzInstrument::xmlTypeName, {});
-                if (auto* node = dynamic_cast<SfzInstrument*>(plugin.get()); node && node->load(file, sfz.samples))
-                    return plugin;
+                if (auto* node = dynamic_cast<SfzInstrument*>(plugin.get()))
+                {
+                    if (prepared && prepared->contains(builtin) && !prepared->at(builtin).empty())
+                    {
+                        auto& group = prepared->at(builtin);
+                        node->adopt(std::move(group.back()));
+                        group.pop_back();
+                        return plugin;
+                    }
+                    if (node->load(file, sfz.samples)) return plugin;
+                }
             }
             switch (builtin)
             {
@@ -1530,6 +1551,8 @@ struct ProjectEdit
         return {};
     }
     const juce::File factory;
+    SampleBank prepared;
+    std::future<SampleBank> loading;
     ProjectEdit(te::Engine& engine, juce::File factory, bool measureMaster = false) : factory(std::move(factory))
     {
         edit = te::Edit::createSingleTrackEdit(engine);
@@ -2197,7 +2220,7 @@ struct ProjectEdit
         const auto instrument = id == 0;
         std::optional<BuiltinInstrument> fallback;
         auto plugin = remote != isolated.end() ? edit->getPluginCache().createNewPlugin(slot_bridge::Insert::xmlTypeName,{})
-                             : createPlugin(*edit, factory, path, instrument, builtin, effect, fallback, classUid);
+                             : createPlugin(*edit, factory, path, instrument, builtin, effect, fallback, classUid, &prepared);
         if (remote != isolated.end())
         {
             auto* proxy = dynamic_cast<slot_bridge::Insert*>(plugin.get());
@@ -3157,6 +3180,45 @@ extern "C" __declspec(dllexport) unsigned ma_slot_run(Session* s,const wchar_t* 
     catch (...) {return 0;}
 }
 
+// 仅在桌面初次打开时预读内置采样。工作线程不接触 Edit、设备、外部插件或播放对象。
+extern "C" __declspec(dllexport) std::uint32_t ma_prepare_factory(
+    Session* session, const std::uint32_t* types, size_t count) noexcept
+{
+    try
+    {
+        auto& project = *session->project;
+        if (types && !project.loading.valid())
+        {
+            std::vector<std::pair<BuiltinInstrument, juce::File>> jobs;
+            for (auto id : std::span(types, count))
+            {
+                const auto type = static_cast<BuiltinInstrument>(id);
+                const auto spec = factorySfz(type);
+                if (spec.file) jobs.emplace_back(type, factoryFile(project.factory, spec));
+            }
+            if (jobs.empty()) return 1;
+            project.loading = std::async(std::launch::async, [jobs = std::move(jobs)] {
+                SampleBank bank;
+                for (const auto& [type, file] : jobs)
+                {
+                    if (!file.existsAsFile()) continue;
+                    SampleSynth sampler{sfizz_create_synth(), sfizz_free};
+                    if (SfzInstrument::loadSamples(sampler.get(), file, factorySfz(type).samples))
+                        bank[type].push_back(std::move(sampler));
+                }
+                return bank;
+            });
+        }
+        if (project.loading.valid())
+        {
+            if (project.loading.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return 0;
+            project.prepared = project.loading.get();
+        }
+    }
+    catch (...) {} // 预读失败时沿用原加载、校验与音色降级流程。
+    return 1;
+}
+
 static std::uint32_t setPlaybackProject(
     Session* session, const TrackView* values, size_t count, ProjectClock clock, bool difference) noexcept
 {
@@ -3183,6 +3245,7 @@ static std::uint32_t setPlaybackProject(
         // 初次建立播放上下文时填充序列，避免首个手势为未改动的片段再做一次排序。
         te::BarStrideMidiTable cache;
         const auto ready = project.replaceProject(values, count, clock, playback ? nullptr : &cache);
+        project.prepared.clear();
         if (timingChanged)
         {
             if (session->looping)

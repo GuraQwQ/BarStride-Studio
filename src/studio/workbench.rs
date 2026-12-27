@@ -252,6 +252,11 @@ impl Workbench {
     }
 
     pub(super) fn open_with_policy(path: PathBuf, hosted: bool, require_file: bool) -> Result<Self> {
+        let (app,marker,portable) = Self::prepare_open(path,hosted,require_file)?;
+        app.finish_open(marker,portable)
+    }
+
+    pub(super) fn prepare_open(path: PathBuf, hosted: bool, require_file: bool) -> Result<(Self,Option<PathBuf>,bool)> {
         let path = Self::project_path(path);
         let folder = path.parent().ok_or("工程缺少目录")?;
         std::fs::create_dir_all(folder)?;
@@ -281,7 +286,7 @@ impl Workbench {
             scan.update(prior, true);
         }
         let autosave = !path.with_extension("barstride-no-autosave").try_exists()?;
-        let mut app = Self {
+        let app = Self {
             group_limits: super::tool_contract::GroupLimits::load(),
             playback_revision: None,
             sync_error: None,
@@ -335,9 +340,14 @@ impl Workbench {
             undo: history.undo,
             redo: history.redo,
         };
+        Ok((app, guard.then_some(marker), portable))
+    }
+
+    pub(super) fn finish_open(self, marker: Option<PathBuf>, portable: bool) -> Result<Self> {
+        let mut app = self;
         // 保留可编辑的工程，插件缺失时可以从轨道移除或重新选择。
         let loaded=app.sync_committed();
-        if guard && loaded.is_ok() {
+        if let Some(marker) = marker && loaded.is_ok() {
             std::fs::remove_file(marker)?;
         }
         if portable && app.project.vst3_slots().next().is_some() {

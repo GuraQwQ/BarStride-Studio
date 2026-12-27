@@ -63,7 +63,7 @@
     return raw.startsWith('\\\\?\\') ? raw.slice(4) : raw;
   }
 
-  function show() {
+  export function show() {
     openedReview=review;
     openedRevision=revision;
     format = 'wav';

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from '../ui/Icon.svelte';
   import type {Snapshot, StudioAction} from '../studio';
   import { hint } from '../ui/hint.svelte';
   let {project, loopback, tick, trackId, clipId, loop, busy, onAct, picked=$bindable([])}: {
@@ -46,7 +47,7 @@
   }
 </script>
 
-<button type="button" class="toolbar-ghost" use:hint={{ title: '工程整理', detail: '管理文件夹分组、轨道重排、批量命名、轨道模板与时间线标记' }} onclick={open}>整理{picked.length ? ` · ${picked.length}` : ''}</button>
+<button type="button" class="toolbar-ghost action-icon" aria-label="整理" use:hint={{ title: '工程整理', detail: '管理文件夹分组、轨道重排、批量命名、轨道模板与时间线标记' }} onclick={open}><Icon name="organize" size={15}/>{picked.length ? ` · ${picked.length}` : ''}</button>
 {#if picked.length}<button type="button" class="toolbar-ghost" onclick={()=>picked=[]}>清除多选</button>{/if}
 {#each project.layout.folders as f (f.id)}
   <button type="button" class="folder-pill" disabled={busy} aria-expanded={!f.collapsed}

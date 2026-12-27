@@ -2,8 +2,11 @@
   import { barStart, type Timeline, type Conversation, type StudioAction, type Track } from '../studio';
   import type { TeamPart, AgentControl, MergePick } from './controls';
   import { t } from '../i18n.svelte';
+  import { hint } from '../ui/hint.svelte';
+  import Icon from '../ui/Icon.svelte';
 
-  let { conversation, tracks, timeline, profiles, selection, blocked, onAct }: {
+  let { conversation, tracks, timeline, profiles, selection, blocked, onAct, reviewing = false }: {
+    reviewing?: boolean;
     profiles: import('../studio').InstrumentProfile[];
     timeline:Timeline; conversation:Conversation; tracks:Track[]; blocked:boolean;
     selection:{connection:string; model:string; thinking?:string};
@@ -18,6 +21,7 @@
     permission_changed:'音频听评授权已变更', unsupported:'当前模型或连接不支持音频输入'
   };
   const team = $derived(conversation.team);
+  const staged = $derived(team?.status === 'staged' && reviewing);
   const active = $derived(team && team.status !== 'goal' && team.status !== 'staged' && team.status !== 'cancelled');
   const options = $derived(tracks.filter(track => !track.frozen).flatMap(track => track.clips
     .filter(clip => !clip.audio && !clip.agentLocked).map(c => ({track:track.id, title:track.name, clip:c.id, midi:c}))));
@@ -129,9 +133,36 @@
   $effect(()=>{ if(team?.id && prior!==team.id) {prior=team.id; budget=team.token_budget; picks=[]; previewed=''; appending=false; reviewer=undefined; reviewAudio=false; autoRework=false; batch=team.batch_size??256; renders=team.render_budget??Math.max(12,team.renders+3); switchConnection=false; clearLimit=false; refreshSlots=[]; preserve=[]; manualPriority=[]; localSlot=undefined; guidance=''; versionTitle='';} });
 </script>
 
-{#if options.length || active}
-  <details>
-    <summary>多 Agent 协作 {#if team}· {t(states[team.status])}{/if}</summary>
+{#if options.length || active || staged}
+  <details class="team" ontoggle={(event)=>{
+    const panel=event.currentTarget;
+    if (panel.open) requestAnimationFrame(()=>{
+      if(panel.open && panel.isConnected) panel.scrollIntoView({block:'start',inline:'nearest'});
+    });
+  }}>
+    <summary class="team-trigger" use:hint={{title:'多 Agent 协作', detail:'为不同声部分配任务，查看进度和独立复核结果'}}>
+      <Icon name="team" size={16}/>
+      <strong>多 Agent 协作</strong>
+      {#if team}
+        <span class="team-state" data-state={team.status} role="status">{t(states[team.status])}</span>
+      {/if}
+      <i class="indicator"><Icon name="chevron-down" size={12}/></i>
+    </summary>
+    <section class="team-body">
+    {#if staged && team}
+      <h3>{team.title || t('已暂存的协作')}</h3>
+      <p>{team.prompt}</p>
+      <p class="pass-info">{team.first_bar}–{team.last_bar} 小节 · {team.group_count} 组 · {team.pass_usage.length} 轮</p>
+      {#if team.review}<p><strong>{t('独立复核')}</strong> · {team.review.summary}</p>{/if}
+      <details>
+        <summary><i class="indicator"><Icon name="chevron-down" size={12}/></i>{t('声部分工')} · {team.parts.length}</summary>
+        <section class="members">
+          {#each team.parts as p}
+            <p>{tracks.find(track=>track.clips.some(c=>c.id===p.clip))?.name || '#'+p.clip} · {t(roles[p.role])} · {p.first_bar}–{p.last_bar}　{p.summary ?? ''}</p>
+          {/each}
+        </section>
+      </details>
+    {:else}
     {#if active && team && !appending}
       {#if team.title}<strong>{team.title}</strong>{/if}
       {#if team.palette || team.distinct_instruments}<p>{team.palette ?? ''} {team.distinct_instruments ? t('配器声部音色不重复') : ''}</p>{/if}
@@ -227,7 +258,7 @@
       {/if}
       {#if team.pass_usage.length}
         <details>
-          <summary>{t('各轮开销')} · {team.pass_usage.length}</summary>
+          <summary><i class="indicator"><Icon name="chevron-down" size={12}/></i>{t('各轮开销')} · {team.pass_usage.length}</summary>
           {#each team.pass_usage as pass}
             <p>{pass.title || pass.id} · {pass.kind} · {pass.requests} {t('次请求')} · {pass.tokens} tokens · {t('渲染')} {pass.renders} · {t('失败')} {pass.failed} · ${pass.known_cost_usd.toFixed(4)} {pass.cost_usd==null?t('报价不完整'):''}</p>
           {/each}
@@ -275,24 +306,29 @@
       {/if}
       {#if team.error}<p role="alert">{team.error}</p>{/if}
     {:else}
-      <p>同轨写谱或同一控制器的范围不能重叠。改编替换选区内容，混音影响整轨。</p>
+      <h3>{appending?t('追加制作任务'):t('共同制作目标')}</h3>
       {#if appending}
         <p>追加到当前待审作品，配器和混音影响整轨。沿用现有模型和累计预算。</p>
       {:else}
-      <textarea aria-label="共同制作目标" placeholder="共同制作目标" bind:value={prompt} maxlength="2400"></textarea>
+      <textarea aria-label="共同制作目标" placeholder="描述曲风、乐句与各声部的配合方式" bind:value={prompt} maxlength="2400"></textarea>
+      <div class="tone-row">
       <input aria-label="共同音色方向" placeholder="共同音色方向" maxlength="500" bind:value={palette} />
       <label><input type="checkbox" bind:checked={distinct} />配器声部音色不重复</label>
+      </div>
+      <div class="range-row">
+        <label>起始小节 <input type="number" min="1" bind:value={first}/></label>
+        <label>结束小节 <input type="number" min={first} max={first+127} bind:value={last}/></label>
+        <label><input type="checkbox" bind:checked={explicit}/>指定分段与依赖</label>
+      </div>
+      <h3>{t('复核与授权')}</h3>
       <label><input type="checkbox" bind:checked={reviewAudio} />把抽测音频发给复核模型（需启用音频听评且提供方支持音频输入）</label>
       <p><label><input type="checkbox" bind:checked={autoRework} />首轮复核明确建议时，允许自动返工一次
         <br/><small>可重做一项写谱任务及依赖它的写谱任务。涉及导入、配器、表情或混音时需手动处理。沿用原预算再次复核，不自动采纳。</small>
       </label></p>
-      <div>
-        <label>起始小节 <input type="number" min="1" bind:value={first}/></label>
-        <label>结束小节 <input type="number" min={first} max={first+127} bind:value={last}/></label>
-      </div>
-      <label><input type="checkbox" bind:checked={explicit}/>指定分段与依赖</label>
-      {#if !explicit}<p>鼓组默认每 4 小节一段，预计超过 256 项时放宽到 8 小节。和弦每 8 小节，其余局部任务每 16 小节。改编时按原谱密度和延音调整，每段最多 128 音。后列声部参考前段和前面声部的同段乐谱。</p>{/if}
+      {#if !explicit}<details class="rules"><summary><i class="indicator"><Icon name="chevron-down" size={12}/></i>{t('自动分段规则')}</summary><p>鼓组默认每 4 小节一段，预计超过 256 项时放宽到 8 小节。和弦每 8 小节，其余局部任务每 16 小节。改编时按原谱密度和延音调整，每段最多 128 音。后列声部参考前段和前面声部的同段乐谱。</p></details>{/if}
       {/if}
+      <h3>{t('声部分工')}</h3>
+      <p class="pass-info">同轨写谱或同一控制器的范围不能重叠。改编替换选区内容，混音影响整轨。</p>
       <p>{explicit?'':'预计'}{t('制作任务数')} {slots+(appending?team?.parts.length??0:0)} / 256 · {t("候选组上限")} {limit} · {t(autoRework && !appending ? '另含一至两次独立复核' : '另含一次独立复核')}</p>
       {#if slots>limit}<p>{t('相邻同授权写谱可合组，开始前会核对组数。')}</p>{/if}
       <section class="members">
@@ -409,7 +445,7 @@
         {/if}
         {#if team.can_restore && team.status!=='running'}
           <details>
-            <summary>{t('历史版本')} · {team.versions.length}</summary>
+            <summary><i class="indicator"><Icon name="chevron-down" size={12}/></i>{t('历史版本')} · {team.versions.length}</summary>
             {#each team.versions as version,i}
               <div>
                 <span>{version.title || team.versions.length-i} · {version.tasks} {t('制作任务数')} · {version.summary}</span>
@@ -424,22 +460,53 @@
         <button onclick={()=>control({op:'team_cancel',id:team.id})}>放弃协作</button>
       {:else}
         <button disabled={parts.length>=(explicit?256:16)} onclick={()=>parts.push({role:'bass',clip:0})}>添加成员</button>
-        <button disabled={blocked || invalid || !prompt.trim() || !budget || !first || !last || !selection.model}
+        <button class="primary" disabled={blocked || invalid || !prompt.trim() || !budget || !first || !last || !selection.model}
           onclick={()=>control({op:'team_start',plan:{...limits,revision:conversation.script_limits.revision,prompt,palette:palette.trim()||undefined,distinct_instruments:distinct,review_audio:reviewAudio,auto_rework:autoRework||undefined,first_bar:first,last_bar:last,parts:assignments,selection,token_budget:budget}})}>开始协作</button>
       {/if}
     </div>
+    {/if}
+    </section>
   </details>
 {/if}
 
 <style>
-  details { margin-block:10px; padding:9px; border:1px solid var(--line); border-radius:8px; overflow-wrap:anywhere; background:var(--panel); }
+  .team { scroll-margin-top:16px; margin-block:8px; min-width:0; overflow-wrap:anywhere; }
+  summary { display:inline-flex; align-items:center; gap:7px; max-width:100%; list-style:none; cursor:pointer; }
+  .team-trigger { min-height:32px; padding:4px 8px; border-radius:6px; color:var(--subtle); line-height:1.35; transition:background-color 130ms var(--ease),color 130ms var(--ease); }
+  .team-trigger strong { color:var(--ink); font-size:13px; font-weight:550; }
+  .team-trigger:hover { color:var(--ink); background:var(--surface-hover); }
+  .team[open] > .team-trigger { background:var(--selection); color:var(--brand-text); }
+  .team[open] > .team-trigger strong { color:inherit; }
+  .team-state { display:inline-flex; flex:0 0 auto; align-items:center; gap:5px; margin-inline:2px; font-size:11.5px; color:var(--subtle); }
+  .team-state::before { content:''; width:6px; height:6px; border-radius:50%; background:currentColor; }
+  .team-state[data-state=running] { color:var(--brand-text); }
+  .team-state[data-state=paused] { color:var(--warning); }
+  .team-state:is([data-state=ready],[data-state=staged]) { color:var(--success); }
+  .indicator { display:inline-flex; flex:none; transform:rotate(-90deg); transition:transform 145ms var(--ease-out); }
+  details[open] > summary .indicator { transform:rotate(0); }
+  .team-body { text-align:start; margin-top:5px; padding:10px 12px; border-left:2px solid var(--selection-line); background:var(--panel); border-radius:0 6px 6px 0; animation:studio-fade-up 145ms var(--ease-out) both; }
+  .team-body details { margin-block:8px; border-bottom:1px solid var(--line-soft); padding-block:6px; }
+  .team-body summary { color:var(--brand-text); }
+  .team-body summary:hover { color:var(--ink); }
+  .team[open] > summary { position:sticky; top:0; z-index:2; background:var(--paper); box-shadow:0 0 0 1px var(--selection-line); }
+  .team-body h3 { margin:14px 0 7px; line-height:1.45; color:var(--ink); font-size:13px; font-weight:600; }
+  .team-body h3:first-child { margin-top:0; }
+  .team-body p { margin:7px 0; line-height:1.55; }
+  .pass-info, .team-body small, .rules p { color:var(--subtle); font-size:12px; }
+  .team-body input[type=checkbox] { margin:0 6px 0 0; vertical-align:middle; }
+  .team-body .tone-row input[placeholder] { flex:1 1 170px; }
+  .team-body .range-row, .team-body .tone-row { gap:8px 16px; margin:8px 0; }
+  .team-body textarea { width:100%; min-height:66px; display:block; }
+  .team-body :is(textarea,input:not([type=checkbox]),select) { background-color:var(--canvas); padding:6px 8px; }
+  .team-body :is(input,select,button,textarea) { scroll-margin-top:42px; }
+  .team-body select:not([multiple]) { padding-right:24px; }
+  .team-body button.primary { background:var(--brand); color:var(--on-brand); padding-inline:14px; }
   .members { max-height: 34vh; overflow:auto; }
   .members > div { border-bottom:1px solid var(--line); padding-block:5px; }
   input[placeholder] { flex:1 1 100%; }
-  summary { cursor:pointer; font-weight:600; }
   div { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-block:6px; }
   span, select { flex:1 1 80px; min-width:0; }
-  input, select, textarea, button { max-width:100%; padding:5px; border-radius:5px; border:1px solid var(--line); color:inherit; background:var(--panel); font:inherit; }
+  input, select, textarea, button { max-width:100%; border-radius:5px; color:inherit; font:inherit; }
   input[type=number] { width:6em; }
   textarea { width:100%; resize:vertical; }
   button:disabled { opacity:.48; }
