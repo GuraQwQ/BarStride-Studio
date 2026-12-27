@@ -1,4 +1,5 @@
 <script lang="ts">
+  import DialogClose from './ui/DialogClose.svelte';
   import { studio, type AssetRef, type StudioAction } from './studio';
 
   let { assets, onAct, busy, error }: {
@@ -47,7 +48,7 @@
 <dialog bind:this={dialog} class="studio-dialog" aria-labelledby="assets-title">
   <header class="section-heading">
     <h2 id="assets-title">工程素材</h2>
-    <form method="dialog"><button>关闭</button></form>
+    <DialogClose/>
   </header>
   <div class="section-heading assets-toolbar">
     <span class="assets-summary">共 {assets.length} 项 · 缺失 {assets.filter(asset => asset.status === 'missing').length} 项</span>

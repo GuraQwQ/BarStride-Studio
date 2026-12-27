@@ -41,6 +41,7 @@
 </script>
 
 <script lang="ts">
+  import DialogClose from './ui/DialogClose.svelte';
   import { tick } from 'svelte';
   import type { StudioAction } from './studio';
 
@@ -135,7 +136,7 @@
   <header>
     <h2>音频设备</h2>
     <button type="button" class="plain" onclick={refresh} disabled={pending || disabled}>刷新设备</button>
-    <form method="dialog"><button>关闭</button></form>
+    <DialogClose/>
   </header>
   <section aria-label="当前设备读数">
     {#if active && report}

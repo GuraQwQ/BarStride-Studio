@@ -12,6 +12,7 @@ export interface HintPopover extends HintSpec {
 }
 
 class HintStore {
+  delay = 520;
   /** 状态栏边角即时提示：鼠标移入或键盘聚焦立刻生效，零遮挡 */
   active = $state<HintSpec | null>(null);
   /** Photoshop 风格延时浮窗：同一控件悬停超过阈值后弹出 */
@@ -34,7 +35,7 @@ class HintStore {
         ...spec,
         rect: { left: box.left, top: box.top, right: box.right, bottom: box.bottom, width: box.width, height: box.height },
       };
-    }, 520);
+    }, this.delay);
   }
 
   update(node: HTMLElement, spec: HintSpec | null) {

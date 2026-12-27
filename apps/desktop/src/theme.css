@@ -305,6 +305,14 @@ input[type="range"].fader-range:hover:not(:disabled)::-webkit-slider-thumb {
   transform: scale(1.05);
   border-color: var(--focus);
 }
+button.workspace-icon {
+  display: inline-grid; place-items: center; width: 28px; height: 28px; padding: 0;
+  color: var(--subtle); background: transparent; border-color: transparent;
+}
+button.workspace-icon:hover:enabled { color: var(--ink); background: var(--selection); border-color: var(--selection-line); }
+button.workspace-icon:active:enabled .studio-icon { transform: scale(.9); }
+button.workspace-icon .studio-icon { transition: transform 105ms var(--ease-out); }
+
 .seg-group {
   display: inline-flex;
   align-items: center;

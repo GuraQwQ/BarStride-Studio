@@ -1,4 +1,5 @@
 <script lang="ts">
+  import DialogClose from './ui/DialogClose.svelte';
   import { settingsTabs } from './settingsTabs';
   import { invoke } from '@tauri-apps/api/core';
   import { chord, commandIds, commands, defaults, reserved, type CommandId } from './shortcuts';
@@ -9,7 +10,7 @@
   import ResourceDownloads from './ResourceDownloads.svelte';
   import BrandMark from './ui/BrandMark.svelte';
 
-  export type SettingsTab = 'general' | 'appearance' | 'agent' | 'shortcuts' | 'memory' | 'resources' | 'about';
+  export type SettingsTab = 'general' | 'workspace' | 'appearance' | 'agent' | 'shortcuts' | 'memory' | 'resources' | 'about';
 
   let { snapshot, onModels, onInstalled, preferences, onChange, onOpenDataDir, children, memory, limits, onLimits, busy }: {
     onModels: () => void;
@@ -37,6 +38,7 @@
 
   const tabs: { id: SettingsTab; label: string }[] = [
     { id: 'general', label: '通用' },
+    { id: 'workspace', label: '工作区' },
     { id: 'appearance', label: '外观' },
     { id: 'agent', label: 'Agent' },
     { id: 'shortcuts', label: '快捷键' },
@@ -44,6 +46,14 @@
     { id: 'resources', label: '资源下载' },
     { id: 'about', label: '关于' },
   ];
+
+  const phraseLengths = [4, 8, 16] as const;
+  const hintDelays = [200, 520, 900] as const;
+  const mixerWidths = [
+    { value: 'compact', label: '紧凑' },
+    { value: 'normal', label: '标准' },
+    { value: 'expanded', label: '扩展' },
+  ] as const;
 
   const viewOptions: { value: DefaultView; label: string }[] = [
     { value: 'agent', label: 'Agent 对话' },
@@ -91,15 +101,9 @@
   }
   const isDefault = $derived(
     (!limits || limits.batch === 12 && limits.candidate === 64)
-    && preferences.language === DEFAULT_PREFERENCES.language
-    && !preferences.asyncQuestions && preferences.notifications && preferences.followAgent && !preferences.predictInput && !preferences.showStarterPrompts
     && commandIds.every(id => preferences.shortcuts[id] === defaults[id])
-    && preferences.defaultView === DEFAULT_PREFERENCES.defaultView
-    && preferences.keyboardOctave === DEFAULT_PREFERENCES.keyboardOctave
-    && preferences.keyboardVelocity === DEFAULT_PREFERENCES.keyboardVelocity
-    && preferences.theme === DEFAULT_PREFERENCES.theme
-    && preferences.motion === DEFAULT_PREFERENCES.motion
-    && preferences.density === DEFAULT_PREFERENCES.density
+    && (Object.keys(DEFAULT_PREFERENCES) as (keyof AppPreferences)[])
+      .every(key => key === 'shortcuts' || preferences[key] === DEFAULT_PREFERENCES[key])
   );
 
   function displayPath(path: string) {
@@ -143,7 +147,7 @@
   onclick={event => { if (event.target === dialog) dialog.close(); }}>
   <header class="section-heading settings-header">
     <h2 id="app-settings-title">设置</h2>
-    <form method="dialog"><button>关闭</button></form>
+    <DialogClose/>
   </header>
 
   <div class="settings-layout">
@@ -254,6 +258,47 @@
             <button type="button" class="plain" disabled={isDefault || busy} onclick={() => { onChange({ ...DEFAULT_PREFERENCES }); if (limits) void setLimits({ batch:12, candidate:64 }); }}>恢复默认设置</button>
           </div>
         </div>
+      {:else if tab === 'workspace'}
+        <div id="settings-panel-workspace" role="tabpanel" aria-labelledby="settings-tab-workspace" class="settings-panel">
+          <h3>编曲与混音</h3>
+          <div class="field-group workspace-options">
+            <div class="field-row">
+              <span class="field-label"><strong id="phrase-bars-label">卷帘乐句长度</strong><small>单击编排片段或段落时，在卷帘中显示多少小节</small></span>
+              <div class="seg-group" role="group" aria-labelledby="phrase-bars-label">
+                {#each phraseLengths as bars}
+                  <button type="button" aria-pressed={preferences.phraseBars === bars} onclick={() => update({phraseBars: bars})}>{bars} 小节</button>
+                {/each}
+              </div>
+            </div>
+            <label class="field-row">
+              <span class="field-label"><strong>编辑音符时试听</strong><small>画音符或改变音高时发声，关闭后仍可点击琴键试奏</small></span>
+              <input type="checkbox" role="switch" checked={preferences.previewEdits} onchange={e => update({previewEdits: e.currentTarget.checked})}/>
+            </label>
+            <label class="field-row">
+              <span class="field-label"><strong>播放跟随</strong><small>编排和卷帘随播放头翻页，手动横滚时暂停跟随</small></span>
+              <input type="checkbox" role="switch" checked={preferences.followPlayback} onchange={e => update({followPlayback: e.currentTarget.checked})}/>
+            </label>
+            <div class="field-row">
+              <span class="field-label"><strong id="mixer-density-label">调音台通道宽度</strong><small>在调音台切换宽度时也会记住选择</small></span>
+              <div class="seg-group" role="group" aria-labelledby="mixer-density-label">
+                {#each mixerWidths as option}
+                  <button type="button" aria-pressed={preferences.mixerDensity === option.value} onclick={() => update({mixerDensity: option.value})}>{option.label}</button>
+                {/each}
+              </div>
+            </div>
+          </div>
+          <h3>操作提示</h3>
+          <div class="field-group">
+            <div class="field-row">
+              <span class="field-label"><strong id="hint-delay-label">悬停提示延时</strong><small>仅调整浮窗出现时间，状态栏仍会即时显示说明</small></span>
+              <div class="seg-group" role="group" aria-labelledby="hint-delay-label">
+                {#each hintDelays as delay}
+                  <button type="button" aria-pressed={preferences.hintDelay === delay} onclick={() => update({hintDelay: delay})}>{delay} ms</button>
+                {/each}
+              </div>
+            </div>
+          </div>
+        </div>
       {:else if tab === 'agent'}
         <div id="settings-panel-agent" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-agent">
           <h3>Agent</h3>
@@ -358,7 +403,7 @@
             </div>
             <div>
               <h3>BarStride Studio</h3>
-              <p class="about-version mono">版本 {info?.version ?? '0.1.0-alpha.3'}</p>
+              <p class="about-version mono">版本 {info?.version ?? '—'}</p>
               <p class="about-desc">Agent-first 独立桌面音乐制作工作台。</p>
             </div>
           </div>
@@ -444,6 +489,9 @@
     gap: 12px;
     min-width: 0;
   }
+  .workspace-options .field-row + .field-row { border-top: 1px solid var(--line-soft); padding-top: 10px; }
+  .field-row .seg-group { flex: none; }
+  .field-row .seg-group button { min-width: 56px; font-variant-numeric: tabular-nums; }
   .field-label {
     display: grid;
     gap: 2px;

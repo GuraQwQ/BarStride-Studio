@@ -1,4 +1,5 @@
 <script lang="ts">
+  import DialogClose from '../ui/DialogClose.svelte';
   import { t } from '../i18n.svelte';
   import type { StudioAction } from '../studio';
   import { connectionModels, thinkingLevels } from './controls';
@@ -128,7 +129,7 @@
   onclose={() => { open = false; secret = ''; code = ''; clearKey = false; }}>
   <header class="section-heading">
     <h2 id="agent-settings-title">模型设置</h2>
-    <form method="dialog"><button>关闭</button></form>
+    <DialogClose/>
   </header>
   <div class="connection-bar">
     <label>连接 <select aria-label="连接" value={form.id} disabled={disabled} onchange={event => choose(event.currentTarget.value)}>

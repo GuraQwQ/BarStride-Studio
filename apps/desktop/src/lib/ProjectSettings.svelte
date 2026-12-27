@@ -1,4 +1,5 @@
 <script lang="ts">
+  import DialogClose from './ui/DialogClose.svelte';
   import { settingsTabs } from './settingsTabs';
   import ProjectAssets from './ProjectAssets.svelte';
   import { tick } from 'svelte';
@@ -116,7 +117,7 @@
   onclick={event => { if (event.target === dialog) dialog.close(); }}>
   <header class="section-heading settings-header">
     <h2 id="settings-title">工程设置</h2>
-    <form method="dialog"><button>关闭</button></form>
+    <DialogClose/>
   </header>
 
   <div class="settings-layout">

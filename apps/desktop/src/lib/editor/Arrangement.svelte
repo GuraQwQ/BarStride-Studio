@@ -854,7 +854,7 @@
 <section class="arrangement" class:overview aria-label="编排">
   <header class="arrangement-tools">
     <div class="seg-group task-picker" role="group" aria-label="制作布局">
-      <button aria-pressed={task === 'arrange'} use:hint={{title:'编曲布局',detail:'总览全曲，单击片段查看附近八小节'}} onclick={() => { trackDensity=null; onTask('arrange'); }}>编曲</button>
+      <button aria-pressed={task === 'arrange'} use:hint={{title:'编曲布局',detail:'总览全曲，单击片段在卷帘中查看附近乐句'}} onclick={() => { trackDensity=null; onTask('arrange'); }}>编曲</button>
       <button aria-pressed={task === 'perform'} use:hint={{title:'奏法布局',detail:'扩大卷帘，记住这套布局的分隔位置'}} onclick={() => { trackDensity=null; onTask('perform'); }}>奏法</button>
     </div>
     {#key project.path}<MediaPool {project} {assets} {trackId} {tick} {busy} {onAct} bind:dragging={poolClip} bind:open={mediaPoolOpen}/>

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import DialogClose from './ui/DialogClose.svelte';
   import { t } from './i18n.svelte';
   import { barNumber, barStart, studio } from './studio';
   import type { RenderSpec, Snapshot, StudioAction, Timeline } from './studio';
@@ -199,7 +200,7 @@
   {#if exportJob?.running}<span>导出中</span>{/if}
 </button>
 <dialog bind:this={dialog} class="studio-dialog" aria-labelledby="export-title">
-  <header class="section-heading"><h2 id="export-title">导出文件</h2><form method="dialog"><button>关闭</button></form></header>
+  <header class="section-heading"><h2 id="export-title">导出文件</h2><DialogClose/></header>
   <form class="export-form" onsubmit={event => { event.preventDefault(); void start(); }}>
     {#if openedReview}
       <div class="source-select seg-group" role="group" aria-label="导出来源">

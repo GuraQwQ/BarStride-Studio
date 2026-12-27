@@ -1,4 +1,5 @@
 <script lang="ts">
+  import DialogClose from './lib/ui/DialogClose.svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
   import { playbackDisplay } from './lib/playback.svelte';
@@ -111,7 +112,7 @@
     else projectSettings?.show();
   }
   let picked = $state<number[]>([]);
-  let channelBank = $state<{density:'compact'|'normal'|'expanded'; first:number|null; offset:number; track:number|null}>({density:'normal',first:null,offset:0,track:null});
+  let channelBank = $state<{density:'compact'|'normal'|'expanded'; first:number|null; offset:number; track:number|null}>({density:initialPreferences.mixerDensity,first:null,offset:0,track:null});
   let arrangementCamera = $state({width:66, fit:false, left:0, top:0});
   let arrangement = $state<Arrangement>();
   let rollEditor = $state<PianoRoll>();
@@ -369,6 +370,15 @@
     end: (snapshot?.audition?.end ?? (activeLoop ? snapshot?.loop?.end : undefined))
       ?? snapshot?.project.end ?? 0,
   }));
+  display.follow = initialPreferences.followPlayback;
+  hintStore.delay = initialPreferences.hintDelay;
+  // 工具栏和设置页共用偏好，手动滚动引起的临时暂停不落盘。
+  $effect(() => {
+    const mixerDensity = channelBank.density, followPlayback = display.follow;
+    if (preferences.mixerDensity !== mixerDensity || preferences.followPlayback !== followPlayback) {
+      updatePreferences({ ...preferences, mixerDensity, followPlayback });
+    }
+  });
   // 音频按整帧定位，换回 tick 后可能略早于目标小节线。读数和速度点选择与录音起点对齐。
   const readoutTick = $derived(Math.max(0, Math.round(transport.tick)));
   const activeTiming = $derived(timingAt(readoutTick, timeline));
@@ -794,7 +804,7 @@
       const next = await studio.switchProject(path, create, saveChanges);
       if (snapshot?.project.path !== next.project.path) {
         picked=[];
-        channelBank = {density:'normal',first:null,offset:0,track:null};
+        channelBank = {density:preferences.mixerDensity,first:null,offset:0,track:null};
         display.paused = false;
         rollViews = new Map();
         rollRange = null;
@@ -1221,6 +1231,12 @@
       if (next.followAgent) resumeFollow();
       else follow.stop();
     }
+    if (display.follow !== next.followPlayback) {
+      display.follow = next.followPlayback;
+      display.paused = false;
+    }
+    channelBank.density = next.mixerDensity;
+    hintStore.delay = next.hintDelay;
     preferences = next;
     setLanguage(next.language);
     applyAppearance(next);
@@ -1810,7 +1826,7 @@
             {:else}
             {#if snapshot.recordingKind === 'midi' && snapshot.recording === activeTrack?.id}<p class="recording-note" role="status">{transport.countingIn ? '预备拍…' : '正在录弹'}</p>{/if}
             {#key follow.current ? 'candidate' : 'project'}
-            <PianoRoll bind:this={rollEditor} clip={rollClip} rememberedViews={follow.current ? undefined : rollViews} onRange={(range) => {rollRange = range;}} drumKeys={rollTrack?.instrumentFallback?.drumMap ?? rollTrack?.instrumentProfile?.drumMap} clipLabel={rollClip ? `${rollTrack?.name || 'MIDI'} · 全曲${barSpan(rollClip.start, rollClip.start + rollClip.length, timeline)}` : ''}
+            <PianoRoll bind:this={rollEditor} phraseBars={preferences.phraseBars} previewEdits={preferences.previewEdits} clip={rollClip} rememberedViews={follow.current ? undefined : rollViews} onRange={(range) => {rollRange = range;}} drumKeys={rollTrack?.instrumentFallback?.drumMap ?? rollTrack?.instrumentProfile?.drumMap} clipLabel={rollClip ? `${rollTrack?.name || 'MIDI'} · 全曲${barSpan(rollClip.start, rollClip.start + rollClip.length, timeline)}` : ''}
               tick={transport.tick} edits={follow.current ? [] : editorEdits} focus={follow.current ? follow.focus : focus} selectedIds={follow.current ? follow.selected : selection.notes} {loopRange} onLoopRange={changeLoopRange}
               trackId={follow.current && !knownClips.has(follow.current.clip.id) ? null : selection.track} tracks={snapshot.project.tracks} {sections} {timeline}
               canEditControls={!follow.current && !busy && !recording && !activeTrack?.frozen} canEditNotes={!busy && !recording && !rollTrack?.frozen && !rollClip?.agentLocked}
@@ -1875,8 +1891,8 @@
                 </div>
               {/if}
               <div class="context-actions">
-                {#if candidate}<button onclick={showDiff}>查看候选差异</button>{/if}
-                <button onclick={dock}>右侧停靠对话</button>
+                {#if candidate}<button onclick={showDiff}><Icon name="diff"/>查看候选差异</button>{/if}
+                <button onclick={dock} use:hint={{title:'右侧停靠对话', detail:'回到编辑器，在右栏继续当前对话'}}><Icon name="chat-dock"/>右侧停靠对话</button>
               </div>
             </div>
           {:else if mode.view === 'editor'}
@@ -1886,7 +1902,9 @@
                 <button aria-pressed={mode.editorPanel === 'agent'} onclick={() => showEditor('agent')}>Agent 对话</button>
               </nav>
               {#if mode.editorPanel === 'agent'}
-                <button class="plain" onclick={() => { mode.view = 'agent'; }}>展开</button>
+                <button type="button" class="workspace-icon" aria-label="展开 Agent 主工作区"
+                  use:hint={{title:'展开 Agent 主工作区',detail:'在主工作区继续当前对话，查看制作记录与候选作品'}}
+                  onclick={() => { mode.view = 'agent'; }}><Icon name="expand" size={15}/></button>
               {/if}
             </div>
           {/if}
@@ -1972,7 +1990,7 @@
   {/if}
 
   <dialog id="safe-plugins" class="studio-dialog" aria-label="恢复插件">
-    <form method="dialog"><button>关闭</button></form>
+    <DialogClose/>
     <h2>安全模式 · 已跳过的 VST3</h2>
     <p>普通恢复在宿主内加载插件。隔离恢复只对本次会话有效，适用于无侧链及参数自动化的立体声效果器。</p>
     {#each snapshot?.isolatedSlots ?? [] as plugin}
@@ -2064,8 +2082,8 @@
       {#if snapshot.safePlugins}
         <button class:limit-link={snapshot.skippedPlugins.length>0} use:hint={{title:'安全模式',detail:'查看跳过的外部插件和恢复选项'}} onclick={() => {void refreshSlots();document.querySelector<HTMLDialogElement>('#safe-plugins')?.showModal()}}>安全模式{#if snapshot.skippedPlugins.length} · 已跳过 {snapshot.skippedPlugins.length} {t('个插件',snapshot.skippedPlugins.length)} · 查看{/if}{slotFault?' · 隔离异常，请检查干声回退':''}</button>
       {/if}
-      <button class="plain follow-switch" aria-pressed={preferences.followAgent}
-        onclick={() => updatePreferences({ ...preferences, followAgent: !preferences.followAgent })}>跟随 Agent</button>
+      <button class="plain follow-switch" aria-pressed={preferences.followAgent} use:hint={{title:'跟随 Agent',detail:'制作时自动定位到 Agent 正在编辑的片段'}}
+        onclick={() => updatePreferences({ ...preferences, followAgent: !preferences.followAgent })}><Icon name="follow" size={13}/>跟随 Agent</button>
       {#if follow.paused && !follow.current && preferences.followAgent}
         <button class="plain" onclick={resumeFollow}>继续跟随</button>
       {/if}
@@ -2433,8 +2451,7 @@
   .arrangement-dock { min-height: 0; overflow: auto; }
   .follow-switch[aria-pressed="true"], .follow-strip strong { color: var(--brand-text); }
   .follow-strip select { max-width: 32%; font-size: inherit; }
-  .follow-switch::before { content: '○'; margin-right: 5px; }
-  .follow-switch[aria-pressed="true"]::before { content: '●'; }
+  .follow-switch { display:inline-flex; align-items:center; gap:5px; }
   .follow-strip { display: flex; gap: 10px; padding: 3px 10px; align-items: center; background: var(--paper); font-size: 12px; }
   .follow-strip span:first-of-type { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .roll-panel { flex: 1; display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
@@ -2448,7 +2465,7 @@
   .tag-pill { display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 5px; font-size: 11.5px; background: var(--canvas); color: var(--subtle); }
   .tag-pill.active { background: var(--selection); color: var(--brand-text); font-weight: 600; }
   .context-actions { display: grid; gap: 6px; margin-top: 4px; }
-  .context-actions button { width: 100%; justify-content: center; }
+  .context-actions button { display:flex; align-items:center; gap:6px; width:100%; justify-content:center; }
   .pane-tabs { display: flex; align-items: center; justify-content: space-between; gap: 4px; padding: 8px; min-width: 0; border-bottom: 1px solid var(--line-soft); }
   .pane-tabs .switcher { min-width: 0; }
   .pane-tabs .switcher button { padding-inline: 8px; }

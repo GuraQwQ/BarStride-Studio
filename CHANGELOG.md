@@ -1,6 +1,18 @@
 # Changes
 
-## Unreleased
+## 0.1.0-alpha.4 · Windows x64
+
+Back up your projects, sessions and media before upgrading. This release saves projects in format 12. The incremental installer requires the published Alpha 3 build.
+
+### Workspace and playback
+
+- Open **Settings → Workspace** to set piano roll phrase length, note audition, playback follow, mixer strip width and tooltip delay. The mixer and follow buttons also remember your choices.
+- Expand a docked Agent chat, reuse a request or open the full mixer with labeled icon buttons. Hover or use the keyboard to see hints.
+- Switch between arrangement and performance layouts, navigate a full song by section and see the selected phrase in the piano roll. Playback cursors update separately from score drawing.
+- Inspect proposals by track while keeping the total number of changes to apply visible. Compare read-only proposal faders with the original mix. Choose the committed project or proposal explicitly for audio exports.
+- Fix the bar and beat readout when a seek lands a fraction of a tick early at a section boundary.
+
+### Team review and editing
 
 - Inspect phrase endings, motif changes and instrumental responses during team review. Optionally let the team revise one passage and review both takes before approval.
 - Split dense writing assignments by score and role. Share per-bar evidence, protect the sound of locked tracks and offer audio excerpts to authorized reviewers.

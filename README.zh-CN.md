@@ -4,11 +4,13 @@
 
 **面向 Windows 的 Agent 优先数字音频工作站。** 录一遍演奏，编辑旋律，或让 Agent 试写另一种结尾。对比试听后，勾选要保留的改动，一次应用，也可一次撤销。
 
-[下载 Windows x64 未签名预览版 · v0.1.0-alpha.3](https://github.com/GuraQwQ/BarStride-Studio/releases/tag/v0.1.0-alpha.3) · [English](README.md) · [快速入门](docs/getting-started.md) · [源码构建](docs/building.md) · [CLI](docs/cli.md) · [路线图](docs/roadmap.md) · [许可](LICENSE)
+[下载 Windows x64 未签名预览版 · v0.1.0-alpha.4](https://github.com/GuraQwQ/BarStride-Studio/releases/tag/v0.1.0-alpha.4) · [English](README.md) · [快速入门](docs/getting-started.md) · [源码构建](docs/building.md) · [CLI](docs/cli.md) · [路线图](docs/roadmap.md) · [许可](LICENSE)
 
 ![深色候选对比视图，左侧是 Hook 原旋律，右侧候选在第 8 小节末尾多了一个 A5，右栏有一组待审改动。](docs/screenshots/compare.png)
 
 四轨示例《Night Keys》由 CLI 暂存一个 A5 弱起音。关闭 CLI 后，仍可在桌面打开工程，对照原版检查这个音符。
+
+按 **Ctrl+,** 打开「设置 → 工作区」，可调整卷帘乐句长度、编辑音符时试听、播放跟随、调音台通道宽度和悬停提示延时。编辑器右栏的双向斜箭头可展开 Agent 对话。升级前请备份工程、会话和媒体文件，新版保存为工程格式 12。
 
 ## 无需模型账号，先做一份小样
 

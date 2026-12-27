@@ -7,7 +7,7 @@
     | 'clip-add' | 'lock' | 'unlock' | 'automation' | 'magnet' | 'scissors'
     | 'pencil' | 'cursor' | 'music-note' | 'octave-down' | 'octave-up' | 'fit'
     | 'eye' | 'chat-dock' | 'instrument' | 'library' | 'plug' | 'snowflake'
-    | 'follow' | 'team' | 'layers' | 'chords' | 'offbeat' | 'shorter' | 'taller' | 'back' | 'copy' | 'media' | 'organize'
+    | 'expand' | 'command' | 'follow' | 'team' | 'layers' | 'chords' | 'offbeat' | 'shorter' | 'taller' | 'back' | 'copy' | 'media' | 'organize'
     | 'power' | 'trash' | 'sparkle' | 'minus' | 'check' | 'diff';
 </script>
 
@@ -28,7 +28,13 @@
   class={`studio-icon ${className}`.trim()}
   aria-hidden="true"
 >
-  {#if name === 'follow'}
+  {#if name === 'expand'}
+    <path d="M9 2h5v5M14 2 9 7M7 14H2V9m0 5 5-5" stroke="currentColor" stroke-width={strokeWidth} stroke-linecap="round" stroke-linejoin="round"/>
+  {:else if name === 'command'}
+    <g stroke="currentColor" stroke-width={strokeWidth} stroke-linejoin="round" stroke-linecap="round">
+      <rect x="1.25" y="2.5" width="13.5" height="11" rx="2"/><path d="m4 6 2 2-2 2m4 0h3.5"/>
+    </g>
+  {:else if name === 'follow'}
     <path d="M2 3h5L4.5 6zM4.5 6v8" stroke="currentColor" stroke-width={strokeWidth} fill="currentColor" stroke-linejoin="round"/>
     <path d="M7 9h7m-3-3 3 3-3 3" stroke="currentColor" stroke-width={strokeWidth} stroke-linecap="round" stroke-linejoin="round"/>
   {:else if name === 'team'}

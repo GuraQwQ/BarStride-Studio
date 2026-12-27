@@ -372,11 +372,11 @@
     {/if}
     <div class="qm-actions">
       {#if tab === 'mixer'}
-        <button type="button" class="plain" onclick={onOpenMixer}>完整调音台</button>
+        <button type="button" class="workspace-icon" aria-label="完整调音台" use:hint={{title:'完整调音台'}} onclick={onOpenMixer}><Icon name="expand" size={15}/></button>
       {:else if activeTrack && onInspect}
-        <button type="button" class="plain" onclick={() => onInspect(activeTrack)}>在检查器打开</button>
+        <button type="button" class="workspace-icon" aria-label="在检查器打开" use:hint={{title:'在检查器打开'}} onclick={() => onInspect(activeTrack)}><Icon name="sidebar" size={15}/></button>
       {/if}
-      <button type="button" class="icon-btn qm-close" aria-label="收起底部面板" onclick={onClose}>
+      <button type="button" class="workspace-icon" aria-label="收起底部面板" use:hint={{title:'收起底部面板',shortcut:'Alt+M'}} onclick={onClose}>
         <Icon name="close" size={12} />
       </button>
     </div>
@@ -661,8 +661,7 @@
   .qm-tabs > button { display: inline-flex; align-items: center; gap: 4px; min-height: 22px; padding: 1px 8px; font-size: 11.5px; }
   .qm-count { color: var(--subtle); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .qm-actions { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
-  .qm-actions button { min-height: 22px; padding: 1px 7px; font-size: 11.5px; }
-  .qm-close { min-width: 22px; padding-inline: 4px; border-color: transparent; background: transparent; color: var(--subtle); }
+  .qm-actions button { width:24px; min-height:24px; height:24px; }
   .qm-body { display: grid; grid-template-columns: minmax(0, 1fr) 184px; min-height: 0; }
   .qm-strips { display: flex; align-items: stretch; gap: 6px; padding: 6px 8px; overflow-x: auto; overflow-y: hidden; }
   .qm-strip { position: relative; flex: 0 0 144px; display: grid; gap: 5px; padding: 7px 8px 6px; border: 1px solid var(--line-soft); border-radius: 6px; background: var(--panel); align-content: start; }

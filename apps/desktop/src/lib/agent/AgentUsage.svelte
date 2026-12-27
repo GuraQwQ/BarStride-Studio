@@ -1,4 +1,5 @@
 <script lang="ts">
+  import DialogClose from '../ui/DialogClose.svelte';
   import type { Conversation, StudioAction } from '../studio';
   import type { AgentUsage } from './controls';
 
@@ -75,7 +76,7 @@
 {/snippet}
 
 <dialog bind:this={dialog} class="studio-dialog usage-dialog" aria-labelledby="agent-usage-title">
-  <header class="section-heading"><h2 id="agent-usage-title">用量与上下文</h2><form method="dialog"><button>关闭</button></form></header>
+  <header class="section-heading"><h2 id="agent-usage-title">用量与上下文</h2><DialogClose/></header>
   <section>
     <h3>上下文</h3>
     <dl class="metrics">

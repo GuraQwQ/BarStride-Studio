@@ -22,6 +22,8 @@
     clip: Clip | null;
     clipLabel?: string;
     rememberedViews?: Map<number, RollMemory>;
+    phraseBars?: number;
+    previewEdits?: boolean;
     onRange?: (range: { start: number; end: number } | null) => void;
     tick: number;
     edits: CandidateEdit[];
@@ -76,7 +78,7 @@
   };
 
   let {
-    clip, clipLabel = '', rememberedViews = new Map<number, RollMemory>(), onRange, tick, edits, focus, selectedIds, onSelect, onEdit, trackId = null, tracks = [], sections = [],
+    clip, clipLabel = '', phraseBars = 8, previewEdits = true, rememberedViews = new Map<number, RollMemory>(), onRange, tick, edits, focus, selectedIds, onSelect, onEdit, trackId = null, tracks = [], sections = [],
     timeline = defaultTimeline, readOnly = false, comparison, comparisonRole, loopRange = null, onLoopRange, onDock, canVary = false,
     canEditControls = true, canEditNotes = true, clipboard = [], onCopy, onGhost, drumKeys, comparisonController = null, comparisonOriginal, comparisonPoints, onCreateClip,
   }: Props = $props();
@@ -262,7 +264,7 @@
             ({ tool, lane, snap, showGhosts, showChords } = saved);
           } else {
             view = initialRoll(active);
-            if (!readOnly && active.length > timeline.barTicks * 8) {
+            if (!readOnly && active.length > timeline.barTicks * phraseBars) {
               const here = tick >= active.start && tick < active.start + active.length ? tick : active.start;
               Object.assign(view, phrase(active, here));
             }
@@ -441,9 +443,9 @@
   function phrase(active: Clip, at: number) {
     const first = Math.max(active.start, Math.min(active.start + active.length - 1, at));
     const bar = barNumber(first, timeline);
-    const startBar = Math.max(1, Math.min(bar, barNumber(active.start + active.length - 1, timeline) - 7));
+    const startBar = Math.max(1, Math.min(bar, barNumber(active.start + active.length - 1, timeline) - phraseBars + 1));
     const start = Math.max(active.start, barStart(startBar, timeline));
-    const end = Math.min(active.start + active.length, barStart(startBar + 8, timeline));
+    const end = Math.min(active.start + active.length, barStart(startBar + phraseBars, timeline));
     const span = Math.min(active.length, Math.max(1, end - start));
     return { start: Math.min(start - active.start, active.length - span), span };
   }
@@ -613,7 +615,7 @@
       const step = event.altKey ? 1 : snap;
       const note = insertAt(layout, origin, clip, lastLength, step);
       gesture = { ...base, kind: 'draw', note, snap: new DragSnap(step), delta: 0, startStep: step };
-      previewPitch(note.pitch, note.velocity);
+      if (previewEdits) previewPitch(note.pitch, note.velocity);
     }
   }
 
@@ -748,7 +750,7 @@
     }
     if (current.kind === 'note' && current.edge === 'body') {
       const moved = gestureNotes(current)[0];
-      if (moved && (moved.pitch !== current.notes[0].pitch || sounding)) previewPitch(moved.pitch, moved.velocity);
+      if (previewEdits && moved && (moved.pitch !== current.notes[0].pitch || sounding)) previewPitch(moved.pitch, moved.velocity);
     }
   }
 
@@ -960,7 +962,7 @@
     if (primary && primary.pitch !== selectedNotes[0]?.pitch) {
       revealDrumRow(primary.pitch);
       view = { ...view, bottom: focusPitch(view.bottom, { before: selectedNotes[0], after: primary }, view.rows) };
-      previewPitch(primary.pitch, primary.velocity, 180);
+      if (previewEdits) previewPitch(primary.pitch, primary.velocity, 180);
     }
   }
 

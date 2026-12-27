@@ -19,6 +19,11 @@ export interface AppPreferences {
   theme: ThemePreference;
   motion: MotionPreference;
   density: DensityPreference;
+  mixerDensity: 'compact' | 'normal' | 'expanded';
+  phraseBars: 4 | 8 | 16;
+  previewEdits: boolean;
+  followPlayback: boolean;
+  hintDelay: 200 | 520 | 900;
   musicTask: 'arrange' | 'perform';
   arrangeHeight: number;
   performHeight: number;
@@ -40,6 +45,11 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
   theme: 'dark',
   motion: 'system',
   density: 'comfortable',
+  mixerDensity: 'normal',
+  phraseBars: 8,
+  previewEdits: true,
+  followPlayback: true,
+  hintDelay: 520,
   musicTask: 'arrange',
   arrangeHeight: 69,
   performHeight: 34,
@@ -68,6 +78,11 @@ export function normalizePreferences(raw: unknown): AppPreferences {
     predictInput: data.predictInput === true,
     showStarterPrompts: data.showStarterPrompts === true,
     shortcuts: normalizeShortcuts(data.shortcuts),
+    mixerDensity: data.mixerDensity === 'compact' || data.mixerDensity === 'expanded' ? data.mixerDensity : DEFAULT_PREFERENCES.mixerDensity,
+    phraseBars: data.phraseBars === 4 || data.phraseBars === 16 ? data.phraseBars : DEFAULT_PREFERENCES.phraseBars,
+    previewEdits: data.previewEdits !== false,
+    followPlayback: data.followPlayback !== false,
+    hintDelay: data.hintDelay === 200 || data.hintDelay === 900 ? data.hintDelay : DEFAULT_PREFERENCES.hintDelay,
     musicTask: data.musicTask === 'perform' ? 'perform' : 'arrange',
     arrangeHeight: clampInt(data.arrangeHeight, 10, 90, DEFAULT_PREFERENCES.arrangeHeight),
     performHeight: clampInt(data.performHeight, 10, 90, DEFAULT_PREFERENCES.performHeight),

@@ -938,8 +938,9 @@
         </button>
       {/if}
       {#if onPalette}
-        <button type="button" class="palette-trigger" title="打开全局命令面板" onclick={onPalette}>
-          <span>命令</span>
+        <button type="button" class="palette-trigger" aria-label="打开全局命令面板"
+          use:hint={{title:'打开全局命令面板',shortcut:paletteShortcut}} onclick={onPalette}>
+          <Icon name="command" size={16}/>
           {#if paletteShortcut}<kbd class="mono">{paletteShortcut}</kbd>{/if}
         </button>
       {/if}
@@ -1028,7 +1029,8 @@
                     onclick={() => void copyMessage(`u-${turn.id}`, turn.request!.text)}>
                     <Icon name={copiedKey === `u-${turn.id}` ? 'check' : 'copy'} size={13}/>
                   </button>
-                  <button type="button" class="msg-action" disabled={busy || running} onclick={() => fill(turn.request!.text)}>编辑重填</button>
+                  <button type="button" class="msg-action action-icon" aria-label="编辑重填" use:hint={{title:'编辑重填',detail:'把这条消息放回输入框，编辑后再发送'}}
+                    disabled={busy || running} onclick={() => fill(turn.request!.text)}><Icon name="pencil" size={13}/></button>
                 </div>
               </div>
             {/if}
@@ -1142,7 +1144,7 @@
       </div>
     </div>
     {#if !atBottom && !showWork}
-      <button type="button" class="newest" transition:fly={{ y: 8, duration: motionDuration(150), easing: cubicOut }} onclick={() => newest(true)}>回到最新</button>
+      <button type="button" class="newest" transition:fly={{ y: 8, duration: motionDuration(150), easing: cubicOut }} aria-label="回到最新" use:hint={{title:'回到最新'}} onclick={() => newest(true)}><Icon name="chevron-down" size={16}/></button>
     {/if}
   </div>
 
@@ -1553,7 +1555,7 @@
   .thinking-row { display: inline-flex; align-items: center; gap: 8px; margin-top: 14px; padding: 6px 10px; border-radius: 8px; background: var(--panel); color: var(--subtle); font-size: 12.5px; animation: studio-fade-up 150ms var(--ease-out) backwards; }
   .review-link { justify-self: start; }
   .interrupted { display: grid; justify-items: start; gap: 6px; margin-top: 16px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); animation: studio-fade-up 160ms var(--ease-out) both, studio-highlight 750ms var(--ease-out); }
-  .newest { position: absolute; inset: auto 12px 10px auto; background: var(--glass); backdrop-filter: blur(12px); border-color: var(--line); box-shadow: 0 4px 12px rgb(32 31 30 / 10%); border-radius: 999px; padding-inline: 12px; font-size: 12px; }
+  .newest { position: absolute; inset: auto 12px 10px auto; background: var(--glass); backdrop-filter: blur(12px); border-color: var(--line); box-shadow: 0 4px 12px rgb(32 31 30 / 10%); border-radius: 50%; display:grid; place-items:center; width:30px; height:30px; padding:0; }
 
   /* 现代流线 Composer + 自动撑高输入 + 浮层命令菜单 + 轻遥测条 */
   .composer-region { padding: 4px 18px 10px; }
