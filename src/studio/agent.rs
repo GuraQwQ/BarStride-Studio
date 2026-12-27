@@ -24,6 +24,8 @@ use super::{
     workbench::{ClipContext, Excerpt, ExcerptRequest, Workbench, bar_span_at},
 };
 
+#[path = "team.rs"]
+pub(super) mod team;
 #[path = "agent_control.rs"]
 mod controls;
 use controls::PendingQuestion;
@@ -52,6 +54,8 @@ pub struct RunOptions {
     pub language: Option<String>,
     #[serde(skip)]
     pub(super) review: Option<ReviewTarget>,
+    #[serde(skip)]
+    pub(super) goal_action: Option<super::agent_workflow::MilestoneAction>,
     #[serde(skip)]
     pub(super) replace_review: Option<String>,
     #[serde(skip)]
@@ -189,6 +193,8 @@ struct ReviewDraft {
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Transcript {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    team: Option<team::Team>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     draft: Option<ReviewDraft>,
     #[serde(default)]
     perception_assist: super::agent_workflow::PerceptionAssist,
@@ -313,11 +319,12 @@ pub struct Conversation {
     pub error: Option<String>,
     pub interrupted: bool,
     load_failed: bool,
+    team_run: Option<team::Live>,
     running: Option<Run>,
     pending_task: Option<usize>,
     pending_plan: Option<u32>,
     idle: Option<Worker>,
-    stopping: Option<(Worker, usize, Instant)>,
+    stopping: Vec<(Worker, usize, Instant)>,
     recovery: Option<(&'static str, usize)>,
     question: Option<PendingQuestion>,
     prediction: Option<String>,
@@ -337,6 +344,7 @@ impl Conversation {
     }
 
     fn from_thread(file: PathBuf, store: SharedStore, id: String, mut transcript: ThreadState, load_failed: bool) -> Self {
+        if let Some(team) = &mut transcript.team { team.interrupt(); }
         if transcript.trace.iter().any(|task| task.stop_reason.is_none()) {
             for task in transcript.trace.iter_mut().filter(|task| task.stop_reason.is_none()) {
                 task.stop(StopReason::Interrupted);
@@ -427,11 +435,12 @@ impl Conversation {
             interrupted,
             load_failed,
             error: load_failed.then(|| "无法读取会话记录，请检查会话文件。".to_owned()),
+            team_run: None,
             running: None,
             pending_task: None,
             pending_plan: None,
             idle: None,
-            stopping: None,
+            stopping: Vec::new(),
             recovery,
             question: None,
             prediction: None,
@@ -467,7 +476,7 @@ impl Conversation {
     }
 
     pub fn is_running(&self) -> bool {
-        self.running.is_some()
+        self.running.is_some() || self.team_run.is_some()
     }
 
     pub(super) fn live_preview(&self) -> Option<&Sandbox> {
@@ -664,7 +673,7 @@ impl Conversation {
         let prompt = prompt.trim();
         ensure(!prompt.is_empty(), "请输入制作指令")?;
         self.poll_stopping();
-        ensure(self.stopping.is_none(), "上一任务正在结算，请稍后重试")?;
+        ensure(self.stopping.is_empty(), "上一任务正在结算，请稍后重试")?;
         let quota=self.store.borrow().quota;
         ensure(quota.tasks.is_none_or(|n|quota.tasks_used<n) && quota.tokens.is_none_or(|n|quota.tokens_used<n),
             "工程共享任务或 Token 配额已用完，请在用量与上下文中调整")?;
@@ -766,6 +775,7 @@ impl Conversation {
             "tool_catalog": options.tool_catalog, "music_skills": options.music_skills,
             "async_questions": options.async_questions, "predict_input": options.predict_input,
             "language": options.language,
+            "goal_action":options.goal_action,
             "remaining_tokens": remaining_tokens,
             "remaining_cost_usd": self.transcript.goal.as_ref().filter(|_| is_goal)
                 .and_then(|goal| goal.cost_budget_usd.map(|limit| limit - goal.cost_usd())),
@@ -891,6 +901,12 @@ impl Conversation {
     }
 
     pub fn cancel(&mut self) {
+        if let Some(live) = self.team_run.take() {
+            self.stop_members(live);
+            if let Some(team) = &mut self.transcript.team { team.interrupt(); }
+            if let Err(e) = self.save() { self.error = Some(e.to_string()); }
+            return;
+        }
         if let Some(run) = self.running.take() {
             if run.goal_candidate.is_some()
                 && let Some(goal) = self.transcript.goal.as_mut()
@@ -917,7 +933,7 @@ impl Conversation {
             .input
             .send(json!({"rpc":"cancel","task_id":run.task}).to_string());
         self.prediction = None;
-        self.stopping = Some((
+        self.stopping.push((
             run.worker,
             run.task,
             Instant::now() + Duration::from_secs(2),
@@ -969,9 +985,12 @@ impl Conversation {
     }
 
     fn poll_stopping(&mut self) {
-        let Some((worker, task, timeout)) = self.stopping.take() else {
-            return;
-        };
+        for (worker, task, timeout) in std::mem::take(&mut self.stopping) {
+            self.settle_worker(worker, task, timeout);
+        }
+    }
+
+    fn settle_worker(&mut self, worker:Worker, task:usize, timeout:Instant) {
         let mut done = false;
         let mut usage_updated = false;
         while let Ok(message) = worker.events.try_recv() {
@@ -990,14 +1009,14 @@ impl Conversation {
             }
         }
         if done {
-            if self.idle.is_none() {
+            if self.idle.is_none() && !self.transcript.team.as_ref().is_some_and(|t|t.owns(task)) {
                 self.idle = Some(worker);
             }
         } else if Instant::now() < timeout {
-            self.stopping = Some((worker, task, timeout));
+            self.stopping.push((worker, task, timeout));
         }
         let transcript = &mut *self.transcript;
-        if self.stopping.is_none()
+        if (done || Instant::now()>=timeout)
             && let Some(a) = transcript.goal.as_mut().into_iter().chain(transcript.past_goals.iter_mut())
                 .flat_map(|g| &mut g.attempts).find(|a| a.task_id == task && a.billing_pending) {
             a.cost_unknown |= !done;
@@ -1011,6 +1030,7 @@ impl Conversation {
 
     pub fn poll(&mut self, workbench: &mut Workbench) {
         self.poll_stopping();
+        if self.team_run.is_some() { self.poll_team(workbench); return; }
         if self.goal_running()
             && self
                 .transcript

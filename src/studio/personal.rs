@@ -30,6 +30,7 @@ pub struct Search {
     pub offset: Option<usize>,
     pub limit: Option<usize>,
     pub clip: Option<u32>,
+    pub phrase: Option<u32>,
     pub start_s: Option<f64>,
     pub end_s: Option<f64>,
     pub stem: Option<String>,
@@ -503,7 +504,28 @@ pub(super) fn search(wb: &Workbench, q: Search) -> Result<Value> {
         )?;
         None
     };
-    let items = rank(&data, &q, target.as_ref());
+    let mut items = rank(&data, &q, target.as_ref());
+    let mut pitches = BTreeMap::<(u8,u8),usize>::new();
+    let mut count = 0;
+    if let Some(id) = q.phrase {
+        let (_, clip) = wb.project.clip(id).ok_or("请指定 MIDI 乐句")?;
+        for n in &wb.project.pattern(clip).notes {
+            *pitches.entry((n.pitch as u8,n.velocity as u8)).or_default()+=1;
+            count += 1;
+        }
+        ensure(count>0,"乐句没有音符")?;
+    }
+    let mut verified = BTreeMap::new();
+    let coverage = |item: &Preset| pitches.iter()
+        .filter(|&(&(pitch,velocity),_)| if item.sound.pads.is_empty() {
+            (item.range[0]..=item.range[1]).contains(&pitch)
+        } else {item.sound.pads.iter().any(|(&key,pad)|{
+            let s=&pad.settings;
+            let keys=if s.chromatic {s.low_key..=s.high_key} else {key..=key};
+            keys.contains(&pitch) && (s.low_velocity..=s.high_velocity).contains(&velocity)
+        })})
+        .map(|(_,n)|*n).sum::<usize>();
+    if count>0 { items.sort_by_cached_key(|item| std::cmp::Reverse(coverage(item))); }
     let start = q.offset.unwrap_or(0);
     let size = q.limit.unwrap_or(16);
     ensure(
@@ -523,7 +545,20 @@ pub(super) fn search(wb: &Workbench, q: Search) -> Result<Value> {
         })
         .collect();
     Ok(
-        json!({"total":items.len(),"presets":items.iter().skip(start).take(size).map(|x|x.summary(target.as_ref())).collect::<Vec<_>>(),
+        json!({"total":items.len(),"presets":items.iter().skip(start).take(size).map(|x|{
+            let mut row=x.summary(target.as_ref());
+            if let Some(clip)=q.phrase {
+                let unavailable:Vec<_>=x.sound.pads.keys().filter(|key|{
+                    let Some(hash)=x.sound.hashes.get(key) else {return true};
+                    if hash.len()!=64 || !hash.bytes().all(|v|v.is_ascii_hexdigit()) {return true}
+                    *verified.entry(hash.clone()).or_insert_with(||folder().and_then(|p|pad_bytes(&p.join(format!("{hash}.wav"))))
+                        .map_or(true, |wav|digest(&wav)!=*hash))
+                }).collect();
+                row["phrase"]=json!({"clip":clip,"notes":count,"covered":coverage(x),"unavailable_pads":unavailable,
+                    "pack_changed":x.sound.pack.is_some() && version(x.sound.pack.as_deref()).ok().as_ref()!=Some(&x.sound.version)});
+            }
+            row
+        }).collect::<Vec<_>>(),
  "pending":pending,"next_offset":start.checked_add(size).filter(|&n|n<items.len())}),
     )
 }

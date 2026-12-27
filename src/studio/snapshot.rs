@@ -111,6 +111,18 @@ impl StudioSession {
         self.workbench.review_id()
     }
 
+    // 轮询不返回编辑凭证，避免重复散列整首工程和候选。
+    pub fn activity(&self) -> Value {
+        let wb=&self.workbench;
+        let thread=self.conversations.active();
+        json!({"revision":wb.project.revision,"active_thread":self.conversations.active_id(),
+            "busy":self.conversations.busy(),"task":{"running":thread.is_running() || thread.goal_running(),"error":thread.error},
+            "team":thread.team_view(),"probe":self.probe.status,"export":self.export_job.as_ref().map(|j|j.activity()),
+            "long_analysis_running":self.long_analysis.running(),"separation":self.separation.status(),
+            "stretch_processing":wb.stretch_processing(),"humming_processing":wb.humming_processing(),
+            "difference_job":wb.difference.status()})
+    }
+
     pub fn context_id(&self) -> crate::project::Result<String> {
         use sha2::{Digest, Sha256};
         let wb = &self.workbench;

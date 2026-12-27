@@ -11,6 +11,7 @@
   let transferText:HTMLTextAreaElement;
   let tracks=$state<number[]>([]);
   let clips=$state<number[]>([]);
+  let regionDb=$state(0);
   let transfer=$state('');
   let invalid=$state(false);
   function pasteTemplate() {
@@ -104,6 +105,13 @@
       <label>偏移 tick <input type="number" step="1" bind:value={ticks}/></label>
       <button disabled={!clips.length || !ticks || !Number.isInteger(ticks)} onclick={()=>apply({op:'shift',clips,ticks})}>移动所选片段</button>
     </div>
+    {#if loop && clips.length}
+      <div class="row">
+        <label>循环区增益 (dB)<input type="number" min="-100" max="24" step="0.1" bind:value={regionDb}/></label>
+        <button disabled={busy || !Number.isFinite(regionDb)}
+          onclick={()=>loop && apply({op:'region_gain',clip:clips[0],linked_clips:clips.slice(1),start:loop.start,end:loop.end,gain_db:regionDb})}>应用到所选录音</button>
+      </div>
+    {/if}
     <details>
       <summary>回环脉冲测量</summary>
       <p>勾选同采样率的原始录音，将播放头放在预期脉冲处。检测前后半秒内首次超过 0.25 的采样，正值表示偏晚。</p>
@@ -139,6 +147,8 @@
           <option value={0}>自动</option>{#each Array(16) as _,i}<option value={i+1}>{i+1}</option>{/each}
         </select></label>
         {#if current}
+          <button disabled={at<0 || at>=current.length || active.frozen}
+            onclick={()=>current && apply({op:'finish_expression',clip:current.id,tick:at})}>在播放头松开踏板并复位弯音</button>
           <label>Bank MSB<input type="number" min="0" max="127" bind:value={msb}/></label>
           <label>LSB<input type="number" min="0" max="127" bind:value={lsb}/></label>
           <label>Program<input type="number" min="0" max="127" bind:value={program}/></label>

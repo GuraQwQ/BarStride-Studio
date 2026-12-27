@@ -145,6 +145,7 @@
   <section class="workflow" aria-label="制作目标">
     <header class="section-heading"><h2>{goal.title}</h2><span class="state" class:is-running={goal.status === 'running'}>{goalStatuses[goal.status] ?? goal.status}</span></header>
     <p class="state">里程碑 {goal.completed} / {goal.total} · {goal.tokens_used.toLocaleString('zh-CN')} tokens{goal.token_budget ? ' / ' + goal.token_budget.toLocaleString('zh-CN') : ''}</p>
+    {#if goal.unpriced_attempts}<p class="state">未报价任务 {goal.unpriced_attempts} · 待结算 {goal.pending_attempts}</p>{/if}
     <p class="state">活跃 {(goal.elapsed_ms / 1000).toFixed(2)}{goal.time_budget_ms ? ' / ' + goal.time_budget_ms / 1000 : ''} 秒 · {money(goal.known_cost_usd, goal.cost_unknown)}{goal.cost_budget_usd ? ' / $' + goal.cost_budget_usd : ''}</p>
     {#if goal.status === 'accepted' && goal.delivery}
       <p class="state">已确认交付 · 修订 #{goal.delivery.revision}（存档 #{goal.delivery.checkpoint}，共 {goal.delivery.requests} 次请求）</p>

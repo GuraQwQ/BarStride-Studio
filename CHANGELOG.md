@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Team production and editing
+
+- Assign independent MIDI parts or track gain, measure a mix window and request a separate read-only review. Resume unfinished work or restore the previous reviewed version.
+- Seek during isolated playback, set region gain across selected audio clips and reset held pedals and pitch bend at the playhead.
+- Rank personal presets by MIDI phrase coverage. Poll background activity without an editing snapshot.
+
 ### Production workflow
 
 - Insert, move, copy, replace and delete bars across tracks in one undo step. Batch proposals can build a section in one specified style.

@@ -52,6 +52,11 @@ pub enum PerceptionAssist {
 #[derive(schemars::JsonSchema, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Control {
+    TeamStart { plan: super::agent::team::TeamPlan },
+    TeamRestore { id:String },
+    TeamResume { id: String, #[serde(default)] clear_cost_budget:bool, redo: Option<usize>, selection: Option<ModelSelection>, token_budget: Option<u64>, cost_budget_usd: Option<f64> },
+    TeamStage { id: String },
+    TeamCancel { id: String },
     ProjectQuota { tasks: Option<u64>, tokens: Option<u64>, #[serde(default)] reset: bool },
     SetPerceptionAssist { thread_id: String, value: PerceptionAssist },
     ThreadCreate { title: Option<String> },
@@ -927,6 +932,8 @@ impl Goal {
             "time_budget_ms":self.time_budget_ms,"elapsed_ms":self.elapsed_ms(),
             "cost_budget_usd":self.cost_budget_usd,"cost_usd":(!self.cost_unknown()).then(|| self.cost_usd()),
             "known_cost_usd":self.cost_usd(),"delivery":self.delivery,
+            "unpriced_attempts":self.attempts.iter().filter(|a| a.cost_unknown || a.billing_pending).count(),
+            "pending_attempts":self.attempts.iter().filter(|a| a.billing_pending).count(),
             "cost_unknown":self.cost_unknown(),"attempts":self.attempts.iter().map(|a| {
                 let mut row=json!(a);
                 row["known_cost_usd"]=json!(a.cost_usd);

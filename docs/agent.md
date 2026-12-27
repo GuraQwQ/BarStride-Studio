@@ -1,5 +1,13 @@
 # Making music with the Agent
 
+## Production team
+
+In a production chat, open **Production team**, enter a shared brief and select 1–16 bars. Assign up to four members to different tracks. Choose empty MIDI ranges for melody, chords, bass and drums. Mixing requires an existing part and changes the whole track’s static gain by at most 6 dB. Frozen, protected or volume-automated mix targets are unavailable.
+
+Each member runs in a separate worker with the shared brief and its own role. Up to two work at once. A separate reviewer receives the combined score and readings from a short mix window. The review is advisory. Check the bar numbers and audition the full candidate before accepting. A request can incur charges even when the result is interrupted or rejected.
+
+Resume unfinished work after a pause, or redo one part. To switch providers, explicitly choose the current connection and model when resuming. The last reviewed version remains recoverable during a redo. Combining parts opens a normal candidate for approval. Any change to the source revision requires a fresh assignment.
+
 ## Resuming production
 
 Pause at a milestone when you want to edit between steps. On resume, the workspace rechecks the saved work against the current project. Keep the resolved connection or explicitly select another connection and model. Review the destination before switching, since it receives the current production context. Previous requests and render costs remain charged to the Goal. Use the peak window and review notes to choose the next check. An unmeasured window has no peak result.

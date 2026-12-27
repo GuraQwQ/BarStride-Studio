@@ -15,6 +15,7 @@ use super::{
 pub(super) enum ReadEvidence {
     Resource(super::resource::EvidenceRef),
     Clip(ClipRead),
+    TeamTrack { track:u32, mix:bool },
     Section {
         section: u32,
         range: Range<u32>,
@@ -39,6 +40,18 @@ impl ReadEvidence {
         match self {
             Self::Resource(reference) => reference.check(song),
             Self::Clip(read) => read.check(song),
+            Self::TeamTrack{track,mix} => {
+                let track=song.tracks.iter().find(|t|t.id==*track).ok_or("协作轨道已移除")?;
+                crate::project::ensure(track.frozen.is_none(),"协作轨道已冻结")?;
+                if *mix {
+                    super::agent_tools::check_static_gain(track)?;
+                    crate::project::ensure(!song.creative_rules.iter().any(|r|r.track==track.id && r.hold_mix)
+                        && !track.clips.iter().any(|c|song.clip_agent_locked(c.id))
+                        && !track.audio_clips.iter().any(|c|song.clip_agent_locked(c.id)),
+                        "混音目标轨道受保护")?;
+                }
+                Ok(())
+            }
             Self::Section { section, .. } => {
                 let current = analyze_section_harmony(song, *section)
                     .map_err(|_| format!("段落 #{section} 已移除，请重新读取段落和声"))?;

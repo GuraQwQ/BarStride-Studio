@@ -1,5 +1,7 @@
 # Architecture
 
+The Rust session owns team assignments, validated member responses, project quotas and proposal groups. Each member process sees one assignment. A separate read-only reviewer receives the score and local mix readings. No worker can accept the combined candidate. See [production teams](agent.md).
+
 ~~~mermaid
 flowchart LR
     UI[Svelte and Canvas] --> Host[Tauri session]

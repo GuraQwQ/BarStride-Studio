@@ -1,5 +1,21 @@
 # JSONL CLI
 
+## Team production and polling
+
+Use the unrestricted workbench for these user-initiated actions. Replace the revision, clips and selection with values from your project. Agents using candidate-only access cannot start a team or accept its work.
+
+```jsonl
+{"op":"dispatch","action":{"kind":"agent_control","operation":{"op":"team_start","plan":{"revision":12,"first_bar":1,"last_bar":4,"parts":[{"role":"melody","clip":2},{"role":"bass","clip":5}],"prompt":"Write a sparse four-bar answer in D minor.","selection":{"connection":"default","model":"your-model"},"token_budget":24000}}}
+{"op":"poll_activity"}
+{"op":"dispatch","action":{"kind":"agent_control","operation":{"op":"team_stage","id":"CURRENT_TEAM_ID"}}}
+```
+
+Read `poll_activity.team` or `snapshot.conversation.team`. Roles are `melody`, `chords`, `drums`, `bass` and `mix`. Supply optional `notes` as up to 128 [start, length, pitch, velocity] arrays relative to the first requested bar, at 960 ticks per quarter. Imported scores skip that member's model request. The reviewer receives those notes. Mix targets a whole track. Use separate tracks for each assignment.
+
+`team_resume` takes the current ID, optional zero-based `redo`, explicit `selection` and cumulative budgets. Unknown charges pause dispatch under a cost ceiling. Explicit `clear_cost_budget:true` removes that ceiling. Use `team_restore` for the previous reviewed version, `team_cancel` to discard, and `team_stage` to combine a ready version. Refresh IDs after every operation. Polling omits edit credentials. Use a fresh snapshot to edit. New notes in `inspect_candidate` can include `preview_clip_id` and `preview_note_id` for the current projection.
+
+Other commands include `seek_probe` (tick), `list_personal_presets` with `phrase` (MIDI clip ID), and `arrange` with `finish_expression` (clip, local tick) or `region_gain` (clip, optional linked_clips, absolute start and end ticks, gain_db).
+
 ## Whole-project edits and review
 
 The following JSONL requests show independent operations. Use IDs from the open project and refresh the review ID after each candidate edit.

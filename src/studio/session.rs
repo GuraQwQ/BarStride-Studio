@@ -115,6 +115,7 @@ pub enum Action {
         #[serde(default)] audible:bool,
         authorize:Option<super::render::offline::Slot>,
     },
+    SeekProbe {tick:u32},
     CancelProbe,
     RetryCapture,
     MeasureLoopback { clips: Vec<u32>, tick:u32, #[serde(default)] threshold:Option<f32> },
@@ -948,18 +949,21 @@ impl StudioSession {
     }
 
     pub fn inspect_candidate(&self, group: Option<u32>, offset: usize, limit: Option<usize>) -> Result<Value> {
-        let (_, mut report) = super::candidate_review::inspect(&self.workbench)?;
-        if let Some(id) = group {
+        let page = if let Some(id) = group {
             let group = self.workbench.candidate.as_ref()
                 .and_then(|c| c.groups.iter().find(|g| g.id == id)).ok_or("找不到候选组")?;
             let limit = limit.unwrap_or(128);
             ensure((1..=256).contains(&limit) && offset <= group.edits.len(), "分页范围无效，limit 须为 1–256")?;
             let end = (offset + limit).min(group.edits.len());
-            report["edit_page"] = serde_json::json!({"group":id,"offset":offset,"total":group.edits.len(),
-                "edits":&group.edits[offset..end],"next_offset":(end < group.edits.len()).then_some(end)});
-            report.as_object_mut().unwrap().remove("groups");
+            Some((id,offset,end))
         } else {
             ensure(offset == 0 && limit.is_none(), "分页读取请指定 group")?;
+            None
+        };
+        let (_, mut report) = super::candidate_review::inspect_page(&self.workbench,page)?;
+        if page.is_some() {
+            report["edit_page"]=report["groups"][0].take();
+            report.as_object_mut().unwrap().remove("groups");
         }
         Ok(report)
     }
@@ -1220,6 +1224,7 @@ impl StudioSession {
     }
 
     pub fn dispatch(&mut self, action: Action) -> Result<Option<u32>> {
+        if let Action::SeekProbe{tick}=action { return self.probe.seek(&self.workbench,tick).map(|_|None); }
         if self.probe.listening() && !matches!(action,Action::ProbePlayback {..}) { self.probe.cancel(); }
         if self.workbench.gesture.is_some() {
             if matches!(action,Action::Stop | Action::Rewind) {

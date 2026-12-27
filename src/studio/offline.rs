@@ -226,14 +226,63 @@ fn probe_graph(
     let mut max_us = 0u128;
     let mut overruns = 0u32;
     let clock = Instant::now();
+    // 只有最后一次定位有意义。命令和回执独立原子替换，不在音频回调里读文件。
+    let mut acknowledged = 0u64;
+    let mut origin = start;
+    let timing = song.timing();
+    let mut pending: Option<(u64, u32, Instant)> = None;
+    let tolerance = device.as_ref().map_or(0.03, |d| {
+        f64::from(d.buffer_size.max(1)) / f64::from(d.sample_rate.max(1)) + 0.025
+    });
+    let mut seek = |pending: &mut Option<(u64, u32, Instant)>| -> Result<Option<u32>> {
+        // Tracktion 把定位排到下一音频块，不能把旧位置视为回跳后的进度。
+        if let Some((sequence, tick, sent)) = *pending {
+            let elapsed = sent.elapsed().as_secs_f64();
+            ensure(elapsed < 5., "隔离播放头未完成定位")?;
+            let delta = timing.seconds(engine.status().tick as u32) - timing.seconds(tick);
+            if delta >= 0. && delta <= elapsed + tolerance && elapsed >= tolerance {
+                crate::project::write_file(&folder.join("ack.json"), |f| {
+                    serde_json::to_writer(f, &sequence)?;
+                    Ok(())
+                })?;
+                acknowledged = sequence;
+                *pending = None;
+                return Ok(Some(tick));
+            }
+            return Ok(None);
+        }
+        let file = match fs::File::open(folder.join("seek.json")) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let (sequence, tick): (u64, u32) = serde_json::from_reader(file.take(128))?;
+        if sequence <= acknowledged {
+            return Ok(None);
+        }
+        ensure(tick < song.end(), "隔离播放头超出工程")?;
+        engine.seek(f64::from(tick))?;
+        *pending = Some((sequence, tick, Instant::now()));
+        Ok(None)
+    };
     if let Some(device) = device {
         // 试听只使用当前修订，独立设备由子进程持有。父进程异常消失后不继续播放。
         let mut progress = fs::File::create_new(folder.join("progress"))?;
         let mut last = start as f64;
         let mut moved = Instant::now();
         let mut heartbeat = Instant::now();
+        let mut devices_checked = Instant::now();
         loop {
             engine.pump_messages();
+            if let Some(tick) = seek(&mut pending)? {
+                origin = tick;
+                last = f64::from(tick);
+                moved = Instant::now();
+            }
+            if pending.is_some() {
+                std::thread::sleep(Duration::from_millis(12));
+                continue;
+            }
             let state = engine.status();
             ensure(
                 state.device_ready != 0,
@@ -248,6 +297,20 @@ fn probe_graph(
             }
             ensure(moved.elapsed() < Duration::from_secs(5), "隔离播放头未推进")?;
             if heartbeat.elapsed() >= Duration::from_millis(500) {
+                if devices_checked.elapsed() >= Duration::from_secs(5) {
+                    let actual = engine.devices.inspect(None)?;
+                    ensure(
+                        actual.error.is_empty()
+                            && actual.active.is_some_and(|d| {
+                                d.driver == device.driver
+                                    && d.output == device.output
+                                    && d.output_channels == device.output_channels
+                                    && d.sample_rate == device.sample_rate
+                            }),
+                        "隔离试听输出设备已变化，请确认设备后重启试听",
+                    )?;
+                    devices_checked = Instant::now();
+                }
                 writeln!(progress, "{}", state.tick)?;
                 let now = latencies()?;
                 if now != previous {
@@ -261,17 +324,14 @@ fn probe_graph(
             std::thread::sleep(Duration::from_millis(12));
         }
         engine.play(false, None)?;
-        let timing = song.timing();
-        let tolerance =
-            f64::from(device.buffer_size.max(1)) / f64::from(device.sample_rate.max(1)) + 0.025;
         ensure(
-            last > start as f64
+            last > origin as f64
                 && timing.seconds(song.end()) - timing.seconds(last as u32) <= tolerance,
             "隔离试听在工程结束前中断，请检查设备和插件",
         )?;
         serde_json::to_writer(
             fs::File::create_new(folder.join("probe.json"))?,
-            &json!({"state":"ready","audible":true,"revision":song.revision,"final_tick":last,"latencies":previous,"changes":changes,"fallback":fallback}),
+            &json!({"state":"ready","audible":true,"seek_ack":acknowledged,"revision":song.revision,"final_tick":last,"latencies":previous,"changes":changes,"fallback":fallback}),
         )?;
         return Ok(());
     }
@@ -286,6 +346,11 @@ fn probe_graph(
         max_us = max_us.max(elapsed.as_micros());
         engine.pump_messages();
         if index % 16 == 0 || index == 374 {
+            if index < 374
+                && let Some(tick) = seek(&mut pending)?
+            {
+                origin = tick;
+            }
             let now = latencies()?;
             if now != previous {
                 changes.push(json!({"block":index,"before":previous,"after":now}));
@@ -299,11 +364,11 @@ fn probe_graph(
     }
     let final_tick = engine.status().tick;
     ensure(
-        final_tick > f64::from(start),
+        final_tick > f64::from(origin),
         "播放图未推进，请检查设备和工程范围",
     )?;
     engine.play(false, None)?;
-    let reply = json!({"state":"ready","final_tick":final_tick,"revision":song.revision,"blocks":375,"frames_per_block":256,"sample_rate":48000,
+    let reply = json!({"state":"ready","seek_ack":acknowledged,"final_tick":final_tick,"revision":song.revision,"blocks":375,"frames_per_block":256,"sample_rate":48000,
         "max_left_rms":peak,"max_right_rms":right_peak,"fallback":fallback,"silent":peak==0. && right_peak==0.,"max_callback_us":max_us,"overruns":overruns,"latencies":previous,"changes":changes});
     serde_json::to_writer(fs::File::create_new(folder.join("probe.json"))?, &reply)?;
     Ok(())
@@ -341,6 +406,22 @@ impl Probe {
         self.status = json!({"state":"running","audible":audible,"revision":wb.project.revision});
         Ok(())
     }
+    pub fn seek(&mut self, wb: &Workbench, tick: u32) -> Result<()> {
+        let (worker, _) = self.worker.as_ref().ok_or("隔离播放已结束")?;
+        ensure(
+            self.status["revision"] == wb.project.revision && tick < wb.project.end(),
+            "请核对工程版本和定位范围",
+        )?;
+        let sequence = self.status["seek_sequence"].as_u64().unwrap_or(0) + 1;
+        crate::project::write_file(&worker.folder.path().join("seek.json"), |f| {
+            serde_json::to_writer(f, &(sequence, tick))?;
+            Ok(())
+        })?;
+        self.status["seek_sequence"] = json!(sequence);
+        self.status["seek_tick"] = json!(tick);
+        Ok(())
+    }
+
     pub fn cancel(&mut self) {
         if self.worker.take().is_some() {
             self.status = json!({"state":"cancelled"});
@@ -351,21 +432,35 @@ impl Probe {
     }
 
     pub fn poll(&mut self, revision: u32) {
-        if self.listening() && self.status["revision"] != revision {
+        if self.worker.is_some() && self.status["revision"] != revision {
             self.cancel();
             return;
         }
         let Some((worker, options)) = &mut self.worker else {
             return;
         };
+        if self.status["seek_sequence"] != self.status["seek_ack"]
+            && let Ok(f) = fs::File::open(worker.folder.path().join("ack.json"))
+            && let Ok(sequence) = serde_json::from_reader::<_, u64>(f.take(128))
+        {
+            self.status["seek_ack"] = json!(sequence);
+        }
         self.status = match worker.step(options).and_then(|p| {
             if p.is_some() {
                 return Ok(None);
             }
             let file = fs::File::open(worker.folder.path().join("probe.json"))?;
-            Ok(Some(serde_json::from_reader(file.take(1024 * 1024))?))
+            Ok(Some(serde_json::from_reader::<_, serde_json::Value>(
+                file.take(1024 * 1024),
+            )?))
         }) {
             Ok(None) => return,
+            Ok(Some(v))
+                if self.status["seek_sequence"].as_u64().unwrap_or(0)
+                    > v["seek_ack"].as_u64().unwrap_or(0) =>
+            {
+                json!({"state":"error","error":"隔离播放在定位生效前结束"})
+            }
             Ok(Some(v)) => v,
             Err(e) => json!({"state":"error","error":e.to_string()}),
         };

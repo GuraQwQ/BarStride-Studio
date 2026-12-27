@@ -12,6 +12,7 @@
     { id: 'assets', label: '素材与缓存' },
   ];
 
+  let seekTick=$state(0);
   let { assets, collection, packageCheck, probe, project, history, busy, cacheBusy, onAct, onMemory, error, hideTrigger = false }: {
     packageCheck:Snapshot['packageCheck']; probe:Snapshot['probe'];
     onMemory: () => void;
@@ -311,6 +312,11 @@
             <h3>隔离播放诊断</h3>
             <small>独立进程以虚拟声卡运行工程开头两秒，检查回调耗时和插件延迟。不会接管当前播放。</small>
             {#if probe?.state==='running'}
+              {#if probe.audible}
+                <label>定位 (tick)<input type="number" min="0" max={project.end-1} bind:value={seekTick}/></label>
+                <button disabled={busy || !Number.isInteger(seekTick) || seekTick<0 || seekTick>=project.end}
+                  onclick={()=>onAct({kind:'seek_probe',tick:seekTick})}>定位隔离播放头</button>
+              {/if}
               <button onclick={()=>onAct({kind:'cancel_probe'})}>{probe.audible?'停止隔离试听':'取消诊断'}</button>
             {:else}
               <button disabled={busy || cacheBusy || !project.end} onclick={()=>onAct({kind:'probe_playback',start:0})}>运行播放诊断</button>

@@ -309,8 +309,8 @@ impl Sandbox {
     pub(super) fn edit_preview(&mut self, wb: &Workbench, clip: u32, group: u32,
         ops: Vec<super::candidate::NoteOperation>) -> Result<()> {
         use super::candidate::{apply_notes, NoteOperation::*};
-        ensure(self.groups.iter().any(|g| g.id == group && g.enabled && g.clip == clip),
-            "跟随的改动组已变化，请重新选择")?;
+        let target=self.groups.iter().find(|g| g.id == group && g.enabled && g.clip == clip)
+            .ok_or("跟随的改动组已变化，请重新选择")?;
         ensure((1..=128).contains(&ops.len()), "每次可修改 1–128 个音符")?;
         apply_notes(&mut self.song.clone(), clip, ops.clone())?;
         let operations = ops.into_iter().map(|op| match op {
@@ -319,9 +319,17 @@ impl Sandbox {
             Edit { before, after } => json!({"kind":"edit","id":before.id,"pitch":after.pitch,
                 "start":after.start,"length":after.length,"velocity":after.velocity}),
         }).collect::<Vec<_>>();
-        self.execute(wb, "propose_note_batch", json!({"clip":clip,"title":"手动调整候选音符",
-            "operations":operations,"depends_on":[group]}))?;
-        Ok(())
+        let prior=(self.clip,self.anchor.clone(),self.selected_notes.clone(),self.write_scope.clone());
+        if let Some(scope)=target.write_scope.clone() {
+            self.clip=scope.clip;
+            self.anchor=scope.range.clone();
+            self.selected_notes=scope.notes.clone();
+            self.write_scope=Some(scope);
+        }
+        let result=self.execute(wb, "propose_note_batch", json!({"clip":clip,"title":"手动调整候选音符",
+            "operations":operations,"depends_on":[group]}));
+        (self.clip,self.anchor,self.selected_notes,self.write_scope)=prior;
+        result.map(|_|())
     }
 
     pub(super) fn has_variants(&self) -> bool { !self.alternatives.is_empty() }
@@ -2009,7 +2017,7 @@ fn find_note(clip: &ClipContext, id: u32) -> Result<Note> {
         .ok_or_else(|| "未找到目标音符".into())
 }
 
-fn check_static_gain(track: &Track) -> Result<()> {
+pub(super) fn check_static_gain(track: &Track) -> Result<()> {
     ensure(!track.mix_automation.iter().any(|lane| lane.target == ParamTarget::Volume),
         "该轨由音量自动化控制，请编辑曲线或先移除自动化")
 }

@@ -8,6 +8,7 @@
   import { barNumber, barSpan, barStart, clipBarCount } from '../studio';
   import type { Clip, Conversation, ConversationSummary, Entry, Section, StudioAction, Timeline, Track } from '../studio';
   import ScriptReview from './ScriptReview.svelte';
+  import TeamPanel from './TeamPanel.svelte';
   import AgentWorkflow from './AgentWorkflow.svelte';
   import PerceptionPicker from './PerceptionPicker.svelte';
   import { filterCommands, slashQuery } from './commands';
@@ -1041,6 +1042,8 @@
             <span>{conversation.listening?.length ? '正在分析试听音频…' : latestActivity || '正在思考与处理制作请求…'}</span>
           </div>
         {/if}
+        <TeamPanel {conversation} {tracks} selection={{connection: selectedConnection?.id ?? '', model: currentModelId, thinking: agentSelection.thinking || undefined}}
+          blocked={busy || running || !!otherRunning || pending || !!foreignCandidate} {onAct} />
         <AgentWorkflow selection={{connection: selectedConnection?.id ?? '', model: currentModelId, thinking: agentSelection.thinking || undefined}} plan={conversation.plan} goal={conversation.goal} pastGoals={conversation.past_goals} question={conversation.question}
           selectedClip={protectedTarget ?? clip?.id} pending={pending || Boolean(foreignCandidate)} {busy} running={running || Boolean(otherRunning)} onAct={onAct} onReview={onReview} />
         {#if conversation.recovery}

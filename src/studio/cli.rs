@@ -21,6 +21,8 @@ barstride --project <工程.bar> [--attach] [--candidate-only] [--safe-plugins]
 示例 {"op":"agent_tool","context_id":"填写当前值","name":"inspect_song_overview","args":{}}
 listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio_input:true。仅生成本地临时文件，不自动上传。
 个人音色：list_personal_presets（search、instrument、style、pitch、favorite、clip 与 start_s/end_s、offset、limit）
+  可传 phrase（MIDI 片段 ID）按实际音符覆盖率排序，检查个人库采样缺件与资源包版本。
+  poll_activity 轻量轮询任务、协作、隔离播放和导出，不返回编辑凭证。
   propose_personal_preset（track、name、instrument、style、range、favorite、preset_id，取候选轨请传 expected_candidate）
   preview_personal_preset（preset_id）返回受管试听路径。review_personal_preset（preset_id、approve）仅用户确认后写入个人库。
   载入用 propose_batch 的 propose_track_instrument，instrument 填 personal: 开头的已确认 ID。
@@ -67,6 +69,7 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
       可用 dispatch.cancel_script_replay(change_set_id) 取消，或 dispatch.stage_script_replay(preview_id) 重新暂存。
       dispatch.set_group_limits 的 limits.batch 可选 12/16/20/24，limits.candidate 可选 64/76/88/100，默认 12/64。
       propose_batch.read_set 随候选复核。错误含 error_info.code 和 recovery。每行最多 4 MiB。
+      inspect_candidate 的新增音符可用 preview_clip_id、preview_note_id 定位当次投影，切换方案或改动后请重读。
       inspect_candidate.review_windows 最多三窗，prepare_blind_review(audio_listening:true,window_index:0,level_mode:raw|loudness_matched) 仅导出本地匿名 A/B。playback 标记有效起止帧和文件相对秒数。submit_blind_review(review_id,judgment,status?)
       status 选 not_received、insufficient_evidence、indistinguishable 或 distinguishable，后两种才揭晓。自由文本未指定状态时按证据不足处理。cancel_blind_review 取消，15 分钟后过期。不会自动上传或采纳。
       插件 profile 提供类、版本、单位、枚举与映射。物理值或 choice 需 expected_profile 与 parameter_id。
@@ -82,7 +85,7 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
 归集：collect_project 默认不含会话，include_session:true 可携带。检查 collection.complete 和 skipped。
       preflight_export（spec、stems?）检查当前工程的素材、外部插件授权、音色和历史缺件，不加载新插件。读取 preflight.ready 与 issues。
       verify_package（directory）校验归集或分轨目录。restore_folder（directory）从指定素材目录按原名和 SHA-256 修复。
-      归集工程默认隔离外部插件，逐槽 restore_plugin 或 relink_plugin。probe_playback（start?）默认虚拟诊断，audible:true 使用独立进程和当前设备试听。cancel_probe 停止。
+      归集工程默认隔离外部插件，逐槽 restore_plugin 或 relink_plugin。probe_playback（start?）默认虚拟诊断，audible:true 使用独立进程和当前设备试听。seek_probe（tick）在原进程定位，poll_activity.probe.seek_ack 回报序号。cancel_probe 停止。
       安全模式可用 authorize:{track,slot,path,revision} 仅为本次诊断或试听授权一个已跳过的槽。
       analyze_long（clip、redo? 相对起止帧对）、cancel_long 从 longAnalysis 查看进度与风险。
       page_long_risks（clip、source_id、offset）按 previous_offset、next_offset 翻页，每页最多 64 条，index 是原检测序号。
@@ -154,8 +157,9 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
   set_audio_stretch（clip、beats、semitones）、clean_stretch_cache、start_stems（directory）
   retry_plugin_startup 允许下次重开再尝试全部插件，本次会话仍逐槽授权。
   arrange（edit.op=folder / fold / reorder / rename / shift / marker / remove_marker / bars），快照 project.layout
-  arrange 还支持 region_gain(clip,start,end,gain_db)、tag_media(clip,tags)、place_media(clip,track,start)
+  arrange 还支持 region_gain(clip,start,end,gain_db,linked_clips? 同步切分的其他音频片段 ID)、tag_media(clip,tags)、place_media(clip,track,start)
   save_template(track,name)、load_template(name)、delete_template(name)、midi_channel(track,channel 1..16 或 null)
+  finish_expression(clip,tick) 在片段内松开正在按下的 CC64/66/67 并复位弯音。
   articulation(clip,tick 片段内位置,name,bank:[MSB,LSB,Program])，三值均 0..127
   write_automation（track、target.kind=volume|pan|send|plugin、mode=touch|latch、value 为 dB 或声像整数、release?）
   send 填 bus，plugin 填 parameter 和可选 effect_id，插件 value 为 0..1000000
@@ -234,6 +238,11 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
   agent_control（operation.op：set_perception_assist、compact、answer、plan_revise、plan_approve、plan_execute、
     goal_start、goal_pause、goal_resume、goal_redo_part、goal_steer、goal_review、goal_cancel、connection、auth_open、auth_reply、connection_cancel）
     全工程或限定小节计划可提交 audio_plan 里程碑，参数同 propose_audio_plan。冲突查看 resume_milestone。
+    team_start {plan:{revision,prompt,first_bar,last_bar,parts:[{clip,role,notes?}],selection,token_budget,cost_budget_usd?}} 在 1–4 条不同轨并行制作。
+    role 为 melody/chords/bass/drums（空白范围，notes 可传相对窗口的 [start,length,pitch,velocity] 列表）或 mix（整轨静态增益）。
+    conversation.team 给出独立复核与用量。team_resume {id,redo?,selection?,token_budget?,cost_budget_usd?} 可重做从 0 起的成员。
+    team_resume 默认沿用原连接。clear_cost_budget:true 显式解除费用上限，保留未知费用。team_restore {id} 恢复重做前已复核版本。
+    team_cancel {id} 放弃，team_stage {id} 仅送入待审候选。
     goal_start 和 goal_resume 可传 one_step:true 完成下一里程碑后暂停，goal_resume 可用 selection:{connection,model,thinking?} 明确换连接和模型。attempts[].peak_window 为最高实测总混窗 [起点,终点,dBTP]。
     goal_start 和 goal_resume 可传累计 render_budget；goal_steer 可传 guidance 或 protect_clip。
     goal_resume 可传 checkpoint 和 arrangement_style（sustained、syncopated 或 arpeggiated），从存档继续另一版编曲。

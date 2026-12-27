@@ -51,6 +51,7 @@ node .\examples\demo-project\create.mjs
 
 选中 Hook，试着输入“在第 8 小节末尾加一个弱起音，其他轨道不变”。逐组查看候选。若手工修改了候选依赖的内容，应用前会重新校验。
 
+- 在制作对话中打开“多 Agent 协作”，按轨分配写谱或整轨增益任务。可单独重做、恢复上一复核版，合并到候选后仍需试听确认。
 - [Agent 指南](docs/agent.md)介绍制作计划、存档与受限音乐脚本。应用内置[制作技能](agent/skills)。
 - 外部工具可用 [JSONL CLI](docs/cli.md) 查询 `capabilities` 并提交候选。同一工程由一个工作台持有。
 - [音频辅助感知](docs/audio-perception.md)使用本地测量。直接听音需要明确授权，并选择支持音频输入的[模型提供商](docs/model-providers.md)。关闭听音后，远程请求仍可能发送文本和音乐上下文，请先查看[隐私说明](docs/privacy.md)。

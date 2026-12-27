@@ -1106,6 +1106,11 @@ impl Workbench {
         &self,
         candidate: &Candidate,
     ) -> (Vec<GroupProjection>, Result<Song>) {
+        self.trace_projection(candidate, |_,_,_,_|{})
+    }
+
+    pub(super) fn trace_projection(&self, candidate: &Candidate, mut allocated:impl FnMut(u32,u32,&Song,Range<u32>))
+        -> (Vec<GroupProjection>, Result<Song>) {
         let mut song = self.project.clone();
         let mut available = Vec::new();
         let mut audio_hashes = BTreeMap::new();
@@ -1154,6 +1159,7 @@ impl Workbench {
                 if source.humming.is_some() && let Some((_, clip)) = created {
                     performances.push((source, clip));
                 }
+                allocated(group.id, created.map_or(group.clip, |(_,id)| id), &pending, song.next_id..pending.next_id);
                 allocations.insert(group.id, song.next_id..pending.next_id);
                 available.push(group.id);
                 song = pending;

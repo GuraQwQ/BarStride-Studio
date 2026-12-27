@@ -297,11 +297,18 @@ pub(in crate::studio) struct MixJob {
     pub(in crate::studio) render_stats: (u64, u64),
     revision: u32,
     review: Option<String>,
-    result: Receiver<(std::result::Result<serde_json::Value, String>, (u64, u64))>,
+    pub(in crate::studio) measured_stamp: Option<String>,
+    result: Receiver<(std::result::Result<serde_json::Value, String>, (u64, u64), Option<String>)>,
     _cancel: mpsc::Sender<()>,
 }
 
 impl MixJob {
+    pub(in crate::studio) fn team_stamp(wb:&Workbench)->Result<String>{
+        let files=dependencies([&wb.project],&wb.path.with_extension("barstride-audio"),&wb.engine.factory_folder);
+        let (_guard,stop)=mpsc::channel();
+        Ok(format!("{:x?}",fingerprint(&files,&stop)?))
+    }
+
     pub(in crate::studio) fn start(
         wb: &Workbench,
         song: Song,
@@ -325,11 +332,13 @@ impl MixJob {
         let (cancel, stop) = mpsc::channel();
         std::thread::Builder::new().name("mix-measurement".into()).spawn(move || {
             let mut stats = (0, 0);
+            let mut stamp=None;
             let mut run = || -> Result<serde_json::Value> {
                 let started = Instant::now();
                 let before = fingerprint(&files, &stop)?;
                 let (_, bytes) = Worker::start_bytes(&assets, &side)?.finish_counted(started, &stop, &mut stats)?;
                 ensure(fingerprint(&files, &stop)? == before, "测量期间外部依赖已变化，请重试")?;
+                stamp=Some(format!("{before:x?}"));
                 let mut data: serde_json::Value = serde_json::from_slice(&bytes)?;
                 if let Some(evidence) = data.get_mut("evidence") {
                     evidence["candidate_version"] = serde_json::json!(version);
@@ -339,18 +348,19 @@ impl MixJob {
                 }
                 Ok(data)
             };
-            let _ = send.send((run().map_err(|e| e.to_string()), stats));
+            let _ = send.send((run().map_err(|e| e.to_string()), stats, stamp));
         })?;
-        Ok(Self { revision: wb.project.revision, review, plan, windows, reads: vec![], render_stats: (0, 0), result, _cancel: cancel })
+        Ok(Self { revision: wb.project.revision, review, plan, windows, reads: vec![], render_stats: (0, 0), measured_stamp:None, result, _cancel: cancel })
     }
 
     pub(in crate::studio) fn poll(&mut self, wb: &Workbench) -> Option<Result<serde_json::Value>> {
-        let (result, stats) = match self.result.try_recv() {
+        let (result, stats, stamp) = match self.result.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => return Some(Err("混音测量任务中断".into())),
         };
         self.render_stats = stats;
+        self.measured_stamp=stamp;
         Some((|| {
             if wb.project.revision != self.revision || wb.review_id()? != self.review {
                 return Err(crate::studio::tool_contract::fault("STALE_CONTEXT", "snapshot", "测量期间工程或候选已变化，请刷新"));

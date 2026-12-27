@@ -1,5 +1,9 @@
 # Instruments and resource packs
 
+## Match a personal preset to a MIDI phrase
+
+Pass a MIDI clip as `phrase` to `list_personal_presets`. Results prioritize note coverage, including repeated notes and sample-pad velocity layers. Check `unavailable_pads` and `pack_changed` before loading. Range coverage estimates playability. It cannot guarantee that the timbre suits the arrangement.
+
 Open **Downloads** from the application menu. The core includes synth voices, a drum kit, upright piano, finger bass, classical guitar and acoustic drums. Optional downloads use the [pack catalog](../assets/instruments/packs.json).
 
 | Pack ID | Includes |

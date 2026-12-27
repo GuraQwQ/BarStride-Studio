@@ -1,5 +1,9 @@
 # Project data and privacy
 
+## Team requests
+
+A team member receives the shared music brief and assigned part information. The read-only reviewer receives the combined note data, including imported notes, plus local meter readings. Team requests do not include chat history, other members’ reasoning, raw audio or general editing tools. Choosing a different connection for a retry sends that step’s input to the new provider. Completed parts, review notes and usage records persist in the project’s conversation file. Usage may be incomplete if the connection closes early.
+
 | Location | What may be present |
 | --- | --- |
 | `*.bar` | Notes, arrangements, project history, memory, routing, plugin references and saved plugin state |

@@ -597,6 +597,11 @@ impl Publication {
 }
 
 impl ExportJob {
+    pub(super) fn activity(&self)->serde_json::Value{
+        serde_json::json!({"running":self.running,"progress":self.progress,"revision":self.revision,"error":self.error,
+            "rendered_files":self.rendered_files,"reused_files":self.reused_files,"input_files":self.input_files})
+    }
+
     pub(super) fn export_wav(wb: &Workbench, output: &Path) -> Result<()> {
         Workbench::validate_wav_output(output)?;
         let mut job = Self::start(wb, output.to_owned(), RenderSpec::default(), false, true, None, None)?;

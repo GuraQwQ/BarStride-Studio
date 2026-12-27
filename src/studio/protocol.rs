@@ -40,6 +40,7 @@ enum Request {
         request: BatchRequest,
     },
     Snapshot,
+    PollActivity,
     Transport,
     History,
     InspectSong { page: Option<OverviewQuery> },
@@ -255,6 +256,7 @@ fn execute(session: &mut StudioSession, request: Request, compact: bool, target:
             }
             Ok(data)
         }
+        Request::PollActivity => Ok(session.activity()),
         Request::Snapshot if compact => session.cli_context(None),
         Request::Snapshot => Ok(session.snapshot()),
         Request::Transport => Ok(serde_json::to_value(session.transport())?),
@@ -388,7 +390,7 @@ fn validate_preview_path(path: &Path) -> Result<()> {
 
 // 受限管道只开放明确列出的查询和候选命令。新增命令默认不开放。
 fn permitted(name:&str)->bool {
-    matches!(name,"agent_tool"|"capabilities"|"snapshot"|"transport"|"history"|"inspect_song"|"inspect_clip"|"inspect_resources"|"inspect_music_blocks"|"inspect_plugin_parameters"|"inspect_routing"|"inspect_candidate"|"inspect_assets"|"inspect_arrangement"|"time_map"|"analyze_harmony"|"analyze_section_harmony"|"find_motif"|"list_instruments"|"list_surge_patches"|"list_personal_presets"|"preview_personal_preset"|"match_timbre"|"search_audio"|"analyze_transcription"|"check_audio_hypotheses"|"verify_transcription"|"compare_transcription"|"analyze_excerpt"|"analyze_mix"|"propose_batch"|"propose_studio_pass"|"propose_personal_preset"|"dispatch.propose_batch"|"dispatch.restore_candidate"|"quit")
+    matches!(name,"agent_tool"|"capabilities"|"snapshot"|"transport"|"history"|"inspect_song"|"inspect_clip"|"inspect_resources"|"poll_activity"|"inspect_music_blocks"|"inspect_plugin_parameters"|"inspect_routing"|"inspect_candidate"|"inspect_assets"|"inspect_arrangement"|"time_map"|"analyze_harmony"|"analyze_section_harmony"|"find_motif"|"list_instruments"|"list_surge_patches"|"list_personal_presets"|"preview_personal_preset"|"match_timbre"|"search_audio"|"analyze_transcription"|"check_audio_hypotheses"|"verify_transcription"|"compare_transcription"|"analyze_excerpt"|"analyze_mix"|"propose_batch"|"propose_studio_pass"|"propose_personal_preset"|"dispatch.propose_batch"|"dispatch.restore_candidate"|"quit")
 }
 fn authorize(input:&Value)->Result<()> {
     let op=input["op"].as_str().unwrap_or_default();

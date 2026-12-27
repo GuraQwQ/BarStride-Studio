@@ -35,16 +35,54 @@ impl ReviewTarget {
 }
 
 pub(super) fn inspect(workbench: &Workbench) -> Result<(ReviewTarget, Value)> {
+    inspect_page(workbench, None)
+}
+
+pub(super) fn inspect_page(workbench: &Workbench, page: Option<(u32,usize,usize)>) -> Result<(ReviewTarget, Value)> {
     let target = ReviewTarget::current(workbench)?;
     let candidate = workbench.candidate.as_ref().ok_or("没有可复核的候选")?;
-    let (statuses, preview) = workbench.project_candidate(candidate);
+    // 在后续分组改音或删音之前，按真实分配顺序保存本组新增音符的标识。
+    let mut allocations = std::collections::HashMap::new();
+    let (statuses, preview) = workbench.trace_projection(candidate, |id,clip,song,range| {
+        if !range.is_empty() && page.is_none_or(|(group,_,_)|group==id)
+            && let Some((_,c))=song.clip(clip) {
+            let mut notes:Vec<_>=song.pattern(c).notes.iter().filter(|n|range.contains(&n.id)).copied().collect();
+            notes.sort_by_key(|n|n.id);
+            allocations.insert(id,(clip,notes));
+        }
+    });
     let project = &workbench.project;
-    let group_rows = candidate.groups.iter().zip(statuses).map(|(group, status)| {
+    let group_rows = candidate.groups.iter().zip(statuses)
+        .filter(|(g,_)| page.is_none_or(|(id,_,_)|g.id==id)).map(|(group, status)| {
+        let (_,offset,end) = page.unwrap_or((group.id,0,group.edits.len().min(16)));
+        let allocation=allocations.get(&group.id);
+        let mut inserted=group.edits[..offset].iter().filter(|edit|edit.before.is_none()).count();
+        let live=allocation.and_then(|(clip,notes)|{
+            let song=preview.as_ref().ok()?;
+            let (_,c)=song.clip(*clip)?;
+            let ids=song.pattern(c).notes.iter().map(|n|n.id).collect::<std::collections::HashSet<_>>();
+            Some((clip,notes,ids))
+        });
+        let edits=group.edits[offset..end].iter().map(|edit|{
+            let mut row=json!(edit);
+            if edit.before.is_none() {
+                if let Some((clip,notes,ids))=&live && let Some(n)=notes.get(inserted)
+                    && ids.contains(&n.id) && *n==(super::song::Note{id:n.id,..edit.after}) {
+                    row["preview_note_id"]=json!(n.id);
+                    row["preview_clip_id"]=json!(clip);
+                }
+                inserted+=1;
+            }
+            row
+        }).collect::<Vec<_>>();
+        if page.is_some() {return json!({"group":group.id,"offset":offset,"total":group.edits.len(),
+            "edits":edits,"next_offset":(end<group.edits.len()).then_some(end)});}
+
         let span = group.range();
         let section = group.section_id().and_then(|id| project.section(id).ok());
         let insertions = group.edits.iter().filter(|edit| edit.before.is_none()).count();
         let deletions = group.edits.iter().filter(|edit| edit.deleted).count();
-        let edits = group.edits.iter().filter(|edit| edit.before.is_some() && !edit.deleted).count();
+        let edit_count = group.edits.iter().filter(|edit| edit.before.is_some() && !edit.deleted).count();
         let mixes = group.mixes();
         let mut details = group.details();
         if group.calibration_windows.is_empty() {
@@ -56,8 +94,8 @@ pub(super) fn inspect(workbench: &Workbench) -> Result<(ReviewTarget, Value)> {
             "start_tick":span.start, "end_tick":span.end, "clip_start_tick":group.clip_start,
             "locked":group.clip != 0 && project.clip_agent_locked(group.clip), "section":section,
             "transcription":super::transcription::summary(group), "tone_evidence":group.tone,
-            "note_counts": {"insertions":insertions, "deletions":deletions, "edits":edits},
-            "edits":group.edits.iter().take(16).collect::<Vec<_>>(),
+            "note_counts": {"insertions":insertions, "deletions":deletions, "edits":edit_count},
+            "edits":edits,
             "edits_truncated":group.edits.len() > 16,
             "details":details,
             "mix_before":mixes.map(|pair| pair.0), "mix_after":mixes.map(|pair| pair.1),

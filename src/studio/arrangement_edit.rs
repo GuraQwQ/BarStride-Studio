@@ -127,8 +127,11 @@ pub enum Edit {
         name: String,
         bank: [u8; 3],
     },
+    FinishExpression { clip: u32, tick: u32 },
     RegionGain {
         clip: u32,
+        #[serde(default)]
+        linked_clips: Vec<u32>,
         start: u32,
         end: u32,
         gain_db: f64,
@@ -534,56 +537,38 @@ impl Workbench {
                 events.sort_by_key(|e| e.tick);
                 "插入 MIDI 演奏法"
             }
-            RegionGain {
-                clip,
-                start,
-                end,
-                gain_db,
-            } => {
-                let (track, source) = draft.audio_clip(clip).ok_or("未找到音频片段")?;
-                let first = source.start;
-                let last = first + source.length(&draft.timing()) as u32;
-                ensure(
-                    track.frozen.is_none()
-                        && first <= start
-                        && start < end
-                        && end <= last
-                        && (-100.0..=24.0).contains(&gain_db),
-                    "请检查冻结状态、增益和选区",
-                )?;
-                let gain_centidb = (gain_db * 100.0).round() as i32;
-                if source.gain_centidb == gain_centidb {
-                    return Ok(Some(clip));
+            FinishExpression {clip,tick} => {
+                use super::song::{MidiControlEvent, MidiController::{Cc,PitchBend}};
+                let (track,c) = draft.clip(clip).ok_or("未找到 MIDI 片段")?;
+                let pattern = draft.pattern(c);
+                ensure(track.frozen.is_none() && tick < pattern.length, "请检查冻结状态和片段内位置")?;
+                let absolute=c.start+tick;
+                let mut resets = Vec::new();
+                for (controller,neutral) in [(Cc(64),0),(Cc(66),0),(Cc(67),0),(PitchBend,8192)] {
+                    if let Some((when,last)) = track.clips.iter().flat_map(|part| {
+                        draft.pattern(part).midi_controls.iter().map(move|e|(part.start+e.tick,e))
+                    }).filter(|(when,e)|e.controller==controller && *when<=absolute).max_by_key(|(when,_)|*when)
+                        && if controller==PitchBend {last.value!=neutral} else {last.value>=64} {
+                        ensure(when<absolute, "收束点上已有控制事件，请移到下一个 tick")?;
+                        resets.push(MidiControlEvent{tick,controller,value:neutral});
+                    }
                 }
-                let timing = draft.timing();
-                for at in [start, end].into_iter().filter(|&t| first < t && t < last) {
-                    let mut part = source.clone();
-                    part.fade_out_ms = Default::default();
-                    part.trim(first, at, &timing)?;
-                    let mut tail = source.clone();
-                    tail.fade_in_ms = Default::default();
-                    tail.trim(at, last, &timing)?;
-                    ensure(
-                        part.fade_in_ms == source.fade_in_ms
-                            && tail.fade_out_ms == source.fade_out_ms,
-                        "请把增益选区边缘移出淡入或淡出段",
-                    )?;
+                ensure(!resets.is_empty(), "此处无需松开踏板或复位弯音")?;
+                let events=&mut draft.editable_pattern(clip)?.midi_controls;
+                events.extend(resets);
+                events.sort_by_key(|e|e.tick);
+                "收束踏板与弯音"
+            }
+            RegionGain { clip, linked_clips, start, end, gain_db } => {
+                let mut selected = HashSet::new();
+                let mut changed=false;
+                for id in std::iter::once(clip).chain(linked_clips) {
+                    ensure(selected.insert(id), "请勿重复选择同一音频片段")?;
+                    let region = region_gain(&mut draft, id, start, end, gain_db)?;
+                    changed |= region.is_some();
+                    if id==clip {created=Some(region.unwrap_or(id));}
                 }
-                if end < last {
-                    draft.apply(Change::SplitAudioClip { clip, at: end })?;
-                }
-                let region = if first < start {
-                    draft
-                        .apply(Change::SplitAudioClip { clip, at: start })?
-                        .ok_or("无法分离选区")?
-                } else {
-                    clip
-                };
-                draft.apply(Change::SetAudioClipGain {
-                    clip: region,
-                    gain_centidb,
-                })?;
-                created = Some(region);
+                if !changed {return Ok(created);}
                 "设置选区增益"
             }
             Shift { clips, ticks } => {
@@ -635,6 +620,53 @@ impl Workbench {
         }
         Ok(created)
     }
+}
+
+fn region_gain(draft: &mut Song, clip: u32, start: u32, end: u32, gain_db: f64) -> Result<Option<u32>> {
+    let (track, source) = draft.audio_clip(clip).ok_or("未找到音频片段")?;
+    let first = source.start;
+    let last = first + source.length(&draft.timing()) as u32;
+    ensure(
+        track.frozen.is_none()
+            && first <= start
+            && start < end
+            && end <= last
+            && (-100.0..=24.0).contains(&gain_db),
+        "请检查冻结状态、增益和选区",
+    )?;
+    let gain_centidb = (gain_db * 100.0).round() as i32;
+    if source.gain_centidb == gain_centidb {
+        return Ok(None);
+    }
+    let timing = draft.timing();
+    for at in [start, end].into_iter().filter(|&t| first < t && t < last) {
+        let mut part = source.clone();
+        part.fade_out_ms = Default::default();
+        part.trim(first, at, &timing)?;
+        let mut tail = source.clone();
+        tail.fade_in_ms = Default::default();
+        tail.trim(at, last, &timing)?;
+        ensure(
+            part.fade_in_ms == source.fade_in_ms
+                && tail.fade_out_ms == source.fade_out_ms,
+            "请把增益选区边缘移出淡入或淡出段",
+        )?;
+    }
+    if end < last {
+        draft.apply(Change::SplitAudioClip { clip, at: end })?;
+    }
+    let region = if first < start {
+        draft
+            .apply(Change::SplitAudioClip { clip, at: start })?
+            .ok_or("无法分离选区")?
+    } else {
+        clip
+    };
+    draft.apply(Change::SetAudioClipGain {
+        clip: region,
+        gain_centidb,
+    })?;
+    Ok(Some(region))
 }
 
 pub(super) fn comp_stamp(song: &Song, track: u32, segments: &[TakeSegment]) -> Result<String> {

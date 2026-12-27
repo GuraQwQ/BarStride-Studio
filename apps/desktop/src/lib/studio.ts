@@ -251,6 +251,15 @@ export interface Conversation {
   candidate_review?: { target: { revision: number; candidate_version: string }; task_id: number | null; text: string; fresh: boolean; evidence?: ReviewEvidence | null } | null;
   context?: { compactions: number; has_history: boolean; summary?: string | null; sources?: unknown };
   plan?: AgentPlan | null;
+  team?: {
+    id: string; status: 'running' | 'paused' | 'ready' | 'staged' | 'cancelled'; error: string | null;
+    selection:{connection:string|null;model:string|null}; can_restore:boolean; cost_budget_usd:number|null;
+    prompt: string; first_bar:number; last_bar:number; tokens_used:number; token_budget:number;
+    cost_unknown:number; cost_usd:number|null; known_cost_usd:number; renders:number;
+    parts: (import('./agent/controls').TeamPart & {summary:string|null; notes:number|null; db:number|null})[];
+    review: {summary:string; revise:boolean} | null;
+    meter: {first_bar:number; last_bar:number; track_gains:{track:number;before_db:number;after_db:number;delta_db:number}[]; true_peak_dbtp:number|null; integrated_lufs:number|null} | null;
+  } | null;
   goal?: AgentGoal | null;
   past_goals?: AgentGoal[];
   project_quota?: {tasks:number|null; tokens:number|null; tasks_used:number; tokens_used:number};
@@ -352,7 +361,7 @@ export interface Snapshot {
     runtime_slots:{track:number;slot:number}[]} | null;
   packageCheck:{directory?:string;kind?:string;complete:boolean;checked?:number;issues?:{path:string;status:string}[];restored?:string[];unresolved?:{id:string;reason:string}[];plugins?:{name:string;track:number;slot:number}[];resource_packs?:string[]}|null;
   loopback:{tick:number;spread_frames:number|null;inputs:{track:number;clip:number;channel:number;delta_frames:number|null}[]}|null;
-  probe:{state:string;audible?:boolean;revision?:number;max_callback_us?:number;overruns?:number;changes?:unknown[];silent?:boolean;fallback?:unknown[];error?:string}|null;
+  probe:{state:string;audible?:boolean;seek_sequence?:number;seek_ack?:number;revision?:number;max_callback_us?:number;overruns?:number;changes?:unknown[];silent?:boolean;fallback?:unknown[];error?:string}|null;
   collection: { plugins?:{name:string;track:number;slot:number}[];resource_packs?:string[];complete: boolean; skipped: { path: string; status: 'missing' | 'mismatch' | 'unreadable' }[]; copied: number; session_included: boolean } | null;
   differenceJob: { mode: 'raw' | 'enhanced'; levels: { peak_dbfs: number; rms_dbfs: number; audition_gain_db: number } | null; running: boolean; autoplay: boolean; cached: boolean; renders: number; hits: number; error: string | null };
   stretchError?: string | null;
@@ -448,6 +457,7 @@ export type StudioAction =
   | {kind:'start_candidate_preview';path:string;revision:number;review_id:string;spec:RenderSpec}
   | {kind:'verify_package'|'restore_folder';directory:string}
   | {kind:'deliver_goal';revision:number;review_id:string;directory:string;spec:RenderSpec}
+  | {kind:'seek_probe';tick:number}
   | {kind:'probe_playback';start:number;audible?:boolean;authorize?:{track:number;slot:number;path:string;revision:number}}
   | {kind:'measure_loopback';clips:number[];tick:number;threshold?:number}
   | {kind:'cancel_probe'|'retry_capture'|'cancel_long'}
@@ -470,7 +480,8 @@ export type StudioAction =
       | {op:'tag_media'; clip:number; tags:string[]} | {op:'place_media';clip:number;track:number;start:number}
       | {op:'save_template';track:number;name:string} | {op:'load_template'|'delete_template';name:string;template?:unknown} | {op:'import_articulations';track:number;entries:Record<string,number[]>}
       | {op:'midi_channel'; track:number; channel:number|null} | {op:'articulation';clip:number;tick:number;name:string;bank:[number,number,number]}
-      | {op:'region_gain'; clip:number; start:number; end:number; gain_db:number}
+      | {op:'finish_expression'; clip:number; tick:number}
+      | {op:'region_gain'; clip:number; linked_clips?:number[]; start:number; end:number; gain_db:number}
       | {op:'bars'; action:'insert'|'delete'|'move'|'copy'|'replace'; first_bar:number;last_bar:number;before_bar?:number}
       | {op:'shift'; clips:number[]; ticks:number} | {op:'marker'; name:string; start:number; end:number|null}
       | {op:'remove_marker'; id:number} }

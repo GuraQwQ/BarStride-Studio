@@ -179,10 +179,15 @@ impl Settings {
 }
 
 impl Conversation {
+    pub(in crate::studio) fn team_view(&self) -> Option<Value> {
+        self.transcript.team.as_ref().map(team::Team::view)
+    }
+
     pub(in crate::studio) fn workflow_view(&self) -> Value {
         let context = &self.transcript.context;
         json!({
             "usage": self.transcript.usage,
+            "team": self.team_view(),
             "listening": self.running.as_ref().map(|run| run.listening.as_slice()).unwrap_or_default(),
             "trace": self.transcript.trace,
             "context": {"compactions": self.transcript.compactions, "has_history": !context.is_null(),
@@ -200,6 +205,10 @@ impl Conversation {
             | Control::AuthOpen { .. } | Control::ThreadCreate { .. } | Control::ThreadSelect { .. }
             | Control::ThreadRename { .. } | Control::ThreadPin { .. } | Control::ThreadDelete { .. } => {
                 unreachable!("工程会话管理器已处理此动作")
+            }
+            op @ (Control::TeamStart { .. } | Control::TeamStage { .. } | Control::TeamRestore { .. } | Control::TeamResume { .. } | Control::TeamCancel { .. }) => {
+                if !matches!(op, Control::TeamCancel { .. }) { self.require_goal_slot(workbench)?; }
+                self.team_control(workbench, op)
             }
             Control::Answer { id, answer } => {
                 ensure(valid_text(&answer, 4000), "请输入有效回答")?;
@@ -501,6 +510,7 @@ impl Conversation {
             let mut store=self.store.borrow_mut();
             store.quota.tokens_used=store.quota.tokens_used.saturating_add(amount);
         }
+        if let Some(t)=self.transcript.team.as_mut() {t.record_usage(task,amount,&data);}
         if let Some(goal_id) = self.trace_mut(task).and_then(|trace| trace.goal_id) {
             data["goal_id"] = json!(goal_id);
             let transcript = &mut *self.transcript;
@@ -572,7 +582,7 @@ impl Conversation {
         cost_budget_usd: Option<f64>,
         arrangement_style: Option<ArrangementStyle>,
     ) -> Result<()> {
-        ensure(!self.is_running() && self.stopping.is_none(), "请等待当前任务结束")?;
+        ensure(!self.is_running() && self.stopping.is_empty(), "请等待当前任务结束")?;
         if let Some(chosen) = &selection {
             ensure(chosen.connection.as_ref().is_some_and(|id| valid_text(id, 256))
                 && chosen.model.as_ref().is_some_and(|id| valid_text(id, 256))
@@ -741,7 +751,7 @@ impl Conversation {
     }
 
     pub fn advance_goal(&mut self, workbench: &mut Workbench) {
-        if !self.goal_running() || workbench.recording.is_some() || self.stopping.is_some() {
+        if !self.goal_running() || workbench.recording.is_some() || !self.stopping.is_empty() {
             return;
         }
         let result = (|| {
@@ -767,10 +777,16 @@ impl Conversation {
                 "name":group.title,"range":group.range(),"notes":group.edits.len(),
                 "details":group.details(),"mix":group.mixes(),"transcription":crate::studio::transcription::summary(group),
             })).collect();
+            use crate::studio::agent_workflow::MilestoneAction;
+            let verification = match milestone.action {
+                MilestoneAction::Reconstruction => "用 compare_transcription（source=candidate、measure_tracks=false）在 30 秒内对照参考与工作副本，报告差异和待修正小节。",
+                MilestoneAction::TrackMix => "先对照混音前后数据核验指定参数。只有验收标准需要声音证据时才用 analyze_mix（source=original，含预卷最多 30 秒）测量工作副本。电平不能证明声像是否正确。",
+                _ => "按验收标准需要可用 analyze_mix 测量工作副本（source=original，含预卷最多 30 秒），记录范围及实际读数。",
+            };
             let prior = goal.active.and_then(|id| goal.checkpoint(id))
                 .map_or("", |step| step.evidence.as_str());
             let prompt = format!(
-                "上一步存档的复核记录（仅供参考，需按当前工作副本重新核对）：{prior}。核对 Goal《{}》的里程碑「{}」。已批准参数：{}。验收标准：{}。用户更新的审查目标：{}。本 Goal 保护的片段：{:?}。已排除的改动组：{:?}。工作副本已通过本地校验，未提交。累计改动组：{}。按验收标准需要可用 analyze_mix 测量工作副本（source=original），记录范围及实际读数。复刻步骤用 compare_transcription（source=candidate、measure_tracks=false）在 30 秒内对照参考与工作副本，报告差异和待修正小节。用中文简述新改动和仍需听审的内容，不要改动或声称已经听过。",
+                "上一步存档的复核记录（仅供参考，需按当前工作副本重新核对）：{prior}。核对 Goal《{}》的里程碑「{}」。已批准参数：{}。验收标准：{}。用户更新的审查目标：{}。本 Goal 保护的片段：{:?}。已排除的改动组：{:?}。工作副本已通过本地校验，未提交。累计改动组：{}。{verification}用中文简述新改动和仍需听审的内容，不要改动或声称已经听过。",
                 goal.plan.spec.title,
                 milestone.title,
                 serde_json::to_string(milestone)?,
@@ -782,6 +798,7 @@ impl Conversation {
             );
             let options = RunOptions {
                 mode: Mode::Goal,
+                goal_action: Some(milestone.action),
                 model: goal.plan.model.clone(),
                 ..RunOptions::default()
             };

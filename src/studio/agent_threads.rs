@@ -340,7 +340,7 @@ impl Conversations {
         let active = self.active_id();
         ensure(
             self.sessions.iter().all(|thread| {
-                thread.stopping.is_none() && (thread.id == active || !(thread.is_running() || thread.goal_running()))
+                thread.stopping.is_empty() && (thread.id == active || !(thread.is_running() || thread.goal_running()))
             }),
             "另一个制作对话正在运行，请等待或切回该对话",
         )
@@ -456,7 +456,7 @@ impl Conversations {
     pub fn control(&mut self, workbench: &mut Workbench, operation: Control) -> Result<()> {
         match operation {
             Control::ProjectQuota{tasks,tokens,reset}=>{
-                ensure(!self.load_failed && !self.busy() && self.sessions.iter().all(|t| t.stopping.is_none()),"请等当前任务结束并确认会话可保存")?;
+                ensure(!self.load_failed && !self.busy() && self.sessions.iter().all(|t| t.stopping.is_empty()),"请等当前任务结束并确认会话可保存")?;
                 ensure(tasks != Some(0) && tokens != Some(0),"请输入正整数配额或留空")?;
                 let mut next = self.store.borrow().clone();
                 if reset { next.quota=Quota::default(); }
@@ -499,6 +499,7 @@ impl Conversations {
                     Control::Compact
                         | Control::PlanRevise { .. }
                         | Control::PlanExecute { .. }
+                        | Control::TeamStart { .. } | Control::TeamResume { .. } | Control::TeamStage { .. } | Control::TeamRestore { .. }
                         | Control::GoalStart { .. }
                         | Control::GoalResume { .. }
                         | Control::GoalRedoPart { .. }
@@ -548,7 +549,7 @@ impl Conversations {
                 let index = next.position(&id)?;
                 let thread = &self.sessions[index];
                 ensure(
-                    !thread.is_running() && !thread.goal_running() && thread.stopping.is_none(),
+                    !thread.is_running() && !thread.goal_running() && thread.stopping.is_empty(),
                     "请先停止这个对话中的制作任务",
                 )?;
                 if next.active_id == id {

@@ -118,7 +118,7 @@ fn access(command: &str) -> &'static str {
         | "dispatch.start_stems"
         | "dispatch.collect_project" => "output",
         "dispatch.preflight_export" | "dispatch.verify_package" | "dispatch.measure_loopback" | "dispatch.get_plugin_parameters" | "dispatch.audio_devices" => "read",
-        "dispatch.probe_playback" | "dispatch.cancel_probe" | "dispatch.cancel_long" | "dispatch.analyze_long" | "dispatch.page_long_risks" | "dispatch.retry_capture"
+        "dispatch.probe_playback" | "dispatch.seek_probe" | "dispatch.cancel_probe" | "dispatch.cancel_long" | "dispatch.analyze_long" | "dispatch.page_long_risks" | "dispatch.retry_capture"
         | "dispatch.set_memory_enabled"
         | "dispatch.set_group_limits"
         | "dispatch.preview_take"
@@ -238,6 +238,7 @@ fn contract(name: &str, access: &str) -> Value {
         _ => ("project", 0, None),
     };
     let dependencies = match name {
+        "poll_activity" => vec!["revision","active_thread","busy","task","team","probe","export"],
         "agent_tool" => vec!["context_id","name","args"],
         "dispatch.replay_music_script" | "dispatch.cancel_script_replay" => vec!["change_set_id"],
         "dispatch.stage_script_replay" => vec!["preview_id"],

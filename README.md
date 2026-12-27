@@ -45,6 +45,8 @@ Press **Ctrl+,** and choose **English** in the first language menu. Select **Res
 
 ## Work with the Agent
 
+Use a [production team](docs/agent.md) to write parts on separate MIDI tracks, adjust track gain and check the combined score. Retry one part or restore the last reviewed version before staging.
+
 ![Agent workspace with the Night Keys overview, a restore link, a scoped composer and a one-line example below it.](docs/screenshots/agent-en.png)
 
 A new chat opens with a project overview and one example below the input. Enable starter cards under **Settings → Agent** for more ideas. Asynchronous questions and predictive input are off by default. Notifications are on. When prediction is enabled, press **Tab** to fill the draft or **Esc** to dismiss the suggestion.

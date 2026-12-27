@@ -106,7 +106,7 @@ function instrumentCatalog(data) {
   return { ...data, builtins, macroSets };
 }
 
-function toolsFor(task, mode, listening, project) {
+function toolsFor(task, mode, listening, project, goalAction) {
   const scope = object({
     kind: choice("project", "mix", "timeline", "routing", "assets", "master", "track", "clip", "pattern", "section", "parameter"),
     track: integer, clip: integer, start: integer, end: integer, pattern: integer, section: integer,
@@ -150,7 +150,7 @@ function toolsFor(task, mode, listening, project) {
       clip_offset: optionalIndex, clip_limit: { ...optionalId, maximum: 32 },
     })),
     onDemand("list_surge_patches", "检索 Surge XT 预设", "list_instruments 返回 surge 时可用。按多个英文词匹配音色名与类别，如 Plucks、Keys、Basses、Pads。将 patches 中的完整 ID 交给 propose_track_instrument，换音色后按名称查真实参数。", object({search:text,offset:optionalIndex,limit:{...integer,minimum:1,maximum:64}},["search"])),
-    tool("list_personal_presets", "查询个人音色库", "新工程先匹配用户已确认的音色。按名称、乐器、风格、MIDI 音域内的一个音或收藏筛选。可给参考音频 clip 和片段内秒数按谱形排序，distance 越低越接近。pending 不可载入。", object({search:text,instrument:text,style:text,pitch:{...integer,minimum:0,maximum:127},favorite:boolean,clip:optionalId,stem,start_s:seconds,end_s:seconds,offset:optionalIndex,limit:{...integer,minimum:1,maximum:64}})),
+    tool("list_personal_presets", "查询个人音色库", "新工程先匹配用户已确认的音色。按名称、乐器、风格、MIDI 音域内的一个音或收藏筛选。给 phrase 指定 MIDI 片段，优先覆盖更多音符的预设，同时查看 unavailable_pads。可给参考音频 clip 和片段内秒数按谱形排序，distance 越低越接近。pending 不可载入。", object({search:text,instrument:text,style:text,pitch:{...integer,minimum:0,maximum:127},favorite:boolean,phrase:optionalId,clip:optionalId,stem,start_s:seconds,end_s:seconds,offset:optionalIndex,limit:{...integer,minimum:1,maximum:64}})),
     onDemand("propose_personal_preset", "建议保存个人音色", "用户要求跨工程保存时，从当前轨或本轮暂存轨提取音色和采样映射，track 指定来源。修改个人音色或收藏时传 preset_id，纯标签修改可省 track。range 是两个 MIDI 音高。只提交独立待审请求，提醒用户在应用菜单的个人音色库确认。", object({track:optionalId,preset_id:text,name:text,instrument:text,style:text,range:{...list({...integer,minimum:0,maximum:127},2),minItems:2},favorite:boolean})),
     tool("list_instruments", "读取可用乐器与预设", "列出可用内置和 SFZ 音色的稳定 ID、音域、控制器、标签及扫描到的 VST3 乐器。builtins 各表按 columns 读取 rows，宏见 macroSets[macroSet]。按 sourceBank、timbreTags 和鼓件 drumMap 比较不同音源的主奏、应答及节奏，避免按目录顺序选音。", object({}),
       async (id, args) => result(JSON.stringify(instrumentCatalog(await fetchEvidence(id, "list_instruments", args))))),
@@ -313,7 +313,7 @@ function toolsFor(task, mode, listening, project) {
     for (let i = tools.length - 1; i >= 0; i--) if (disabled.has(tools[i].name)) tools.splice(i, 1);
   }
   if (mode === "goal") return tools.filter(item => ["time_map", "inspect_song_overview", "read_clip_notes", "analyze_section_harmony",
-    "analyze_harmony_and_scale","analyze_mix","compare_transcription"].includes(item.name));
+    "analyze_harmony_and_scale","analyze_mix", ...goalAction === "reconstruction" ? ["compare_transcription"] : []].includes(item.name));
   return mode === "edit" ? tools : tools.filter(item => !item.name.startsWith("propose_") &&
     !["generate_accompaniment", "refine_mix_gain"].includes(item.name));
 }
@@ -371,7 +371,7 @@ async function run(task, request) {
   const isolated = reviewing || mode === "goal";
   let lastError = "";
   const listening = perception(binding, request, isolated && !(reviewing && request.review_window), fields => emit(task, "capabilities", { ...fields, connection: binding.connection, thinking }));
-  const catalog = await toolCatalog(task, reviewing ? [] : toolsFor(task, mode, listening, request.project), request, mode);
+  const catalog = await toolCatalog(task, reviewing ? [] : toolsFor(task, mode, listening, request.project, request.goal_action), request, mode);
   const tools = catalog.initial;
   const purpose = mode;
   const guidance = {
@@ -644,6 +644,24 @@ async function run(task, request) {
   }
 }
 
+// 每个协作成员只有一条独立请求，没有历史、工具、文件路径或递归派发入口。
+async function teamMember(task, request) {
+  const signal = task.abort.signal;
+  const { models, model, options, configurePayload, connection, thinking } = await loadModel({ ...request, signal });
+  emit(task, "capabilities", { connection, model: model.id, thinking, audio_listening: false });
+  const context = { messages: [userMessage(request.prompt, Date.now())] };
+  const meter = observeUsage(model, context, "team", usage => emit(task, "usage", usage));
+  const reply = await models.completeSimple(model, context, {
+    ...options, signal, reasoning: thinking, maxTokens: Math.min(model.maxTokens, request.max_tokens),
+    maxRetries: 0, timeoutMs: 100000, onPayload: configurePayload,
+    onProviderStreamEvent: meter.onProviderStreamEvent,
+  });
+  meter.finish(reply);
+  if (reply.stopReason === "error" || reply.stopReason === "aborted") throw Error(reply.errorMessage ?? "模型调用失败");
+  const text = reply.content.filter(p => p.type === "text").map(p => p.text).join("").trim();
+  emit(task, "text", { text: text.replace(/^\x60{3}(?:json)?\s*([\s\S]*?)\s*\x60{3}$/iu, "$1") });
+}
+
 async function connection(task, operation) {
   const signal = task.abort.signal;
   const prompts = task.auth;
@@ -694,13 +712,14 @@ function abort(task) {
 for await (const line of input) {
   let request;
   try { request = JSON.parse(line); } catch { continue; }
-  if (["start", "connection"].includes(request.rpc) && !active) {
+  if (["start", "connection", "team"].includes(request.rpc) && !active) {
     const task = { id: request.task_id, prompt: request.prompt, abort: new AbortController(), calls: new Map(), asyncQuestions: request.async_questions === true, answers: new Map(), auth: new Map(), promptId: 0 };
     active = task;
     void (async () => {
       let failure;
       try {
         if (request.rpc === "connection") await connection(task, request.operation);
+        else if (request.rpc === "team") await teamMember(task, request);
         else await run(task, request);
       }
       catch (error) { failure = error instanceof ConfigError ? error.message : turnError(String(error?.message ?? "")); }

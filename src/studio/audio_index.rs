@@ -1,4 +1,14 @@
 //! 按素材内容和原始帧区间复用分析。工程移调和拉伸不改变源音高。
+pub(super) fn note_name(m: usize) -> String {
+    format!(
+        "{}{}",
+        [
+            "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"
+        ][m % 12],
+        m as i32 / 12 - 1
+    )
+}
+
 use super::{
     audio_plan::hash, project_assets::file_digest, reference_audio, song::Song,
     workbench::Workbench,
@@ -234,13 +244,7 @@ impl Query {
                 let score = shift.unwrap_or_default().abs() + ratio.unwrap_or(1.).log2().abs() * 4.;
                 let note = pitch.map(|p| {
                     let m = p.round() as usize;
-                    format!(
-                        "{}{}",
-                        [
-                            "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"
-                        ][m % 12],
-                        m as i32 / 12 - 1
-                    )
+                    note_name(m)
                 });
                 let mut row = serde_json::to_value(&part)?;
                 row.as_object_mut().unwrap().extend(json!({"clip":id,"track":track.id,"sha256":sha,"sample_rate":c.sample_rate,"duration_s":duration,
