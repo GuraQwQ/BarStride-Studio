@@ -460,8 +460,10 @@ export type AutomationClipEdit =
   | { op: 'unlink'; id: number; reference: ParamRef; start: number }
   | { op: 'remove'; id: number };
 
+export type CopiedNote = Note & {expression?:NonNullable<Clip['expression']>[number]};
 export type NoteOperation =
-  | { kind: 'insert' | 'delete'; note: Note }
+  | { kind: 'insert'; note: Note; expression?:CopiedNote['expression'] }
+  | { kind: 'delete'; note: Note }
   | { kind: 'edit'; before: Note; after: Note };
 
 export type StudioAction =

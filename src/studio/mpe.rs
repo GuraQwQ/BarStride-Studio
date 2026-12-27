@@ -19,6 +19,12 @@ pub struct Expression {
     pub points: Vec<Point>,
 }
 
+pub(super) fn nullable_schema(
+    generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    <Option<Expression> as schemars::JsonSchema>::json_schema(generator)
+}
+
 impl Expression {
     pub(super) fn validate(&self, length: u32) -> Result<()> {
         ensure(
@@ -116,6 +122,15 @@ pub(super) fn messages(song: &Song, t: &Track, configure: bool) -> Result<Vec<Me
                         !e.controller.parameter_message(),
                         "MPE 已管理弯音范围，请先移除冲突的 RPN 或 NRPN",
                     )?;
+                    // 内置 FourOsc 的动态与颤音按音符通道取值，低区主通道同步到所有成员。
+                    if !configure
+                        && matches!(cc, 1 | 11)
+                        && t.builtin_instrument == super::song::BuiltinInstrument::Synth
+                        && t.instrument.is_none()
+                        && t.user_sfz.is_none()
+                    {
+                        events.extend((1..=15).map(|ch| (at, 1, [0xb0 | ch, cc, v])));
+                    }
                     if cc == 64 {
                         pedals.push((at, v >= 64));
                     }
@@ -234,21 +249,25 @@ pub(super) fn finish_take(take: &mut super::engine::MidiTake) -> Result<()> {
     let mut started = false;
     for &[mut tick, status, a, b] in &take.raw_mpe {
         ensure(
-            tick < take.length && (128..240).contains(&status) && a <= 127 && b <= 127,
+            (tick < take.length
+                || tick == take.length && (status >> 4 == 8 || status >> 4 == 9 && b == 0))
+                && (128..240).contains(&status)
+                && a <= 127
+                && b <= 127,
             "MPE 录音事件无效",
         )?;
         let ch = (status & 15) as usize;
         let (kind, value, extra) = match status >> 4 {
             9 if b > 0 => {
                 started = true;
-                held[ch] = Some(a);
+                held[ch] = Some((a, tick));
                 ("note_on", a, b)
             }
             8 | 9 => {
-                if held[ch].is_none() {
+                let Some((_, start)) = held[ch].take() else {
                     continue;
-                }
-                held[ch] = None;
+                };
+                tick = tick.max(start + 1);
                 ("note_off", a, b)
             }
             11 => {
@@ -271,7 +290,7 @@ pub(super) fn finish_take(take: &mut super::engine::MidiTake) -> Result<()> {
         });
     }
     for (i, key) in held.iter().enumerate() {
-        if let Some(&pitch) = key.as_ref() {
+        if let Some(&(pitch, _)) = key.as_ref() {
             events.push(MidiFileEvent {
                 tick: take.length,
                 channel: Some(i as u32 + 1),
@@ -282,12 +301,16 @@ pub(super) fn finish_take(take: &mut super::engine::MidiTake) -> Result<()> {
         }
     }
     events.sort_by_key(|e| e.tick);
-    if !started {
-        take.raw_mpe.clear();
-        take.controls.clear();
-        return Ok(());
-    }
-    let decoded = decode(&events, zone(&events).unwrap_or((1, 15)), |tick| tick)?;
+    let layout = zone(&events).unwrap_or((1, 15));
+    ensure(
+        started
+            || events.iter().all(|e| {
+                e.channel == Some(layout.0)
+                    || e.kind == "control" && matches!(e.value, 6 | 38 | 100 | 101)
+            }),
+        "录音只有成员通道表情，没有可绑定的音符，请保留录音恢复数据",
+    )?;
+    let decoded = decode(&events, layout, |tick| tick)?;
     take.controls = decoded.controls;
     take.notes = decoded.notes;
     take.curves = decoded.curves;
@@ -311,6 +334,30 @@ fn capture_pressure_and_held_member() {
         ],
     };
     finish_take(&mut take).unwrap();
+    let mut cc = super::engine::MidiTake {
+        length: 120,
+        notes: vec![],
+        controls: vec![],
+        curves: vec![],
+        raw_mpe: vec![[2, 176, 11, 86], [45, 176, 64, 127]],
+    };
+    finish_take(&mut cc).unwrap();
+    let mut tail = super::engine::MidiTake {
+        length: 120,
+        notes: vec![],
+        controls: vec![],
+        curves: vec![],
+        raw_mpe: vec![
+            [10, 145, 60, 90],
+            [10, 129, 60, 53],
+            [90, 146, 64, 55],
+            [120, 130, 64, 75],
+        ],
+    };
+    finish_take(&mut tail).unwrap();
+    assert_eq!((tail.notes[0].length, tail.curves[1].lift), (1, 75));
+    assert_eq!(cc.controls.len(), 2);
+    assert_eq!(cc.controls[0].value, 86);
     assert_eq!((take.notes[1].length, take.curves[0].lift), (120, 44));
     assert_eq!(
         (
@@ -442,7 +489,7 @@ pub(super) fn decode(
         }
     }
     ensure(
-        active.iter().all(Option::is_none) && !part.notes.is_empty(),
+        active.iter().all(Option::is_none) && (!part.notes.is_empty() || !part.controls.is_empty()),
         "MPE 文件没有完整的起止事件",
     )?;
     Ok(part)

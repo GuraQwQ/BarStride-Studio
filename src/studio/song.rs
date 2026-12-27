@@ -1246,7 +1246,7 @@ pub enum Change {
         #[serde(default, skip_serializing_if="Option::is_none")]
         patch: Option<(String,String)>,
     },
-    SetNoteExpression { clip:u32, note:u32, expression:Option<super::mpe::Expression> },
+    SetNoteExpression { clip:u32, note:u32, #[serde(deserialize_with="Option::deserialize")] #[schemars(required,schema_with="super::mpe::nullable_schema")] expression:Option<super::mpe::Expression> },
     SetMidiControls {
         clip: u32,
         controller: MidiController,

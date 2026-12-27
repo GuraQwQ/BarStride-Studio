@@ -355,10 +355,15 @@ impl Sandbox {
         let previous = self.groups.len();
         let mut reply = self.execute(workbench, tool, args)?;
         ensure(
-            self.groups.len() == previous + 1 || matches!(tool, "propose_audio_plan" | "propose_reconstruction" | "propose_section_arrangement") && self.groups.len() > previous,
+            self.groups.len() == previous + 1 || matches!(tool, "propose_audio_plan" | "propose_reconstruction" | "propose_section_arrangement" | "propose_performance") && self.groups.len() > previous,
             "提案工具产生的候选组数无效",
         )?;
-        if tool == "propose_section_arrangement" {
+        if tool=="propose_performance"{
+            reply["review_groups"]=json!(self.groups[previous..].iter().map(|g|json!({"group":g.id,"clip":g.clip,"track":g.track})).collect::<Vec<_>>());
+            reply["clip"]=json!(self.groups[previous].clip);
+            reply["track"]=json!(self.groups[previous].track);
+        }
+        if matches!(tool,"propose_section_arrangement"|"propose_performance") {
             for (row, group) in reply["review_groups"].as_array_mut().unwrap().iter_mut().zip(&mut self.groups[previous..]) {
                 group.depends_on.extend_from_slice(&dependencies);
                 group.depends_on.sort_unstable();

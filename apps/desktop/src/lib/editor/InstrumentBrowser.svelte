@@ -55,6 +55,7 @@
   }
   $effect(()=>{
     void track.id;
+    void expanded;
     first=undefined;
     try { preferred=localStorage.getItem(defaultKey) ?? ''; } catch { preferred=''; }
   });

@@ -55,7 +55,8 @@ pub(super) fn export(song: &Song, path: &Path, overwrite: bool) -> Result<()> {
                 data.extend_from_slice(&msg[..if msg[0]&0xe0==0xc0 {2}else{3}]);
                 last=tick;
             }
-            meta(&mut data,end-last,0x2f,&[]);
+            let track_end=track.clips.iter().map(|c|c.start+song.pattern(c).length).max().unwrap_or(last);
+            meta(&mut data,track_end-last,0x2f,&[]);
             write_track(file,&data)?;
             continue;
         }

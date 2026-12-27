@@ -1,7 +1,7 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import { barNumber, barStart, beatPosition, defaultTimeline, pitchName, TICKS_PER_BEAT } from '../studio';
-  import type { CandidateEdit, Clip, MidiControlPoint, MidiController, Note, NoteOperation, Section, StudioAction, Timeline, Track } from '../studio';
+  import type { CandidateEdit, Clip, CopiedNote, MidiControlPoint, MidiController, Note, NoteOperation, Section, StudioAction, Timeline, Track } from '../studio';
   import { clamp, DragSnap, roundDelta } from './editor-grid';
   import {
     DEFAULT_LOW_PITCH, VISIBLE_PITCHES, changeVelocity, containsPitch, controlPointAt, dragVelocity, drumRowCapacity, focusPitch, focusTime, hitControlPoint, hitNote, hitVelocity, initialRoll,
@@ -37,8 +37,8 @@
     canVary?: boolean;
     canEditControls?: boolean;
     canEditNotes?: boolean;
-    clipboard?: Note[];
-    onCopy?: (notes: Note[]) => void;
+    clipboard?: CopiedNote[];
+    onCopy?: (notes: CopiedNote[]) => void;
     onGhost?: (track: number, clip: number, note: Note) => void;
     drumKeys?: [number, string][];
     comparisonController?: MidiController | null;
@@ -899,7 +899,10 @@
     if (clip && canEditNotes && operations.length) onEdit({ kind: 'edit_notes', clip: clip.id, operations });
   }
 
-  function paste(notes: Note[], start: number) {
+  function copyNotes():CopiedNote[]{
+    return selectedNotes.map(note=>({...note,expression:$state.snapshot(clip?.expression?.[note.id])}));
+  }
+  function paste(notes: CopiedNote[], start: number) {
     noteStatus = '';
     if (!clip || !notes.length || !canEditNotes) return;
     const first = Math.min(...notes.map(note => note.start));
@@ -908,13 +911,13 @@
       noteStatus = '目标位置在片段外，或片段剩余时长不足。';
       return;
     }
-    submit(notes.map(note => ({ kind: 'insert', note: { ...note, id: 0, start: note.start + offset } })));
+    submit(notes.map(({expression,...note}) => ({ kind: 'insert', expression, note: { ...note, id: 0, start: note.start + offset } })));
   }
 
   function duplicate() {
     if (!clip || !selectedNotes.length) return;
     const end = Math.max(...selectedNotes.map(note => note.start + note.length));
-    paste(selectedNotes, Math.ceil((clip.start + end) / snap) * snap - clip.start);
+    paste(copyNotes(), Math.ceil((clip.start + end) / snap) * snap - clip.start);
   }
 
   function quantize() {
@@ -966,7 +969,7 @@
     if (readOnly) return;
     const key = event.key.toLowerCase();
     if ((event.ctrlKey || event.metaKey) && key === 'c' && selectedNotes.length && onCopy) {
-      onCopy(selectedNotes);
+      onCopy(copyNotes());
     } else if ((event.ctrlKey || event.metaKey) && key === 'v' && clipboard.length && clip) {
       paste(clipboard, Math.round(tick) - clip.start);
     } else if ((event.ctrlKey || event.metaKey) && key === 'd' && selectedNotes.length) {
@@ -1098,7 +1101,7 @@
             </button>
             {#if noteMenuOpen}
               <div class="view-popover note-actions" role="group" aria-label="音符编辑操作">
-                <button type="button" disabled={!selectedNotes.length || !onCopy} title="Ctrl+C" onclick={() => { onCopy?.(selectedNotes); noteMenuOpen = false; }}>复制音符</button>
+                <button type="button" disabled={!selectedNotes.length || !onCopy} title="Ctrl+C" onclick={() => { onCopy?.(copyNotes()); noteMenuOpen = false; }}>复制音符</button>
                 <button type="button" disabled={!clipboard.length || !canEditNotes} title="Ctrl+V" onclick={() => { paste(clipboard, Math.round(tick) - clip!.start); noteMenuOpen = false; }}>粘贴到播放头</button>
                 <button type="button" disabled={!selectedNotes.length || !canEditNotes} title="Ctrl+D" onclick={() => { duplicate(); noteMenuOpen = false; }}>复制到选区后</button>
                 <button type="button" disabled={!selectedNotes.length || snap === 1 || !canEditNotes} onclick={() => { quantize(); noteMenuOpen = false; }}>量化到吸附网格</button>

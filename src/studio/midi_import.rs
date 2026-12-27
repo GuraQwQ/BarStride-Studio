@@ -101,6 +101,9 @@ pub(super) fn apply(song: &mut Song, file: &MidiFile, start: u32) -> Result<Repo
                 _ => report.ignored_events += 1,
             }
         }
+        if zone.is_some() && let Some((_,part))=expressive.last_mut(){
+            part.length=part.length.max(end);
+        }
         for (_, part) in parts.range_mut((index, 0)..=(index, 16)) {
             part.end = end;
         }
@@ -140,6 +143,7 @@ pub(super) fn apply(song: &mut Song, file: &MidiFile, start: u32) -> Result<Repo
         report.instruments.push((id, name));
     }
     for (track,part) in expressive{
+        ensure(part.length<=limit,"MPE 轨超出时间轴，请提前导入起点或缩短素材")?;
         let (builtin,preset,role)=instrument(1,part.program);
         let id=song.add_track(builtin)?;
         let t=song.track_mut(id)?;

@@ -529,6 +529,32 @@ impl TeamPlan {
             .collect()
     }
 
+    // 在派发前用增广路径确认余下各声部仍能分到不同音色，避免把唯一可选项先分给其他人。
+    fn feasible(&self,results:&[Option<Answer>],proposed:Option<(usize,&str)>)->bool{
+        if !self.distinct_instruments{return true;}
+        use std::collections::{HashMap,HashSet};
+        fn assign<'a>(parts:&'a [Part],i:usize,owner:&mut HashMap<&'a str,usize>,seen:&mut HashSet<&'a str>)->bool{
+            for k in &parts[i].choices {
+                if !seen.insert(k){continue;}
+                if owner.get(k.as_str()).copied().is_none_or(|prior|prior!=usize::MAX && assign(parts,prior,owner,seen)){
+                    owner.insert(k,i);
+                    return true;
+                }
+            }
+            false
+        }
+        let mut owner=HashMap::new();
+        let mut waiting=vec![];
+        for (i,p) in self.parts.iter().enumerate().filter(|(_,p)|p.role==Job::Instrument){
+            let fixed=if let Some((slot,k))=proposed && slot==i {Some(k)}
+                else{results.get(i).and_then(Option::as_ref).and_then(|v|v.instrument.as_deref())};
+            if let Some(k)=fixed{
+                if !p.choices.iter().any(|v|v==k) || owner.insert(k,usize::MAX).is_some(){return false;}
+            }else{waiting.push(i);}
+        }
+        waiting.into_iter().all(|i|assign(&self.parts,i,&mut owner,&mut HashSet::new()))
+    }
+
     fn validate(&self, song: &Song) -> Result<()> {
         ensure(self.revision == song.revision, "工程版本已变化，请重新分工")?;
         self.bounds()?;
@@ -668,6 +694,8 @@ impl TeamPlan {
                 ensure(changed <= 128, "局部改编一次最多覆盖 128 音，请缩小范围")?;
             }
         }
+        ensure(
+            self.feasible(&[],None),"配器池无法为每个声部分配不同音色，请增加选择或关闭去重")?;
         ensure(
             self.token_budget > 0 && self.cost_budget_usd.is_none_or(|c| c.is_finite() && c > 0.),
             "预算须大于零",
@@ -1317,8 +1345,7 @@ impl Team {
     }
 
     fn available_voice(&self,slot:usize,id:&str)->bool{
-        !self.plan.distinct_instruments || self.results.iter().enumerate().all(|(i,r)|i==slot ||
-            r.as_ref().and_then(|a|a.instrument.as_deref())!=Some(id))
+        self.plan.feasible(&self.results,Some((slot,id)))
     }
 
     fn assemble(&self, wb: &Workbench) -> Result<Candidate> {
@@ -2505,6 +2532,7 @@ impl Conversation {
             &t.plan.selection
         }
         .clone();
+        ensure(t.plan.feasible(&t.results,None),"已选配器使其他声部无可用音色，请调整选池或返工")?;
         let mut prompt = t.prompt(&wb.project, slot);
         let failures = t
             .attempts

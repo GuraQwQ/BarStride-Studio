@@ -1845,7 +1845,7 @@ impl Workbench {
             ensure(pitch<=127 && start>0, "键位切换需要有效音高和至少 1 tick 的前置时间")?;
             let length = start.min(60);
             ensure(!pattern.notes.iter().any(|n|n.pitch==pitch && n.start<start && n.start+n.length>start-length), "切换音已被占用")?;
-            vec![NoteOperation::Insert {note:Note{id:0,start:start-length,pitch,length,velocity:96}}]
+            vec![NoteOperation::Insert {expression:None,note:Note{id:0,start:start-length,pitch,length,velocity:96}}]
         } else {
             let mut ops = vec![];
             for &before in &notes {
@@ -2136,7 +2136,7 @@ impl Workbench {
                 edits.push(NoteOperation::Delete { note });
             }
         }
-        edits.extend(restore.into_iter().map(|n| NoteOperation::Insert { note: Note { id: 0, ..n } }));
+        edits.extend(restore.into_iter().map(|n| NoteOperation::Insert { expression:None,note: Note { id: 0, ..n } }));
         ensure(!edits.is_empty(), "此区间的音符与首稿一致")?;
         self.edit_humming_candidate(id, edits)
     }

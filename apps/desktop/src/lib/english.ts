@@ -1,5 +1,7 @@
 // 仅包含界面文案，键名沿用中文源文本。
 export const english: Readonly<Record<string, string>> = {
+  "恢复新轨默认音色": "Reset new track sound",
+  "已恢复新轨默认音色": "New track sound reset",
   "新轨默认": "Use for new tracks",
   "已设为新轨默认音色": "New tracks will use this sound",
   "无法保存新轨音色偏好": "Could not save the new track sound",

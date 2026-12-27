@@ -44,7 +44,17 @@
       track:replace?selected:undefined,expected_candidate:replace?page?.candidate_version:undefined});
   }
   function decide(item:Item,approve:boolean){
-    void run(async()=>{stop();await studio.presets('review',{preset_id:item.id,approve});edit();await refresh()});
+    void run(async()=>{
+      stop();
+      await studio.presets('review',{preset_id:item.id,approve});
+      if(approve && item.replaces){
+        const key='barstride.instrument.default';
+        try { if(localStorage.getItem(key)===item.replaces)localStorage.setItem(key,item.id); }
+        catch { message='无法保存新轨音色偏好'; }
+      }
+      edit();
+      await refresh();
+    });
   }
   function listen(item:Item){
     void run(async()=>{

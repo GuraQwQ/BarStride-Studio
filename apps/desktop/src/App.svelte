@@ -45,7 +45,7 @@
   import Mixer from './lib/editor/Mixer.svelte';
   import QuickMixer from './lib/editor/QuickMixer.svelte';
   import { auditionNames, auditionSource, barNumber, barSpan, barStart, beatPosition, defaultTimeline, meterAt, timingAt, TICKS_PER_BEAT, studio } from './lib/studio';
-  import type { CandidateEdit, CandidateGroup, Entry, Mix, Note, Section, Snapshot, StudioAction, Track, Transport } from './lib/studio';
+  import type { CandidateEdit, CandidateGroup, CopiedNote, Entry, Mix, Note, Section, Snapshot, StudioAction, Track, Transport } from './lib/studio';
 
   type View = 'agent' | 'editor' | 'mixer' | 'diff';
   type EditorPanel = 'inspector' | 'agent';
@@ -154,7 +154,7 @@
   let keyboardVelocity = $state(initialPreferences.keyboardVelocity);
   const heldComputerKeys = new Map<string, { track: number; pitch: number }>();
   let computerNoteQueue = Promise.resolve();
-  let noteClipboard = $state.raw<Note[]>([]);
+  let noteClipboard = $state.raw<CopiedNote[]>([]);
   let stretchBeats = $state<number | undefined>();
   let stretchSemitones = $state<number | undefined>(0);
   let fadeInMs = $state<number | undefined>();

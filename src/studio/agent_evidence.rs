@@ -17,6 +17,7 @@ pub(super) enum ReadEvidence {
     Clip(ClipRead),
     TeamTrack { track:u32, mix:bool },
     TrackScore {track:u32,digest:String},
+    Performance {track:u32,digest:String},
     Controller { clip:u32, at:u32, controller:super::song::MidiController, value:Option<u32> },
     Section {
         section: u32,
@@ -30,6 +31,13 @@ impl ReadEvidence {
         let contents:Vec<_>=track.clips.iter().map(|clip|(clip,song.pattern(clip),song.clip_agent_locked(clip.id))).collect();
         let digest=super::analysis::content_id("score",&serde_json::to_vec(&(contents,track.builtin_instrument,track.builtin_preset,&track.instrument_macros,&track.mix_automation))?);
         Ok(Self::TrackScore{track:track.id,digest})
+    }
+
+    pub(super) fn performance(song:&Song,t:&super::song::Track)->Result<Self>{
+        let profile=super::instrument::track_profile(t).ok_or("演奏音源已变化")?;
+        crate::project::ensure(t.frozen.is_none(),"演奏轨道已冻结")?;
+        let Self::TrackScore{track,digest}=Self::track_score(song,t)? else{unreachable!()};
+        Ok(Self::Performance{track,digest:format!("{}-{digest}",profile.id)})
     }
 
     pub(super) fn harmony(song: &Song, section: u32, report: &Value) -> Result<Self> {
@@ -51,6 +59,10 @@ impl ReadEvidence {
             Self::Controller{clip,at,controller,value}=>{
                 let (track,_)=song.clip(*clip).ok_or("控制器目标已移除")?;
                 crate::project::ensure(song.controller_before(track,*controller,*at)==*value,"控制器继承状态变化，请重新复核")
+            }
+            Self::Performance{track,..}=>{
+                let t=song.tracks.iter().find(|t|t.id==*track).ok_or("演奏轨道已移除")?;
+                crate::project::ensure(*self==Self::performance(song,t)?,"演奏音源、乐谱或控制器发生变化，请重新制作")
             }
             Self::TrackScore{track,..}=>{
                 let t=song.tracks.iter().find(|t|t.id==*track).ok_or("协作轨道已移除")?;

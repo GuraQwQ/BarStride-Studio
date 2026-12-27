@@ -20,7 +20,7 @@ use super::{
 #[derive(schemars::JsonSchema, Clone, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum NoteOperation {
-    Insert { note: Note },
+    Insert { note: Note, expression:Option<super::mpe::Expression> },
     Edit { before: Note, after: Note },
     Delete { note: Note },
 }
@@ -46,7 +46,7 @@ pub(super) fn indexed<T>(index: usize, result: Result<T>) -> Result<T> {
 impl NoteOperation {
     pub(super) fn change(self, clip: u32) -> Change {
         match self {
-            Self::Insert { note } => Change::InsertNote { clip, note },
+            Self::Insert { note,.. } => Change::InsertNote { clip, note },
             Self::Edit { before, after } => Change::EditNote(NoteEdit { clip, before, after }),
             Self::Delete { note } => Change::DeleteNote { clip, note },
         }
@@ -59,7 +59,12 @@ pub(super) fn apply_notes(
     operations: impl IntoIterator<Item = NoteOperation>,
 ) -> Result<()> {
     for (index, operation) in operations.into_iter().enumerate() {
-        indexed(index, song.apply(operation.change(clip)))?;
+        if let NoteOperation::Insert{note,expression:Some(curve)}=operation{
+            let id=indexed(index,song.apply(Change::InsertNote{clip,note}))?.ok_or("没有分配新音符 ID")?;
+            indexed(index,song.apply(Change::SetNoteExpression{clip,note:id,expression:Some(curve)}))?;
+        }else{
+            indexed(index, song.apply(operation.change(clip)))?;
+        }
     }
     Ok(())
 }
@@ -607,6 +612,13 @@ impl CandidateGroup {
             })
             .collect()
     }
+    pub(super) fn supplies_performance(&self,track:u32)->bool{
+        self.enabled && (self.track==track && !self.edits.is_empty() || self.changes.iter().any(|change|matches!(change,
+            Change::SetTrackInstrument{track:id,..} | Change::LoadPads{track:id,..}
+            | Change::SetInstrumentMacro{track:id,..} | Change::Plugin{track:id,instrument:true,..}
+                if *id==track)))
+    }
+
     pub fn mixes(&self) -> Option<(Mix, Mix)> {
         match (&self.dependency, self.changes.as_slice()) {
             (Some(GroupDependency::Mix { before, .. }), [Change::Mix { mix, .. }]) => {
@@ -731,7 +743,7 @@ impl CandidateGroup {
              }| match before {
                 Some(note) if deleted => NoteOperation::Delete { note },
                 Some(before) => NoteOperation::Edit { before, after },
-                None => NoteOperation::Insert { note: after },
+                None => NoteOperation::Insert { note: after,expression:None },
             },
         );
         apply_notes(song, clip, operations)?;
@@ -1187,7 +1199,8 @@ impl Workbench {
                     return Err("候选依赖的段落、片段、音符或改动组已变化".into());
                 }
                 for evidence in &group.read_evidence {
-                    evidence.check(&self.project).map_err(|error| error.to_string())?;
+                    let basis=if matches!(evidence,ReadEvidence::Performance{..}){&song}else{&self.project};
+                    evidence.check(basis).map_err(|error| error.to_string())?;
                 }
                 let group = group.resolve_staged_references(&song).map_err(|error| error.to_string())?;
                 if !self.group_matches(&song, &group) {

@@ -3817,7 +3817,7 @@ extern "C" __declspec(dllexport) const char* ma_midi_record_stop(Session* sessio
             for (const auto& message : take->midiEvents)
             {
                 const auto position = tick(message.getTimeStamp()) - start;
-                if (position < 0 || position >= length)
+                if (position < 0 || (position >= length && !(take->recordMPE && position==length && message.isNoteOff())))
                     continue;
                 if (take->recordMPE)
                 {

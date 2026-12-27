@@ -318,7 +318,7 @@ fn projection(song: &Song, track: u32, audio_start: u32, end: u32) -> Result<Str
         pads,
         params,
     );
-    let bytes = serde_json::to_vec(&(
+    let mut bytes = serde_json::to_vec(&(
         track,
         audio_start,
         end,
@@ -330,6 +330,11 @@ fn projection(song: &Song, track: u32, audio_start: u32, end: u32) -> Result<Str
         controls,
         source,
     ))?;
+    // 成员通道取决于前面的踏板与发声顺序，窗口内相同的音符也可能对应不同表情。
+    if super::mpe::enabled(song,t){
+        let events=super::mpe::messages(song,t,false)?;
+        serde_json::to_writer(&mut bytes,&events[..events.partition_point(|(tick,_)|*tick<end)])?;
+    }
     Ok(analysis::content_id("phrase", &bytes))
 }
 

@@ -313,9 +313,10 @@ impl Sandbox {
         let target=self.groups.iter().find(|g| g.id == group && g.enabled && g.clip == clip)
             .ok_or("跟随的改动组已变化，请重新选择")?;
         ensure((1..=128).contains(&ops.len()), "每次可修改 1–128 个音符")?;
+        ensure(!ops.iter().any(|op|matches!(op,Insert{expression:Some(_),..})),"请在正式工程中粘贴含逐音表情的音符")?;
         apply_notes(&mut self.song.clone(), clip, ops.clone())?;
         let operations = ops.into_iter().map(|op| match op {
-            Insert { note } => json!({"kind":"insert","note":note}),
+            Insert { note,.. } => json!({"kind":"insert","note":note}),
             Delete { note } => json!({"kind":"delete","id":note.id}),
             Edit { before, after } => json!({"kind":"edit","id":before.id,"pitch":after.pitch,
                 "start":after.start,"length":after.length,"velocity":after.velocity}),
@@ -1612,24 +1613,33 @@ impl Sandbox {
                 for (i,d) in plan.directions.into_iter().enumerate(){
                     ensure(label(&d.title) && self.alternatives.iter().all(|(s,_)|s.trim()!=d.title.trim())
                         && (1..=16).contains(&d.parts.len()),"请为两套方案提供不同标题和 1–16 个声部")?;
+                    super::tool_contract::budget("batch_groups",0,d.parts.len(),workbench.group_limits.batch)?;
                     let mut branch=Sandbox::new(&self.base,None,None,vec![],None);
                     let mut palette=std::collections::BTreeMap::new();
                     for part in d.parts {
                         let id=part.track;
                         let key=part.instrument.trim();
-                        ensure(label(&part.role) && part.effects.len()<=4 && palette.insert(id,key.to_lowercase()).is_none(),
+                        ensure(label(&part.role) && part.effects.len()<=4 && !palette.contains_key(&id),
                             "请说明各轨的功能，不重复分配，每轨最多追加 4 个内置效果")?;
                         let track=self.base.tracks.iter().find(|t|t.id==id).ok_or("配器目标轨不存在")?;
                         ensure(track.frozen.is_none() && track.clips.iter().all(|c|!self.base.clip_agent_locked(c.id)),
                             "不能更换冻结或含锁定片段的轨道音色")?;
                         let why=format!("{} · {} · {}",plan.style,d.title,part.role);
-                        let reply=branch.execute_inner(workbench,"propose_track_instrument",
-                            json!({"track":id,"instrument":key,"rationale":why}))?;
+                        let mut changes=if key.starts_with("personal:"){
+                            super::personal::load(workbench,id,key)?.1
+                        }else{
+                            let builtin=key.starts_with("builtin:") || key.starts_with("surge:");
+                            vec![instrument::selection(&workbench.engine,id,builtin.then_some(key),(!builtin).then_some(key))?]
+                        };
+                        palette.insert(id,changes.clone());
                         if !part.effects.is_empty(){
-                            let add=part.effects.iter().map(|e|json!({"kind":"add","effect":e})).collect::<Vec<_>>();
-                            branch.execute_inner(workbench,"propose_effect_chain",
-                                json!({"track":id,"operations":add,"depends_on":[reply["group"]],"rationale":why}))?;
+                            branch.check_mix_track(id)?;
+                            changes.extend(part.effects.into_iter().map(|effect|Change::AddEffect{track:id,source:EffectSource::Builtin{effect}}));
                         }
+                        branch.note_group("配器与效果链",why,changes,vec![])?;
+                        let group=branch.groups.last_mut().ok_or("缺少配器组")?;
+                        group.read_evidence.push(ReadEvidence::track_score(&self.base,track)?);
+                        group.read_evidence.push(ReadEvidence::TeamTrack{track:id,mix:false});
                     }
                     if i==0{first=palette;}else{
                         ensure(first.keys().eq(palette.keys()) && first!=palette,"两套方案须覆盖相同轨道，至少更换一种音色")?;
@@ -1655,19 +1665,22 @@ impl Sandbox {
                 let first=notes[0].start;
                 let end=notes.iter().map(|n|n.start+n.length).max().unwrap();
                 let mut changes=Vec::new();
+                let timing=self.song.timing();
+                let downbeat=|offset|{let at=target.start+offset;timing.before_bar(timing.bar_at(at))==at};
                 for &before in &notes{
                     let next=notes.get(notes.partition_point(|n|n.start<=before.start));
                     let mut after=before;
-                    let accent=before.start==first || (before.start+target.start)%target.bar_ticks==0;
+                    let accent=before.start==first || downbeat(before.start);
                     let delta=if accent {if sustained{3}else{6}}else if short{-4}else{-2};
                     after.velocity=(before.velocity as i32+delta).clamp(1,127) as u32;
                     if short{after.length=(before.length-before.length/5).max(1);}
                     else if sustained && let Some(n)=next {
                         let step=n.start-before.start;
-                        if step.abs_diff(before.length)<=120{after.length=step.saturating_sub(if breath && (target.start+n.start)%target.bar_ticks==0{96}else{8}).max(1);}
+                        if step.abs_diff(before.length)<=120{after.length=step.saturating_sub(if breath && downbeat(n.start){96}else{8}).max(1);}
                     }
                     if before!=after{self.check_note(&target,after)?;changes.push(Change::EditNote(NoteEdit{clip,before,after}));}
                 }
+                let mut controls=Vec::new();
                 let mut lane=|controller,points:Vec<MidiControlPoint>|->Result<()> {
                     ensure(profile.supports_cc.contains(&controller) && !t.clips.iter().any(|other|{
                         let p=self.song.pattern(other);
@@ -1675,7 +1688,7 @@ impl Sandbox {
                             || !p.expression.is_empty() || other.id!=clip && other.start<c.start+pattern.length && c.start<other.start+p.length
                     }),"该控制器不受支持，或轨道已有控制、逐音表情或重叠片段，请改为手动编辑")?;
                     ensure(points.len()<=128 && points.windows(2).all(|p|p[0].tick<p[1].tick),"控制点过密，请缩小片段")?;
-                    changes.push(Change::ReplaceMidiControlRange{clip,controller,range:0..pattern.length,points});
+                    controls.push(Change::ReplaceMidiControlRange{clip,controller,range:0..pattern.length,points});
                     Ok(())
                 };
                 let pt=|tick,value|MidiControlPoint{tick,value};
@@ -1699,8 +1712,21 @@ impl Sandbox {
                     ensure(notes[0].length>=12 && notes.windows(2).all(|w|w[0].start+w[0].length<=w[1].start),"起音滑入只适用于单声部，复音请使用逐音表情")?;
                     lane(MidiController::PitchBend,vec![pt(first,7168),pt(first+notes[0].length.min(120)/2,7808),pt(first+notes[0].length.min(120)-1,8192)])?;
                 }
-                ensure(changes.len()<=128,"演奏表情每组最多 128 项更改，请缩小片段或减少控制器")?;
-                self.note_group("演奏表情",format!("{} · 力度与奏法，踏板 {pedal}，气息 {breath}，滑入 {bend}",profile.id),changes,vec![])
+                let evidence=ReadEvidence::performance(&self.song,t)?;
+                let mut deps:Vec<_>=self.groups.iter().filter(|g|g.supplies_performance(t.id)).map(|g|g.id).collect();
+                let why=format!("{} · 力度与奏法，踏板 {pedal}，气息 {breath}，滑入 {bend}",profile.id);
+                let begin=self.groups.len();
+                let mut reply=None;
+                for (title,edits) in [("演奏力度与连断",changes),("演奏控制器",controls)]{
+                    if edits.is_empty(){continue;}
+                    reply=Some(self.note_group(title,why.clone(),edits,deps)?);
+                    let group=self.groups.last_mut().ok_or("缺少演奏组")?;
+                    if group.id==begin as u32+1{group.read_evidence.push(evidence.clone());}
+                    deps=vec![group.id];
+                }
+                let mut reply=reply.ok_or("演奏表情没有变化")?;
+                reply["groups"]=json!(self.groups[begin..].iter().map(|g|g.id).collect::<Vec<_>>());
+                Ok(reply)
             }
             "propose_variants" => {
                 ensure(
