@@ -304,6 +304,10 @@
             {#if checked && packageCheck}
               <p>{packageCheck.directory}</p>
               <p role="status">{packageCheck.complete?'核验通过':'仍有缺件或不一致'} · {packageCheck.checked ?? packageCheck.restored?.length ?? 0}</p>
+              {#if packageCheck.reopen}
+                <p>复读通过 · {packageCheck.reopen.tracks} 轨 · {packageCheck.reopen.threads} 个对话 · {packageCheck.reopen.undo} 条撤销</p>
+              {/if}
+              {#each packageCheck.matched_by_content??[] as item}<p>按内容找回 · {item.file}</p>{/each}
               {#each packageCheck.issues??[] as issue}<p>{issue.path} · {issue.status}</p>{/each}
               {#each packageCheck.unresolved??[] as issue}<p>{issue.id} · {issue.reason}</p>{/each}
               {#each packageCheck.plugins??[] as item}<p>VST3 #{item.track} · {item.name}</p>{/each}
@@ -320,7 +324,7 @@
               <button onclick={()=>onAct({kind:'cancel_probe'})}>{probe.audible?'停止隔离试听':'取消诊断'}</button>
             {:else}
               <button disabled={busy || cacheBusy || !project.end} onclick={()=>onAct({kind:'probe_playback',start:0})}>运行播放诊断</button>
-              <button disabled={busy || cacheBusy || !project.end} onclick={()=>onAct({kind:'probe_playback',start:0,audible:true})}>独立进程试听</button>
+              <button disabled={busy || cacheBusy || !project.end} onclick={()=>onAct({kind:'probe_playback',start:0,audible:true,bridge:true})}>隔离走带试听</button>
             {/if}
             {#if probe?.state==='ready' && probe.audible}<p role="status">隔离试听已结束</p>
             {:else if probe?.state==='ready'}<p role="status">#{probe.revision} · 最慢 {probe.max_callback_us} μs · 超时 {probe.overruns} · 延迟变化 {probe.changes?.length}</p>

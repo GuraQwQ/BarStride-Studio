@@ -4,7 +4,7 @@ This is a developer preview. The following objectives are open work. There are n
 
 | Area | Next verification |
 | --- | --- |
-| Production teams | Link team outputs to Goal checkpoints, check multi-section edits and recover after conflicting manual changes. |
+| Production teams | Verify multi-section dependencies, Goal recovery and conflict handling on larger works. Extend scoped revisions to independent mix and arrangement passes. |
 | Arrangement quality | Hold the MIDI and routing constant while comparing instrument choices, dynamic contrast and perceived loudness across sections. |
 | Long tasks | Check real-provider costs, cancellation during requests and recovery after manual edits. |
 | Audio host | Measure callback overruns in large projects. Test live plugin failure isolation, state recovery and routing latency. |

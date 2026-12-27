@@ -93,7 +93,7 @@ export const stopLabels: Record<string, string> = {
 type GoalBudgets = { one_step?: boolean; token_budget?: number; render_budget?: number; time_budget_ms?: number; cost_budget_usd?: number };
 export type AgentGoal = {
   time_budget_ms?: number | null; cost_budget_usd?: number | null; elapsed_ms: number; cost_usd: number | null; known_cost_usd:number; cost_unknown: boolean;
-  unpriced_attempts:number; pending_attempts:number;
+  from_team?:boolean; unpriced_attempts:number; pending_attempts:number;
   delivery?: {revision:number;checkpoint:number;requests:number;attempts:number} | null;
   selection?: {connection?: string; model?: string}; one_step?: boolean;
   attempts: {peak_window?: [number,number,number]; selection?: {connection?: string; model?: string}; task_id: number; parent: number | null; milestone: number; elapsed_ms: number; tokens: number; renders: number;
@@ -135,12 +135,13 @@ export type PerceptionTask = {
 };
 export type PerceptionState = PerceptionTask & { next_requested?: PerceptionAssist; last_task?: PerceptionTask };
 
-export type TeamPart = {clip: number; role: 'melody' | 'chords' | 'bass' | 'drums' | 'mix'};
+export type TeamPart = {clip: number; first_bar?:number; last_bar?:number; replace?:boolean; instruction?:string; depends_on?:number[]; role: 'melody' | 'chords' | 'bass' | 'drums' | 'mix'};
 type TeamSelection = {connection: string; model: string; thinking?: string};
 export type AgentControl =
   | {op:'team_start'; plan:{revision:number; prompt:string; first_bar:number; last_bar:number; parts:TeamPart[]; selection:TeamSelection; token_budget:number}}
-  | {op:'team_resume'; id:string; selection?:TeamSelection; redo?:number; token_budget:number; clear_cost_budget?:boolean}
-  | {op:'team_cancel' | 'team_stage' | 'team_restore'; id:string}
+  | {op:'team_resume'; id:string; selection?:TeamSelection; redo?:number; guidance?:string; token_budget:number; clear_cost_budget?:boolean}
+  | {op:'team_rebase'; id:string; revision:number; refresh:number[]; selection?:TeamSelection; token_budget:number; clear_cost_budget?:boolean}
+  | {op:'team_cancel' | 'team_stage' | 'team_restore' | 'team_goal'; id:string}
   | {op:'project_quota';tasks:number|null;tokens:number|null;reset:boolean}
   | { op: 'set_perception_assist'; thread_id: string; value: PerceptionAssist }
   | { op: 'thread_create'; title?: string }

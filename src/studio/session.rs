@@ -113,6 +113,8 @@ pub enum Action {
     ProbePlayback {
         #[serde(default)] start:u32,
         #[serde(default)] audible:bool,
+        #[serde(default)] bridge:bool,
+        bypass:Option<super::render::offline::Slot>,
         authorize:Option<super::render::offline::Slot>,
     },
     SeekProbe {tick:u32},
@@ -703,8 +705,12 @@ impl StudioSession {
         })
     }
 
-    pub fn inspect_clip(&self, clip: u32, start: u32, end: Option<u32>) -> Result<ClipContext> {
-        let mut context = ClipContext::capture(&self.workbench.project, clip)?;
+    pub fn inspect_clip(&self, clip: u32, start: u32, end: Option<u32>, source:super::workbench::ExcerptSource) -> Result<ClipContext> {
+        let wb=&self.workbench;
+        let mut context=match source {
+            super::workbench::ExcerptSource::Original=>ClipContext::capture(&wb.project,clip)?,
+            super::workbench::ExcerptSource::Candidate=>ClipContext::capture(&wb.candidate_preview(wb.candidate.as_ref().ok_or("没有待审候选")?)?,clip)?,
+        };
         let end = end.unwrap_or(context.length);
         ensure(
             start < end && end <= context.length,
@@ -819,7 +825,7 @@ impl StudioSession {
     }
 
     pub fn analyze_harmony(&self, clip: u32, start: u32, end: Option<u32>) -> Result<Value> {
-        let context = self.inspect_clip(clip, start, end)?;
+        let context = self.inspect_clip(clip, start, end,Default::default())?;
         Ok(serde_json::to_value(super::music::analyze(
             &context.notes,
             start..end.unwrap_or(context.length),
@@ -998,7 +1004,8 @@ impl StudioSession {
             self.workbench.stop_recording()?;
         }
         self.poll();
-        ensure(!self.conversations.busy() && !self.conversations.goal_busy(), "请先结束正在运行的制作任务")?;
+        ensure(!self.conversations.busy(), "请先结束正在运行的制作任务")?;
+        ensure(!self.conversations.goal_busy(),"请先关闭制作目标的审查。CLI 可用带当前 if_review 的 discard 关闭试听并保留存档")?;
         ensure(!self.workbench.recording_pending(), "有未保存的录音，请重试保存或明确放弃录音")?;
         ensure(!self.separation.running() && !self.workbench.humming_processing() && !self.workbench.stretch_processing(), "请等待当前音频处理完成")?;
         ensure(!self.export_job.as_ref().is_some_and(|job| job.running), "请等待导出完成或取消导出")?;
@@ -1225,7 +1232,23 @@ impl StudioSession {
 
     pub fn dispatch(&mut self, action: Action) -> Result<Option<u32>> {
         if let Action::SeekProbe{tick}=action { return self.probe.seek(&self.workbench,tick).map(|_|None); }
-        if self.probe.listening() && !matches!(action,Action::ProbePlayback {..}) { self.probe.cancel(); }
+        if self.probe.bridged() {
+            match action {
+                Action::Seek{tick}=>{
+                    ensure(tick.is_finite() && tick>=0. && tick<self.workbench.project.end() as f64,"定位超出工程")?;
+                    return self.probe.seek(&self.workbench,tick.floor() as u32).map(|_|None)
+                }
+                Action::Play{..}=>return Ok(None),
+                Action::Stop=>{
+                    let tick=self.probe.status["tick"].as_f64().unwrap_or_default();
+                    self.probe.cancel();
+                    return self.workbench.seek(tick).map(|_|None)
+                }
+                Action::Rewind=>return self.probe.seek(&self.workbench,0).map(|_|None),
+                _=>{}
+            }
+        }
+        if (self.probe.listening() || self.probe.bridged()) && !matches!(action,Action::ProbePlayback {..}) { self.probe.cancel(); }
         if self.workbench.gesture.is_some() {
             if matches!(action,Action::Stop | Action::Rewind) {
                 if let Err(error)=self.workbench.finish_automation(false) {
@@ -1276,7 +1299,7 @@ impl StudioSession {
         {
             persist_slots(&mut self.workbench, &self.plugin_windows, false)?;
         }
-        if matches!(action,Action::ProbePlayback{audible:true,..}) {
+        if matches!(action,Action::ProbePlayback{audible:true,..}|Action::ProbePlayback{bridge:true,..}) {
             self.workbench.difference.background();
             self.stop_instrument_preview();
             ensure(self.workbench.recording.is_none() && self.workbench.transport().playing==0, "请先停止录音和播放")?;
@@ -1485,9 +1508,9 @@ impl StudioSession {
                 workbench.retry_capture()?;
                 return Ok(None)
             }
-            Action::ProbePlayback{start,audible,authorize}=>{
+            Action::ProbePlayback{start,audible,bridge,authorize,bypass}=>{
                 ensure(!self.export_job.as_ref().is_some_and(|j|j.running) && !workbench.recording_pending(),"请先结束导出和录音")?;
-                self.probe.start(workbench,start,audible,authorize)?;
+                self.probe.start(workbench,start,audible,bridge,authorize,bypass)?;
                 return Ok(None);
             }
             Action::MeasureLoopback{clips,tick,threshold}=>{

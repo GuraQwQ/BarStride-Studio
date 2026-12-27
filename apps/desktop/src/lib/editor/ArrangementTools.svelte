@@ -105,6 +105,12 @@
       <label>偏移 tick <input type="number" step="1" bind:value={ticks}/></label>
       <button disabled={!clips.length || !ticks || !Number.isInteger(ticks)} onclick={()=>apply({op:'shift',clips,ticks})}>移动所选片段</button>
     </div>
+    {#if clips.length>1}
+      <div class="row">
+        <button disabled={busy} onclick={()=>apply({op:'crossfade_selection',clips})}>按轨交叉淡化</button>
+        <button disabled={busy || !name.trim()} onclick={()=>apply({op:'map_articulation',clips,at:Math.round(tick),name})}>按轨映射演奏法</button>
+      </div>
+    {/if}
     {#if loop && clips.length}
       <div class="row">
         <label>循环区增益 (dB)<input type="number" min="-100" max="24" step="0.1" bind:value={regionDb}/></label>

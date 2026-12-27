@@ -2,7 +2,9 @@
 
 ## Team requests
 
-A team member receives the shared music brief and assigned part information. The read-only reviewer receives the combined note data, including imported notes, plus local meter readings. Team requests do not include chat history, other members’ reasoning, raw audio or general editing tools. Choosing a different connection for a retry sends that step’s input to the new provider. Completed parts, review notes and usage records persist in the project’s conversation file. Usage may be incomplete if the connection closes early.
+A writing member receives the shared brief, role, timing, its part instructions and up to twelve tail notes from each explicit predecessor. A rewrite includes in-range notes. Mixing includes track gain and note statistics. The independent reviewer receives assigned scores or a summary, including imported material, plus local mix readings. Team requests exclude raw audio, chat history and general editing tools. A provider switch sends the new step's inputs to that provider.
+
+Saved conversations can include completed parts, review notes, usage and Goal checkpoints. Include a conversation in a collected project only if the recipient should receive that material. Charges can remain unknown after an interruption.
 
 | Location | What may be present |
 | --- | --- |

@@ -127,6 +127,8 @@ pub enum Edit {
         name: String,
         bank: [u8; 3],
     },
+    CrossfadeSelection {clips: Vec<u32>},
+    MapArticulation {clips:Vec<u32>, at:u32, name:String},
     FinishExpression { clip: u32, tick: u32 },
     RegionGain {
         clip: u32,
@@ -502,40 +504,42 @@ impl Workbench {
                 t.midi_channel = channel;
                 "设置 MIDI 通道"
             }
-            Articulation {
-                clip,
-                tick,
-                name,
-                bank,
-            } => {
-                use super::song::{
-                    MidiControlEvent,
-                    MidiController::{Cc, Program},
-                };
-                let (track, c) = draft.clip(clip).ok_or("未找到 MIDI 片段")?;
-                ensure(
-                    track.frozen.is_none()
-                        && tick < draft.pattern(c).length
-                        && label(&name)
-                        && bank.iter().all(|v| *v < 128),
-                    "请检查演奏法名称、音色值与片段内位置",
-                )?;
-                let id = track.id;
-                draft
-                    .track_mut(id)?
-                    .articulations
-                    .insert(name.trim().into(), bank);
-                let events = &mut draft.editable_pattern(clip)?.midi_controls;
-                events.retain(|e| e.tick != tick || !matches!(e.controller, Cc(0 | 32) | Program));
-                events.extend([Cc(0), Cc(32), Program].into_iter().zip(bank).map(
-                    |(controller, v)| MidiControlEvent {
-                        tick,
-                        controller,
-                        value: v.into(),
-                    },
-                ));
-                events.sort_by_key(|e| e.tick);
+            Articulation {clip,tick,name,bank} => {
+                insert_articulation(&mut draft,clip,tick,&name,bank)?;
                 "插入 MIDI 演奏法"
+            }
+            MapArticulation {clips,at,name} => {
+                ensure(!clips.is_empty() && label(&name),"请选择片段和已保存的演奏法")?;
+                let mut tracks=HashSet::new();
+                for id in clips {
+                    let (track,c)=draft.clip(id).ok_or("请仅选择 MIDI 片段")?;
+                    ensure(tracks.insert(track.id),"同一轨道请选择一个目标片段")?;
+                    let bank=*track.articulations.get(name.trim()).ok_or_else(||format!("轨道 #{} 未定义该演奏法",track.id))?;
+                    let tick=at.checked_sub(c.start).ok_or("播放头位于目标片段之前")?;
+                    insert_articulation(&mut draft,id,tick,&name,bank)?;
+                }
+                "按轨道映射演奏法"
+            }
+            CrossfadeSelection {clips} => {
+                ensure(!clips.is_empty(),"请选择各轨的两个重叠录音")?;
+                let mut pairs=BTreeMap::<u32,Vec<(f64,u32)>>::new();
+                for id in clips {
+                    let (t,c)=draft.audio_clip(id).ok_or("请选择音频片段")?;
+                    ensure(t.frozen.is_none(),"请先解冻音频轨")?;
+                    pairs.entry(t.id).or_default().push((c.start_tick(),id));
+                }
+                for (_,mut pair) in pairs {
+                    ensure(pair.len()==2,"每条轨道需要一对重叠片段")?;
+                    pair.sort_by(|a,b|a.0.total_cmp(&b.0));
+                    let (left,right)=(pair[0].1,pair[1].1);
+                    let a=draft.audio_clip(left).unwrap().1;
+                    let b=draft.audio_clip(right).unwrap().1;
+                    let outside=(a.fade_in_ms,b.fade_out_ms);
+                    draft.apply(Change::CrossfadeAudioClips{left,right})?;
+                    ensure(draft.audio_clip(left).unwrap().1.fade_in_ms==outside.0 && draft.audio_clip(right).unwrap().1.fade_out_ms==outside.1,
+                        "交叉淡化会覆盖外侧淡化，请缩短重叠")?;
+                }
+                "多轨交叉淡化"
             }
             FinishExpression {clip,tick} => {
                 use super::song::{MidiControlEvent, MidiController::{Cc,PitchBend}};
@@ -620,6 +624,37 @@ impl Workbench {
         }
         Ok(created)
     }
+}
+
+fn insert_articulation(draft:&mut Song,clip:u32,tick:u32,name:&str,bank:[u8;3])->Result<()> {
+    use super::song::{
+        MidiControlEvent,
+        MidiController::{Cc, Program},
+    };
+    let (track, c) = draft.clip(clip).ok_or("未找到 MIDI 片段")?;
+    ensure(
+        track.frozen.is_none()
+            && tick < draft.pattern(c).length
+            && label(name)
+            && bank.iter().all(|v| *v < 128),
+        "请检查演奏法名称、音色值与片段内位置",
+    )?;
+    let id = track.id;
+    draft
+        .track_mut(id)?
+        .articulations
+        .insert(name.trim().into(), bank);
+    let events = &mut draft.editable_pattern(clip)?.midi_controls;
+    events.retain(|e| e.tick != tick || !matches!(e.controller, Cc(0 | 32) | Program));
+    events.extend([Cc(0), Cc(32), Program].into_iter().zip(bank).map(
+        |(controller, v)| MidiControlEvent {
+            tick,
+            controller,
+            value: v.into(),
+        },
+    ));
+    events.sort_by_key(|e| e.tick);
+    Ok(())
 }
 
 fn region_gain(draft: &mut Song, clip: u32, start: u32, end: u32, gain_db: f64) -> Result<Option<u32>> {

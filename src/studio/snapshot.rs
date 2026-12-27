@@ -86,6 +86,11 @@ impl From<Transport> for TransportView {
 impl StudioSession {
     pub fn transport(&self) -> TransportView {
         let mut transport = TransportView::from(self.workbench.transport());
+        if self.probe.bridged() {
+            transport.tick=self.probe.status["tick"].as_f64().unwrap_or_default();
+            transport.playing=true;
+            return transport;
+        }
         let preview = self.workbench.engine.instrument_preview_state();
         transport.instrument_preview_playing = preview.playing != 0;
         transport.instrument_preview_peak = preview.peak;
@@ -316,7 +321,7 @@ impl StudioSession {
                 "recovery": thread.recovery_view(song),
                 "candidate_review": thread.candidate_review_view(workbench),
                 "scripts": thread.scripts(), "script_replay": self.script_replay_view(),
-                "script_limits": {"edits": super::agent_tools::script::EDITS, "batch": workbench.group_limits.batch, "revision":song.revision},
+                "script_limits": {"edits": super::agent_tools::script::EDITS, "batch": workbench.group_limits.batch, "candidate":workbench.group_limits.candidate,"revision":song.revision},
             }).as_object().expect("会话快照是对象").clone()
         );
         let mut snapshot = json!({

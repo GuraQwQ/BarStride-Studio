@@ -223,6 +223,7 @@ fn blocked(command: &str, state: &Value) -> Option<&'static str> {
 
 fn contract(name: &str, access: &str) -> Value {
     let (projection, renders, fallback) = match name {
+        "inspect_clip" => ("selected_source", 0, Some("inspect_song")),
         "compare_transcription" => ("selected_source", 10, Some("analyze_transcription")),
         "propose_personal_preset" => ("selected_source", 1, Some("list_personal_presets")),
         "match_timbre" => ("selected_source", 54, Some("list_instruments")),
@@ -270,7 +271,7 @@ fn contract(name: &str, access: &str) -> Value {
         "review_personal_preset" => vec!["preset_id","approved"],
         "list_surge_patches" => vec!["total","patches","next_offset"],
         "inspect_assets" => vec!["assets", "total", "next_offset", "context_id"],
-        "inspect_clip" => vec!["clip", "start", "end", "context_id"],
+        "inspect_clip" => vec!["clip","source", "start", "end", "context_id"],
         "inspect_candidate" => vec!["target", "variant", "projectable", "groups", "context_id"],
         "dispatch.separate_audio" | "dispatch.cancel_separation" => vec!["separation","revision"],
         "search_audio" => vec!["matches","cuts","cache_hits","total","next_offset","algorithm","context_id"],

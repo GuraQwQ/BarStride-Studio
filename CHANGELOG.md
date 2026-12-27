@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Full-song production
+
+- Coordinate parts across sections, authorize local rewrites, rerun dependent assignments and save a reviewed team as Goal checkpoints.
+- Check up to three mix windows and use the desktop's lighter progress updates during team work.
+- Control isolated playback from the transport. Apply crossfades and named articulations across tracks.
+- Restore renamed WAVs by content and reopen project data during package verification.
+
 ### Team production and editing
 
 - Assign independent MIDI parts or track gain, measure a mix window and request a separate read-only review. Resume unfinished work or restore the previous reviewed version.

@@ -206,7 +206,7 @@ impl Conversation {
             | Control::ThreadRename { .. } | Control::ThreadPin { .. } | Control::ThreadDelete { .. } => {
                 unreachable!("工程会话管理器已处理此动作")
             }
-            op @ (Control::TeamStart { .. } | Control::TeamStage { .. } | Control::TeamRestore { .. } | Control::TeamResume { .. } | Control::TeamCancel { .. }) => {
+            op @ (Control::TeamStart { .. } | Control::TeamGoal { .. } | Control::TeamStage { .. } | Control::TeamRestore { .. } | Control::TeamRebase { .. } | Control::TeamResume { .. } | Control::TeamCancel { .. }) => {
                 if !matches!(op, Control::TeamCancel { .. }) { self.require_goal_slot(workbench)?; }
                 self.team_control(workbench, op)
             }
@@ -367,15 +367,7 @@ impl Conversation {
                 if self.goal_review_open() {
                     workbench.close_goal_review()?;
                 }
-                self.change_goal(|goal| {
-                    ensure(
-                        !matches!(goal.status, GoalStatus::Accepted | GoalStatus::Cancelled),
-                        "这个 Goal 已结束",
-                    )?;
-                    goal.status = GoalStatus::Cancelled;
-                    goal.review_checkpoints.clear();
-                    Ok(())
-                })
+                self.cancel_saved_goal()
             }
             Control::GoalReview { checkpoint } => self.open_goal_review(workbench, checkpoint),
             Control::GoalRedoPart {
@@ -584,9 +576,7 @@ impl Conversation {
     ) -> Result<()> {
         ensure(!self.is_running() && self.stopping.is_empty(), "请等待当前任务结束")?;
         if let Some(chosen) = &selection {
-            ensure(chosen.connection.as_ref().is_some_and(|id| valid_text(id, 256))
-                && chosen.model.as_ref().is_some_and(|id| valid_text(id, 256))
-                && chosen.thinking.as_ref().is_none_or(|id| valid_text(id, 32)), "续作需明确选择连接和模型")?;
+            chosen.validate_choice()?;
         }
         validate_limits(time_budget_ms, cost_budget_usd)?;
         ensure(token_budget != Some(0), "请输入正整数 Token 预算")?;
@@ -600,6 +590,7 @@ impl Conversation {
             self.apply_goal_steering(workbench)?;
         }
         let goal = self.transcript.goal.as_ref().ok_or("没有可恢复的 Goal")?;
+        ensure(!goal.from_team(),"请结束团队 Goal 后返回协作重新复核或局部重做")?;
         ensure(
             !matches!(
                 goal.status,
@@ -970,6 +961,7 @@ impl Conversation {
     ) -> Result<()> {
         ensure(!self.is_running(), "请等待当前任务结束")?;
         let goal = self.transcript.goal.as_ref().ok_or("没有待审查的 Goal")?;
+        if goal.from_team(){self.check_team_stamp(workbench)?;}
         ensure(
             goal.status == GoalStatus::AwaitReview
                 || (goal.status == GoalStatus::Conflict && checkpoint.is_some()),
@@ -1062,7 +1054,7 @@ impl Conversation {
         let goal=self.transcript.goal.as_ref().ok_or("没有待审查的制作任务")?;
         let id=*goal.review_checkpoints.get(variant).ok_or("未找到当前审查存档")?;
         ensure(goal.checkpoint(id).is_some_and(|c|c.milestone==goal.plan.spec.milestones.len()),"请先完成全部里程碑，再交付最终存档")?;
-        let requests: Vec<_> = self.transcript.usage.iter().filter(|u| u["goal_id"]==goal.id).collect();
+        let requests: Vec<_> = self.transcript.usage.iter().filter(|u| u["goal_id"]==goal.id || (goal.from_team() && goal.attempts.iter().any(|a|u["task_id"]==a.task_id))).collect();
         let sum = |key:&str| {
             if requests.is_empty() { return None; }
             requests.iter().try_fold(0u64, |n,u| n.checked_add(u[key].as_u64()?))
@@ -1083,6 +1075,7 @@ impl Conversation {
             .goal
             .as_ref()
             .ok_or("没有可采纳的 Goal 候选")?;
+        if goal.from_team(){self.check_team_stamp(workbench)?;}
         let checkpoint = *goal
             .review_checkpoints
             .get(workbench.variant)

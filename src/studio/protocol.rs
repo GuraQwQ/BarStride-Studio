@@ -100,6 +100,7 @@ enum Request {
     },
     InspectClip {
         clip: u32,
+        #[serde(default)] source:ExcerptSource,
         offset: Option<usize>,
         limit: Option<usize>,
         #[serde(default)]
@@ -149,6 +150,9 @@ enum Request {
 
 fn dispatch(session: &mut StudioSession, mut input: Value, client: &mut Client) -> Result<(Value, bool)> {
     use crate::studio::tool_contract::fault;
+    if input["op"]=="inspect_clip" && (input.get("target").is_some() || input.get("candidate").is_some()){
+        return Err("读取候选音符请使用 source=candidate".into());
+    }
     let review=input.as_object_mut().and_then(|obj|obj.remove("if_review"));
     let expected=review.as_ref().map(|v|v.as_str().ok_or("if_review 需要字符串")).transpose()?;
     if expected.is_some() { session.check_review(expected)?; }
@@ -310,9 +314,10 @@ fn execute(session: &mut StudioSession, request: Request, compact: bool, target:
             session.export_midi(&path, overwrite)?;
             Ok(Value::Null)
         }
-        Request::InspectClip { clip, start, end, offset, limit } => {
-            let mut context = session.inspect_clip(clip, start, end)?;
-            let mut data = json!({"start":start, "end":end.unwrap_or(context.length)});
+        Request::InspectClip { clip, start, end, offset, limit,source } => {
+            let mut context = session.inspect_clip(clip, start, end,source)?;
+            let mut data = json!({"start":start,"end":end.unwrap_or(context.length),"source":source});
+            if matches!(source,ExcerptSource::Candidate) {data["candidate_review_id"]=json!(session.review_id()?);}
             if offset.is_some() || limit.is_some() {
                 let total = context.notes.len();
                 let first = offset.unwrap_or_default().min(total);

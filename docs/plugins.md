@@ -2,7 +2,9 @@
 
 ## Seek during an isolated audition
 
-Start a separate-process audition, then enter a target tick in project settings. The workbench sends the new position to the existing child and reports acknowledgment after playback advances there. A changed project revision or lost output device stops the audition. Recheck the device and explicitly restart. The normal transport and recording path still use their existing host.
+Start **Isolated transport** and use the main playhead to seek, rewind or stop the child. The child reports the latest playhead position, maximum individual slot latency and the number of observed latency changes. The CLI can route an audible audition with `probe_playback` using `audible:true` and `bridge:true`. Omit `audible` for a virtual 48 kHz test without a device.
+
+Use either `authorize` or `bypass` with a slot's track, slot, path and revision. Bypass removes one unfrozen VST3 effect from this audition only. Other skipped slots remain masked. A lost device, stalled playhead or changed revision ends the audition. Restart explicitly after checking the issue. The bridge controls one playback graph in a separate process. Recording, native plugin windows and regular playback still use their existing host.
 
 ## Auditioning a saved project
 

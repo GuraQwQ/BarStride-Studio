@@ -84,8 +84,9 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
 差分：audition_difference.mode 和 compare_render.difference_mode 可选 enhanced（默认）或 raw（Float32 原电平）。
 归集：collect_project 默认不含会话，include_session:true 可携带。检查 collection.complete 和 skipped。
       preflight_export（spec、stems?）检查当前工程的素材、外部插件授权、音色和历史缺件，不加载新插件。读取 preflight.ready 与 issues。
-      verify_package（directory）校验归集或分轨目录。restore_folder（directory）从指定素材目录按原名和 SHA-256 修复。
+      verify_package（directory）校验归集或分轨目录。归集包复读工程、历史及可选会话，返回 reopen。restore_folder（directory）先按原名再按同层 WAV 的长度和内容摘要找回，返回 matched_by_content。
       归集工程默认隔离外部插件，逐槽 restore_plugin 或 relink_plugin。probe_playback（start?）默认虚拟诊断，audible:true 使用独立进程和当前设备试听。seek_probe（tick）在原进程定位，poll_activity.probe.seek_ack 回报序号。cancel_probe 停止。
+      probe_playback 可传 bridge:true 接管走带、定位、回到开头与停止。audible:false 为虚拟回调，bypass:{track,slot,path,revision} 仅在副本旁通一个 VST3 效果，不能与 authorize 同用。
       安全模式可用 authorize:{track,slot,path,revision} 仅为本次诊断或试听授权一个已跳过的槽。
       analyze_long（clip、redo? 相对起止帧对）、cancel_long 从 longAnalysis 查看进度与风险。
       page_long_risks（clip、source_id、offset）按 previous_offset、next_offset 翻页，每页最多 64 条，index 是原检测序号。
@@ -101,7 +102,7 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
       tail_ms、include_master、stems），从 exportJob 读取进度、错误与 manifest。时间轴最长 48 小时。WAV 按双声道、含尾音、每文件预留 4 KiB 校验 RIFF 上限。
       冻结与导出检查实际插件和素材。tail_ms 为正数或 auto 时从原轨重算冻结轨尾音，需要原始素材、音色和插件。
 查询：snapshot、transport、history、inspect_song（page 可含 track、section、offset、limit、clip_offset、clip_limit）
-      inspect_clip（clip、start、end，可选 offset、limit，最多 128 音符/页）
+      inspect_clip（clip、start、end，可选 source:original|candidate、offset、limit，最多 128 音符/页）
       inspect_plugin_parameters（track、instrument，可选 effect_id、parameter_id、name、offset、limit，最多 32 项/页）
       time_map（tick、bar、seconds、frame 四选一，bar 可带 beat 和 tick_in_beat，可选 sample_rate，默认 48000）
       inspect_routing（source 为 original 或 candidate，查询主链、Bus、发送与侧链）
@@ -157,6 +158,7 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
   set_audio_stretch（clip、beats、semitones）、clean_stretch_cache、start_stems（directory）
   retry_plugin_startup 允许下次重开再尝试全部插件，本次会话仍逐槽授权。
   arrange（edit.op=folder / fold / reorder / rename / shift / marker / remove_marker / bars），快照 project.layout
+  arrange 支持 crossfade_selection(clips) 每轨选两个重叠片段，map_articulation(clips,at,name) 按全局 tick 插入各轨已保存的同名演奏法。
   arrange 还支持 region_gain(clip,start,end,gain_db,linked_clips? 同步切分的其他音频片段 ID)、tag_media(clip,tags)、place_media(clip,track,start)
   save_template(track,name)、load_template(name)、delete_template(name)、midi_channel(track,channel 1..16 或 null)
   finish_expression(clip,tick) 在片段内松开正在按下的 CC64/66/67 并复位弯音。
@@ -238,10 +240,12 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
   agent_control（operation.op：set_perception_assist、compact、answer、plan_revise、plan_approve、plan_execute、
     goal_start、goal_pause、goal_resume、goal_redo_part、goal_steer、goal_review、goal_cancel、connection、auth_open、auth_reply、connection_cancel）
     全工程或限定小节计划可提交 audio_plan 里程碑，参数同 propose_audio_plan。冲突查看 resume_milestone。
-    team_start {plan:{revision,prompt,first_bar,last_bar,parts:[{clip,role,notes?}],selection,token_budget,cost_budget_usd?}} 在 1–4 条不同轨并行制作。
+    team_start {plan:{revision,prompt,first_bar,last_bar,parts:[{clip,role,notes?,first_bar?,last_bar?,replace?,depends_on?,instruction?}],selection,token_budget,cost_budget_usd?}} 支持 1–128 小节、最多 16 轨。
+    自动分段时最多两个任务并行。显式分段时每个写谱任务最多 16 小节，同轨不重叠。depends_on 为前序任务的零基序号，replace:true 允许改编范围内已有 MIDI。
     role 为 melody/chords/bass/drums（空白范围，notes 可传相对窗口的 [start,length,pitch,velocity] 列表）或 mix（整轨静态增益）。
-    conversation.team 给出独立复核与用量。team_resume {id,redo?,selection?,token_budget?,cost_budget_usd?} 可重做从 0 起的成员。
+    conversation.team 给出三窗抽测、复核目标及用量。team_resume {id,redo?,guidance?,selection?,token_budget?,cost_budget_usd?} 重做指定成员及依赖它的后续成员。
     team_resume 默认沿用原连接。clear_cost_budget:true 显式解除费用上限，保留未知费用。team_restore {id} 恢复重做前已复核版本。
+    team_rebase {id,revision,refresh:[]} 比对手改，refresh 须列出所有直接失效的序号。续作和重算都可传 selection 和预算，切换时须同时指定连接与模型。team_goal {id} 保存分批里程碑，goal_review 打开最终审查。
     team_cancel {id} 放弃，team_stage {id} 仅送入待审候选。
     goal_start 和 goal_resume 可传 one_step:true 完成下一里程碑后暂停，goal_resume 可用 selection:{connection,model,thinking?} 明确换连接和模型。attempts[].peak_window 为最高实测总混窗 [起点,终点,dBTP]。
     goal_start 和 goal_resume 可传累计 render_budget；goal_steer 可传 guidance 或 protect_clip。

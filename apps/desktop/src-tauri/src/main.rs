@@ -185,6 +185,14 @@ fn studio_snapshot(pattern_base: Option<u64>) -> Result<Value, String> {
 }
 
 #[tauri::command]
+fn studio_activity() -> Result<Value, String> {
+    with_session(|session| {
+        session.poll();
+        Ok(session.activity())
+    })
+}
+
+#[tauri::command]
 fn studio_transport() -> Result<TransportView, String> {
     with_session(|session| {
         session.poll();
@@ -467,6 +475,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             studio_list_recent_projects,
             studio_choose_project,
             studio_switch_project,
+            studio_activity,
             studio_transport,
             studio_analyze_section_harmony,
             studio_audio_waveform,

@@ -173,6 +173,11 @@ impl AssetRef {
         Ok(())
     }
 
+    pub(crate) fn audio_key(&self)->Option<(&str,u64)> {
+        if self.entry.is_some(){return None}
+        self.sha256.as_deref().zip(self.bytes)
+    }
+
     pub(crate) fn restore_from(&self,engine:&Engine,folder:&Path,directory:&Path)->Result<()> {
         ensure(self.sha256.is_some(),"旧素材无摘要，请逐件确认")?;
         let mut source=directory.join(&self.path);

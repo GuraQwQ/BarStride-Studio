@@ -2696,6 +2696,10 @@ impl Workbench {
             if let Some(issue)=scan.copy(file, &folder)? {skipped.push(issue);}
         }
         let report=super::delivery::collection(&path,&current,self.undo.iter().chain(&self.redo).map(|(s,_)|s),&files,&skipped,session_included)?;
+        if report["complete"]==true {
+            let check=super::delivery::verify(stage.path())?;
+            ensure(check["complete"]==true,"归集复读校验未通过，未发布工程包")?;
+        }
         publish_collection(stage.path(), &target)?;
         Ok(((files.len()-skipped.len()) as u32,report))
     }

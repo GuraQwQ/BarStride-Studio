@@ -167,7 +167,14 @@ impl Side {
                 },
             );
             if plan.tracks.is_empty() {
-                return Ok(serde_json::to_vec(&measure(&self.song, windows[0])?.0)?);
+                if windows.len()==1 {return Ok(serde_json::to_vec(&measure(&self.song,windows[0])?.0)?);}
+                let mut readings=Vec::new();
+                for window in windows {
+                    let (data,_) = measure(&self.song, window)?;
+                    readings.push(serde_json::json!({"first_bar":window.first_bar,"last_bar":window.last_bar,
+                        "true_peak_dbtp":data.audio.true_peak_dbtp,"integrated_lufs":data.audio.integrated_lufs}));
+                }
+                return Ok(serde_json::to_vec(&serde_json::json!({"windows":readings}))?);
             }
             return Ok(serde_json::to_vec(&analysis::calibrate(&self.song, &plan, &windows, measure)?)?);
         }

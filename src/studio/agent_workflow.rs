@@ -38,6 +38,14 @@ pub struct ModelSelection {
     pub thinking: Option<String>,
 }
 
+impl ModelSelection {
+    pub(super) fn validate_choice(&self)->Result<()>{
+        ensure(self.connection.as_ref().is_some_and(|id|valid_text(id,256))
+            && self.model.as_ref().is_some_and(|id|valid_text(id,256))
+            && self.thinking.as_ref().is_none_or(|id|valid_text(id,32)), "续作需明确选择连接和模型")
+    }
+}
+
 #[derive(schemars::JsonSchema, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PerceptionAssist {
@@ -54,8 +62,10 @@ pub enum PerceptionAssist {
 pub enum Control {
     TeamStart { plan: super::agent::team::TeamPlan },
     TeamRestore { id:String },
-    TeamResume { id: String, #[serde(default)] clear_cost_budget:bool, redo: Option<usize>, selection: Option<ModelSelection>, token_budget: Option<u64>, cost_budget_usd: Option<f64> },
+    TeamRebase { id:String, revision:u32, #[serde(default)] refresh:Vec<usize>, #[serde(default)] clear_cost_budget:bool, selection: Option<ModelSelection>, token_budget: Option<u64>, cost_budget_usd: Option<f64> },
+    TeamResume { id: String, #[serde(default)] clear_cost_budget:bool, redo: Option<usize>, guidance:Option<String>, selection: Option<ModelSelection>, token_budget: Option<u64>, cost_budget_usd: Option<f64> },
     TeamStage { id: String },
+    TeamGoal {id:String},
     TeamCancel { id: String },
     ProjectQuota { tasks: Option<u64>, tokens: Option<u64>, #[serde(default)] reset: bool },
     SetPerceptionAssist { thread_id: String, value: PerceptionAssist },
@@ -181,6 +191,7 @@ struct ExpressionStep {
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum MilestoneAction {
+    Team,
     Arrangement,
     DrumFill,
     BassTransition,
@@ -223,6 +234,7 @@ impl Milestone {
 
     fn targets(&self) -> Result<Vec<u32>> {
         match (self.action, self.section, self.sections) {
+            (MilestoneAction::Team,_,_)=>Err("团队里程碑只能由完成复核的协作生成".into()),
             (MilestoneAction::Arrangement, Some(section), None) => {
                 if let Some(parts) = &self.parts {
                     ensure(!parts.is_empty() && parts.len() <= 3, "请选择 1–3 个声部")?;
@@ -288,6 +300,7 @@ impl Milestone {
     fn groups(&self, workbench: &Workbench, song: &Song, style: ArrangementStyle) -> Result<Candidate> {
         let targets = self.targets()?;
         let kind = match self.action {
+            MilestoneAction::Team=>return Err("协作里程碑请返回团队按成员重做".into()),
             MilestoneAction::Reconstruction => {
                 let request = self.reconstruction.as_ref().ok_or("复刻步骤需要 reconstruction")?;
                 ensure(self.audio_sources.as_deref() == Some(request.sources(song)?.as_str()),
@@ -650,6 +663,22 @@ pub(super) struct Goal {
 }
 
 impl Goal {
+    pub fn team(id:u32, song:&Song, title:&str, model:ModelSelection, steps:Vec<String>, source_task:usize, budget:u64)->Self{
+        let milestones=steps.into_iter().map(|title|Milestone{
+            title,action:MilestoneAction::Team,criterion:"核对分工、目标选区和合奏测量".into(),
+            section:None,sections:None,parts:None,arrangement_style:None,track_instrument:None,track_mix:None,
+            midi_expression:None,audio_plan:None,reconstruction:None,audio_sources:None,
+        }).collect();
+        let plan=Plan{version:id,base_revision:song.revision,status:PlanStatus::Done,source_task,model,
+            spec:PlanSpec{title:title.chars().take(100).collect(),milestones,constraints:Vec::new()},
+            audio_range:None,sections:Vec::new(),meter:(song.time_sig_num,song.time_sig_den),timing_points:song.timing_points.clone()};
+        Self::new(id,plan,Some(budget),None)
+    }
+
+    pub fn from_team(&self)->bool {
+        self.plan.spec.milestones.first().is_some_and(|m|matches!(m.action,MilestoneAction::Team))
+    }
+
     pub fn new(id: u32, plan: Plan, token_budget: Option<u64>, render_budget: Option<u64>) -> Self {
         Self {
             id,
@@ -916,7 +945,7 @@ impl Goal {
 
     pub fn view(&self) -> Value {
         json!({
-            "selection":self.plan.model, "one_step":self.one_step,
+            "selection":self.plan.model, "one_step":self.one_step,"from_team":self.from_team(),
             "id":self.id, "plan_version":self.plan.version, "title":self.plan.spec.title, "status":self.status,
             "checkpoints":self.checkpoints.iter().map(|item| json!({
                 "id":item.id,"parent":item.parent,"milestone":item.milestone,"title":item.title,

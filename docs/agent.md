@@ -2,11 +2,13 @@
 
 ## Production team
 
-In a production chat, open **Production team**, enter a shared brief and select 1–16 bars. Assign up to four members to different tracks. Choose empty MIDI ranges for melody, chords, bass and drums. Mixing requires an existing part and changes the whole track’s static gain by at most 6 dB. Frozen, protected or volume-automated mix targets are unavailable.
+Open **Production team** in a production chat. Choose 1–128 bars, write a shared brief and assign melody, chords, bass, drums or mix to existing MIDI clips on up to 16 tracks. Up to two workers run together. The panel shows the number of tasks and the project's proposal group limit before you start.
 
-Each member runs in a separate worker with the shared brief and its own role. Up to two work at once. A separate reviewer receives the combined score and readings from a short mix window. The review is advisory. Check the bar numbers and audition the full candidate before accepting. A request can incur charges even when the result is interrupted or rejected.
+For long passages the workbench divides each part into sections and gives each new member a short excerpt of its predecessor. Choose **Choose ranges and dependencies** to work on separate clips on the same track or to set an explicit order. A writing assignment spans at most 16 bars. Ranges on one track cannot overlap. **Allow local rewriting** authorizes replacing existing notes in that window. A note crossing a boundary must be resolved first. Mixing changes the whole track’s static level by 1–6 dB. A frozen, locked or volume-automated mix target is unavailable.
 
-Resume unfinished work after a pause, or redo one part. To switch providers, explicitly choose the current connection and model when resuming. The last reviewed version remains recoverable during a redo. Combining parts opens a normal candidate for approval. Any change to the source revision requires a fresh assignment.
+A separate reviewer receives the combined score or a summary and readings from up to three short mix windows. A flagged section is a suggestion to listen. Inspect the marked tasks, write revision instructions and redo the relevant member. Its dependent tasks will run again. A retry can incur charges even if you reject the output.
+
+After manual edits, use **Recheck and resume**. Review the affected task numbers before authorizing a recalculation. Keep the original connection or explicitly select a new one. Stage the result as a regular candidate, or choose **Save as a full-song Goal**. The latter groups completed work by dependency level. Review the final checkpoint and audition it before approving. Canceling a team Goal returns the parts to the team.
 
 ## Resuming production
 

@@ -43,7 +43,7 @@
     accepted: '已采纳', cancelled: '已取消', conflict: '需要复核工程变更',
   };
   const planStatuses = { draft: '待批准', approved: '已批准', running: '执行中', done: '已执行' };
-  const canResume = $derived(goal?.status === 'paused' || goal?.status === 'budget_limited' || goal?.status === 'conflict');
+  const canResume = $derived(!goal?.from_team && (goal?.status === 'paused' || goal?.status === 'budget_limited' || goal?.status === 'conflict'));
   const goalActive = $derived(goal && !['accepted', 'cancelled'].includes(goal.status));
   const canProtect = $derived(selectedClip != null && !goal?.protected_clips?.includes(selectedClip));
   const branchPoints = $derived(goal?.checkpoints.filter(entry => entry.can_branch) ?? []);
@@ -245,7 +245,9 @@
         </form>
       </details>
     {/if}
-    {#if goal.status === 'conflict'}
+    {#if goal.from_team && goal.status==='conflict'}
+      <p>请取消制作目标，回到协作并复查已修改的声部。</p>
+    {:else if goal.status === 'conflict'}
       <div class="actions">
         {#each goal.checkpoints.filter(entry => entry.milestone === goal?.total) as entry (entry.id)}
           <button type="button" disabled={busy || running} onclick={() => control({op: 'goal_review', checkpoint: entry.id})}>复核 {entry.label}</button>

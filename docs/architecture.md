@@ -1,6 +1,6 @@
 # Architecture
 
-The Rust session owns team assignments, validated member responses, project quotas and proposal groups. Each member process sees one assignment. A separate read-only reviewer receives the score and local mix readings. No worker can accept the combined candidate. See [production teams](agent.md).
+The Rust session owns team assignments, validated member responses, project quotas and proposal groups. Each member process sees one assignment and short context from declared dependencies. A read-only reviewer receives score evidence and up to three mix readings. Approved scopes and checkpoints are stored with the conversation. The desktop polls team activity separately from large editing snapshots. No worker can accept the combined candidate. See [production teams](agent.md).
 
 ~~~mermaid
 flowchart LR

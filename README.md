@@ -45,7 +45,7 @@ Press **Ctrl+,** and choose **English** in the first language menu. Select **Res
 
 ## Work with the Agent
 
-Use a [production team](docs/agent.md) to write parts on separate MIDI tracks, adjust track gain and check the combined score. Retry one part or restore the last reviewed version before staging.
+Use a [production team](docs/agent.md) to write, rearrange and review sections over 1–128 bars. Inspect dependencies and measured mix windows, retry a part or turn the work into Goal checkpoints. Always audition before accepting.
 
 ![Agent workspace with the Night Keys overview, a restore link, a scoped composer and a one-line example below it.](docs/screenshots/agent-en.png)
 

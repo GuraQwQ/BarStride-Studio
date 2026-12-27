@@ -573,6 +573,23 @@
     }
   }
 
+  async function refreshTeam() {
+    if (!snapshot || busy || projectSwitching || readingSnapshot) return;
+    readingSnapshot = true;
+    const stamp = mutation;
+    let reload = false;
+    try {
+      const next = await studio.activity();
+      if (stamp !== mutation || busy) return;
+      if (next.team?.status === 'running' && next.team.id === snapshot.conversation.team?.id
+          && next.revision === snapshot.project.revision) {
+        snapshot = {...snapshot, conversation:{...snapshot.conversation, team:next.team}};
+      } else reload = true;
+    } catch { reload = true; }
+    finally { readingSnapshot = false; }
+    if (reload) await refresh();
+  }
+
   async function refreshTransport() {
     if (!snapshot || busy || projectSwitching || readingTransport || readingSnapshot) return;
     readingTransport = true;
@@ -895,6 +912,12 @@
       if (pending && !busy && !projectSwitching && !readingSnapshot) {
         pending = false;
         void refresh();
+        return;
+      }
+      if (snapshot?.conversation.team?.status==='running' && !snapshot.exportJob?.running && !snapshot.automationWrite && !recording
+          && !snapshot.stretchProcessing && !snapshot.hummingProcessing && !snapshot.conversation.settings?.running
+          && !['running','cancelling'].includes(snapshot.longAnalysis?.state??'') && snapshot.separation?.state!=='running' && snapshot.probe?.state!=='running' && !snapshot.differenceJob.running) {
+        void refreshTeam();
         return;
       }
       if (snapshot?.automationWrite || snapshot?.conversation.script_replay?.running || snapshot?.differenceJob.running || snapshot?.conversation.running || snapshot?.conversation.settings?.running || snapshot?.conversation.goal?.status === 'running'
@@ -1739,7 +1762,11 @@
         }}>选择本机插件并授权此槽 #{plugin.track} / {plugin.slot}</button>
       {/if}
       <p><button disabled={busy || recording || snapshot?.probe?.state==='running'}
-        onclick={() => snapshot && void act({kind:'probe_playback',start:0,audible:true,authorize:{...plugin,revision:snapshot.project.revision}})}>仅本次隔离试听</button>
+        onclick={() => snapshot && void act({kind:'probe_playback',start:0,audible:true,bridge:true,authorize:{...plugin,revision:snapshot.project.revision}})}>仅本次隔离试听</button>
+      {#if plugin.slot!==0}
+        <button disabled={busy || recording || snapshot?.probe?.state==='running'}
+          onclick={() => snapshot && void act({kind:'probe_playback',start:0,audible:true,bridge:true,bypass:{...plugin,revision:snapshot.project.revision}})}>仅本次旁通此效果</button>
+      {/if}
       <button disabled={busy || recording} onclick={() => void act({kind:'restore_plugin', track:plugin.track, slot:plugin.slot})}>恢复轨道 #{plugin.track} · 槽 #{plugin.slot}</button> {plugin.path}</p>
     {:else}<p>本工程没有跳过的插件。</p>{/each}
     {#if snapshot?.probe?.state==='running' && snapshot.probe.audible}

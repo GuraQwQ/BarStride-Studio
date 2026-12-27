@@ -231,7 +231,7 @@ export interface ScriptRecord {
 
 export interface Conversation {
   scripts?: ScriptRecord[];
-  script_limits: { edits: number; batch: number; revision: number };
+  script_limits: { edits: number; batch: number; candidate:number; revision: number };
   script_replay?: {
     change_set_id: string; running: boolean; error?: string; preview_id?: string;
     completed_groups?: number; total_groups?: number;
@@ -252,13 +252,13 @@ export interface Conversation {
   context?: { compactions: number; has_history: boolean; summary?: string | null; sources?: unknown };
   plan?: AgentPlan | null;
   team?: {
-    id: string; status: 'running' | 'paused' | 'ready' | 'staged' | 'cancelled'; error: string | null;
+    id: string; revision:number; status: 'running' | 'paused' | 'ready' | 'staged' | 'goal' | 'cancelled'; error: string | null;
     selection:{connection:string|null;model:string|null}; can_restore:boolean; cost_budget_usd:number|null;
     prompt: string; first_bar:number; last_bar:number; tokens_used:number; token_budget:number;
     cost_unknown:number; cost_usd:number|null; known_cost_usd:number; renders:number;
     parts: (import('./agent/controls').TeamPart & {summary:string|null; notes:number|null; db:number|null})[];
-    review: {summary:string; revise:boolean} | null;
-    meter: {first_bar:number; last_bar:number; track_gains:{track:number;before_db:number;after_db:number;delta_db:number}[]; true_peak_dbtp:number|null; integrated_lufs:number|null} | null;
+    review: {summary:string; revise:boolean;targets:number[]} | null;
+    meter: {windows:{first_bar:number;last_bar:number;true_peak_dbtp:number|null;integrated_lufs:number|null}[]; first_bar:number; last_bar:number; track_gains:{track:number;before_db:number;after_db:number;delta_db:number}[]; true_peak_dbtp:number|null; integrated_lufs:number|null} | null;
   } | null;
   goal?: AgentGoal | null;
   past_goals?: AgentGoal[];
@@ -359,7 +359,7 @@ export interface Snapshot {
   preflight: {review_id?:string;revision:number; ready:boolean; frozen_tracks:number[];rebuild_frozen:boolean;stem_count:number;
     issues:{name:string; track?:number;slot?:number;history:boolean;blocking:boolean;unfreeze?:boolean;action:string;pack?:string}[];
     runtime_slots:{track:number;slot:number}[]} | null;
-  packageCheck:{directory?:string;kind?:string;complete:boolean;checked?:number;issues?:{path:string;status:string}[];restored?:string[];unresolved?:{id:string;reason:string}[];plugins?:{name:string;track:number;slot:number}[];resource_packs?:string[]}|null;
+  packageCheck:{reopen?:{tracks:number;threads:number;undo:number;redo:number}|null;matched_by_content?:{id:string;file:string}[];directory?:string;kind?:string;complete:boolean;checked?:number;issues?:{path:string;status:string}[];restored?:string[];unresolved?:{id:string;reason:string}[];plugins?:{name:string;track:number;slot:number}[];resource_packs?:string[]}|null;
   loopback:{tick:number;spread_frames:number|null;inputs:{track:number;clip:number;channel:number;delta_frames:number|null}[]}|null;
   probe:{state:string;audible?:boolean;seek_sequence?:number;seek_ack?:number;revision?:number;max_callback_us?:number;overruns?:number;changes?:unknown[];silent?:boolean;fallback?:unknown[];error?:string}|null;
   collection: { plugins?:{name:string;track:number;slot:number}[];resource_packs?:string[];complete: boolean; skipped: { path: string; status: 'missing' | 'mismatch' | 'unreadable' }[]; copied: number; session_included: boolean } | null;
@@ -458,7 +458,7 @@ export type StudioAction =
   | {kind:'verify_package'|'restore_folder';directory:string}
   | {kind:'deliver_goal';revision:number;review_id:string;directory:string;spec:RenderSpec}
   | {kind:'seek_probe';tick:number}
-  | {kind:'probe_playback';start:number;audible?:boolean;authorize?:{track:number;slot:number;path:string;revision:number}}
+  | {kind:'probe_playback';start:number;audible?:boolean;bridge?:boolean;bypass?:{track:number;slot:number;path:string;revision:number};authorize?:{track:number;slot:number;path:string;revision:number}}
   | {kind:'measure_loopback';clips:number[];tick:number;threshold?:number}
   | {kind:'cancel_probe'|'retry_capture'|'cancel_long'}
   | {kind:'analyze_long';clip:number;redo?:[number,number]}
@@ -481,6 +481,8 @@ export type StudioAction =
       | {op:'save_template';track:number;name:string} | {op:'load_template'|'delete_template';name:string;template?:unknown} | {op:'import_articulations';track:number;entries:Record<string,number[]>}
       | {op:'midi_channel'; track:number; channel:number|null} | {op:'articulation';clip:number;tick:number;name:string;bank:[number,number,number]}
       | {op:'finish_expression'; clip:number; tick:number}
+      | {op:'crossfade_selection'; clips:number[]}
+      | {op:'map_articulation'; clips:number[]; at:number; name:string}
       | {op:'region_gain'; clip:number; linked_clips?:number[]; start:number; end:number; gain_db:number}
       | {op:'bars'; action:'insert'|'delete'|'move'|'copy'|'replace'; first_bar:number;last_bar:number;before_bar?:number}
       | {op:'shift'; clips:number[]; ticks:number} | {op:'marker'; name:string; start:number; end:number|null}
@@ -664,6 +666,7 @@ export const studio = {
   audioWaveform: (clip: number) => invoke<AudioWaveform | null>('studio_audio_waveform', { clip }),
   effectParameters: (track: number) => invoke<Record<string, NonNullable<Snapshot['pluginParameters']>>>('studio_effect_parameters', { track }),
   analyzeSectionHarmony: (section: number) => invoke<SectionHarmony>('studio_analyze_section_harmony', { section }),
+  activity: () => invoke<{revision:number; active_thread:string; team:Conversation['team']}>('studio_activity'),
   transport: () => invoke<Transport>('studio_transport'),
   dispatch: async (action: StudioAction, reviewId?: string | null, previous?: Snapshot | null) => {
     const reply = await invoke<{ snapshot: Snapshot; created: number | null }>('studio_dispatch', {

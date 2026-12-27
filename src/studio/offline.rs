@@ -12,6 +12,7 @@ enum Mode {
     File,
     Probe,
     Listen,
+    Virtual,
 }
 
 #[derive(schemars::JsonSchema, Deserialize)]
@@ -58,7 +59,7 @@ pub fn run_export_worker() -> Result<()> {
             && options.end <= source.timing().end_tick(),
         "离线任务范围无效",
     )?;
-    if mode == Mode::Listen {
+    if matches!(mode, Mode::Listen | Mode::Virtual) {
         let lease = fs::File::open(folder.join("listener"))?;
         ensure(listener_present(&lease), "工作台连接已断开")?;
         // 宿主崩溃时系统会释放锁，监视线程不依赖可能卡住的插件消息循环。
@@ -83,7 +84,14 @@ pub fn run_export_worker() -> Result<()> {
             (mode == Mode::Listen) == device.is_some(),
             "试听设备信息不完整",
         )?;
-        return probe_graph(&engine, &source, &folder, options.start, device);
+        return probe_graph(
+            &engine,
+            &source,
+            &folder,
+            options.start,
+            device,
+            mode == Mode::Virtual,
+        );
     }
     engine.start_render(&source, &file, &mut options)?;
     if !flac {
@@ -157,6 +165,7 @@ fn probe_graph(
     folder: &Path,
     start: u32,
     device: Option<crate::studio::devices::DeviceConfig>,
+    virtual_transport: bool,
 ) -> Result<()> {
     engine.set_project(song)?;
     let latencies = || -> Result<Vec<_>> {
@@ -296,7 +305,7 @@ fn probe_graph(
                 break;
             }
             ensure(moved.elapsed() < Duration::from_secs(5), "隔离播放头未推进")?;
-            if heartbeat.elapsed() >= Duration::from_millis(500) {
+            if heartbeat.elapsed() >= Duration::from_millis(100) {
                 if devices_checked.elapsed() >= Duration::from_secs(5) {
                     let actual = engine.devices.inspect(None)?;
                     ensure(
@@ -311,8 +320,14 @@ fn probe_graph(
                     )?;
                     devices_checked = Instant::now();
                 }
-                writeln!(progress, "{}", state.tick)?;
                 let now = latencies()?;
+                writeln!(
+                    progress,
+                    "{} {} {}",
+                    state.tick,
+                    now.iter().map(|v| v.2).max().unwrap_or(0),
+                    changes.len()
+                )?;
                 if now != previous {
                     if changes.len() < 64 {
                         changes.push(json!({"tick":state.tick,"before":previous,"after":now}));
@@ -336,7 +351,16 @@ fn probe_graph(
         return Ok(());
     }
     // 复用 JUCE HostedAudioDeviceInterface 的 48 kHz、256 帧回调。子进程不占用物理设备。
-    for index in 0..375u64 {
+    let mut progress = if virtual_transport {
+        Some(fs::File::create_new(folder.join("progress"))?)
+    } else {
+        None
+    };
+    let mut last = origin as f64;
+    let mut moved = Instant::now();
+    let mut blocks = 0;
+    for index in 0..if virtual_transport { u64::MAX } else { 375u64 } {
+        blocks = index + 1;
         let (rms, right, nanos) = engine.hosted_block();
         let elapsed = Duration::from_nanos(nanos);
         ensure(rms.is_finite() && right.is_finite(), "播放图返回非有限电平")?;
@@ -345,16 +369,42 @@ fn probe_graph(
         overruns += u32::from(elapsed.as_nanos() * 48000 > 256_000_000_000);
         max_us = max_us.max(elapsed.as_micros());
         engine.pump_messages();
-        if index % 16 == 0 || index == 374 {
-            if index < 374
+        if index % 16 == 0 || (!virtual_transport && index == 374) {
+            if (virtual_transport || index < 374)
                 && let Some(tick) = seek(&mut pending)?
             {
                 origin = tick;
+                last = tick as f64;
+                moved = Instant::now();
             }
             let now = latencies()?;
             if now != previous {
-                changes.push(json!({"block":index,"before":previous,"after":now}));
+                if changes.len() < 64 {
+                    changes.push(json!({"block":index,"before":previous,"after":now}));
+                }
                 previous = now;
+            }
+            if let Some(report) = &mut progress {
+                let state = engine.status();
+                if pending.is_none() {
+                    if state.tick > last {
+                        last = state.tick;
+                        moved = Instant::now();
+                    }
+                    ensure(moved.elapsed() < Duration::from_secs(5), "隔离播放头未推进")?;
+                }
+                writeln!(
+                    report,
+                    "{} {} {}",
+                    state.tick,
+                    previous.iter().map(|v| v.2).max().unwrap_or(0),
+                    changes.len()
+                )?;
+                if pending.is_none()
+                    && (state.tick >= song.end() as f64 || (index > 0 && state.playing == 0))
+                {
+                    break;
+                }
             }
         }
         std::thread::sleep(
@@ -362,13 +412,22 @@ fn probe_graph(
                 .saturating_sub(clock.elapsed()),
         );
     }
-    let final_tick = engine.status().tick;
+    let final_tick = if virtual_transport {
+        last
+    } else {
+        engine.status().tick
+    };
+    ensure(
+        !virtual_transport
+            || timing.seconds(song.end()) - timing.seconds(final_tick as u32) <= tolerance,
+        "虚拟走带提前停止",
+    )?;
     ensure(
         final_tick > f64::from(origin),
         "播放图未推进，请检查设备和工程范围",
     )?;
     engine.play(false, None)?;
-    let reply = json!({"state":"ready","seek_ack":acknowledged,"final_tick":final_tick,"revision":song.revision,"blocks":375,"frames_per_block":256,"sample_rate":48000,
+    let reply = json!({"state":"ready","seek_ack":acknowledged,"final_tick":final_tick,"revision":song.revision,"blocks":blocks,"frames_per_block":256,"sample_rate":48000,
         "max_left_rms":peak,"max_right_rms":right_peak,"fallback":fallback,"silent":peak==0. && right_peak==0.,"max_callback_us":max_us,"overruns":overruns,"latencies":previous,"changes":changes});
     serde_json::to_writer(fs::File::create_new(folder.join("probe.json"))?, &reply)?;
     Ok(())
@@ -385,25 +444,64 @@ impl Probe {
         wb: &Workbench,
         at: u32,
         audible: bool,
+        bridge: bool,
         authorize: Option<Slot>,
+        bypass: Option<Slot>,
     ) -> Result<()> {
         ensure(
             self.worker.is_none() && at < wb.project.end(),
             "请先结束探测并选择工程内的起点",
         )?;
+        let mut view;
+        let mut bypassed = None;
+        let song = if let Some(slot) = bypass {
+            ensure(
+                authorize.is_none()
+                    && (slot.track == 0
+                        || wb
+                            .project
+                            .tracks
+                            .iter()
+                            .any(|t| t.id == slot.track && t.frozen.is_none()))
+                    && slot.slot != 0
+                    && slot.revision == wb.project.revision
+                    && wb
+                        .project
+                        .vst3_slots()
+                        .any(|(t, s, p, _)| t == slot.track && s == slot.slot && p == slot.path),
+                "请核对本次临时旁通的效果槽、路径和版本",
+            )?;
+            view = wb.project.clone();
+            view.apply(crate::studio::song::Change::RemoveEffect {
+                track: slot.track,
+                effect_id: slot.slot,
+            })?;
+            view.validate()?;
+            bypassed = Some([slot.track, slot.slot]);
+            &view
+        } else {
+            &wb.project
+        };
         let mut options = RenderSpec::window(at, wb.project.end(), false);
         let worker = Worker::start_mode(
             &wb.engine,
-            &wb.project,
+            song,
             wb.path.clone(),
             &mut options,
             1,
-            if audible { Mode::Listen } else { Mode::Probe },
+            if audible {
+                Mode::Listen
+            } else if bridge {
+                Mode::Virtual
+            } else {
+                Mode::Probe
+            },
             authorize,
+            bypassed.is_some(),
         )?
         .ok_or("隔离进程未启动")?;
         self.worker = Some((worker, options));
-        self.status = json!({"state":"running","audible":audible,"revision":wb.project.revision});
+        self.status = json!({"state":"running","audible":audible,"bridge":bridge,"tick":at,"bypassed":bypassed,"revision":wb.project.revision});
         Ok(())
     }
     pub fn seek(&mut self, wb: &Workbench, tick: u32) -> Result<()> {
@@ -427,6 +525,9 @@ impl Probe {
             self.status = json!({"state":"cancelled"});
         }
     }
+    pub fn bridged(&self) -> bool {
+        self.worker.is_some() && self.status["bridge"] == true
+    }
     pub fn listening(&self) -> bool {
         self.worker.is_some() && self.status["audible"] == true
     }
@@ -439,6 +540,31 @@ impl Probe {
         let Some((worker, options)) = &mut self.worker else {
             return;
         };
+        if self.status["bridge"] == true {
+            let path = worker.folder.path().join("progress");
+            if let Ok(mut f) = fs::File::open(path)
+                && let Ok(meta) = f.metadata()
+            {
+                let mut buf = String::new();
+                if f.seek(std::io::SeekFrom::Start(meta.len().saturating_sub(256)))
+                    .is_ok()
+                    && f.take(512).read_to_string(&mut buf).is_ok()
+                    && let Some((complete, _)) = buf.rsplit_once('\n')
+                    && let Some(row) = complete.lines().last()
+                {
+                    let mut fields = row.split_whitespace();
+                    if let (Some(tick), Some(peak), Some(count)) = (
+                        fields.next().and_then(|v| v.parse::<f64>().ok()),
+                        fields.next().and_then(|v| v.parse::<i64>().ok()),
+                        fields.next().and_then(|v| v.parse::<u32>().ok()),
+                    ) {
+                        self.status["tick"] = json!(tick);
+                        self.status["max_slot_latency"] = json!(peak);
+                        self.status["latency_changes"] = json!(count);
+                    }
+                }
+            }
+        }
         if self.status["seek_sequence"] != self.status["seek_ack"]
             && let Ok(f) = fs::File::open(worker.folder.path().join("ack.json"))
             && let Ok(sequence) = serde_json::from_reader::<_, u64>(f.take(128))
@@ -493,7 +619,16 @@ impl Worker {
         options: &mut RenderOptions,
         files: u64,
     ) -> Result<Option<Self>> {
-        Self::start_mode(engine, source, path, options, files, Mode::File, None)
+        Self::start_mode(
+            engine,
+            source,
+            path,
+            options,
+            files,
+            Mode::File,
+            None,
+            false,
+        )
     }
 
     fn start_mode(
@@ -504,13 +639,14 @@ impl Worker {
         files: u64,
         mode: Mode,
         authorize: Option<Slot>,
+        bypassed: bool,
     ) -> Result<Option<Self>> {
-        if authorize.is_none() {
+        if authorize.is_none() && !bypassed {
             check_plugins(engine, source, options)?;
         }
         if mode != Mode::File {
             for (track, slot, _, uid) in source.vst3_slots() {
-                let masked = authorize.is_some()
+                let masked = (authorize.is_some() || bypassed)
                     && engine
                         .skipped_plugins(source)
                         .any(|(t, s, _)| (t, s) == (track, slot));
@@ -561,13 +697,22 @@ impl Worker {
                 }
             }
             ensure(found, "请核对本次试听的插件槽和路径")?;
+        } else if bypassed {
+            for (track, slot, _) in engine.skipped_plugins(source) {
+                Engine::mask_slot(&mut snapshot, track, slot)?;
+            }
         }
-        let (listener, device) = if mode == Mode::Listen {
+        let (listener, device) = if matches!(mode, Mode::Listen | Mode::Virtual) {
             let lease = fs::File::create_new(folder.path().join("listener"))?;
             lease.try_lock()?;
-            let d = engine.devices.inspect(None)?;
-            ensure(d.error.is_empty(), "工作台输出设备不可用")?;
-            (Some(lease), Some(d.active.ok_or("请先打开音频输出设备")?))
+            let device = if mode == Mode::Listen {
+                let d = engine.devices.inspect(None)?;
+                ensure(d.error.is_empty(), "工作台输出设备不可用")?;
+                Some(d.active.ok_or("请先打开音频输出设备")?)
+            } else {
+                None
+            };
+            (Some(lease), device)
         } else {
             (None, None)
         };

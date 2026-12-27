@@ -215,13 +215,27 @@ pub(super) fn verify(directory: &Path) -> Result<Value> {
         };
         issues.push(json!({"path":name,"status":status}));
     }
-    if collected && issues.is_empty() && !doc["plugins"].as_array().unwrap().is_empty() {
-        let path = directory.join(doc["project"].as_str().unwrap());
-        let data = super::project_assets::read_project_json(&path)?.ok_or("工程主体缺失")?;
-        ensure(data["portable_plugins"] == true, "工程缺少外部插件隔离标识")?;
+    let mut reopen = Value::Null;
+    if collected && issues.is_empty() {
+        let path=directory.join(doc["project"].as_str().unwrap());
+        let (song,history)=super::song::Song::open_project(&path,true)?;
+        ensure(doc["revision"]==song.revision,"工程修订与交付清单不一致")?;
+        let has_plugins=std::iter::once(&song).chain(history.undo.iter().chain(&history.redo).map(|(s,_)|s)).any(|s|s.vst3_slots().next().is_some());
+        ensure(!has_plugins || history.portable,"工程缺少外部插件隔离标识")?;
+        ensure(has_plugins==!doc["plugins"].as_array().unwrap().is_empty(),"插件依赖与清单不一致")?;
+        let mut references=BTreeSet::new();
+        let raw=super::project_assets::read_project_json(&path)?.ok_or("工程主体缺失")?;
+        super::project_assets::gather_audio_files(&raw,&mut references);
+        let threads=if doc["session_included"]==true {
+            super::agent::Conversations::check_package(&path.with_extension("agent.json"),&mut references)?
+        }else{0};
+        let declared=rows.iter().filter(|v|matches!(v["kind"].as_str(),Some("audio"|"bundle")))
+            .filter_map(|v|v["file"].as_str().map(str::to_owned)).collect::<BTreeSet<_>>();
+        ensure(references==declared,"工程、历史或会话引用与归集素材清单不一致")?;
+        reopen=json!({"tracks":song.tracks.len(),"undo":history.undo.len(),"redo":history.redo.len(),"threads":threads});
     }
     Ok(
-        json!({"directory":directory,"kind":if collected {"collection"}else{"stems"},"revision":doc["revision"],"checked":rows.len(),
+        json!({"directory":directory,"kind":if collected {"collection"}else{"stems"},"revision":doc["revision"],"checked":rows.len(),"reopen":reopen,
         "complete":issues.is_empty(),"issues":issues,"plugins":if collected{&doc["plugins"]}else{&Value::Null},"resource_packs":if collected{&doc["resource_packs"]}else{&Value::Null},"delivery":doc["delivery"]}),
     )
 }
@@ -241,16 +255,55 @@ impl Workbench {
         for song in self.history_songs() {
             scan.include_history(song);
         }
+        let backup=fs::canonicalize(directory)?;
+        let same_folder=folder.try_exists()? && backup==fs::canonicalize(&folder)?;
+        let entries:Vec<_>=fs::read_dir(directory)?.collect::<std::io::Result<_>>()?;
+        let staged=if same_folder{Some(tempfile::Builder::new().prefix(".restore-").tempdir_in(&folder)?)}else{None};
+        let mut fallback=Vec::new();
         for asset in scan.missing() {
-            match asset.restore_from(&self.engine, &folder, directory) {
-                Ok(()) => restored.push(asset.id().to_owned()),
-                Err(e) => unresolved.push(json!({"id":asset.id(),"reason":e.to_string()})),
+            match asset.restore_from(&self.engine,&folder,directory) {
+                Ok(())=>restored.push(asset.id().to_owned()),
+                Err(e)=>fallback.push((asset,e.to_string()))
             }
+        }
+        // 只回查所选目录第一层的普通 WAV。先筛长度，再共享一次内容校验。
+        let wanted:std::collections::BTreeSet<_>=fallback.iter().filter_map(|(a,_)|a.audio_key().map(|(_,bytes)|bytes)).collect();
+        let mut index=std::collections::BTreeMap::new();
+        if !wanted.is_empty(){
+            for entry in entries {
+                let path=entry.path();
+                if path.extension().is_some_and(|s|s.eq_ignore_ascii_case("wav"))
+                    && fs::symlink_metadata(&path).is_ok_and(|m|m.is_file() && wanted.contains(&m.len()))
+                    && let Ok((hash,_))=super::project_assets::file_digest(&path) {
+                    if !fallback.iter().any(|(asset,_)|asset.audio_key().is_some_and(|(key,_)|key==hash)){continue;}
+                    let source=if let Some(stage)=&staged {
+                        let copy=stage.path().join(format!("{hash}.wav"));
+                        if !index.contains_key(&hash) && fs::copy(&path,&copy).is_err(){continue;}
+                        copy
+                    }else{path.clone()};
+                    index.entry(hash).or_insert((source,path));
+                }
+            }
+        }
+        let mut matched=Vec::new();
+        for (asset,mut reason) in fallback {
+            if let Some((hash,_))=asset.audio_key()
+                && let Some((source,original))=index.get(hash){
+                match asset.restore(&self.engine,&folder,source) {
+                    Ok(())=>{
+                        restored.push(asset.id().to_owned());
+                        matched.push(json!({"id":asset.id(),"file":original.file_name().and_then(|n|n.to_str())}));
+                        continue;
+                    }
+                    Err(e)=>reason=e.to_string(),
+                }
+            }
+            unresolved.push(json!({"id":asset.id(),"reason":reason}));
         }
         drop(scan);
         self.refresh_assets()?;
         Ok(
-            json!({"directory":directory,"restored":restored,"unresolved":unresolved,"complete":unresolved.is_empty()}),
+            json!({"directory":directory,"restored":restored,"matched_by_content":matched,"unresolved":unresolved,"complete":unresolved.is_empty()}),
         )
     }
 }
