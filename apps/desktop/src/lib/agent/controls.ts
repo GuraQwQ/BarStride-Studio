@@ -90,11 +90,12 @@ export const stopLabels: Record<string, string> = {
   time_budget: '时长预算已达', cost_budget: '费用受限', no_progress: '无新进展',
 };
 
-type GoalBudgets = { token_budget?: number; render_budget?: number; time_budget_ms?: number; cost_budget_usd?: number };
+type GoalBudgets = { one_step?: boolean; token_budget?: number; render_budget?: number; time_budget_ms?: number; cost_budget_usd?: number };
 export type AgentGoal = {
   time_budget_ms?: number | null; cost_budget_usd?: number | null; elapsed_ms: number; cost_usd: number | null; known_cost_usd:number; cost_unknown: boolean;
   delivery?: {revision:number;checkpoint:number;requests:number;attempts:number} | null;
-  attempts: {task_id: number; parent: number | null; milestone: number; elapsed_ms: number; tokens: number; renders: number;
+  selection?: {connection?: string; model?: string}; one_step?: boolean;
+  attempts: {peak_window?: [number,number,number]; selection?: {connection?: string; model?: string}; task_id: number; parent: number | null; milestone: number; elapsed_ms: number; tokens: number; renders: number;
     requests: number; cost_usd: number | null; known_cost_usd:number; cost_unknown: boolean; stop_reason: string | null}[];
   id: number; plan_version: number; title: string;
   status: 'running' | 'paused' | 'budget_limited' | 'await_review' | 'accepted' | 'cancelled' | 'conflict';
@@ -143,7 +144,7 @@ export type AgentControl =
   | { op: 'plan_approve' | 'plan_execute'; version: number }
   | { op: 'plan_revise'; version: number; feedback: string }
   | ({ op: 'goal_start'; version: number } & GoalBudgets)
-  | ({ op: 'goal_resume'; checkpoint?: number; arrangement_style?: ArrangementStyle } & GoalBudgets)
+  | ({ op: 'goal_resume'; selection?: {connection: string; model: string; thinking?: string}; checkpoint?: number; arrangement_style?: ArrangementStyle } & GoalBudgets)
   | { op: 'goal_redo_part'; checkpoint: number; section: number; part: ArrangementPart; arrangement_style: ArrangementStyle }
   | { op: 'goal_steer'; guidance?: string; protect_clip?: number }
   | { op: 'goal_review'; checkpoint?: number }

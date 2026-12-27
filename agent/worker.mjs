@@ -228,7 +228,7 @@ function toolsFor(task, mode, listening, project) {
     onDemand("inspect_routing", "读取混音路由", "读取当前含暂存更改的总线、发送、侧链、效果器顺序、主输出、VST3 输入端口及已扫描的 vst3_effects。track 为 0 表示主输出。", object({})),
     onDemand("propose_sidechain", "暂存侧链连接", "选整个工程后，将 source 来源轨连接到 track 上的 effect_id。内置压缩器 port 为 1，VST3 从 inspect_routing 选择辅助端口，source 为 0 断开。", object({ track: integer, effect_id: integer, source: integer, port: optionalId, depends_on: group.depends_on }, ["track", "effect_id", "source"])),
     tool("generate_accompaniment", "生成和弦、贝斯或鼓组", "在目标片段写入确定性伴奏，每小节给一个和弦符号。支持普通和弦、七和弦与转位，如 Cmaj7、Am7、G/B。", object({ clip: integer, first_bar: integer, chords: list(text, 16), part: choice("chords", "bass", "drums"), rationale: text, depends_on: group.depends_on }, ["first_bar", "chords", "part"])),
-    tool("propose_section_arrangement", "生成段落伴奏", "为同一和弦进行生成长音、切分与琶音伴奏，按和弦、贝斯、鼓组独立审查。候选自动补齐缺失的伴奏轨与片段。section 用工程段落 ID。省略 chords 时使用该段已确认的进行；传入 chords 只用于本次候选。可每小节写一个和弦，或用 | 分小节让多个和弦平分小节。parts 省略时生成全部三种声部。只替换完全落在段落内的目标音符，保留主旋律。", object({ section: integer, chords: text, parts: list(choice("chords", "bass", "drums"), 3) }, ["section"])),
+    tool("propose_section_arrangement", "生成段落伴奏", "为同一和弦进行生成长音、切分与琶音伴奏，按和弦、贝斯、鼓组独立审查。候选自动补齐缺失的伴奏轨与片段。section 用工程段落 ID。省略 chords 时使用该段已确认的进行；传入 chords 只用于本次候选。可每小节写一个和弦，或用 | 分小节让多个和弦平分小节。parts 省略时生成全部三种声部。只替换完全落在段落内的目标音符，保留主旋律。传 arrangement_style 生成单版，可接续其他步骤。", object({ section: integer, chords: text, arrangement_style: choice("sustained","syncopated","arpeggiated"), parts: list(choice("chords", "bass", "drums"), 3) }, ["section"])),
     onDemand("propose_sections_arrangement", "生成相邻段落的联合伴奏", "在整首或覆盖两段的选区中，联合编排恰好两个相邻段落。sections 使用工程段落 ID，各段使用已确认的和弦进行。按段落、声部独立审查。parts 省略时生成和弦、贝斯、鼓组。", object({ sections: { ...list(integer, 2), minItems: 2 }, parts: list(choice("chords", "bass", "drums"), 3) }, ["sections"])),
     onDemand("propose_drum_fill", "生成段落鼓组填花", "sections 为两个相邻段落 ID。暂存独立的鼓组填花，只写前一段最后一拍，跨边界的长音和锁定片段保持原样。项目选区须覆盖填花位置。", object({ sections: { ...list(integer, 2), minItems: 2 } }, ["sections"])),
     onDemand("propose_bass_transition", "生成段落贝斯连接音", "sections 为两个相邻且已保存和弦的段落 ID。使用前段末和弦与后段首和弦的低音（包括转位）生成独立候选，只改前段最后一拍的贝斯。保留跨边界长音及后一段 MIDI。项目选区须覆盖该拍。", object({ sections: { ...list(integer, 2), minItems: 2 } }, ["sections"])),
@@ -370,7 +370,7 @@ async function run(task, request) {
   const reviewing = mode === "review";
   const isolated = reviewing || mode === "goal";
   let lastError = "";
-  const listening = perception(binding, request, isolated && !(reviewing && request.review_window), fields => emit(task, "capabilities", fields));
+  const listening = perception(binding, request, isolated && !(reviewing && request.review_window), fields => emit(task, "capabilities", { ...fields, connection: binding.connection, thinking }));
   const catalog = await toolCatalog(task, reviewing ? [] : toolsFor(task, mode, listening, request.project), request, mode);
   const tools = catalog.initial;
   const purpose = mode;

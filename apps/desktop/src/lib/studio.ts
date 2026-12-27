@@ -352,7 +352,7 @@ export interface Snapshot {
     runtime_slots:{track:number;slot:number}[]} | null;
   packageCheck:{directory?:string;kind?:string;complete:boolean;checked?:number;issues?:{path:string;status:string}[];restored?:string[];unresolved?:{id:string;reason:string}[];plugins?:{name:string;track:number;slot:number}[];resource_packs?:string[]}|null;
   loopback:{tick:number;spread_frames:number|null;inputs:{track:number;clip:number;channel:number;delta_frames:number|null}[]}|null;
-  probe:{state:string;revision?:number;max_callback_us?:number;overruns?:number;changes?:unknown[];silent?:boolean;fallback?:unknown[];error?:string}|null;
+  probe:{state:string;audible?:boolean;revision?:number;max_callback_us?:number;overruns?:number;changes?:unknown[];silent?:boolean;fallback?:unknown[];error?:string}|null;
   collection: { plugins?:{name:string;track:number;slot:number}[];resource_packs?:string[];complete: boolean; skipped: { path: string; status: 'missing' | 'mismatch' | 'unreadable' }[]; copied: number; session_included: boolean } | null;
   differenceJob: { mode: 'raw' | 'enhanced'; levels: { peak_dbfs: number; rms_dbfs: number; audition_gain_db: number } | null; running: boolean; autoplay: boolean; cached: boolean; renders: number; hits: number; error: string | null };
   stretchError?: string | null;
@@ -448,7 +448,7 @@ export type StudioAction =
   | {kind:'start_candidate_preview';path:string;revision:number;review_id:string;spec:RenderSpec}
   | {kind:'verify_package'|'restore_folder';directory:string}
   | {kind:'deliver_goal';revision:number;review_id:string;directory:string;spec:RenderSpec}
-  | {kind:'probe_playback';start:number}
+  | {kind:'probe_playback';start:number;audible?:boolean;authorize?:{track:number;slot:number;path:string;revision:number}}
   | {kind:'measure_loopback';clips:number[];tick:number;threshold?:number}
   | {kind:'cancel_probe'|'retry_capture'|'cancel_long'}
   | {kind:'analyze_long';clip:number;redo?:[number,number]}
@@ -471,6 +471,7 @@ export type StudioAction =
       | {op:'save_template';track:number;name:string} | {op:'load_template'|'delete_template';name:string;template?:unknown} | {op:'import_articulations';track:number;entries:Record<string,number[]>}
       | {op:'midi_channel'; track:number; channel:number|null} | {op:'articulation';clip:number;tick:number;name:string;bank:[number,number,number]}
       | {op:'region_gain'; clip:number; start:number; end:number; gain_db:number}
+      | {op:'bars'; action:'insert'|'delete'|'move'|'copy'|'replace'; first_bar:number;last_bar:number;before_bar?:number}
       | {op:'shift'; clips:number[]; ticks:number} | {op:'marker'; name:string; start:number; end:number|null}
       | {op:'remove_marker'; id:number} }
   | { kind:'remap_cc'; clip:number; from:MidiController; to:MidiController }
@@ -507,6 +508,7 @@ export type StudioAction =
   | { kind: 'transcribe_humming'; clip: number }
   | { kind: 'audition_humming'; group?: number }
   | { kind: 'inspect_transcription_note'; group: number; note: number; listen: boolean }
+  | { kind: 'revert_candidate_region'; clip:number;start:number;end:number }
   | { kind: 'revert_transcription_region'; group:number;start:number;end:number }
   | { kind: 'edit_humming_candidate'; group: number; operations: NoteOperation[] }
   | { kind: 'import_wav'; track: number; start: number; path: string }

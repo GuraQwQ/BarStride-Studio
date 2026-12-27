@@ -558,7 +558,7 @@ impl Engine {
     }
 
     // 0 连接真实设备，非零值为虚拟设备的渲染线程预算。
-    fn open_engine(folder: &Path, asset_folder: PathBuf, hosted_threads: u32, scratch: Option<PathBuf>) -> Result<Self> {
+    pub(super) fn open_engine(folder: &Path, asset_folder: PathBuf, hosted_threads: u32, scratch: Option<PathBuf>) -> Result<Self> {
         let dll = std::env::current_exe()?.with_file_name("music_agent_engine.dll");
         // 适配库只从当前可执行文件所在目录加载，句柄在库卸载前销毁。
         unsafe {
@@ -963,6 +963,19 @@ impl Engine {
         )
     }
 
+    pub(super) fn mask_slot(view: &mut Song, track:u32, slot:u32) -> Result<()> {
+        let effects = if track == 0 { &mut view.master_effects } else {
+            let t = view.track_mut(track)?;
+            if slot == 0 { t.instrument_uid = None; return Ok(()); }
+            &mut t.effects
+        };
+        if let Some(fx) = effects.iter_mut().find(|fx| fx.id == slot)
+            && let super::song::EffectSource::Vst3 { class_uid, .. } = &mut fx.source {
+            *class_uid = None;
+        }
+        Ok(())
+    }
+
     fn with_tracks<T>(&self, song: &Song, call: impl FnOnce(&[TrackView], ProjectClock) -> T) -> Result<T> {
         self.with_tracks_until(song, song.end(), call)
     }
@@ -973,15 +986,7 @@ impl Engine {
         if self.safe_mode() {
             for (track,slot,_) in self.skipped_plugins(song) {
                 let view = available.to_mut();
-                let effects = if track == 0 { &mut view.master_effects } else {
-                    let t = view.track_mut(track)?;
-                    if slot == 0 { t.instrument_uid = None; continue; }
-                    &mut t.effects
-                };
-                if let Some(fx) = effects.iter_mut().find(|fx| fx.id == slot)
-                    && let super::song::EffectSource::Vst3 { class_uid, .. } = &mut fx.source {
-                    *class_uid = None;
-                }
+                Self::mask_slot(view, track, slot)?;
             }
         }
         let song = available.as_ref();

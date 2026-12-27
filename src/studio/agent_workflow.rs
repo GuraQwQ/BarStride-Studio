@@ -86,6 +86,8 @@ pub enum Control {
         version: u32,
     },
     GoalStart {
+        #[serde(default)]
+        one_step: bool,
         version: u32,
         token_budget: Option<u64>,
         render_budget: Option<u64>,
@@ -94,6 +96,9 @@ pub enum Control {
     },
     GoalPause,
     GoalResume {
+        #[serde(default)]
+        one_step: bool,
+        selection: Option<ModelSelection>,
         checkpoint: Option<u32>,
         token_budget: Option<u64>,
         render_budget: Option<u64>,
@@ -576,6 +581,10 @@ pub(super) struct GoalSteering {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct GoalAttempt {
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub peak_window: Option<(u32, u32, f64)>,
+    #[serde(default)]
+    pub selection: Option<ModelSelection>,
     pub task_id: usize,
     pub parent: Option<u32>,
     pub milestone: usize,
@@ -592,6 +601,8 @@ pub(super) struct GoalAttempt {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Goal {
+    #[serde(default)]
+    pub one_step: bool,
     pub id: u32,
     pub plan: Plan,
     pub status: GoalStatus,
@@ -639,6 +650,7 @@ impl Goal {
             id,
             plan,
             status: GoalStatus::Running,
+            one_step: false,
             checkpoints: Vec::new(),
             active: None,
             token_budget,
@@ -718,6 +730,7 @@ impl Goal {
 
     pub fn start_attempt(&mut self, task_id: usize) {
         self.attempts.push(GoalAttempt {
+            selection: Some(self.plan.model.clone()),
             task_id, parent: self.active, milestone: self.completed() + 1,
             ..GoalAttempt::default()
         });
@@ -847,6 +860,8 @@ impl Goal {
         } else if self.budget_reached() {
             self.error = Some(self.budget_message().into());
             GoalStatus::BudgetLimited
+        } else if self.one_step {
+            GoalStatus::Paused
         } else {
             GoalStatus::Running
         };
@@ -896,6 +911,7 @@ impl Goal {
 
     pub fn view(&self) -> Value {
         json!({
+            "selection":self.plan.model, "one_step":self.one_step,
             "id":self.id, "plan_version":self.plan.version, "title":self.plan.spec.title, "status":self.status,
             "checkpoints":self.checkpoints.iter().map(|item| json!({
                 "id":item.id,"parent":item.parent,"milestone":item.milestone,"title":item.title,

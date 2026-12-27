@@ -1319,6 +1319,8 @@ struct RenderMeter {
     frames: usize,
     peak: f64,
     interpolated: f64,
+    left_energy: f64,
+    cross: f64,
     over: usize,
     energy: f64,
 }
@@ -1331,6 +1333,8 @@ impl RenderMeter {
         )?;
         const HOP: usize = 4_800;
         for frame in data.chunks_exact(2) {
+            self.left_energy += frame[0] * frame[0];
+            self.cross += frame[0] * frame[1];
             let mut power = 0.;
             for (channel, &x) in frame.iter().enumerate() {
                 self.samples[channel].push(x);
@@ -1368,9 +1372,20 @@ impl RenderMeter {
     fn finish(mut self) -> Result<serde_json::Value> {
         ensure(self.frames > 0, "未找到可测量的采样")?;
         self.scan_peak(true);
+        let stereo = (self.left_energy * (self.energy - self.left_energy)).sqrt();
+        let mono = (self.energy + 2. * self.cross).max(0.) / 2.;
+        let lufs = gated_lufs(self.blocks.iter().copied());
+        // 400 ms 活跃块的分位数只描述段间起伏，不冒充标准 LRA。
+        self.blocks.retain(|p| -0.691 + 10. * p.log10() >= -70.);
+        self.blocks.sort_unstable_by(f64::total_cmp);
+        let quantile = |q| self.blocks.get((self.blocks.len().saturating_sub(1) * q) / 100)
+            .map(|p: &f64| -0.691 + 10. * p.log10());
         Ok(serde_json::json!({
             "algorithm":"stereo-k-gated-4x-sinc-v3", "sample_rate":48000, "channels":2, "frames":self.frames,
-            "integrated_lufs":gated_lufs(self.blocks.into_iter()), "true_peak_dbtp":dbfs(self.interpolated.max(self.peak)),
+            "stereo_correlation":(stereo>0.).then(||(self.cross/stereo).clamp(-1.,1.)),
+            "mono_power_ratio":(self.energy>0.).then(||(mono/self.energy).clamp(0.,1.)),
+            "active_400ms_lufs":{"p10":quantile(10usize),"p95":quantile(95usize)},
+            "integrated_lufs":lufs, "true_peak_dbtp":dbfs(self.interpolated.max(self.peak)),
             "peak_dbfs":dbfs(self.peak),"rms_dbfs":dbfs((self.energy / (self.frames*2) as f64).sqrt()),
             "clipped_samples":self.over,
         }))
@@ -1446,7 +1461,13 @@ pub(super) fn measure_render(
     wb: &Workbench,
     path: &Path,
     reference_clip: Option<u32>,
+    compare_path: Option<&Path>,
+    target_lufs: Option<f64>,
+    target_peak_dbtp: Option<f64>,
 ) -> Result<serde_json::Value> {
+    let ceiling = target_peak_dbtp.unwrap_or(-1.);
+    ensure((-18.0..=0.).contains(&ceiling) && target_lufs.is_none_or(|v|(-36.0..=-6.).contains(&v)),
+        "目标响度为 −36 至 −6 LUFS，真峰值上限为 −18 至 0 dBTP")?;
     let mut meter = RenderMeter::default();
     let mut full_scale = 0_u64;
     let reference = if let Some(id) = reference_clip {
@@ -1503,6 +1524,30 @@ pub(super) fn measure_render(
     let frames = meter.frames;
     let mut result = meter.finish()?;
     result["full_scale_samples"] = serde_json::json!(full_scale);
+    let loudness = result["integrated_lufs"].as_f64();
+    let peak = result["true_peak_dbtp"].as_f64();
+    let gain = loudness.zip(peak).zip(target_lufs).map(|((l,p),t)| (t-l).min(ceiling-p));
+    result["delivery"] = serde_json::json!({
+        "target_lufs":target_lufs, "target_peak_dbtp":ceiling,
+        "peak_ok":peak.map(|p|p<=ceiling && full_scale==0),
+        "gain_db":gain.filter(|_|full_scale==0),
+        "peak_limited":loudness.zip(target_lufs).zip(gain).map(|((l,t),g)|l+g<t-0.001),
+        "review_full_scale":full_scale>0
+    });
+    result["comparison"] = serde_json::Value::Null;
+    if let Some(path) = compare_path {
+        let mut other = RenderMeter::default();
+        reference_audio::read_render(path, |samples,_| other.push(samples))?;
+        let before = other.finish()?;
+        let pair = loudness.zip(before["integrated_lufs"].as_f64());
+        // 等响对照只衰减，额外保留两份文件都需要的峰值余量。
+        let matching = pair.zip(peak.zip(before["true_peak_dbtp"].as_f64())).map(|((a,b),(pa,pb))| {
+            let target = a.min(b).min(a+ceiling-pa).min(b+ceiling-pb);
+            serde_json::json!({"current_db":target-a,"comparison_db":target-b,"lufs":target})
+        });
+        result["comparison"] = serde_json::json!({"meters":before,"match":matching,
+            "delta_lu":pair.map(|(a,b)|a-b),"same_length":before["frames"]==frames});
+    }
     if let Some((clip, offset, stats)) = &reference {
         let rate = f64::from(clip.sample_rate);
         let duration = clip.frames as f64 / rate;

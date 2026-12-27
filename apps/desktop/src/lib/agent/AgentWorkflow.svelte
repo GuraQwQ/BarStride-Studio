@@ -2,7 +2,8 @@
   import type { Conversation, StudioAction } from '../studio';
   import { stopLabels, type AgentControl, type ArrangementStyle } from './controls';
 
-  let { plan, goal, pastGoals = [], question, selectedClip, pending, busy, running, onAct, onReview }: {
+  let { plan, selection, goal, pastGoals = [], question, selectedClip, pending, busy, running, onAct, onReview }: {
+    selection: {connection: string; model: string; thinking?: string};
     plan: Conversation['plan']; goal: Conversation['goal']; pastGoals?: Conversation['past_goals']; question: Conversation['question'];
     selectedClip?: number;
     pending: boolean; busy: boolean; running: boolean;
@@ -17,10 +18,19 @@
   let renderBudget = $state<number>();
   let seconds = $state<number>();
   let cost = $state<number>();
-  const limits = $derived({token_budget: budget, render_budget: renderBudget,
+  let oneStep = $state(false);
+  let switchModel = $state(false);
+  const limits = $derived({one_step: oneStep, token_budget: budget, render_budget: renderBudget,
     time_budget_ms: seconds == null ? undefined : Math.round(seconds * 1000), cost_budget_usd: cost});
   const money = (usd: number, unknown: boolean) => unknown ? (usd ? '已知 $' + usd.toFixed(6) + '，部分未知' : '费用未知') : '$' + usd.toFixed(6);
   let checkpoint = $state('');
+  const resumeAnchor = $derived(`${goal?.id}/${goal?.active_checkpoint}/${goal?.attempts.length}`);
+  $effect(() => {
+    if (resumeAnchor) {
+      checkpoint = '';
+      switchModel = false;
+    }
+  });
   let branchPoint = $state<number>();
   let arrangementStyle = $state<ArrangementStyle>('syncopated');
   let redoCheckpoint = $state<number>();
@@ -61,6 +71,7 @@
 </script>
 
 {#snippet budgets(placeholder: string)}
+  <label><input type="checkbox" bind:checked={oneStep} />完成下一步后暂停</label>
   <label>用量预算 <input type="number" min="1" step="1" {placeholder} bind:value={budget} /></label>
   <label>渲染预算 <input type="number" min="1" step="1" {placeholder} bind:value={renderBudget} /></label>
   <label>活跃秒数 <input type="number" min="0.001" step="0.001" {placeholder} bind:value={seconds} /></label>
@@ -144,6 +155,8 @@
         <ol class="checkpoints">
           {#each goal.attempts as a (a.task_id)}
             <li><strong>任务 #{a.task_id} · 里程碑 {a.milestone} · {a.stop_reason ? stopLabels[a.stop_reason] ?? a.stop_reason : '执行中'}</strong>
+              {#if a.peak_window}<span>{a.peak_window[0]}–{a.peak_window[1]} tick · {a.peak_window[2].toFixed(2)} dBTP</span>{/if}
+              {#if a.selection?.model}<span>{a.selection.connection} · {a.selection.model}</span>{/if}
               <span>{a.parent ? '来自存档 #' + a.parent : '起点'} · {a.requests} 次请求 · {a.tokens} tokens · 渲染 {a.renders} 次 · {(a.elapsed_ms / 1000).toFixed(2)} 秒 · {money(a.known_cost_usd, a.cost_unknown)}</span>
             </li>
           {/each}
@@ -173,13 +186,19 @@
       <form class="actions" onsubmit={event => {
         event.preventDefault();
         const from = goal?.checkpoints.find(item => String(item.id) === checkpoint);
-        void control({ op: 'goal_resume', checkpoint: from?.id, ...limits });
+        void control({ op: 'goal_resume', checkpoint: from?.id, ...limits, selection: switchModel && selection.connection && selection.model ? selection : undefined });
       }}>
         {#if goal.checkpoints.length}
           <label>恢复位置 <select aria-label="恢复位置" bind:value={checkpoint}>
             <option value="">最近有效存档</option>
             {#each goal.checkpoints as item (item.id)}<option value={String(item.id)}>{item.label}</option>{/each}
           </select></label>
+        {/if}
+        {#if goal.selection?.model && !switchModel}
+          <span>{goal.selection.connection} · {goal.selection.model}</span>
+        {/if}
+        {#if selection.connection && selection.model}
+          <label><input type="checkbox" bind:checked={switchModel} />改用当前连接和模型继续 · {selection.connection} / {selection.model}</label>
         {/if}
         {@render budgets("沿用原预算")}
         <button class="primary" type="submit" disabled={busy || running}>{goal.status === 'conflict' ? '确认并继续' : '继续目标'}</button>

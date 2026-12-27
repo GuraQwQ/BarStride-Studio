@@ -1094,6 +1094,14 @@ impl Conversation {
                 mix_ms = Some(job.render_stats.1);
                 let result = result.and_then(|data| run.sandbox.as_mut().expect("已有测量工作副本")
                     .finish_mix(workbench, &job, data));
+                if run.goal_candidate.is_some() && let Ok(data) = &result
+                    && data.get("track").is_some_and(Value::is_null)
+                    && let (Some(start), Some(end), Some(peak)) = (data["start"].as_u64(), data["end"].as_u64(), data["audio"]["true_peak_dbtp"].as_f64())
+                    && let Some(attempt) = self.transcript.goal.as_mut().and_then(|g|g.attempts.last_mut())
+                    && attempt.task_id == run.task && attempt.peak_window.is_none_or(|(_,_,p)|peak>p)
+                {
+                    attempt.peak_window = Some((start as u32, end as u32, peak));
+                }
                 completed = Some((started, result));
                 event
             } else if let Some((event,started,mut job))=run.script.take(){
@@ -1135,7 +1143,17 @@ impl Conversation {
                     }
                 }
                 Event::Activity { text } => self.record(Role::Activity, text, Some(run.task)),
-                Event::Capabilities { audio_listening, audio_delivered, delivered_calls, precision, profile, transport_supported, model, provider, protocol, effective, reason } => {
+                Event::Capabilities { connection, thinking, audio_listening, audio_delivered, delivered_calls, precision, profile, transport_supported, model, provider, protocol, effective, reason } => {
+                    // 计划和后续里程碑绑定实际选择，避免默认连接被改动后静默切换。
+                    if connection.is_some() && model.is_some() {
+                        let selected = ModelSelection {connection, model:model.clone(), thinking};
+                        run.options.model = selected.clone();
+                        if run.goal_candidate.is_some() && let Some(goal)=self.transcript.goal.as_mut()
+                            && let Some(attempt)=goal.attempts.iter_mut().find(|a|a.task_id==run.task) {
+                            attempt.selection=Some(selected.clone());
+                            goal.plan.model=selected;
+                        }
+                    }
                     run.audio_listening = audio_listening;
                     if let Some(sandbox)=run.sandbox.as_mut() {
                         use super::agent_workflow::PerceptionAssist::*;

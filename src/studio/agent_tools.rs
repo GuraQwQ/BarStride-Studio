@@ -42,6 +42,7 @@ fn overview_header(song: &Song) -> Value {
         "key_signature": song.key_signature, "sections": song.sections, "memory": song.memory });
     overview["creative_rules"] = json!(song.creative_rules);
     overview["master_db"] = json!(song.master_db);
+    overview["master_automated_targets"] = json!(song.master_mix_automation.iter().map(|l|l.target).chain(song.master_automation.iter().map(|l|l.target())).collect::<Vec<_>>());
     overview["master_effects"] = json!(song.master_effects);
     overview["timeline_end"] = json!(song.timing().end_tick());
     overview["timing_points"] = json!(song.timing_points);
@@ -98,6 +99,7 @@ fn overview_track(
         "comp":song.layout.comps.iter().find(|c|c.track==track.id).map(|c|json!({"group":c.group,"segments":c.segments})),
         "midi_channel":track.midi_channel,"articulations":track.articulations,
         "output_bus": track.output_bus, "sends":track.sends, "mix": track.mix,
+        "automated_targets":track.mix_automation.iter().map(|l|l.target).chain(track.automation.iter().map(|l|l.target())).collect::<Vec<_>>(),
         "builtin_instrument": track.builtin_instrument, "instrument_loaded": track.instrument.is_some(),
         "effect_loaded": !track.effects.is_empty(),
         "user_sfz": track.user_sfz.as_ref().map(|source| &source.entry),
@@ -1619,6 +1621,23 @@ impl Sandbox {
                 self.alternatives = workbench.build_variants(&self.base, plans.variants)?;
                 Ok(json!({"variants": self.alternatives.len(), "preview_only": true}))
             }
+            "propose_section_arrangement" if args.get("arrangement_style").is_some() => {
+                let fixed: FixedSection = read(args)?;
+                ensure(self.alternatives.is_empty() && self.clip.is_none() && self.selected_notes.is_empty()
+                    && self.section.is_none_or(|s|s==fixed.plan.section), "请选择目标段落或整个工程")?;
+                let candidate = fixed.plan.candidate(&self.song, self.anchor.as_ref(), fixed.arrangement_style)?;
+                let mut rows = vec![];
+                for mut group in candidate.groups {
+                    group.mark_staged_references(&self.base);
+                    group.depends_on = self.groups.iter().filter(|g|g.enabled && group.relies_on_created_track(g))
+                        .map(|g|g.id).collect();
+                    let title = group.title.clone();
+                    let next=self.song.next_id;
+                    Workbench::append_built_group(&mut self.song, &mut self.groups, group)?;
+                    rows.push(json!({"group":self.groups.len(),"title":title,"created_ids":(next..self.song.next_id).collect::<Vec<_>>()}));
+                }
+                Ok(json!({"group":rows[0]["group"],"section":fixed.plan.section,"review_groups":rows,"preview_only":true}))
+            }
             "propose_section_arrangement"
             | "propose_sections_arrangement"
             | "propose_drum_fill"
@@ -2102,6 +2121,12 @@ enum Edit {
         length: Option<u32>,
         velocity: Option<u32>,
     },
+}
+#[derive(Deserialize, schemars::JsonSchema)]
+struct FixedSection {
+    #[serde(flatten)]
+    plan: SectionArrangement,
+    arrangement_style: super::music::ArrangementStyle,
 }
 #[derive(Deserialize, schemars::JsonSchema)]
 struct Transform {

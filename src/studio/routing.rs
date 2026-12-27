@@ -170,7 +170,8 @@ impl Song {
         let mut edges = Vec::new();
         for t in &self.tracks {
             edges.push(json!({"kind":"output","source":t.id,"target":t.output_bus.unwrap_or(0),
-                "enabled":active.outputs.contains(&t.id)}));
+                "enabled":active.outputs.contains(&t.id),
+                "automated_targets":t.mix_automation.iter().map(|l|l.target).chain(t.automation.iter().map(|l|l.target())).collect::<Vec<_>>()}));
             for s in &t.sends {
                 edges.push(json!({"kind":"send","source":t.id,"target":s.bus,"db":s.db,
                     "tap":s.tap,"enabled":active.sends.contains(&(t.id,s.bus))}));

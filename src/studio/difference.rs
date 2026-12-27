@@ -592,7 +592,7 @@ impl Difference {
         self.last_hit_us = None;
     }
 
-    pub(super) fn background(&mut self) {
+    pub(in crate::studio) fn background(&mut self) {
         if let Some(job) = &mut self.job {
             job.autoplay = false;
         }

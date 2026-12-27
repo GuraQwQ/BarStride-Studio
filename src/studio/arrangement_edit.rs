@@ -1,3 +1,6 @@
+#[path = "bar_edit.rs"]
+mod bar_edit;
+
 use super::{
     analysis::content_id,
     session::TakeSegment,
@@ -68,6 +71,12 @@ pub(super) struct Comp {
 #[derive(schemars::JsonSchema, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Edit {
+    Bars {
+        action: bar_edit::Action,
+        first_bar: u32,
+        last_bar: u32,
+        before_bar: Option<u32>,
+    },
     Folder {
         tracks: Vec<u32>,
         name: String,
@@ -260,8 +269,12 @@ impl Workbench {
                 "请先选择有效且不重复的轨道",
             )?;
         }
-        let moving = matches!(edit, Shift { .. } | RegionGain { .. } | PlaceMedia { .. });
+        let moving = matches!(edit, Bars {..} | Shift { .. } | RegionGain { .. } | PlaceMedia { .. });
         let action = match edit {
+            Bars {action,first_bar,last_bar,before_bar} => {
+                bar_edit::edit(&mut draft, action, first_bar, last_bar, before_bar)?;
+                "全轨小节编辑"
+            }
             Folder { tracks, name } => {
                 for f in &mut draft.layout.folders {
                     f.tracks.retain(|t| !tracks.contains(t));

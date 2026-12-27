@@ -80,6 +80,36 @@ pub(super) fn mix_base(t: &super::song::Track, target: ParamTarget) -> Result<u3
     normalized(target, value)
 }
 
+pub(super) fn boundary(timing: &super::song::TimeMap, old: &[Point], base: u32, tick: u32) -> Result<Point> {
+    let index = old.partition_point(|p| p.tick < tick);
+    if let Some(p) = old.get(index)
+        && p.tick == tick
+    {
+        return Ok(*p);
+    }
+    if index == 0 {
+        return Ok(point(tick, old.first().map_or(base, |p| p.value)));
+    }
+    let a = old[index - 1];
+    let Some(b) = old.get(index) else {
+        return Ok(point(tick, a.value));
+    };
+    // 切入曲线会改变原控制点，不能让手势修改写入范围之外的形状。
+    ensure(
+        a.curve != Curve::Bezier,
+        "录制边界在贝塞尔段内，请先添加边界点",
+    )?;
+    if a.curve == Curve::Step {
+        return Ok(Point { tick, ..a });
+    }
+    let x = (timing.seconds(tick) - timing.seconds(a.tick))
+        / (timing.seconds(b.tick) - timing.seconds(a.tick));
+    Ok(point(
+        tick,
+        (a.value as f64 + (b.value as f64 - a.value as f64) * x).round() as u32,
+    ))
+}
+
 pub(super) fn splice(
     timing: &super::song::TimeMap,
     old: &[Point],
@@ -90,35 +120,7 @@ pub(super) fn splice(
     let end = input.last().unwrap().tick;
     let limit = timing.end_tick() - 1;
     ensure(end <= limit, "写入超出时间轴")?;
-    let boundary = |tick: u32| -> Result<Point> {
-        let index = old.partition_point(|p| p.tick < tick);
-        if let Some(p) = old.get(index)
-            && p.tick == tick
-        {
-            return Ok(*p);
-        }
-        if index == 0 {
-            return Ok(point(tick, old.first().map_or(base, |p| p.value)));
-        }
-        let a = old[index - 1];
-        let Some(b) = old.get(index) else {
-            return Ok(point(tick, a.value));
-        };
-        // 切入曲线会改变原控制点，不能让手势修改写入范围之外的形状。
-        ensure(
-            a.curve != Curve::Bezier,
-            "录制边界在贝塞尔段内，请先添加边界点",
-        )?;
-        if a.curve == Curve::Step {
-            return Ok(Point { tick, ..a });
-        }
-        let x = (timing.seconds(tick) - timing.seconds(a.tick))
-            / (timing.seconds(b.tick) - timing.seconds(a.tick));
-        Ok(point(
-            tick,
-            (a.value as f64 + (b.value as f64 - a.value as f64) * x).round() as u32,
-        ))
-    };
+    let boundary = |tick| boundary(timing,old,base,tick);
     let mut points: Vec<_> = old
         .iter()
         .copied()

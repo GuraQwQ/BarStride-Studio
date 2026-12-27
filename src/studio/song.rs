@@ -779,7 +779,7 @@ pub struct MidiControlEvent {
 }
 
 impl MidiController {
-    fn ordered(self) -> bool {
+    pub(super) fn ordered(self) -> bool {
         matches!(self, Self::Cc(0 | 32) | Self::Program) || self.parameter_message()
     }
 
@@ -1575,7 +1575,7 @@ impl Song {
             > 1
     }
 
-    fn collect_patterns(&mut self) {
+    pub(super) fn collect_patterns(&mut self) {
         let used: HashSet<_> = self
             .tracks
             .iter()

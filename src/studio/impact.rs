@@ -310,6 +310,13 @@ impl CandidateGroup {
         impact
     }
 
+    pub(super) fn referenced_objects(&self, song:&Song) -> BTreeSet<u32> {
+        let mut ids=self.affected(song);
+        ids.tracks.append(&mut ids.clips);
+        ids.tracks.append(&mut ids.routes);
+        ids.tracks
+    }
+
     pub(super) fn audio_range(&self, song:&Song)->Option<std::ops::Range<u32>> {
         self.affected(song).range
     }

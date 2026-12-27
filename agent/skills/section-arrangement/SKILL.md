@@ -12,7 +12,8 @@ description: 规划并编排多段落曲式层次、长音/切分/琶音伴奏�
    - **副歌（Chorus）**：展开完整频段与织体（开放音区和弦、明确底鼓/军鼓/开闭镲律动、适度提高力度与空间感）。
    - **桥段/尾声（Bridge/Outro）**：通过切换音色、减轨留白或换和声色彩制造反差与收束。
 3. 优先组合 BarStride 确定性编曲工具，提高结构一致性：
-   - 单段或相邻两段伴奏优先用 `propose_section_arrangement` / `propose_sections_arrangement`（生成长音 `sustained`、切分 `syncopated` 与琶音 `arpeggiated` 织体，按和弦、贝斯、鼓组分声部审查，且保留主旋律与锁定片段）。
+   - 需要接续现有候选或后续追加其他步骤，用 `propose_section_arrangement` 明确传 `arrangement_style` 生成单版。核对返回的 `review_groups` 与声部，不猜临时轨道号。停用或回退创建步骤后，重新查询当前投影。
+   - 需要比较风格时，单段或相邻两段伴奏优先用 `propose_section_arrangement` / `propose_sections_arrangement`（生成长音 `sustained`、切分 `syncopated` 与琶音 `arpeggiated` 织体，按和弦、贝斯、鼓组分声部审查，且保留主旋律与锁定片段）。
    - 段落交界处用 `propose_drum_fill`、`propose_bass_transition`、`propose_voice_leading` 做自然衔接。
    - 需要多轨反复动机、变化尾奏或渐强时，按下方乐句配方预演。零散修饰可用 `propose_note_batch` 精细补充。
 4. 当创作方向存在多种合理听感时，可先按需启用 `propose_variants`（按需工具模式下调用 `discover_music_tools`）提供 2–3 套对比方案；若用户明确提出跨会话沿用的编曲偏好，再用 `propose_project_memory`（附用户原文 `quote`）单独提议写入记忆。

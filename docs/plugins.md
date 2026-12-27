@@ -1,5 +1,9 @@
 # VST3 and signal routing
 
+## Auditioning a saved project
+
+In Project Settings, run the virtual playback diagnostic or choose playback in a separate process. The latter plays a snapshot on a matching output device. A subsequent edit or a stop command cancels it. In safe mode the one-time playback button lets a selected skipped slot load in the worker without restoring it to the host. Only authorize plugins you trust. Process isolation limits crash propagation and provides no security sandbox. A worker failure leaves the project open. Normal transport, input monitoring and native editors keep their usual in-process behavior.
+
 ## Before exporting
 
 WAV, FLAC and stem exports capture open native editors before creating the offline project. An editor change can invalidate an existing review. Refresh it before rendering a candidate. If a loaded VST3 can no longer resolve a saved parameter or automation target, the render stops. Inspect the affected slot and update the mapping.

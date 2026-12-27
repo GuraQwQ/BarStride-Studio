@@ -92,7 +92,7 @@ fn access(command: &str) -> &'static str {
         | "dispatch.toggle_candidate_section"
         | "dispatch.select_variant"
         | "dispatch.redo_candidate_arrangement"
-        | "dispatch.edit_candidate_notes"
+        | "dispatch.edit_candidate_notes" | "dispatch.revert_candidate_region"
         | "dispatch.edit_humming_candidate" | "dispatch.revert_transcription_region" => "candidate",
         name if name.starts_with("dispatch.propose_") => "candidate",
         "agent_tool" => "agent",
@@ -276,7 +276,7 @@ fn contract(name: &str, access: &str) -> Value {
         "match_timbre" => vec!["phrase","render_budget","coverage","matches","personal","optimization","cache_hits","skipped","context_id"],
         "compare_transcription" => vec!["summary","voices","bars","repair_windows","local_recheck","reference_reused","render_budget","retest","context_id"],
         "analyze_transcription" => vec!["source","algorithm","context_id"],
-        "measure_render" => vec!["algorithm","sample_rate","channels","frames","integrated_lufs",
+        "measure_render" => vec!["delivery","comparison","mono_power_ratio","stereo_correlation","active_400ms_lufs","algorithm","sample_rate","channels","frames","integrated_lufs",
             "true_peak_dbtp","peak_dbfs","rms_dbfs","clipped_samples","full_scale_samples"],
         "submit_blind_review" => vec!["judgment", "judgment_status", "mapping", "source"],
         "propose_studio_pass" => vec!["variants","before","candidate_version","renders","preview_only"],

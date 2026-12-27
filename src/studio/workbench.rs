@@ -996,6 +996,7 @@ impl Workbench {
     }
 
     pub(super) fn redo_arrangement_group(&mut self, id: u32, style: super::music::ArrangementStyle, bars: Option<(u32, u32)>) -> Result<()> {
+        ensure(!self.reviewing_first(), "请切回修订稿后再编辑")?;
         let mut candidate = self.candidate.clone().ok_or("没有候选")?;
         self.group_limits.check(&candidate.groups,1,[0,0])?;
         let index = candidate.groups.iter().position(|group| group.id == id).ok_or("未找到对应的候选改动")?;
@@ -1036,6 +1037,7 @@ impl Workbench {
         matches: impl Fn(&CandidateGroup) -> bool,
         enabled: bool,
     ) -> Result<()> {
+        ensure(!self.reviewing_first(), "请切回修订稿后再编辑")?;
         let candidate = self.candidate.as_mut().ok_or("没有可审查的候选")?;
         let mut found = false;
         let mut disabled = Vec::new();
@@ -1809,6 +1811,59 @@ impl Workbench {
             .and_then(|(status, _)| status.ok().flatten()).ok_or("请启用要修改的转录声部")?.1;
         ensure(working.clip(clip).is_some(), "转录片段已移除")?;
         Ok((working, clip))
+    }
+
+    pub(super) fn reviewing_first(&self) -> bool {
+        self.variant == 1 && self.variants.get(1).is_some_and(|(title,_)| title == "首稿")
+    }
+
+    pub(super) fn revert_notes(&mut self, clip: u32, range: Range<u32>) -> Result<()> {
+        ensure(self.variant == 0 && self.variants.len() == 2 && self.variants[1].0 == "首稿", "请在修订稿中回退")?;
+        let first = &self.variants[1].1;
+        let current = self.candidate.as_ref().ok_or("没有候选")?;
+        self.check_candidate_sources(first)?;
+        self.check_candidate_sources(current)?;
+        let prefix = first.groups.len();
+        ensure(current.groups.len() >= prefix
+            && serde_json::to_vec(&current.groups[..prefix])? == serde_json::to_vec(&first.groups)?,
+            "首稿步骤或启用状态已变化，请先恢复首稿步骤")?;
+        let original = self.candidate_preview(first)?;
+        let (statuses, projected) = self.project_candidate(current);
+        let projected = projected?;
+        ensure(!current.groups.iter().zip(statuses).any(|(g,s)| g.humming.is_some()
+            && s.ok().flatten().is_some_and(|(_,id)| id == clip)), "请使用转录声部的区间回退")?;
+        let (track, old) = original.clip(clip).ok_or("首稿中没有目标片段")?;
+        let (t, c) = projected.clip(clip).ok_or("修订稿中没有目标片段")?;
+        ensure(track.id == t.id && old.start == c.start && original.timing() == projected.timing()
+            && !range.is_empty() && range.start >= old.start
+            && range.end <= old.start + original.pattern(old).length.min(projected.pattern(c).length),
+            "两稿时间图、轨道或片段范围不一致")?;
+        let inside = |n: &Note| range.contains(&(old.start + n.start));
+        let notes = |song:&Song, selected:bool| -> Result<Vec<_>> {
+            let c = song.clip(clip).ok_or("目标片段已移除")?.1;
+            let mut keys = song.pattern(c).notes.iter().filter(|n|inside(n)==selected)
+                .map(|n|(n.start,n.length,n.pitch,n.velocity)).collect::<Vec<_>>();
+            keys.sort_unstable();
+            Ok(keys)
+        };
+        let expected = notes(&original,true)?;
+        ensure(notes(&projected,true)? != expected, "此区间的音符与首稿一致")?;
+        // 从修订步骤中撤去对应操作，删音回退仍使用原 ID，不消耗新组或扩大写入权限。
+        let mut draft = current.clone();
+        for g in draft.groups[prefix..].iter_mut().filter(|g|g.enabled && g.clip == clip && !g.edits.is_empty()) {
+            ensure(g.edits.iter().all(|e|e.deleted || e.before.as_ref().is_none_or(|n|inside(n)==inside(&e.after))),
+                "有起音跨过回退边界，请扩大选区")?;
+            if g.edits.iter().all(|e|inside(e.before.as_ref().unwrap_or(&e.after))) {
+                g.enabled = false;
+            } else {
+                g.edits.retain(|e|!inside(e.before.as_ref().unwrap_or(&e.after)));
+            }
+        }
+        let result = self.candidate_preview(&draft)?;
+        ensure(notes(&result,true)? == expected && notes(&result,false)? == notes(&projected,false)?,
+            "回退与其他改动相互依赖，请先检查关联步骤")?;
+        self.candidate = Some(draft);
+        self.refresh_candidate_audition()
     }
 
     pub(super) fn revert_transcription_region(&mut self, id: u32, range: Range<u32>) -> Result<()> {

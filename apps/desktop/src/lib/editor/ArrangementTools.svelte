@@ -24,6 +24,9 @@
   }
   let name=$state('');
   let ticks=$state(960);
+  let barAction=$state<'insert'|'delete'|'copy'|'move'|'replace'>('copy');
+  let first=$state(1),last=$state(4),destination=$state(5);
+  const needsTarget=$derived(!['insert','delete'].includes(barAction));
   let before=$state<number|null>(null);
   let msb=$state(0), lsb=$state(0), program=$state(0);
   const active=$derived(project.tracks.find(t=>t.id===trackId));
@@ -53,6 +56,21 @@
 
 <dialog bind:this={dialog} aria-label="工程整理" onkeydown={e=>e.stopPropagation()}>
   <header><strong>工程整理</strong><button type="button" class="plain" onclick={()=>dialog.close()}>关闭</button></header>
+  <fieldset disabled={busy}>
+    <legend>全轨小节编辑</legend>
+    <div class="row">
+      <select aria-label="小节操作" bind:value={barAction}>
+        <option value="insert">插入空小节</option><option value="delete">删除并合拢</option>
+        <option value="copy">复制并插入</option><option value="move">移动</option><option value="replace">复制并替换</option>
+      </select>
+      <label>起始小节 <input type="number" min="1" bind:value={first}/></label>
+      <label>结束小节 <input type="number" min={first} bind:value={last}/></label>
+      {#if needsTarget}<label>目标小节 <input type="number" min="1" bind:value={destination}/></label>{/if}
+      <button type="button" disabled={!first || last<first || !last || needsTarget && !destination}
+        onclick={()=>apply({op:'bars',action:barAction,first_bar:first,last_bar:last,before_bar:needsTarget?destination:undefined})}>应用到全轨</button>
+    </div>
+    <small>按编辑前的小节编号定位。跨界音符和片段会切开，移动和复制插在目标小节前。</small>
+  </fieldset>
   <fieldset disabled={busy}>
     <div class="choices">
       {#each project.tracks as t (t.id)}

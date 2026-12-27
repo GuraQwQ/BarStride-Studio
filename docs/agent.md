@@ -1,5 +1,11 @@
 # Making music with the Agent
 
+## Resuming production
+
+Pause at a milestone when you want to edit between steps. On resume, the workspace rechecks the saved work against the current project. Keep the resolved connection or explicitly select another connection and model. Review the destination before switching, since it receives the current production context. Previous requests and render costs remain charged to the Goal. Use the peak window and review notes to choose the next check. An unmeasured window has no peak result.
+
+When a revision has a saved first draft, restore selected MIDI onsets from that draft. The reference draft is protected against ordinary note changes and group toggles. Recheck the whole candidate before approving it.
+
 New chats show a project overview and one example below the input. To see prompt cards, enable **Show starter prompts in new chats** in **Settings → Agent**.
 
 Choose a connection in **Agent → Select model**. Start with a copy of the [demo](getting-started.md). Select Hook, bars 5–8, and try “Vary the last two bars. Keep the downbeats, avoid the bass register and leave the mix alone.”

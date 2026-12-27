@@ -107,7 +107,7 @@
   {#snippet reviewGroup(group: CandidateGroup)}
       {@const impact = group.impact}
       <div class="group" class:stale={!group.fresh} class:focused={comparing && group.clip > 0 && group.clip === activeClip}>
-        <input class="group-toggle" type="checkbox" aria-label={`纳入${groupedBySection && group.sectionName ? `${group.sectionName} · ` : ''}${group.title}`} checked={group.enabled} disabled={busy} onchange={(event) => {
+        <input class="group-toggle" type="checkbox" aria-label={`纳入${groupedBySection && group.sectionName ? `${group.sectionName} · ` : ''}${group.title}`} checked={group.enabled} disabled={busy || candidate.variant===1 && candidate.variants[1]?.title==='首稿'} onchange={(event) => {
           const enabled = event.currentTarget.checked;
           event.currentTarget.checked = group.enabled;
           onAct({ kind: 'toggle_candidate_group', group: group.id, enabled });
@@ -133,6 +133,12 @@
                 onclick={()=>onAct({kind:'revert_transcription_region',group:group.id,start,end})}>{start===group.start && end===group.end?'按首稿恢复此声部':'按首稿恢复试听区间'}</button>
             {/if}
             <p>原素材 {((e.start_frame+(e.region_frames?.[0]??0))/e.sample_rate).toFixed(2)}–{((e.region_frames?e.start_frame+e.region_frames[1]:e.end_frame)/e.sample_rate).toFixed(2)} 秒{#if e.low_confidence && e.algorithm !== 'yin-v1'} · {e.low_confidence} 个低置信检测{/if}</p>
+          {/if}
+          {#if !candidate.groups.some(g=>g.transcriptionEvidence && g.clip===group.clip) && group.clip && group.edits.length && group.enabled && candidate.variant===0 && candidate.variants[1]?.title==='首稿'}
+            {@const start=Math.max(group.start,auditionConfig?.start ?? group.start)}
+            {@const end=Math.min(group.end,auditionConfig?.end ?? group.end)}
+            <button class="plain" disabled={busy || !candidate.fresh || start>=end}
+              onclick={()=>onAct({kind:'revert_candidate_region',clip:group.clip,start,end})}>按首稿恢复区间音符</button>
           {/if}
           {#if group.rationale}<p>{group.rationale}</p>{/if}
           {#if group.details?.length}<ul class="changes">

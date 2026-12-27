@@ -73,7 +73,7 @@ enum Request {
     MatchTimbre { #[serde(flatten)] query: crate::studio::tone::Query },
     VerifyTranscription { #[serde(flatten)] query:Verify },
     AnalyzeTranscription { #[serde(flatten)] query:Query },
-    MeasureRender { path: PathBuf, reference_clip: Option<u32> },
+    MeasureRender { path: PathBuf, reference_clip: Option<u32>, compare_path: Option<PathBuf>, target_lufs: Option<f64>, target_peak_dbtp: Option<f64> },
     RenderSource { #[serde(flatten)] listen:Listen, path:PathBuf },
     InspectAssets { offset: Option<usize>, limit: Option<usize> },
     ListPersonalPresets {#[serde(flatten)] query:crate::studio::personal::Search},
@@ -239,7 +239,8 @@ fn execute(session: &mut StudioSession, request: Request, compact: bool, target:
         Request::SearchAudio{query}=>session.search_audio(query),
         Request::MatchTimbre{query}=>session.match_timbre(query),
         Request::VerifyTranscription{query}=>session.verify_transcription(query),
-        Request::MeasureRender { path, reference_clip } => super::analysis::measure_render(&session.workbench, &path, reference_clip),
+        Request::MeasureRender { path, reference_clip, compare_path, target_lufs, target_peak_dbtp } =>
+            super::analysis::measure_render(&session.workbench, &path, reference_clip, compare_path.as_deref(), target_lufs, target_peak_dbtp),
         Request::AnalyzeTranscription{query}=>session.analyze_transcription(query),
         Request::RenderSource{listen,path}=>session.render_source(listen,&path),
         Request::CompareRender { request } => {

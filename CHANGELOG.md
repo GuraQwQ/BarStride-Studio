@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Production workflow
+
+- Insert, move, copy, replace and delete bars across tracks in one undo step. Batch proposals can build a section in one specified style.
+- Pause a Goal at the next checkpoint, continue with an explicitly chosen model and inspect measured peak windows.
+- Compare rendered files at matched loudness, inspect mono compatibility and see active automation targets before proposing mix edits.
+- Audition a project in a separate process. In safe mode, test one skipped slot without permanently restoring it.
+- Restore a region of ordinary MIDI from a preserved first draft. Dependent edits check the origin of temporary object IDs.
+
 ### Transcription and export reliability
 
 - Review missed attacks and octave layers across sources, compare installed instruments on one phrase, and reuse unchanged reference measurements within a render budget.

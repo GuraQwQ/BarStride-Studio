@@ -107,6 +107,10 @@ pub struct CandidateGroup {
     staged_section_target: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     staged_notes: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    allocated: Option<Range<u32>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    bound_ids: Vec<(u32, u32)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) read_evidence: Vec<ReadEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -310,7 +314,7 @@ impl CandidateGroup {
             scope: 0..length, before: Vec::new(), clip_start: start, clip_length: length,
             timing: (song.time_sig_num, song.time_sig_den), timing_points: song.timing_points.clone(), changes: Vec::new(),
             humming: Some(HummingTarget { projected_clip: None, track: target, micros_per_quarter: song.timing().micros_per_quarter, audio_source: None, transcription: None }), dependency: None, section: None, section_pedal: None, arrangement_progression: None,
-            transition_target: None, variation: None, staged_section_target: false, staged_notes: Vec::new(), read_evidence: Vec::new(), tone: None,
+            transition_target: None, variation: None, staged_section_target: false, staged_notes: Vec::new(), allocated: None, bound_ids: Vec::new(), read_evidence: Vec::new(), tone: None,
         }
     }
 
@@ -352,7 +356,7 @@ impl CandidateGroup {
             transition_target: None,
             variation: None,
             staged_section_target: false,
-            staged_notes: Vec::new(),
+            staged_notes: Vec::new(), allocated: None, bound_ids: Vec::new(),
             read_evidence: Vec::new(), tone: None,
         }
     }
@@ -815,7 +819,7 @@ impl ClipContext {
             transition_target: None,
             variation: None,
             staged_section_target: false,
-            staged_notes: Vec::new(),
+            staged_notes: Vec::new(), allocated: None, bound_ids: Vec::new(),
             read_evidence: Vec::new(), tone: None,
         }
     }
@@ -1000,7 +1004,7 @@ impl Workbench {
                 transition_target: None,
                 variation: None,
                 staged_section_target: false,
-                staged_notes: Vec::new(),
+                staged_notes: Vec::new(), allocated: None, bound_ids: Vec::new(),
                 read_evidence: Vec::new(), tone: None,
             }
         };
@@ -1045,8 +1049,21 @@ impl Workbench {
                 .all(|dependency| (1..group.id).contains(dependency)),
             "候选组只能依赖前面的组",
         )?;
+        // 数字 ID 可能被重排后的另一声部复用。记录真实分配组，不能仅检查同名轨道或推子。
+        if !group.staged_section_target && groups.iter().any(|g|g.allocated.is_some()) {
+            for id in group.referenced_objects(song) {
+                if let Some(owner) = groups.iter().rev().find(|g|g.enabled && g.allocated.as_ref().is_some_and(|r|r.contains(&id))) {
+                    group.bound_ids.push((owner.id,id));
+                    if !group.depends_on.contains(&owner.id) {group.depends_on.push(owner.id);}
+                }
+            }
+        }
         let performances = groups.iter().filter_map(|g| Some((g, g.humming.as_ref()?.projected_clip?)));
         let (pending, created) = group.project(song, performances)?;
+        if pending.next_id > song.next_id && (pending.tracks.len()!=song.tracks.len()
+            || pending.tracks.iter().zip(&song.tracks).any(|(a,b)|a.clips.len()!=b.clips.len() || a.audio_clips.len()!=b.audio_clips.len())) {
+            group.allocated=Some(song.next_id..pending.next_id);
+        }
         if let Some(h) = &mut group.humming {
             h.projected_clip = created.map(|(_, id)| id);
         }
@@ -1093,11 +1110,18 @@ impl Workbench {
         let mut available = Vec::new();
         let mut audio_hashes = BTreeMap::new();
         let mut performances = Vec::new();
+        let mut allocations = BTreeMap::<u32,Range<u32>>::new();
         let mut statuses: Vec<GroupProjection> = candidate
             .groups
             .iter()
             .map(|group| {
                 let source = group;
+                if group.enabled && group.bound_ids.iter().any(|(owner,id)| {
+                    !allocations.get(owner).is_some_and(|r|r.contains(id)
+                        && candidate.groups.iter().find(|g|g.id==*owner).and_then(|g|g.allocated.as_ref())==Some(r))
+                }) {
+                    return Err("候选轨道或片段的创建步骤已变化，请重新核对关联改动".into());
+                }
                 if !group.depends_on.iter().all(|id| available.contains(id)) {
                     return Err("候选依赖的段落、片段、音符或改动组已变化".into());
                 }
@@ -1130,6 +1154,7 @@ impl Workbench {
                 if source.humming.is_some() && let Some((_, clip)) = created {
                     performances.push((source, clip));
                 }
+                allocations.insert(group.id, song.next_id..pending.next_id);
                 available.push(group.id);
                 song = pending;
                 Ok(created.or_else(|| (group.staged_section_target && group.clip != 0).then_some((group.track, group.clip))))

@@ -1738,8 +1738,13 @@
           }catch(e){error=String(e);}
         }}>选择本机插件并授权此槽 #{plugin.track} / {plugin.slot}</button>
       {/if}
-      <p><button disabled={busy || recording} onclick={() => void act({kind:'restore_plugin', track:plugin.track, slot:plugin.slot})}>恢复轨道 #{plugin.track} · 槽 #{plugin.slot}</button> {plugin.path}</p>
+      <p><button disabled={busy || recording || snapshot?.probe?.state==='running'}
+        onclick={() => snapshot && void act({kind:'probe_playback',start:0,audible:true,authorize:{...plugin,revision:snapshot.project.revision}})}>仅本次隔离试听</button>
+      <button disabled={busy || recording} onclick={() => void act({kind:'restore_plugin', track:plugin.track, slot:plugin.slot})}>恢复轨道 #{plugin.track} · 槽 #{plugin.slot}</button> {plugin.path}</p>
     {:else}<p>本工程没有跳过的插件。</p>{/each}
+    {#if snapshot?.probe?.state==='running' && snapshot.probe.audible}
+      <button onclick={()=>void act({kind:'cancel_probe'})}>停止隔离试听</button>
+    {:else if snapshot?.probe?.error}<p role="alert">{snapshot.probe.error}</p>{/if}
     {#if error}<p role="alert">{error}</p>{/if}
   </dialog>
   <footer class="statusbar" role="status" title={snapshot?.hummingError || snapshot?.syncError || undefined}>
@@ -1748,6 +1753,9 @@
         <span>写入 #{snapshot.automationWrite.track} · {snapshot.automationWrite.mode}</span>
         <button disabled={busy} onclick={() => void act({kind:'finish_automation',cancel:false})}>结束写入</button>
         <button disabled={busy} onclick={() => void act({kind:'finish_automation',cancel:true})}>取消写入</button>
+      {/if}
+      {#if snapshot.probe?.audible && snapshot.probe.state==='running'}
+        <button onclick={()=>void act({kind:'cancel_probe'})}>停止隔离试听</button>
       {/if}
       {#if snapshot.safePlugins}
         <button onclick={() => document.querySelector<HTMLDialogElement>('#safe-plugins')?.showModal()}>安全模式 · 跳过 {snapshot.skippedPlugins.length}</button>

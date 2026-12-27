@@ -295,7 +295,7 @@ impl Conversation {
                 self.save()
             }
             Control::GoalStart {
-                version,
+                version, one_step,
                 token_budget,
                 render_budget,
                 time_budget_ms,
@@ -312,6 +312,7 @@ impl Conversation {
                     self.transcript.past_goals.push(goal);
                 }
                 let mut goal = Goal::new(id, plan, token_budget, render_budget);
+                goal.one_step = one_step;
                 goal.time_budget_ms = time_budget_ms;
                 goal.cost_budget_usd = cost_budget_usd;
                 self.transcript.goal = Some(goal);
@@ -331,7 +332,7 @@ impl Conversation {
                 })
             }
             Control::GoalResume {
-                checkpoint,
+                checkpoint, one_step, selection,
                 token_budget,
                 render_budget,
                 time_budget_ms,
@@ -339,7 +340,7 @@ impl Conversation {
                 arrangement_style,
             } => self.resume_goal(
                 workbench,
-                checkpoint,
+                checkpoint, one_step, selection,
                 token_budget,
                 render_budget,
                 time_budget_ms,
@@ -563,6 +564,8 @@ impl Conversation {
         &mut self,
         workbench: &mut Workbench,
         checkpoint: Option<u32>,
+        one_step: bool,
+        selection: Option<ModelSelection>,
         token_budget: Option<u64>,
         render_budget: Option<u64>,
         time_budget_ms: Option<u64>,
@@ -570,6 +573,11 @@ impl Conversation {
         arrangement_style: Option<ArrangementStyle>,
     ) -> Result<()> {
         ensure(!self.is_running() && self.stopping.is_none(), "请等待当前任务结束")?;
+        if let Some(chosen) = &selection {
+            ensure(chosen.connection.as_ref().is_some_and(|id| valid_text(id, 256))
+                && chosen.model.as_ref().is_some_and(|id| valid_text(id, 256))
+                && chosen.thinking.as_ref().is_none_or(|id| valid_text(id, 32)), "续作需明确选择连接和模型")?;
+        }
         validate_limits(time_budget_ms, cost_budget_usd)?;
         ensure(token_budget != Some(0), "请输入正整数 Token 预算")?;
         ensure(render_budget != Some(0), "请输入正整数渲染预算")?;
@@ -625,6 +633,10 @@ impl Conversation {
                 let valid = prefix.and_then(|id| goal.checkpoint(id)).map_or(0, |s| s.milestone);
                 goal.error = Some(format!("存档依赖已变更。保留前 {valid} 步，再次继续将从第 {} 步重新校验。", valid + 1));
                 return Ok(());
+            }
+            goal.one_step = one_step;
+            if let Some(chosen) = selection {
+                goal.plan.model = chosen;
             }
             if let Some(budget) = token_budget {
                 goal.token_budget = Some(budget);
@@ -744,6 +756,7 @@ impl Conversation {
             let index = goal.completed();
             let milestone = &goal.plan.spec.milestones[index];
             let (previous, mut excluded) = goal.restrict_candidate(workbench, goal.candidate())?;
+            workbench.check_candidate_sources(&previous)?;
             let next = goal
                 .plan
                 .advance(workbench, &previous, index, goal.next_arrangement_style)?;
@@ -754,8 +767,10 @@ impl Conversation {
                 "name":group.title,"range":group.range(),"notes":group.edits.len(),
                 "details":group.details(),"mix":group.mixes(),"transcription":crate::studio::transcription::summary(group),
             })).collect();
+            let prior = goal.active.and_then(|id| goal.checkpoint(id))
+                .map_or("", |step| step.evidence.as_str());
             let prompt = format!(
-                "核对 Goal《{}》的里程碑「{}」。已批准参数：{}。验收标准：{}。用户更新的审查目标：{}。本 Goal 保护的片段：{:?}。已排除的改动组：{:?}。工作副本已通过本地校验，未提交。累计改动组：{}。按验收标准需要可用 analyze_mix 测量工作副本（source=original），记录范围及实际读数。复刻步骤用 compare_transcription（source=candidate、measure_tracks=false）在 30 秒内对照参考与工作副本，报告差异和待修正小节。用中文简述新改动和仍需听审的内容，不要改动或声称已经听过。",
+                "上一步存档的复核记录（仅供参考，需按当前工作副本重新核对）：{prior}。核对 Goal《{}》的里程碑「{}」。已批准参数：{}。验收标准：{}。用户更新的审查目标：{}。本 Goal 保护的片段：{:?}。已排除的改动组：{:?}。工作副本已通过本地校验，未提交。累计改动组：{}。按验收标准需要可用 analyze_mix 测量工作副本（source=original），记录范围及实际读数。复刻步骤用 compare_transcription（source=candidate、measure_tracks=false）在 30 秒内对照参考与工作副本，报告差异和待修正小节。用中文简述新改动和仍需听审的内容，不要改动或声称已经听过。",
                 goal.plan.spec.title,
                 milestone.title,
                 serde_json::to_string(milestone)?,
@@ -822,14 +837,19 @@ impl Conversation {
         response: &str,
         excluded: Vec<String>,
     ) -> bool {
-        let result = workbench.candidate_preview(&candidate).and_then(|_| {
+        let result = workbench.check_candidate_sources(&candidate)
+            .and_then(|_| workbench.candidate_preview(&candidate)).and_then(|_| {
             self.change_goal(|goal| {
                 goal.record_exclusions(excluded);
-                goal.record(
-                    candidate,
-                    workbench.project.revision,
-                    response.chars().take(1200).collect(),
-                );
+                let peak = goal.attempts.last().and_then(|a|a.peak_window);
+                let mut evidence = peak.map_or_else(String::new, |(start,end,p)|
+                    format!("主输出实测最高窗口 {start}–{end} tick，{p:.2} dBTP。"));
+                evidence.push_str(response);
+                goal.record(candidate, workbench.project.revision, evidence.chars().take(1200).collect());
+                if peak.is_some_and(|(_,_,p)|p>=0.) && goal.status == GoalStatus::Running {
+                    goal.status = GoalStatus::Paused;
+                    goal.error = Some("实测主输出真峰值已达 0 dBTP，请先核对存档再继续。".into());
+                }
                 Ok(())
             })
         });

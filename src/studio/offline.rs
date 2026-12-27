@@ -1,4 +1,4 @@
-//! 仅让子进程接触带外部插件的离线播放图。成品由父进程复核后发布。
+//! 独立进程承载文件渲染、虚拟回调诊断和实时试听。只传递经授权的插件身份。
 use super::*;
 use std::{
     io::Write,
@@ -7,6 +7,21 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
+enum Mode {
+    File,
+    Probe,
+    Listen,
+}
+
+#[derive(schemars::JsonSchema, Deserialize)]
+pub struct Slot {
+    track: u32,
+    slot: u32,
+    path: String,
+    revision: u32,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Request {
     source: Song,
@@ -14,8 +29,8 @@ struct Request {
     options: RenderOptions,
     flac: bool,
     files: u64,
-    #[serde(default)]
-    probe: bool,
+    mode: Mode,
+    device: Option<crate::studio::devices::DeviceConfig>,
 }
 
 pub fn run_export_worker() -> Result<()> {
@@ -25,7 +40,8 @@ pub fn run_export_worker() -> Result<()> {
         mut options,
         flac,
         files,
-        probe,
+        mode,
+        device,
     } = serde_json::from_reader(std::io::stdin().lock())?;
     let folder = std::env::current_dir()?;
     ensure(
@@ -42,10 +58,32 @@ pub fn run_export_worker() -> Result<()> {
             && options.end <= source.timing().end_tick(),
         "离线任务范围无效",
     )?;
-    let engine = Engine::open_render(&folder, assets, 1)?;
+    if mode == Mode::Listen {
+        let lease = fs::File::open(folder.join("listener"))?;
+        ensure(listener_present(&lease), "工作台连接已断开")?;
+        // 宿主崩溃时系统会释放锁，监视线程不依赖可能卡住的插件消息循环。
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(500));
+                if !listener_present(&lease) {
+                    std::process::exit(1);
+                }
+            }
+        });
+    }
+    let engine = Engine::open_engine(
+        &folder,
+        assets,
+        u32::from(mode != Mode::Listen),
+        Some(folder.clone()),
+    )?;
     let _inputs = engine.render_inputs(&source)?;
-    if probe {
-        return probe_graph(&engine, &source, &folder, options.start);
+    if mode != Mode::File {
+        ensure(
+            (mode == Mode::Listen) == device.is_some(),
+            "试听设备信息不完整",
+        )?;
+        return probe_graph(&engine, &source, &folder, options.start, device);
     }
     engine.start_render(&source, &file, &mut options)?;
     if !flac {
@@ -109,10 +147,21 @@ pub(in crate::studio) fn check_plugins(
     Ok(())
 }
 
-fn probe_graph(engine: &Engine, song: &Song, folder: &Path, start: u32) -> Result<()> {
+fn listener_present(file: &fs::File) -> bool {
+    matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+}
+
+fn probe_graph(
+    engine: &Engine,
+    song: &Song,
+    folder: &Path,
+    start: u32,
+    device: Option<crate::studio::devices::DeviceConfig>,
+) -> Result<()> {
     engine.set_project(song)?;
     let latencies = || -> Result<Vec<_>> {
         song.vst3_slots()
+            .filter(|(_, _, _, uid)| uid.is_some())
             .filter(|(id, _, _, _)| {
                 *id == 0
                     || song
@@ -123,6 +172,12 @@ fn probe_graph(engine: &Engine, song: &Song, folder: &Path, start: u32) -> Resul
             .map(|(track, slot, _, _)| {
                 let info = engine.plugin_info(track, slot)?;
                 ensure(info["missing"] == false, "探测工程缺少插件")?;
+                ensure(
+                    info["unavailableParameters"]
+                        .as_array()
+                        .is_some_and(Vec::is_empty),
+                    &format!("轨道 #{track} 槽 #{slot} 的 VST3 参数已不可用"),
+                )?;
                 Ok((
                     track,
                     slot,
@@ -133,8 +188,29 @@ fn probe_graph(engine: &Engine, song: &Song, folder: &Path, start: u32) -> Resul
     };
     engine.pump_messages();
     engine.set_loop(None)?;
-    engine.play(true, Some(f64::from(start)))?;
     let mut previous = latencies()?;
+    if let Some(wanted) = &device {
+        ensure(
+            engine.devices.status().is_none_or(|d| d.error.is_empty()),
+            "隔离试听无法恢复音频设备，请检查独占占用",
+        )?;
+        let actual = engine.devices.inspect(None)?;
+        ensure(
+            actual.error.is_empty()
+                && actual.active.as_ref().is_some_and(|d| {
+                    d.driver == wanted.driver
+                        && d.output == wanted.output
+                        && d.output_channels == wanted.output_channels
+                        && d.sample_rate == wanted.sample_rate
+                }),
+            "隔离试听的输出设备与工作台不一致",
+        )?;
+        ensure(
+            listener_present(&fs::File::open(folder.join("listener"))?),
+            "工作台连接已断开",
+        )?;
+    }
+    engine.play(true, Some(f64::from(start)))?;
     let mut changes = Vec::new();
     let fallback: Vec<_> = song
         .tracks
@@ -150,6 +226,55 @@ fn probe_graph(engine: &Engine, song: &Song, folder: &Path, start: u32) -> Resul
     let mut max_us = 0u128;
     let mut overruns = 0u32;
     let clock = Instant::now();
+    if let Some(device) = device {
+        // 试听只使用当前修订，独立设备由子进程持有。父进程异常消失后不继续播放。
+        let mut progress = fs::File::create_new(folder.join("progress"))?;
+        let mut last = start as f64;
+        let mut moved = Instant::now();
+        let mut heartbeat = Instant::now();
+        loop {
+            engine.pump_messages();
+            let state = engine.status();
+            ensure(
+                state.device_ready != 0,
+                "隔离试听无法打开音频设备，请检查独占占用",
+            )?;
+            if state.tick > last {
+                last = state.tick;
+                moved = Instant::now();
+            }
+            if state.playing == 0 || state.tick >= song.end() as f64 {
+                break;
+            }
+            ensure(moved.elapsed() < Duration::from_secs(5), "隔离播放头未推进")?;
+            if heartbeat.elapsed() >= Duration::from_millis(500) {
+                writeln!(progress, "{}", state.tick)?;
+                let now = latencies()?;
+                if now != previous {
+                    if changes.len() < 64 {
+                        changes.push(json!({"tick":state.tick,"before":previous,"after":now}));
+                    }
+                    previous = now;
+                }
+                heartbeat = Instant::now();
+            }
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        engine.play(false, None)?;
+        let timing = song.timing();
+        let tolerance =
+            f64::from(device.buffer_size.max(1)) / f64::from(device.sample_rate.max(1)) + 0.025;
+        ensure(
+            last > start as f64
+                && timing.seconds(song.end()) - timing.seconds(last as u32) <= tolerance,
+            "隔离试听在工程结束前中断，请检查设备和插件",
+        )?;
+        serde_json::to_writer(
+            fs::File::create_new(folder.join("probe.json"))?,
+            &json!({"state":"ready","audible":true,"revision":song.revision,"final_tick":last,"latencies":previous,"changes":changes,"fallback":fallback}),
+        )?;
+        return Ok(());
+    }
     // 复用 JUCE HostedAudioDeviceInterface 的 48 kHz、256 帧回调。子进程不占用物理设备。
     for index in 0..375u64 {
         let (rms, right, nanos) = engine.hosted_block();
@@ -190,7 +315,13 @@ pub(crate) struct Probe {
     pub status: serde_json::Value,
 }
 impl Probe {
-    pub fn start(&mut self, wb: &Workbench, at: u32) -> Result<()> {
+    pub fn start(
+        &mut self,
+        wb: &Workbench,
+        at: u32,
+        audible: bool,
+        authorize: Option<Slot>,
+    ) -> Result<()> {
         ensure(
             self.worker.is_none() && at < wb.project.end(),
             "请先结束探测并选择工程内的起点",
@@ -202,11 +333,12 @@ impl Probe {
             wb.path.clone(),
             &mut options,
             1,
-            true,
+            if audible { Mode::Listen } else { Mode::Probe },
+            authorize,
         )?
         .ok_or("隔离进程未启动")?;
         self.worker = Some((worker, options));
-        self.status = json!({"state":"running","revision":wb.project.revision});
+        self.status = json!({"state":"running","audible":audible,"revision":wb.project.revision});
         Ok(())
     }
     pub fn cancel(&mut self) {
@@ -214,7 +346,15 @@ impl Probe {
             self.status = json!({"state":"cancelled"});
         }
     }
-    pub fn poll(&mut self) {
+    pub fn listening(&self) -> bool {
+        self.worker.is_some() && self.status["audible"] == true
+    }
+
+    pub fn poll(&mut self, revision: u32) {
+        if self.listening() && self.status["revision"] != revision {
+            self.cancel();
+            return;
+        }
         let Some((worker, options)) = &mut self.worker else {
             return;
         };
@@ -240,6 +380,7 @@ pub(in crate::studio) struct Worker {
     output: PathBuf,
     activity: Instant,
     reported: u64,
+    listener: Option<fs::File>,
 }
 impl Drop for Worker {
     fn drop(&mut self) {
@@ -257,7 +398,7 @@ impl Worker {
         options: &mut RenderOptions,
         files: u64,
     ) -> Result<Option<Self>> {
-        Self::start_mode(engine, source, path, options, files, false)
+        Self::start_mode(engine, source, path, options, files, Mode::File, None)
     }
 
     fn start_mode(
@@ -266,10 +407,30 @@ impl Worker {
         path: PathBuf,
         options: &mut RenderOptions,
         files: u64,
-        probe: bool,
+        mode: Mode,
+        authorize: Option<Slot>,
     ) -> Result<Option<Self>> {
-        check_plugins(engine, source, options)?;
-        if !probe && source.vst3_slots().next().is_none() {
+        if authorize.is_none() {
+            check_plugins(engine, source, options)?;
+        }
+        if mode != Mode::File {
+            for (track, slot, _, uid) in source.vst3_slots() {
+                let masked = authorize.is_some()
+                    && engine
+                        .skipped_plugins(source)
+                        .any(|(t, s, _)| (t, s) == (track, slot));
+                ensure(
+                    masked
+                        || uid.is_some_and(|id| !id.is_empty())
+                        || source
+                            .tracks
+                            .iter()
+                            .any(|t| t.id == track && t.frozen.is_some()),
+                    &format!("轨道 #{track} 槽 #{slot} 缺少 VST3 类标识，请重新关联"),
+                )?;
+            }
+        }
+        if mode == Mode::File && source.vst3_slots().next().is_none() {
             engine.start_render(source, &path, options)?;
             return Ok(None);
         }
@@ -281,6 +442,40 @@ impl Worker {
             .is_some_and(|s| s.eq_ignore_ascii_case("flac"));
         let mut input = tempfile::tempfile_in(folder.path())?;
         let mut snapshot = source.clone();
+        if let Some(permit) = authorize {
+            ensure(
+                mode != Mode::File && permit.revision == source.revision,
+                "试听授权的工程版本已变化",
+            )?;
+            let mut found = false;
+            for (track, slot, path) in engine.skipped_plugins(source) {
+                if (track, slot, path) == (permit.track, permit.slot, permit.path.as_str()) {
+                    ensure(
+                        source.vst3_slots().any(|(t, s, _, uid)| {
+                            (t, s) == (track, slot) && uid.is_some_and(|id| !id.is_empty())
+                        }) && (track == 0
+                            || source
+                                .tracks
+                                .iter()
+                                .any(|t| t.id == track && t.frozen.is_none())),
+                        "请检查插件类标识和冻结状态",
+                    )?;
+                    found = true;
+                } else {
+                    Engine::mask_slot(&mut snapshot, track, slot)?;
+                }
+            }
+            ensure(found, "请核对本次试听的插件槽和路径")?;
+        }
+        let (listener, device) = if mode == Mode::Listen {
+            let lease = fs::File::create_new(folder.path().join("listener"))?;
+            lease.try_lock()?;
+            let d = engine.devices.inspect(None)?;
+            ensure(d.error.is_empty(), "工作台输出设备不可用")?;
+            (Some(lease), Some(d.active.ok_or("请先打开音频输出设备")?))
+        } else {
+            (None, None)
+        };
         // 冻结副本只用 WAV。即使离线资源检测发生变化，也不能落回未授权插件。
         for t in &mut snapshot.tracks {
             if t.frozen.is_some() && t.vst3_slots().next().is_some() {
@@ -307,7 +502,8 @@ impl Worker {
                 options: *options,
                 flac,
                 files,
-                probe,
+                mode,
+                device,
             },
         )?;
         input.rewind()?;
@@ -331,7 +527,12 @@ impl Worker {
             child,
             error,
             folder,
-            output: if probe { PathBuf::new() } else { path },
+            output: if mode != Mode::File {
+                PathBuf::new()
+            } else {
+                path
+            },
+            listener,
             activity: Instant::now(),
             reported: 0,
         }))
@@ -339,11 +540,21 @@ impl Worker {
 
     pub fn step(&mut self, options: &mut RenderOptions) -> Result<Option<f32>> {
         let status = self.child.try_wait()?;
-        let report = fs::read_to_string(self.folder.path().join("progress")).unwrap_or_default();
+        let path = self.folder.path().join("progress");
+        let report = if self.listener.is_some() {
+            String::new()
+        } else {
+            fs::read_to_string(&path).unwrap_or_default()
+        };
+        let size = if self.listener.is_some() {
+            fs::metadata(path).map_or(0, |m| m.len())
+        } else {
+            report.len() as u64
+        };
         let latest = report.lines().last().and_then(|s| s.split_once(' '));
         let Some(status) = status else {
-            if report.len() as u64 > self.reported {
-                self.reported = report.len() as u64;
+            if size > self.reported {
+                self.reported = size;
                 self.activity = Instant::now();
             }
             ensure(
@@ -355,7 +566,9 @@ impl Worker {
                     }),
                 "插件进程无响应，任务已中止",
             )?;
-            std::thread::sleep(Duration::from_millis(2));
+            if !self.output.as_os_str().is_empty() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
             return Ok(Some(
                 latest
                     .and_then(|(_, p)| p.parse::<f32>().ok())
@@ -369,11 +582,14 @@ impl Worker {
             Read::by_ref(&mut self.error)
                 .take(2048)
                 .read_to_end(&mut bytes)?;
-            return Err(format!(
-                "离线插件进程异常退出（{status}），未发布成品。{}",
-                String::from_utf8_lossy(&bytes)
-            )
-            .into());
+            let action = if self.output.as_os_str().is_empty() {
+                "隔离播放进程异常退出"
+            } else {
+                "离线插件进程异常退出，未发布成品"
+            };
+            return Err(
+                format!("{action}（{status}）。{}", String::from_utf8_lossy(&bytes)).into(),
+            );
         }
         if self.output.as_os_str().is_empty() {
             return Ok(None);

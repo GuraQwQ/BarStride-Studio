@@ -1041,7 +1041,7 @@
             <span>{conversation.listening?.length ? '正在分析试听音频…' : latestActivity || '正在思考与处理制作请求…'}</span>
           </div>
         {/if}
-        <AgentWorkflow plan={conversation.plan} goal={conversation.goal} pastGoals={conversation.past_goals} question={conversation.question}
+        <AgentWorkflow selection={{connection: selectedConnection?.id ?? '', model: currentModelId, thinking: agentSelection.thinking || undefined}} plan={conversation.plan} goal={conversation.goal} pastGoals={conversation.past_goals} question={conversation.question}
           selectedClip={protectedTarget ?? clip?.id} pending={pending || Boolean(foreignCandidate)} {busy} running={running || Boolean(otherRunning)} onAct={onAct} onReview={onReview} />
         {#if conversation.recovery}
           {@const recovery = conversation.recovery}

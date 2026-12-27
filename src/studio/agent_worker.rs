@@ -55,6 +55,8 @@ pub(super) enum Event {
         elapsed_ms: u64,
     },
     Capabilities {
+        connection: Option<String>,
+        thinking: Option<String>,
         audio_listening: bool,
         #[serde(default)]
         audio_delivered: bool,

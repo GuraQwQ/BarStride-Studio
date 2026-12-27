@@ -20,6 +20,7 @@ batch_tools! {
     "propose_audio_plan" => AudioPlan,
     "propose_audio_transcription" => AudioProposal,
     "propose_reconstruction" => Reconstruction,
+    "propose_section_arrangement" => FixedSection,
     "propose_note_batch" => NoteBatch,
     "propose_midi_cc" => MidiCc,
     "propose_midi_transform" => Transform,
@@ -305,6 +306,8 @@ impl Sandbox {
             ));
         }
         let fields = args.as_object_mut().ok_or("args 须为对象")?;
+        ensure(tool!="propose_section_arrangement" || fields.contains_key("arrangement_style"),
+            "批量编曲需指定 arrangement_style，三版对照请单独调用 agent_tool")?;
         for (key, value) in fields.iter_mut() {
             if key == "operations"
                 && let Some(operations) = value.as_array_mut()
@@ -350,16 +353,31 @@ impl Sandbox {
         let previous = self.groups.len();
         let mut reply = self.execute(workbench, tool, args)?;
         ensure(
-            self.groups.len() == previous + 1 || matches!(tool, "propose_audio_plan" | "propose_reconstruction") && self.groups.len() > previous,
+            self.groups.len() == previous + 1 || matches!(tool, "propose_audio_plan" | "propose_reconstruction" | "propose_section_arrangement") && self.groups.len() > previous,
             "提案工具产生的候选组数无效",
         )?;
+        if tool == "propose_section_arrangement" {
+            for (row, group) in reply["review_groups"].as_array_mut().unwrap().iter_mut().zip(&mut self.groups[previous..]) {
+                group.depends_on.extend_from_slice(&dependencies);
+                group.depends_on.sort_unstable();
+                group.depends_on.dedup();
+                row["depends_on"]=json!(group.depends_on);
+                row["range"]=json!(group.range());
+            }
+            reply["tool"]=json!(tool);
+            reply["created_ids"]=json!((next..self.song.next_id).collect::<Vec<_>>());
+            reply["depends_on"]=reply["review_groups"][0]["depends_on"].clone();
+            return Ok(reply);
+        }
         if tool == "propose_reconstruction" {
             for item in &mut self.groups[previous..] {
                 item.depends_on = dependencies.clone();
             }
         }
         let group = &mut self.groups[previous];
-        group.depends_on = dependencies;
+        group.depends_on.extend(dependencies);
+        group.depends_on.sort_unstable();
+        group.depends_on.dedup();
         group.batch_cost = None;
         reply["depends_on"] = json!(group.depends_on);
         reply["range"] = json!(group.range());
@@ -422,7 +440,9 @@ fn resolve_ids(value: &mut Value, replies: &[Value], dependencies: &mut Vec<u32>
             }
             .and_then(Value::as_u64)
             .ok_or_else(|| format!("找不到临时引用 {reference}"))?;
-            dependencies.push(prior["group"].as_u64().ok_or("缺少候选组编号")? as u32);
+            let owner = prior["review_groups"].as_array().and_then(|rows|rows.iter()
+                .find(|row|row["created_ids"].as_array().is_some_and(|items|items.iter().any(|v|v.as_u64()==Some(id)))));
+            dependencies.push(owner.unwrap_or(prior)["group"].as_u64().ok_or("缺少候选组编号")? as u32);
             *value = json!(id);
         }
         Value::Object(map) => {

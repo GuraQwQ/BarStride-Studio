@@ -311,11 +311,13 @@
             <h3>隔离播放诊断</h3>
             <small>独立进程以虚拟声卡运行工程开头两秒，检查回调耗时和插件延迟。不会接管当前播放。</small>
             {#if probe?.state==='running'}
-              <button onclick={()=>onAct({kind:'cancel_probe'})}>取消诊断</button>
+              <button onclick={()=>onAct({kind:'cancel_probe'})}>{probe.audible?'停止隔离试听':'取消诊断'}</button>
             {:else}
               <button disabled={busy || cacheBusy || !project.end} onclick={()=>onAct({kind:'probe_playback',start:0})}>运行播放诊断</button>
+              <button disabled={busy || cacheBusy || !project.end} onclick={()=>onAct({kind:'probe_playback',start:0,audible:true})}>独立进程试听</button>
             {/if}
-            {#if probe?.state==='ready'}<p role="status">#{probe.revision} · 最慢 {probe.max_callback_us} μs · 超时 {probe.overruns} · 延迟变化 {probe.changes?.length}</p>
+            {#if probe?.state==='ready' && probe.audible}<p role="status">隔离试听已结束</p>
+            {:else if probe?.state==='ready'}<p role="status">#{probe.revision} · 最慢 {probe.max_callback_us} μs · 超时 {probe.overruns} · 延迟变化 {probe.changes?.length}</p>
             {#if probe.silent}<small>该窗口没有检测到输出</small>{/if}
               {#if probe.fallback?.length}<small>部分音色不可用，已使用替代音色</small>{/if}
             {:else if probe?.error}<p role="alert">{probe.error}</p>{/if}

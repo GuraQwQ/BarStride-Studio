@@ -82,7 +82,8 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
 归集：collect_project 默认不含会话，include_session:true 可携带。检查 collection.complete 和 skipped。
       preflight_export（spec、stems?）检查当前工程的素材、外部插件授权、音色和历史缺件，不加载新插件。读取 preflight.ready 与 issues。
       verify_package（directory）校验归集或分轨目录。restore_folder（directory）从指定素材目录按原名和 SHA-256 修复。
-      归集工程默认隔离外部插件，逐槽 restore_plugin 或 relink_plugin。probe_playback（start?）和 cancel_probe 仅诊断虚拟播放图。
+      归集工程默认隔离外部插件，逐槽 restore_plugin 或 relink_plugin。probe_playback（start?）默认虚拟诊断，audible:true 使用独立进程和当前设备试听。cancel_probe 停止。
+      安全模式可用 authorize:{track,slot,path,revision} 仅为本次诊断或试听授权一个已跳过的槽。
       analyze_long（clip、redo? 相对起止帧对）、cancel_long 从 longAnalysis 查看进度与风险。
       page_long_risks（clip、source_id、offset）按 previous_offset、next_offset 翻页，每页最多 64 条，index 是原检测序号。
       arrange 的 edit 支持 load_template（name、template?）及 import_articulations（track、entries）。
@@ -112,10 +113,11 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
       role 选 lead/bass/accompaniment/drums、voice_id 选同一窗口内联合追踪的声部、step_s、below_confidence、offset、limit，默认 30 秒，显式复音分析可到 180 秒）
       check_audio_hypotheses（clip、可选 stem、start_s/end_s、claims:[{at_s,pitch,confidence,onset_s?,octave_base?,repeat_of?}] 或 chords:[{start_s,end_s,chord}]，可分项核对主线、和弦与转位）
       dispatch.separate_audio（clip）后台生成六条估计分轨、重建差值和静音总线。保持 CLI 运行，snapshot 的 separation.state 为 ready 后可切换，dispatch.cancel_separation 取消。
-      measure_render（path 为 48 kHz 双声道成品绝对路径，整曲可选 reference_clip 对照原声包络），仅独立非受限 CLI。流式核对全长响度、真峰值、采样峰值、满刻度与超量程样本数，不再渲染。
+      measure_render（path 为 48 kHz 双声道成品绝对路径，整曲可选 reference_clip 对照原声包络，compare_path 比较另一份成品，target_lufs / target_peak_dbtp 指定交付目标），仅独立非受限 CLI。流式核对全长响度、真峰值、采样峰值、满刻度与超量程样本数，不再渲染。
       render_source（clip、path、可选 start_s/end_s 和 role，最多 30 秒，原音和分离试听均保留声道数。boost_weak 自动补偿或 gain_db 指定增益）
       analyze_transcription 的 focus=structure 复用整曲分块，complete=false 时续算，offset 按乐段分页。返回 segments 的 region_frames、project_ticks、index_range、tempo、key、repeat_of、roles。crosscheck=["auto"] 和 limit=1 按需复查一段。
       propose_batch 的 propose_reconstruction 需要 clip、整曲 expected_source 和 parts，region_frames 可选。每声部指定唯一 role（lead、accompaniment、bass、drums），可选 instrument 和 performance（velocity_percent、gate_percent、pedal、bend、dynamics）。返回 review_groups。制作计划可用 reconstruction 步骤。
+      inspect_song 及 inspect_routing 的输出边提供 automated_targets。dispatch.revert_candidate_region（clip、start、end、if_review）按正式工程 tick 半开区间恢复普通 MIDI 首稿起音。
       dispatch.revert_transcription_region（group、start、end）在修订稿按工程 tick 半开区间还原首稿起音，传 if_review 校验版本。纯复刻独听时 start_candidate_preview 仅输出新轨。
       guide 的 crosscheck[].against_mix 含一一配对计数、未配对起音与同时八度层，均需复听。
       propose_batch 支持 propose_audio_transcription，新轨可选 performance（gate_percent、velocity_percent、pedal、bend、dynamics），按声部指定 role、expected_source 和 corrections，dsp_long 可传 region_frames 相对起止帧，修订秒数仍相对整个片段。默认复音。按 voice_id 暂存时传同窗 expected_source。新轨可选已安装的内置 instrument，旋律与伴奏默认试奏原声钢琴。已有 track 保留音源。
@@ -151,7 +153,7 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
   bounce_track（track、spec）推子后 WAV 选区与尾音到静音新轨，跳过主链及发送。轮询 exportJob.bounce_clip 或 error，可 cancel_export。
   set_audio_stretch（clip、beats、semitones）、clean_stretch_cache、start_stems（directory）
   retry_plugin_startup 允许下次重开再尝试全部插件，本次会话仍逐槽授权。
-  arrange（edit.op=folder / fold / reorder / rename / shift / marker / remove_marker），快照 project.layout
+  arrange（edit.op=folder / fold / reorder / rename / shift / marker / remove_marker / bars），快照 project.layout
   arrange 还支持 region_gain(clip,start,end,gain_db)、tag_media(clip,tags)、place_media(clip,track,start)
   save_template(track,name)、load_template(name)、delete_template(name)、midi_channel(track,channel 1..16 或 null)
   articulation(clip,tick 片段内位置,name,bank:[MSB,LSB,Program])，三值均 0..127
@@ -174,6 +176,7 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
   crossfade_audio_clips（left、right；同轨、按开始时间从前到后排列的音频片段 ID）
   set_track_send（track、bus、db；-60 至 +6 dB，null 移除；tap 可选 pre_fx、pre_fader 或 post_fader）
   set_sidechain（track、effect_id、sidechain 为 {source,port} 或 null；内置压缩器端口 1）
+  arrange 的 edit.op=bars 用 first_bar、last_bar 和 action=insert/delete/copy/move/replace；后三者用编辑前的 before_bar 指定目标。全轨一次撤销。
   set_param_automation（reference 指定 track 和 target，points 替换整条曲线，空数组清除）
     track=0 为主输出。target.kind 可用 volume、pan、mute、send（bus）、macro（id）、
     bypass（effect_id）、plugin（parameter，乐器省略 effect_id，效果使用稳定 effect_id）。
@@ -210,6 +213,7 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
   propose_transpose、propose_insert、propose_arrangement、propose_variants、toggle_candidate_group
   propose_melody_variation（clip、steps；可选 first_bar、last_bar、note_ids、replace）
   propose_rhythm_variation（clip；可选 first_bar、last_bar、note_ids、replace；把拍头短音移到反拍）
+  propose_batch 的 propose_section_arrangement 需传 arrangement_style（sustained / syncopated / arpeggiated），单版按声部分组。
   propose_section_arrangement（section；省略 chords 时使用段落已保存的和弦；parts 可选，默认补齐和弦、贝斯、鼓组，提供长音、切分和琶音）
   propose_sections_arrangement（sections 含两个相邻段落 ID；各自沿用已保存和弦；parts 可选）
   propose_drum_fill（sections 含两个相邻段落 ID；在前一段最后一拍暂存独立鼓组填花）
@@ -230,6 +234,7 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
   agent_control（operation.op：set_perception_assist、compact、answer、plan_revise、plan_approve、plan_execute、
     goal_start、goal_pause、goal_resume、goal_redo_part、goal_steer、goal_review、goal_cancel、connection、auth_open、auth_reply、connection_cancel）
     全工程或限定小节计划可提交 audio_plan 里程碑，参数同 propose_audio_plan。冲突查看 resume_milestone。
+    goal_start 和 goal_resume 可传 one_step:true 完成下一里程碑后暂停，goal_resume 可用 selection:{connection,model,thinking?} 明确换连接和模型。attempts[].peak_window 为最高实测总混窗 [起点,终点,dBTP]。
     goal_start 和 goal_resume 可传累计 render_budget；goal_steer 可传 guidance 或 protect_clip。
     goal_resume 可传 checkpoint 和 arrangement_style（sustained、syncopated 或 arpeggiated），从存档继续另一版编曲。
     goal_redo_part 传已完成的 checkpoint、section、part 和 arrangement_style，只重做该段落的声部。

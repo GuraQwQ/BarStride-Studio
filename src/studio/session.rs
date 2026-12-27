@@ -105,11 +105,16 @@ pub enum Action {
     SetProjectMemory { revision: u32, memory: Vec<String> },
     AuditionDifference { #[serde(default)] mode: super::analysis::DifferenceMode },
     CancelDifference,
+    RevertCandidateRegion { clip: u32, start: u32, end: u32 },
     RevertTranscriptionRegion { group: u32, start: u32, end: u32 },
     EditHummingCandidate { group: u32, operations: Vec<NoteOperation> },
     CleanStretchCache,
     CleanProjectAssets,
-    ProbePlayback { #[serde(default)] start:u32 },
+    ProbePlayback {
+        #[serde(default)] start:u32,
+        #[serde(default)] audible:bool,
+        authorize:Option<super::render::offline::Slot>,
+    },
     CancelProbe,
     RetryCapture,
     MeasureLoopback { clips: Vec<u32>, tick:u32, #[serde(default)] threshold:Option<f32> },
@@ -833,7 +838,7 @@ impl StudioSession {
             self.workbench.sync_error=Some(error.to_string());
         }
         self.advance_script();
-        self.probe.poll();
+        self.probe.poll(self.workbench.project.revision);
         self.long_analysis.poll(&self.workbench);
         if self.blind_review.as_ref().is_some_and(|r| r.expired(&self.workbench, self.conversations.active_id())) {
             self.cancel_blind_review();
@@ -920,6 +925,7 @@ impl StudioSession {
     }
 
     pub(super) fn check_proposal_ready(&self) -> Result<()> {
+        ensure(!self.workbench.reviewing_first(), "请切回修订稿后再编辑")?;
         let workbench=&self.workbench;
         ensure(!self.conversations.busy() && !self.conversations.goal_busy(), "请先结束正在运行的制作任务")?;
         ensure(workbench.recording.is_none() && !workbench.recording_pending(), "请先结束并保存录音")?;
@@ -1071,6 +1077,7 @@ impl StudioSession {
     }
 
     pub fn close(&mut self) {
+        self.probe.cancel();
         self.separation.cancel();
         self.workbench.difference.cancel();
         self.cancel_render();
@@ -1142,6 +1149,7 @@ impl StudioSession {
     }
 
     pub fn play_instrument_preview(&self, profile_id: Option<&str>, vst3_path: Option<&str>) -> Result<()> {
+        ensure(!self.probe.listening(), "请先停止隔离试听")?;
         instrument::play_preview(&self.workbench.engine, profile_id, vst3_path)
     }
 
@@ -1193,7 +1201,7 @@ impl StudioSession {
 
     pub fn checked_dispatch(&mut self, action: Action, expected: Option<&str>) -> Result<Option<u32>> {
         if matches!(&action,
-            Action::EditCandidateNotes { .. } | Action::Accept | Action::DeliverGoal{..} | Action::Discard | Action::RegenerateCandidate | Action::ToggleCandidateGroup {..}
+            Action::EditCandidateNotes { .. } | Action::RevertCandidateRegion {..} | Action::Accept | Action::DeliverGoal{..} | Action::Discard | Action::RegenerateCandidate | Action::ToggleCandidateGroup {..}
             | Action::ToggleCandidateSection {..} | Action::SelectVariant {..}
             | Action::RedoCandidateArrangement {..} | Action::EditHummingCandidate {..} | Action::RevertTranscriptionRegion {..}
             | Action::Audition {..} | Action::AuditionDifference {..} | Action::AuditionHumming {..} | Action::InspectTranscriptionNote {..}
@@ -1212,6 +1220,7 @@ impl StudioSession {
     }
 
     pub fn dispatch(&mut self, action: Action) -> Result<Option<u32>> {
+        if self.probe.listening() && !matches!(action,Action::ProbePlayback {..}) { self.probe.cancel(); }
         if self.workbench.gesture.is_some() {
             if matches!(action,Action::Stop | Action::Rewind) {
                 if let Err(error)=self.workbench.finish_automation(false) {
@@ -1261,6 +1270,12 @@ impl StudioSession {
             && self.workbench.audition.as_ref().is_none_or(|a| !a.candidate && self.workbench.playback_revision.is_some())
         {
             persist_slots(&mut self.workbench, &self.plugin_windows, false)?;
+        }
+        if matches!(action,Action::ProbePlayback{audible:true,..}) {
+            self.workbench.difference.background();
+            self.stop_instrument_preview();
+            ensure(self.workbench.recording.is_none() && self.workbench.transport().playing==0, "请先停止录音和播放")?;
+            self.persist_windows()?;
         }
         if let Action::StartCandidatePreview { path,spec,revision,review_id }=action {
             return self.preview_candidate_file(path,spec,revision,review_id).map(|_|None);
@@ -1353,6 +1368,13 @@ impl StudioSession {
                 ensure(!self.conversations.busy() && !self.conversations.goal_busy(), "请先结束当前制作任务")?;
                 limits.save()?;
                 workbench.group_limits=limits;
+                return Ok(None);
+            }
+            Action::RevertCandidateRegion {clip,start,end} => {
+                self.check_proposal_ready()?;
+                ensure(!self.conversations.active().goal_review_open(), "请先退出目标存档审查")?;
+                self.workbench.revert_notes(clip,start..end)?;
+                self.conversations.candidate_owner_mut(&self.workbench).save_draft(&self.workbench)?;
                 return Ok(None);
             }
             Action::EditCandidateNotes { clip, group, preview, operations } => {
@@ -1458,9 +1480,9 @@ impl StudioSession {
                 workbench.retry_capture()?;
                 return Ok(None)
             }
-            Action::ProbePlayback{start}=>{
+            Action::ProbePlayback{start,audible,authorize}=>{
                 ensure(!self.export_job.as_ref().is_some_and(|j|j.running) && !workbench.recording_pending(),"请先结束导出和录音")?;
-                self.probe.start(workbench,start)?;
+                self.probe.start(workbench,start,audible,authorize)?;
                 return Ok(None);
             }
             Action::MeasureLoopback{clips,tick,threshold}=>{

@@ -40,6 +40,16 @@ fn relative(mut points: Vec<AutomationPoint>) -> Result<Vec<AutomationPoint>> {
 }
 
 impl AutomationClip {
+    pub(super) fn remap(&mut self, positions:impl Fn(u32,u32)->Result<Vec<u32>>)->Result<()> {
+        let length=self.points.last().ok_or("自动化片段为空")?.tick;
+        for link in std::mem::take(&mut self.links) {
+            for start in positions(link.start,link.start+length)? {
+                self.links.push(Mapping {start,..link.clone()});
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn linked_to(&self, reference:ParamRef)->bool {
         self.links.iter().any(|link|link.reference==reference)
     }
