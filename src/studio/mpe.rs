@@ -19,6 +19,15 @@ pub struct Expression {
     pub points: Vec<Point>,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExpressionEdit {
+    pub note: u32,
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(required, schema_with = "nullable_schema")]
+    pub expression: Option<Expression>,
+}
+
 pub(super) fn nullable_schema(
     generator: &mut schemars::r#gen::SchemaGenerator,
 ) -> schemars::schema::Schema {
@@ -220,7 +229,8 @@ pub(super) struct Imported {
 }
 
 // 仅由明确的区域配置 RPN 6 识别 MPE，普通多通道文件仍走常规导入。
-pub(super) fn zone(events: &[MidiFileEvent]) -> Option<(u32, u32)> {
+pub(super) fn zones(events: &[MidiFileEvent]) -> Result<Vec<(u32, u32)>> {
+    let mut found = Vec::new();
     let mut rpn = [[127, 127]; 17];
     for e in events.iter().take_while(|e| e.tick == 0) {
         if let Some(ch @ (1 | 16)) = e.channel
@@ -230,12 +240,21 @@ pub(super) fn zone(events: &[MidiFileEvent]) -> Option<(u32, u32)> {
             match e.value {
                 101 => row[0] = e.extra,
                 100 => row[1] = e.extra,
-                6 if *row == [0, 6] && (1..=15).contains(&e.extra) => return Some((ch, e.extra)),
+                6 if *row == [0, 6] && e.extra != 0 => {
+                    ensure(e.extra <= 15, "MPE 区域成员数超限")?;
+                    if !found.contains(&(ch, e.extra)) {
+                        ensure(
+                            !found.iter().any(|&(m, n)| m == ch || n + e.extra > 14),
+                            "MPE 高低区域重叠或重复设置",
+                        )?;
+                        found.push((ch, e.extra));
+                    }
+                }
                 _ => (),
             }
         }
     }
-    None
+    Ok(found)
 }
 
 // 实时录弹按设备时间排序，松键前停止时在录音终点补齐释放。配置消息可先于首次起音到达。
@@ -301,7 +320,12 @@ pub(super) fn finish_take(take: &mut super::engine::MidiTake) -> Result<()> {
         }
     }
     events.sort_by_key(|e| e.tick);
-    let layout = zone(&events).unwrap_or((1, 15));
+    let layouts = zones(&events)?;
+    ensure(
+        layouts.len() <= 1,
+        "实时录弹一次支持一个 MPE 区域，双区请通过 MIDI 文件分轨导入",
+    )?;
+    let layout = layouts.first().copied().unwrap_or((1, 15));
     ensure(
         started
             || events.iter().all(|e| {
@@ -368,8 +392,8 @@ fn capture_pressure_and_held_member() {
     );
 }
 
-pub(super) fn decode(
-    events: &[MidiFileEvent],
+pub(super) fn decode<'a>(
+    events: impl IntoIterator<Item = &'a MidiFileEvent>,
     zone: (u32, u32),
     at: impl Fn(u32) -> u32,
 ) -> Result<Imported> {

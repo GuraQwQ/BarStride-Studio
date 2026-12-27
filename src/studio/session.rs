@@ -47,6 +47,7 @@ pub enum Phrasing {
 #[derive(schemars::JsonSchema, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Action {
+    WriteAutomations { updates: Vec<super::automation_write::Input> },
     WriteAutomation {track:u32,target:super::song::ParamTarget,mode:super::automation_write::Mode,value:i32,#[serde(default)] release:bool},
     FinishAutomation { #[serde(default)] cancel:bool, track:Option<u32>, target:Option<super::song::ParamTarget> },
     Arrange { edit: super::arrangement_edit::Edit },
@@ -66,7 +67,8 @@ pub enum Action {
     CancelLong,
     SeparateAudio { clip: u32 },
     RetryPluginStartup,
-    RestorePlugin { track: u32, slot: u32 },
+    SkipIsolatedPlugin {track:u32,slot:u32},
+    RestorePlugin { track: u32, slot: u32, #[serde(default)] isolate:bool },
     BounceTrack { track: u32, #[serde(default)] spec: RenderSpec },
     CancelSeparation,
     SetDrumPad { track: u32, key: u8, path: Option<PathBuf> },
@@ -300,6 +302,7 @@ pub enum Action {
         clip: u32,
         operations: Vec<NoteOperation>,
     },
+    SetNoteExpressions {clip:u32,edits:Vec<super::mpe::ExpressionEdit>},
     SetNoteExpression {clip:u32,note:u32,#[serde(deserialize_with="Option::deserialize")] #[schemars(required,schema_with="super::mpe::nullable_schema")] expression:Option<super::mpe::Expression>},
     SetMidiControls {
         clip: u32,
@@ -1296,7 +1299,7 @@ impl StudioSession {
                     return Err(error);
                 }
             }
-            else {ensure(matches!(action, Action::WriteAutomation{..}|Action::FinishAutomation{..}), "请先结束自动化录制")?;}
+            else {ensure(matches!(action, Action::WriteAutomation{..}|Action::WriteAutomations{..}|Action::FinishAutomation{..}), "请先结束自动化录制")?;}
         }
         match &action {
             Action::CancelRecording => return self.workbench.cancel_recording().map(|()| None),
@@ -1330,7 +1333,7 @@ impl StudioSession {
                 | Action::ProposeVoiceLeading { .. } | Action::RestoreCandidate
             ), "请先暂停制作或结束当前 Goal 审查")?;
         }
-        if matches!(&action, Action::RestorePlugin{..} | Action::RelinkPlugin{..} | Action::RefreshAssets |
+        if matches!(&action, Action::RestorePlugin{..} | Action::SkipIsolatedPlugin{..} | Action::RelinkPlugin{..} | Action::RefreshAssets |
             Action::RelinkAsset{..} | Action::RestoreFolder{preview:false,..} | Action::DeliverGoal{..}) {
             self.preflight = None;
         }
@@ -1357,27 +1360,51 @@ impl StudioSession {
             self.workbench.engine.interrupted_load=false;
             return Ok(None);
         }
-        if let Action::RestorePlugin { track, slot } = action {
+        if let Action::SkipIsolatedPlugin{track,slot}=action {
+            let wb=&mut self.workbench;
+            ensure(wb.engine.safe_mode() && wb.engine.is_isolated_effect(track,slot),"未找到隔离效果")?;
+            ensure(wb.candidate.is_none() && !self.conversations.busy() && !self.conversations.goal_busy()
+                && !self.export_job.as_ref().is_some_and(|j|j.running) && wb.transport().playing==0
+                && wb.recording.is_none() && !wb.recording_pending(),"请先停播、结束录音与候选审查")?;
+            wb.engine.release_isolated_effect(track,slot)?;
+            wb.engine.restored_plugins.remove(&(track,slot));
+            self.plugin_parameters=None;
+            wb.sync_committed()?;
+            return Ok(None);
+        }
+        if let Action::RestorePlugin { track, slot,isolate } = action {
             let workbench = &self.workbench;
             ensure(workbench.engine.safe_mode() && workbench.candidate.is_none()
                 && !self.export_job.as_ref().is_some_and(|j| j.running)
                 && !self.conversations.busy() && !self.conversations.goal_busy(), "请在安全模式停止制作和审查后恢复插件")?;
             let (_,_,path,uid) = workbench.project.vst3_slots().find(|(t,s,_,_)| (*t,*s)==(track,slot)).ok_or("未找到插件槽")?;
             let uid = uid.ok_or("旧版插件缺少类标识，请在普通模式完成迁移")?;
-            ensure(workbench.engine.skipped_plugins(&workbench.project).any(|(t,s,_)| (t,s)==(track,slot)), "插件已恢复")?;
+            let isolated=workbench.engine.is_isolated_effect(track,slot);
+            ensure(workbench.transport().playing==0 && workbench.recording.is_none() && !workbench.recording_pending(),"请先停播、停录并完成录音保存")?;
+            ensure(!isolate || slot!=0,"仅支持隔离效果器")?;
+            ensure(isolated || workbench.engine.skipped_plugins(&workbench.project).any(|(t,s,_)| (t,s)==(track,slot)), "插件已恢复")?;
             let identity = (path.to_owned(),uid.to_owned());
             self.persist_windows()?;
             let workbench = &mut self.workbench;
+            if isolated{
+                workbench.engine.release_isolated_effect(track,slot)?;
+                workbench.engine.restored_plugins.remove(&(track,slot));
+            }
+            if isolate && let Err(e)=workbench.engine.isolate_effect(&workbench.project,track,slot){
+                if isolated {workbench.sync_committed()?;}
+                return Err(e);
+            }
             workbench.engine.restored_plugins.insert((track,slot),identity);
             let result = workbench.sync_committed().and_then(|()| {
                 ensure(workbench.engine.plugin_info(track,slot)?["missing"] == false, "插件恢复失败，请检查文件、版本和冻结状态")
             });
             if let Err(error) = result {
                 workbench.engine.restored_plugins.remove(&(track,slot));
+                if isolate {workbench.engine.release_isolated_effect(track,slot)?;}
                 workbench.sync_committed()?;
                 return Err(error);
             }
-            if workbench.engine.interrupted_load && workbench.engine.skipped_plugins(&workbench.project).next().is_none() {
+            if workbench.engine.interrupted_load && !workbench.engine.has_isolated_effects() && workbench.engine.skipped_plugins(&workbench.project).next().is_none() {
                 std::fs::remove_file(workbench.path.with_extension("barstride-loading.json"))?;
                 workbench.engine.interrupted_load=false;
             }
@@ -1491,7 +1518,7 @@ impl StudioSession {
             Action::ImportAudio { track, start, path } => return workbench.import_audio(track, start, &path).map(Some),
             Action::SliceSample { track, key, count, transient, boundaries, midi_start } =>
                 return workbench.slice_sample(track, key, count, transient, boundaries, midi_start),
-            Action::PreviewSlice { .. } | Action::RestorePlugin { .. } => unreachable!(),
+            Action::PreviewSlice { .. } | Action::RestorePlugin { .. } | Action::SkipIsolatedPlugin {..} => unreachable!(),
             Action::ConfigureSample { track, key, settings } => return workbench.configure_sample(track, key, settings).map(|()| None),
             Action::SetDrumPad { track, key, path } => {
                 if let Some(path) = path {
@@ -1603,15 +1630,16 @@ impl StudioSession {
                 ensure(!self.export_job.as_ref().is_some_and(|job| job.running), "请等待导出完成后清理拉伸缓存")?;
                 return workbench.clean_stretch_cache().map(|()| None);
             }
+            Action::WriteAutomations{updates}=>{
+                ensure(!self.conversations.busy() && !self.conversations.goal_busy() && !self.export_job.as_ref().is_some_and(|j|j.running),"请先结束制作或导出")?;
+                return workbench.write_automations(updates).map(|()|None);
+            }
             Action::WriteAutomation {track,target,mode,value,release} => {
                 ensure(!self.conversations.busy() && !self.conversations.goal_busy() && !self.export_job.as_ref().is_some_and(|j|j.running),"请先结束制作或导出")?;
                 return workbench.write_automation(track,target,mode,value,release).map(|()|None);
             }
             Action::FinishAutomation {cancel,track,target} => {
-                if let Some(g)=&workbench.gesture {
-                    ensure(track.is_none_or(|id|id==g.track) && target.is_none_or(|t|t==g.target),"写入目标已变化")?;
-                }
-                return workbench.finish_automation(cancel).map(|()|None);
+                return workbench.finish_target(cancel,track,target).map(|()|None);
             }
             Action::Arrange { edit } => return workbench.arrange(edit),
             Action::SwitchTake{group,output,stamp,index,clip,fork}=>{
@@ -1846,6 +1874,13 @@ impl StudioSession {
             })),
             Action::DeleteNote { clip, note } => Command::Edit(Change::DeleteNote { clip, note }),
             Action::EditNotes { clip, operations } => Command::EditNotes { clip, operations },
+            Action::SetNoteExpressions{clip,edits}=>{
+                let mut ids=std::collections::BTreeSet::new();
+                ensure((1..=512).contains(&edits.len()) && edits.iter().all(|edit|ids.insert(edit.note)),
+                    "请指定同一片段内 1–512 个不同的音符")?;
+                Command::Edit(Change::Batch{changes:edits.into_iter().map(|e|
+                    Change::SetNoteExpression{clip,note:e.note,expression:e.expression}).collect()})
+            }
             Action::SetNoteExpression{clip,note,expression}=>Command::Edit(Change::SetNoteExpression{clip,note,expression}),
             Action::SetMidiControls { clip, controller, points } =>
                 Command::Edit(Change::SetMidiControls { clip, controller, points }),
@@ -1993,15 +2028,15 @@ impl StudioSession {
             } => workbench.set_loop(enabled.then_some(start..end)),
             Action::SetAutosave { enabled } => workbench.set_autosave(enabled),
             Action::ReopenDevice => {
-                if !workbench.inputs.is_empty() { workbench.set_inputs(vec![])?; }
+                ensure(workbench.inputs.is_empty() && !workbench.engine.has_isolated_effects(),"请先断开录音路由并结束效果器隔离")?;
                 workbench.reconnect()
             }
             Action::RetryProjection => workbench.sync_committed(),
             Action::AudioDevices { probe } => workbench.engine.devices.inspect(probe.as_ref()).map(|_| ()),
             Action::ConfigureAudio { config } => {
                 ensure(!self.export_job.as_ref().is_some_and(|job| job.running), "请先结束导出")?;
+                ensure(workbench.inputs.is_empty() && !workbench.engine.has_isolated_effects(),"请先断开录音路由并结束效果器隔离")?;
                 workbench.stop(None)?;
-                if !workbench.inputs.is_empty() { workbench.set_inputs(vec![])?; }
                 workbench.engine.devices.apply(&config)?;
                 workbench.sync_committed()
             }
@@ -2056,7 +2091,7 @@ impl StudioSession {
                 }
                 super::vst3::relink(&workbench.engine, &mut pending, track, slot, path, class_uid)?;
                 if isolated && pending == workbench.project {
-                    return self.dispatch(Action::RestorePlugin { track, slot }).map(|_| ());
+                    return self.dispatch(Action::RestorePlugin { track, slot,isolate:false }).map(|_| ());
                 }
                 if isolated {
                     let (_,_,file,uid)=pending.vst3_slots().find(|(t,s,_,_)|(*t,*s)==(track,slot)).ok_or("未找到重定位的插件")?;

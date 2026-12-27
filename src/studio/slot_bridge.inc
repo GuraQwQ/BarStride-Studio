@@ -1,4 +1,4 @@
-// 虚拟走带的双声道插入槽。音频线程不等待插件，错过播放时刻的效果块改用等延迟干声。
+// 双声道插入槽。音频线程不等待插件，错过播放时刻的效果块改用等延迟干声。
 namespace slot_bridge
 {
 static_assert(std::atomic<unsigned>::is_always_lock_free);
@@ -13,6 +13,7 @@ struct Block
 
 struct Shared
 {
+    double sampleRate{};
     std::atomic<unsigned> ready{0}, delay{0}, latency{0}, changes{0}, processed{0}, maxProcessUs{0};
     std::atomic<unsigned> parameter{0}, value{0}, request{0}, applied{0}, rejected{0};
     Block blocks[capacity];
@@ -24,7 +25,7 @@ struct Link
     HANDLE mapping{}, event{};
     Shared* data{};
     unsigned track{}, slot{}, fixedDelay{};
-    std::atomic<unsigned> epoch{1}, restarts{0}, sent{0}, missed{0}, dropped{0}, late{0};
+    std::atomic<unsigned> epoch{1}, restarts{0}, sent{0}, missed{0}, dropped{0}, late{0}, deviceMismatch{0};
     std::atomic<unsigned> wetFrames{0}, returns{0}, maxDry{0}, nonFinite{0};
     std::atomic<unsigned> fadeFrames{0}, rawStep{0}, blendedStep{0};
     std::atomic<unsigned> epochInput{0}, epochOutput{0}, epochWet{0};
@@ -55,7 +56,7 @@ class Insert final : public te::Plugin
     struct Frame {uint64_t at{}; unsigned epoch{}; float left{}, right{};};
     std::array<Frame,history> wet{}, dry{};
     unsigned next{}, generation{}, worker{}, dryRun{};
-    static constexpr unsigned fadeLength = 48000 / 200; // 虚拟图为 48 kHz，回湿用 5 ms 线性等幅交叉淡化。
+    unsigned fadeLength = 240;
     unsigned fadeLeft{}, toDry{};
     float tailL{}, tailR{};
     bool heardWet{};
@@ -71,8 +72,13 @@ public:
     juce::String getSelectableDescription() override {return getName();}
     juce::String getPluginType() override {return xmlTypeName;}
     int getNumOutputChannelsGivenInputs(int) override {return 2;}
-    double getLatencySeconds() override {return link ? link->fixedDelay / 48000.0 : 0.0;}
-    void initialise(const te::PluginInitialisationInfo&) override {reset();}
+    double getLatencySeconds() override {return link ? link->fixedDelay / link->data->sampleRate : 0.0;}
+    void initialise(const te::PluginInitialisationInfo& info) override
+    {
+        fadeLength = std::max(1u, static_cast<unsigned>(info.sampleRate / 200.0));
+        if (link) link->deviceMismatch = info.sampleRate != link->data->sampleRate || info.blockSizeSamples > 8 * testBlock;
+        reset();
+    }
     void deinitialise() override {}
     void reset() override {if (link) ++link->epoch;}
     void applyToBuffer(const te::PluginRenderContext& ctx) override
@@ -88,7 +94,7 @@ public:
             link->epochInput = link->epochOutput = link->epochWet = 0;
         }
         if (const auto n=link->restarts.load(); n!=worker){worker=n;next=0;wetFrom=clock+delay;}
-        const bool loading=!pipe.ready.load();
+        const bool loading=!pipe.ready.load() || link->deviceMismatch.load();
         for (auto& b : pipe.blocks)
         {
             if (b.state.load(std::memory_order_acquire) != 2) continue;

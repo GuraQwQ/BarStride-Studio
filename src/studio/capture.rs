@@ -123,11 +123,11 @@ impl Workbench {
         use serde_json::json;
         let timing = self.project.timing();
         ensure(
-            (1..=32).contains(&clips.len())
+            (1..=64).contains(&clips.len())
                 && threshold > 0.
                 && threshold <= 1.
                 && tick < timing.end_tick(),
-            "请指定 1–32 个脉冲片段和有效门限",
+            "请指定 1–64 个脉冲片段和有效门限",
         )?;
         let mut rows = vec![];
         let mut offsets = vec![];
@@ -273,7 +273,7 @@ impl Workbench {
         ensure(
             c.batch.len() == 32
                 && c.batch.bytes().all(|b| b.is_ascii_hexdigit())
-                && (1..=32).contains(&c.tracks.len())
+                && (1..=64).contains(&c.tracks.len())
                 && c.tracks.iter().all(|t| (1..c.next_id).contains(t))
                 && c.start < super::super::song::TIMELINE_END
                 && c.duration_ns

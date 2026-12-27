@@ -7,6 +7,7 @@ import { ConfigError, loadModel, manageConnection } from "./provider.mjs";
 import { compactContext, completeTurn, loadContext, observeUsage, preserveMusicContext, projection, userMessage } from "./conversation.mjs";
 import { projectContext } from "./project-context.mjs";
 import { perception } from "./perception.mjs";
+import { attachBlind } from "./audio-transport.mjs";
 import { requestDiagnostics } from "./request-diagnostics.mjs";
 
 const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -649,17 +650,39 @@ async function run(task, request) {
 // 每个协作成员只有一条独立请求，没有历史、工具、文件路径或递归派发入口。
 async function teamMember(task, request) {
   const signal = task.abort.signal;
-  const { models, model, options, configurePayload, connection, thinking } = await loadModel({ ...request, signal });
-  emit(task, "capabilities", { connection, model: model.id, thinking, audio_listening: false });
+  const binding = await loadModel({ ...request, signal });
+  const { models, model, options, configurePayload, connection, thinking } = binding;
+  const windows = request.review_audio_requested && Array.isArray(request.review_audio) ? request.review_audio.slice(0,3) : [];
+  const protocol = model.api === "openai-responses" ? "responses" : model.api === "openai-completions" ? "chat-completions" : model.api;
+  let reason = !request.review_audio_requested ? "disabled" : !windows.length ? "missing_windows"
+    : !binding.audioAuthorized ? "permission_disabled" : !binding.attachAudio || binding.customProvider ? "unsupported" : null;
+  const report = sent => emit(task, "capabilities", { connection, model:model.id, thinking,
+    audio_listening:!reason, audio_delivered:sent, delivered_calls:sent ? windows.map((_,i)=>`team-window-${i+1}`) : [], reason });
+  report(false);
   const context = { messages: [userMessage(request.prompt, Date.now())] };
+  let attached = false;
   const meter = observeUsage(model, context, "team", usage => emit(task, "usage", usage));
   const reply = await models.completeSimple(model, context, {
     ...options, signal, reasoning: thinking, maxTokens: Math.min(model.maxTokens, request.max_tokens),
-    maxRetries: 0, timeoutMs: 100000, onPayload: configurePayload,
+    maxRetries: 0, timeoutMs: 100000,
+    onPayload: async payload => {
+      const body=await configurePayload?.(payload) ?? payload;
+      if (!reason) {
+        if (!await binding.audioAllowed().catch(()=>false)) reason="permission_changed";
+        else {
+          attached=attachBlind(body,protocol,windows.map(w=>({
+            label:`第 ${w.first_bar}–${w.last_bar} 小节抽测，最多前 8 秒`, data:w.wav_base64
+          })),binding.audioTransport);
+          if (!attached) reason="unsupported";
+        }
+      }
+      return body;
+    },
     onProviderStreamEvent: meter.onProviderStreamEvent,
   });
   meter.finish(reply);
   if (reply.stopReason === "error" || reply.stopReason === "aborted") throw Error(reply.errorMessage ?? "模型调用失败");
+  if (request.review_audio_requested) report(attached && ["stop","length"].includes(reply.stopReason));
   const text = reply.content.filter(p => p.type === "text").map(p => p.text).join("").trim();
   emit(task, "text", { text: text.replace(/^\x60{3}(?:json)?\s*([\s\S]*?)\s*\x60{3}$/iu, "$1") });
 }

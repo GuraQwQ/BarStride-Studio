@@ -1528,6 +1528,19 @@ impl Song {
     }
 
     pub(super) fn check_candidate_protection(&self, draft: &Self) -> Result<()> {
+        // 所有候选共用同一条边界。锁定片段也保护其所在轨道的整轨发声设置。
+        for a in &self.tracks{
+            if !a.clips.iter().any(|c|self.clip_agent_locked(c.id)) && !a.audio_clips.iter().any(|c|self.clip_agent_locked(c.id)){continue;}
+            let b=draft.tracks.iter().find(|t|t.id==a.id).ok_or("不能移除含锁定片段的轨道")?;
+            ensure(a.mix==b.mix && a.mix_automation==b.mix_automation && a.automation==b.automation
+                && a.effects==b.effects && a.output_bus==b.output_bus && a.sends==b.sends
+                && a.instrument==b.instrument && a.instrument_uid==b.instrument_uid && a.instrument_state==b.instrument_state
+                && a.plugin_parameters==b.plugin_parameters && a.builtin_instrument==b.builtin_instrument
+                && a.builtin_preset==b.builtin_preset && a.instrument_macros==b.instrument_macros
+                && a.user_sfz==b.user_sfz && a.drum_pads==b.drum_pads && a.midi_channel==b.midi_channel
+                && a.articulations==b.articulations && a.frozen==b.frozen,
+                &format!("轨道 #{} 含锁定片段，请先解锁再更改整轨音色、路由或混音",a.id))?;
+        }
         for id in &self.agent_locked_clips {
             if let Some((track, original)) = self.audio_clip(*id) {
                 ensure(draft.audio_clip(*id).is_some_and(|(t, c)| t.id == track.id && c == original && t.mix_automation == track.mix_automation),

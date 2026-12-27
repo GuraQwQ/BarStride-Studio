@@ -1,10 +1,16 @@
 # VST3 and signal routing
 
+## Use a separate process for a live effect
+
+Start in safe mode and stop playback and recording. In the skipped plugin dialog choose isolated restore for an eligible stereo VST3 effect. This authorizes the current session only. Check the status before recording. If the worker exits or misses a deadline the slot falls back to delay-aligned dry audio. Stop and restart isolation to restore processing, or skip the effect to remove the worker. Loading it in the host is a separate, explicit action.
+
+This route supports device buffers of up to 2048 frames. It excludes instruments, sidechains, frozen material, parameter automation, live parameter editing and native editors. Input monitoring can use a separate output pair. Monitor levels before connecting a feedback path. File delivery still requires all dependencies.
+
 ## Test one effect
 
 Virtual playback can isolate up to four authorized stereo VST3 effects in separate processes. Select the exact slots and choose **Run selected effects in isolation**. A separate status row reports each worker. Effects with sidechains or live automation and frozen tracks are excluded. Select **Test effect in isolation** on a skipped effect. The diagnostic uses a bounded 48 kHz queue and a fixed compensation delay. Late responses, excessive latency or a stalled child can produce dry audio. Check the dry-frame count, queue and slot latency changes. In a continuous test the graph can keep running on aligned dry audio. Choose **Restart failed effect only** to reload the saved state in a new effect process. The virtual graph keeps its timeline and delay. After dry fallback the returning wet signal fades in over 5 ms. This also applies when a temporary latency increase returns within the compensation limit. Check the acknowledgment, processed blocks, last fault and cumulative dry frames. A failed slot can stay dry while the rest of a virtual test continues. Inspect the longest dry interval and the wet-return count. Parameter changes in a virtual test affect only that instance. Device playback needs separate testing. Plugin processing time and virtual callback scheduling delay are measured separately. A successful graph run alone does not establish that the effect processed audio.
 
-This diagnostic excludes sidechains, slot automation and frozen tracks. Normal device playback still loads plugins in the host. The child process has the user's permissions. Only load trusted plugins.
+This diagnostic excludes sidechains, slot automation and frozen tracks. Standard device playback loads plugins in the host unless the user restores an eligible effect in isolation. The child process has the user's permissions. Only load trusted plugins.
 
 ## Seek during an isolated audition
 

@@ -168,7 +168,8 @@ fn blocked(command: &str, state: &Value) -> Option<&'static str> {
     match command {
         "dispatch.relink_plugin" if state["safe_plugins"]==true && state["portable_plugins"]!=true=>Some("safe_plugins"),
         "dispatch.scan_plugins" if state["safe_plugins"] == true => Some("safe_plugins"),
-        "dispatch.restore_plugin" if state["safe_plugins"] != true || state["skipped_plugins"] == json!([]) => Some("no_skipped_plugins"),
+        "dispatch.skip_isolated_plugin" if state["has_isolated_effects"] != true => Some("no_isolated_plugins"),
+        "dispatch.restore_plugin" if state["safe_plugins"] != true || (state["skipped_plugins"] == json!([]) && state["has_isolated_effects"]!=true) => Some("no_skipped_plugins"),
         "dispatch.bounce_track" if state["export"]["running"] == true || state["processing"] == true => Some("audio_processing"),
         "dispatch.separate_audio" if state["processing"]==true=>Some("audio_processing"),
         "dispatch.separate_audio" if !state["candidate_version"].is_null()=>Some("candidate_open"),

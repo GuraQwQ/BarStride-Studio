@@ -29,6 +29,7 @@
   }
 
   function channels(names: string[], selected: number[]) {
+    names=names.slice(0,64);
     const options = names.map((name, index) => ({ value: String(index), label: (index + 1) + ' · ' + name }));
     const pairs = names.flatMap((_, i) => i % 2 === 0 && i + 1 < names.length ? [[i, i + 1]] : []);
     if (selected.length === 2 && !pairs.some(pair => pair.join() === selected.join())) pairs.push(selected);
@@ -180,6 +181,9 @@
     </label>
     <label>输出通道
       <select value={draft.output_channels.join()} onchange={event => draft.output_channels = event.currentTarget.value.split(',').map(Number)}>
+        {#each Array.from({length:Math.max(0,Math.min(32,Math.floor((caps?.output_names.length??0)/2))-1)},(_,i)=>4+i*2) as count}
+          <option value={Array.from({length:count},(_,i)=>i).join()}>主输出 1 + 2 · 返听 3–{count}</option>
+        {/each}
         {#each channels(caps?.output_names ?? [], draft.output_channels) as item}
           <option value={item.value}>{item.label}</option>
         {/each}
@@ -197,7 +201,7 @@
         {#if !draft.input}<option value="">未启用</option>
         {:else}
           {#if (caps?.input_names.length ?? 0)>2}
-            {@const all = caps!.input_names.slice(0,32).map((_,i)=>i)}
+            {@const all = caps!.input_names.slice(0,64).map((_,i)=>i)}
             <option value={all.join()}>启用全部输入 · {all.length}</option>
           {/if}
           {#each channels(caps?.input_names ?? [], draft.input_channels) as item}

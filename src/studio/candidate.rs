@@ -1254,7 +1254,7 @@ impl Workbench {
         song.invalidate_freezes(&self.project);
         let preview = match error {
             Some(error) => Err(error.clone().into()),
-            None => song.validate().map(|_| song),
+            None => song.validate().and_then(|_|self.project.check_candidate_protection(&song)).map(|_| song),
         };
         (statuses, preview)
     }

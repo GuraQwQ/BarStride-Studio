@@ -91,6 +91,15 @@ pub struct MixEvidence {
 }
 
 impl MixAnalysis {
+    // 只发送已获授权的评估区间，跳过前卷。保留各窗电平差，由独立测量报告超峰。
+    pub(super) fn team_excerpt(&self,pcm:&Measurement)->String{
+        use base64::prelude::*;
+        let frames=self.audio.frames.min(self.audio.sample_rate as usize*8);
+        let start=self.audio.start_frame*8;
+        let bytes=&pcm.pcm()[start..start+frames*8];
+        BASE64_STANDARD.encode(measurement::audition(measurement::samples(bytes),frames,1.0))
+    }
+
     fn audition(&mut self, pcm: &Measurement, gain: f64) -> Vec<u8> {
         let wav = pcm.audition(gain);
         self.record_audition(&wav, gain);

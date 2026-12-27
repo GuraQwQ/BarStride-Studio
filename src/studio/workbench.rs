@@ -474,7 +474,6 @@ impl Workbench {
     fn sync_midi(&mut self) {
         let began=std::time::Instant::now();
         if self.playback_revision.is_some() && self.sync_error.is_none() && !self.preview_active.get()
-            && self.project.tracks.iter().all(|t| t.frozen.is_none() && t.user_sfz.is_none() && t.drum_pads.is_empty())
             && self.engine.refresh_midi(&self.project).is_ok() {
             self.mark_synced();
         } else {
@@ -691,6 +690,7 @@ impl Workbench {
     }
 
     pub(super) fn prepare_commit(&self,pending:&mut Song,new_edit:bool)->Result<()>{
+        self.engine.check_isolated_effects(pending)?;
         ensure(self.gesture.is_none(), "请先结束自动化录制")?;
         if new_edit {
             pending.invalidate_freezes(&self.project);
@@ -736,6 +736,7 @@ impl Workbench {
         }
         self.difference.invalidate();
         let prior = std::mem::replace(&mut self.project, pending);
+        self.engine.retire_removed_effects(&self.project);
         let prior_end=prior.end();
         let prior_revision=prior.revision;
         let previous_inputs = self.inputs.len();
@@ -1878,13 +1879,14 @@ impl Workbench {
     pub(super) fn set_inputs(&mut self, routes: Vec<super::devices::TrackInput>) -> Result<()> {
         ensure(self.recording.is_none() && !self.recording_pending(), "请先结束录音")?;
         let mut tracks = HashSet::new();
-        let mut channels = HashSet::new();
+        ensure(routes.len()<=64,"最多配置 64 条录音轨")?;
         for r in &routes {
             ensure(tracks.insert(r.track) && self.project.tracks.iter().any(|t| t.id == r.track
                 && t.kind == TrackKind::Audio && t.frozen.is_none()), "请选择不重复的未冻结音频轨")?;
-            ensure(r.channel < 32 && (!r.stereo || r.channel % 2 == 0)
-                && channels.insert(r.channel) && (!r.stereo || channels.insert(r.channel + 1)),
-                "输入不可重叠，立体声请从第 1、3、5 等输入开始")?;
+            ensure(r.channel < 64 && (!r.stereo || r.channel % 2 == 0),
+                "输入索引范围 0–63，立体声从第 1、3、5 等输入开始")?;
+            ensure(r.cue_output.is_none_or(|out| (2..=62).contains(&out) && out%2==0)
+                && (-960..=60).contains(&r.cue_db), "独立返听请选主输出以外的立体声对，增益为 -96 至 +6 dB")?;
         }
         self.stop(None)?;
         if !routes.is_empty() && self.playback_revision != Some(self.project.revision) { self.sync_committed()?; }
@@ -3284,6 +3286,7 @@ fn change_label(change: &Change) -> &'static str {
         Change::PluginState { .. } | Change::PluginParameter { .. } => "调整插件参数",
         Change::SetAutomation { .. } | Change::SetMixAutomation { .. } => "编辑自动化",
         Change::SetNoteExpression{..}=>"编辑逐音表情",
+        Change::Batch{changes} if changes.iter().all(|c|matches!(c,Change::SetNoteExpression{..}))=>"编辑逐音表情",
         Change::SetMidiControls { .. } | Change::ReplaceMidiControlRange { .. } => "编辑 MIDI 控制点",
         Change::SetSectionChords { .. } => "编辑段落和弦",
         Change::SetMemory { .. }
@@ -3425,6 +3428,57 @@ mod recording_tests {
     }
 
     #[test]
+    fn shared_recording_cue_and_automation_pass() -> Result<()> {
+        use crate::studio::{devices::{TrackInput,Monitor},automation_write::{Input,Mode},song::ParamTarget};
+        let _engine=HOSTED_ENGINE_TEST.lock().unwrap_or_else(|e|e.into_inner());
+        let temp=tempfile::tempdir_in(std::path::absolute(".barstride")?)?;
+        let mut wb=Workbench::open(temp.path().join("返听.bar"),true)?;
+        wb.count_in=false;
+        let a=wb.dispatch(Command::Edit(Change::AddAudioTrack))?.unwrap();
+        let b=wb.dispatch(Command::Edit(Change::AddAudioTrack))?.unwrap();
+        let mic=TrackInput{track:a,channel:0,armed:true,monitor:Monitor::In,cue_output:Some(2),..Default::default()};
+        wb.set_inputs(vec![mic, TrackInput{track:b,channel:0,stereo:true,armed:true,..Default::default()}])?;
+        wb.record_armed(0,None,false)?;
+        let mut peaks=[0.0f32;4];
+        // 四路虚拟设备用 48 kHz / 256 帧回调连续写同一输入的单声道和立体声版本。
+        let blocks=if std::env::var_os("BARSTRIDE_LONG_VIRTUAL").is_some(){112500}else{240};
+        for i in 0..blocks{
+            if i%64==0{wb.engine.pump_messages();}
+            for (peak,rms) in peaks.iter_mut().zip(wb.engine.test_cue_block()){ *peak=peak.max(rms); }
+        }
+        wb.stop_recording()?;
+        assert!(peaks[0]<0.001 && peaks[1]<0.001 && peaks[2]>0.01 && peaks[3]>0.01,"主输出和直监听未分开 {peaks:?}");
+        let mut frames=vec![];
+        for track in &wb.project.tracks{
+            let c=&track.audio_clips[0];
+            frames.push(c.frames);
+            assert!(c.frames>=blocks as u64*256-2048);
+        }
+        assert_eq!(frames[0],frames[1]);
+        eprintln!("录音 {frames:?} 帧，主输出和返听 RMS {peaks:?}");
+        wb.set_inputs(vec![])?;
+        wb.start(0.)?;
+        for _ in 0..16{wb.engine.test_block();}
+        let revision=wb.project.revision;
+        let data:Vec<Input>=serde_json::from_value(serde_json::json!([
+            {"track":a,"target":{"kind":"volume"},"mode":"touch","value":-12},
+            {"track":b,"target":{"kind":"pan"},"mode":"latch","value":40}
+        ]))?;
+        wb.write_automations(data)?;
+        for _ in 0..12{wb.engine.test_block();}
+        wb.write_automation(a,ParamTarget::Volume,Mode::Touch,-5,true)?;
+        assert_eq!(wb.project.revision,revision);
+        for _ in 0..12{wb.engine.test_block();}
+        wb.finish_automation(false)?;
+        wb.stop(None)?;
+        assert_eq!(wb.project.revision,revision+1);
+        assert!(wb.project.tracks.iter().all(|t| t.mix_automation.len()==1));
+        wb.dispatch(Command::Undo)?;
+        assert!(wb.project.tracks.iter().all(|t|t.mix_automation.is_empty()));
+        Ok(())
+    }
+
+    #[test]
     fn routed_audio_take() -> Result<()> {
         use crate::studio::devices::{TrackInput,Monitor};
         let _engine = HOSTED_ENGINE_TEST.lock().unwrap_or_else(|e|e.into_inner());
@@ -3434,7 +3488,7 @@ mod recording_tests {
         let mut routes = Vec::new();
         for channel in 0..4 {
             let track = wb.dispatch(Command::Edit(Change::AddAudioTrack))?.unwrap();
-            routes.push(TrackInput {track,channel,stereo:false,armed:true,monitor:Monitor::Off});
+            routes.push(TrackInput {track,channel,stereo:false,armed:true,monitor:Monitor::Off,..Default::default()});
         }
         let mut pair = routes[0].clone();
         pair.stereo = true;

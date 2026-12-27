@@ -14,9 +14,27 @@ pub enum Mode {
     Latch,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Input {
+    track: u32,
+    target: ParamTarget,
+    mode: Mode,
+    value: i32,
+    #[serde(default)]
+    release: bool,
+}
+
+#[derive(Clone, Default)]
 pub(super) struct Gesture {
     pub failed: bool,
+    lanes: Vec<Lane>,
+    completed: Option<std::sync::Arc<super::song::Song>>,
+}
+
+#[derive(Serialize, Clone)]
+struct Lane {
+    closed: bool,
     pub track: u32,
     pub target: ParamTarget,
     #[serde(skip)]
@@ -80,7 +98,12 @@ pub(super) fn mix_base(t: &super::song::Track, target: ParamTarget) -> Result<u3
     normalized(target, value)
 }
 
-pub(super) fn boundary(timing: &super::song::TimeMap, old: &[Point], base: u32, tick: u32) -> Result<Point> {
+pub(super) fn boundary(
+    timing: &super::song::TimeMap,
+    old: &[Point],
+    base: u32,
+    tick: u32,
+) -> Result<Point> {
     let index = old.partition_point(|p| p.tick < tick);
     if let Some(p) = old.get(index)
         && p.tick == tick
@@ -120,7 +143,7 @@ pub(super) fn splice(
     let end = input.last().unwrap().tick;
     let limit = timing.end_tick() - 1;
     ensure(end <= limit, "写入超出时间轴")?;
-    let boundary = |tick| boundary(timing,old,base,tick);
+    let boundary = |tick| boundary(timing, old, base, tick);
     let mut points: Vec<_> = old
         .iter()
         .copied()
@@ -139,6 +162,56 @@ pub(super) fn splice(
     Ok(points)
 }
 
+impl Gesture {
+    pub(super) fn view(&self) -> serde_json::Value {
+        let mut active = serde_json::json!(
+            self.lanes
+                .iter()
+                .rev()
+                .find(|l| !l.closed)
+                .or_else(|| self.lanes.last())
+        );
+        active["targets"] =
+            serde_json::json!(self.lanes.iter().filter(|l| !l.closed).collect::<Vec<_>>());
+        active["failed"] = self.failed.into();
+        active
+    }
+
+    fn project(
+        &self,
+        project: &super::song::Song,
+        finish: Option<u32>,
+    ) -> Result<super::song::Song> {
+        let timing = project.timing();
+        let mut draft = self.completed.as_deref().unwrap_or(project).clone();
+        for g in &self.lanes {
+            let last = *g.points.last().ok_or("缺少自动化采样")?;
+            let points = if g.closed || finish.is_some() {
+                let old = lane(draft.track_mut(g.track)?, g.target);
+                let mut values = g.points.clone();
+                if let Some(end) = finish
+                    && !g.closed
+                    && g.mode == Mode::Latch
+                    && end > last.tick
+                {
+                    values.push(point(end, last.value));
+                }
+                splice(&timing, old, g.base, &values)?
+            } else {
+                vec![point(0, last.value)]
+            };
+            draft.apply(
+                ParamRef {
+                    track: g.track,
+                    target: g.target,
+                }
+                .change(points),
+            )?;
+        }
+        Ok(draft)
+    }
+}
+
 impl Workbench {
     pub(super) fn write_automation(
         &mut self,
@@ -148,6 +221,16 @@ impl Workbench {
         value: i32,
         release: bool,
     ) -> Result<()> {
+        self.write_automations(vec![Input {
+            track,
+            target,
+            mode,
+            value,
+            release,
+        }])
+    }
+
+    pub(super) fn write_automations(&mut self, updates: Vec<Input>) -> Result<()> {
         let clock = self.transport();
         ensure(
             clock.playing != 0
@@ -157,131 +240,188 @@ impl Workbench {
                 && self.loop_range.is_none(),
             "请在正式工程非循环播放时录制自动化",
         )?;
+        ensure((1..=64).contains(&updates.len()), "每批录制 1–64 个目标")?;
         let tick = (clock.tick.round() as u32).min(self.project.timing().end_tick() - 1);
-        let mut input = point(tick, normalized(target, value)?);
-        if release && mode == Mode::Latch {
-            input.curve = Curve::Step;
-        }
-        let reference = ParamRef { track, target };
-        ensure(
-            !self
-                .project
-                .automation_clips
-                .iter()
-                .any(|clip| clip.linked_to(reference)),
-            "请先解除此参数的包络片段联动",
-        )?;
-        if let Some(g) = &self.gesture {
-            ensure(!g.failed, "上次写入失败，请重试结束或取消写入")?;
+        let mut pass = self.gesture.clone().unwrap_or_default();
+        ensure(!pass.failed, "上次写入失败，请重试结束或取消写入")?;
+        let mut seen = Vec::new();
+        for Input {
+            track,
+            target,
+            mode,
+            value,
+            release,
+        } in updates
+        {
+            let reference = ParamRef { track, target };
+            ensure(!seen.contains(&reference), "同一批次不能重复写入同一参数")?;
+            seen.push(reference);
             ensure(
-                (g.track, g.target, g.mode) == (track, target, mode),
-                "请先结束上一条自动化录制",
+                !self
+                    .project
+                    .automation_clips
+                    .iter()
+                    .any(|clip| clip.linked_to(reference)),
+                "请先解除此参数的包络片段联动",
             )?;
-            ensure(
-                g.points.last().is_none_or(|p| p.tick <= tick),
-                "播放头已回跳，请先结束自动化录制",
-            )?;
-        }
-        let mut preview = self.project.clone();
-        let t = preview.track_mut(track)?;
-        if self.gesture.is_none() && tick > 0 {
-            ensure(
-                !lane(t, target).windows(2).any(|p| {
-                    p[0].tick < tick - 1 && p[1].tick > tick - 1 && p[0].curve == Curve::Bezier
-                }),
-                "请在写入起点前一 tick 添加贝塞尔边界点",
-            )?;
-        }
-        let base = if let Some(g) = &self.gesture {
-            g.base
-        } else {
-            match target {
-                ParamTarget::Volume | ParamTarget::Pan | ParamTarget::Send { .. } => {
-                    mix_base(t, target)?
-                }
-                ParamTarget::Plugin {
-                    effect_id,
-                    parameter,
-                } => {
-                    ensure(t.frozen.is_none(), "请先解冻轨道")?;
-                    let slot = t.plugin_slot(effect_id.is_none(), effect_id)?;
-                    let items = self.engine.plugin_parameters(track, slot)?;
-                    let item =
-                        super::engine::PluginParameter::resolve(&items, Some(parameter), None)?;
-                    ensure(
-                        item.automatable && item.writable && item.value.is_finite(),
-                        "参数不支持自动化写入",
-                    )?;
-                    (item.value.clamp(0., 1.) * PARAMETER_SCALE as f32).round() as u32
-                }
-                _ => return Err("该目标尚未开放自动化录制".into()),
+            let mut input = point(tick, normalized(target, value)?);
+            if release && mode == Mode::Latch {
+                input.curve = Curve::Step;
             }
-        };
-        preview.apply(reference.change(vec![point(0, input.value)]))?;
-        if let Err(error) = self.engine.set_project(&preview) {
+            let index = pass
+                .lanes
+                .iter()
+                .position(|l| !l.closed && (l.track, l.target) == (track, target));
+            let g = if let Some(i) = index {
+                let g = &mut pass.lanes[i];
+                ensure(g.mode == mode, "请先结束该参数的自动化录制再切换模式")?;
+                ensure(
+                    g.points.last().is_none_or(|p| p.tick <= tick),
+                    "播放头已回跳，请先结束自动化录制",
+                )?;
+                g
+            } else {
+                ensure(
+                    pass.lanes.iter().filter(|g| !g.closed).count() < 64,
+                    "最多同时录制 64 个目标",
+                )?;
+                let t = self
+                    .project
+                    .tracks
+                    .iter()
+                    .find(|t| t.id == track)
+                    .ok_or("找不到自动化轨道")?;
+                ensure(
+                    tick == 0
+                        || !lane(t, target).windows(2).any(|p| {
+                            p[0].tick < tick - 1
+                                && p[1].tick > tick - 1
+                                && p[0].curve == Curve::Bezier
+                        }),
+                    "请在写入起点前一 tick 添加贝塞尔边界点",
+                )?;
+                let base = match target {
+                    ParamTarget::Volume | ParamTarget::Pan | ParamTarget::Send { .. } => {
+                        mix_base(t, target)?
+                    }
+                    ParamTarget::Plugin {
+                        effect_id,
+                        parameter,
+                    } => {
+                        ensure(t.frozen.is_none(), "请先解冻轨道")?;
+                        let slot = t.plugin_slot(effect_id.is_none(), effect_id)?;
+                        let items = self.engine.plugin_parameters(track, slot)?;
+                        let item =
+                            super::engine::PluginParameter::resolve(&items, Some(parameter), None)?;
+                        ensure(
+                            item.automatable && item.writable && item.value.is_finite(),
+                            "参数不支持自动化写入",
+                        )?;
+                        (item.value.clamp(0., 1.) * PARAMETER_SCALE as f32).round() as u32
+                    }
+                    _ => return Err("该目标尚未开放自动化录制".into()),
+                };
+                pass.lanes.push(Lane {
+                    track,
+                    target,
+                    mode,
+                    base,
+                    points: vec![],
+                    closed: false,
+                });
+                pass.lanes.last_mut().unwrap()
+            };
+            if g.points.last().is_some_and(|p| p.tick == tick) {
+                g.points.pop();
+            }
+            g.points.push(input);
+            g.closed = release && mode == Mode::Touch;
+        }
+        self.preview_pass(pass)
+    }
+
+    fn preview_pass(&mut self, mut pass: Gesture) -> Result<()> {
+        if pass.lanes.is_empty() && pass.completed.is_none() {
+            self.gesture = None;
+            return self.sync_committed();
+        }
+        if pass.lanes.iter().all(|g| g.closed) {
+            self.gesture = Some(pass);
+            return self.finish_automation(false);
+        }
+        // 抬手后的片段只拼接一次，其他推子保持 Latch 时无需反复回放全部写入历史。
+        if pass.lanes.iter().any(|g| g.closed) {
+            let finished = Gesture {
+                lanes: pass.lanes.extract_if(.., |g| g.closed).collect(),
+                completed: pass.completed.take(),
+                failed: false,
+            };
+            pass.completed = Some(std::sync::Arc::new(finished.project(&self.project, None)?));
+        }
+        let preview = pass.project(&self.project, None)?;
+        if let Err(e) = self.engine.set_project(&preview) {
             if let Some(g) = &mut self.gesture {
                 g.failed = true;
             }
             let _ = self.sync_committed();
-            return Err(error);
+            return Err(e);
         }
-        let g = self.gesture.get_or_insert_with(|| Gesture {
-            track,
-            target,
-            mode,
-            failed: false,
-            base,
-            points: Vec::new(),
-        });
-        if g.points.last().is_some_and(|p| p.tick == tick) {
-            g.points.pop();
-        }
-        g.points.push(input);
-        if release && mode == Mode::Touch {
-            self.finish_automation(false)?;
-        }
+        self.gesture = Some(pass);
         Ok(())
     }
 
+    pub(super) fn finish_target(
+        &mut self,
+        cancel: bool,
+        track: Option<u32>,
+        target: Option<ParamTarget>,
+    ) -> Result<()> {
+        if track.is_none() && target.is_none() {
+            return self.finish_automation(cancel);
+        }
+        let Some(mut pass) = self.gesture.clone() else {
+            return Ok(());
+        };
+        let tick = (self.transport().tick.round() as u32).min(self.project.timing().end_tick() - 1);
+        let mut found = false;
+        pass.lanes.retain_mut(|g| {
+            if g.closed
+                || track.is_some_and(|id| id != g.track)
+                || target.is_some_and(|t| t != g.target)
+            {
+                return true;
+            }
+            found = true;
+            if cancel {
+                return false;
+            }
+            if g.mode == Mode::Latch
+                && let Some(last) = g.points.last()
+                && tick > last.tick
+            {
+                g.points.push(point(tick, last.value));
+            }
+            g.closed = true;
+            true
+        });
+        ensure(found, "写入目标已变化")?;
+        self.preview_pass(pass)
+    }
+
     pub(super) fn finish_automation(&mut self, cancel: bool) -> Result<()> {
-        let Some(mut g) = self.gesture.take() else {
+        let Some(mut pass) = self.gesture.take() else {
             return Ok(());
         };
         if cancel {
             return self.sync_committed();
         }
-        let mut retry = g.clone();
-        let result = (|| {
-            let timing = self.project.timing();
-            let limit = timing.end_tick() - 1;
-            let last = *g.points.last().unwrap();
-            let end = if g.mode == Mode::Latch {
-                (self.transport().tick.round() as u32)
-                    .min(limit)
-                    .max(last.tick)
-            } else {
-                last.tick
-            };
-            if end > last.tick {
-                g.points.push(point(end, last.value));
-            }
-            let mut draft = self.project.clone();
-            let t = draft.track_mut(g.track)?;
-            let old = lane(t, g.target);
-            let base = g.base;
-            let points = splice(&timing, old, base, &g.points)?;
-            draft.apply(
-                ParamRef {
-                    track: g.track,
-                    target: g.target,
-                }
-                .change(points),
-            )?;
-            self.commit(draft, History::New("录制自动化".into()), false)
-        })();
+        let end = (self.transport().tick.round() as u32).min(self.project.timing().end_tick() - 1);
+        let result = pass
+            .project(&self.project, Some(end))
+            .and_then(|draft| self.commit(draft, History::New("录制自动化".into()), false));
         if result.is_err() {
-            retry.failed = true;
-            self.gesture = Some(retry);
+            pass.failed = true;
+            self.gesture = Some(pass);
             let _ = self.sync_committed();
         }
         result

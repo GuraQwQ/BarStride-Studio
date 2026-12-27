@@ -9,12 +9,17 @@
     selection:{connection:string; model:string; thinking?:string};
     onAct:(action:StudioAction)=>Promise<boolean>;
   } = $props();
-  const roles = {melody:'主旋律', chords:'和弦', bass:'贝斯', drums:'鼓组', expression:'MIDI 表情', instrument:'配器（整轨音色）', mix:'混音（整轨增益）'};
+  const roles = {melody:'主旋律', chords:'和弦', bass:'贝斯', drums:'鼓组', expression:'MIDI 表情', instrument:'配器（整轨音色）', mix:'混音（整轨）'};
+  const panLabel=(value:number)=>value===0?'居中':value<0?'左 '+Math.abs(value):'右 '+value;
   const states = {goal:'已转入制作目标',running:'协作中', ready:'复核完成', paused:'已暂停', staged:'已暂存', cancelled:'已取消'};
+  const audioReasons:Record<string,string> = {
+    missing_windows:'本次没有可发送的音频片段', permission_disabled:'未启用音频听评',
+    permission_changed:'音频听评授权已变更', unsupported:'当前模型或连接不支持音频输入'
+  };
   const team = $derived(conversation.team);
   const active = $derived(team && team.status !== 'goal' && team.status !== 'staged' && team.status !== 'cancelled');
   const options = $derived(tracks.filter(track => !track.frozen).flatMap(track => track.clips
-    .filter(clip => !clip.audio && !clip.agentLocked).map(c => ({track:track.id, title:track.name, clip:c.id}))));
+    .filter(clip => !clip.audio && !clip.agentLocked).map(c => ({track:track.id, title:track.name, clip:c.id, midi:c}))));
   let appending=$state(false);
   const whole=(p:TeamPart)=>p.role==='instrument'||p.role==='mix';
   function beginPass(){
@@ -41,6 +46,7 @@
   let prompt = $state('');
   let palette = $state('');
   let distinct = $state(false);
+  let reviewAudio = $state(false);
   let first = $state(1);
   let last = $state(4);
   let budget = $state(24000);
@@ -51,16 +57,36 @@
   let parts = $state<TeamPart[]>([{role:'melody',clip:0},{role:'chords',clip:0}]);
   let explicit=$state(false);
   const limit=$derived(conversation.script_limits.candidate);
-  const slots=$derived(explicit?parts.length:parts.reduce((n,p)=>n+(whole(p)?1:last-first<16?1:Math.ceil((last-first+1)/(last-first<64?8:16))),0));
+  const slots=$derived.by(()=>{
+    if(explicit) return parts.length;
+    const bars=last-first+1;
+    const nominal=parts.map(p=>whole(p)?1:Math.ceil(bars/(p.role==='drums'?4:p.role==='chords'?8:16)));
+    const crowded=nominal.reduce((n,v)=>n+v,0)>256;
+    const lo=barStart(first,timeline), hi=barStart(last+1,timeline);
+    return parts.reduce((n,p,i)=>{
+      if(!whole(p) && p.replace) {
+        const clip=options.find(o=>o.clip===p.clip)?.midi;
+        if(clip) {
+          const inRange=(tick:number)=>lo<=clip.start+tick && clip.start+tick<hi;
+          const count=p.role==='expression'
+            ? clip.midiControls?.reduce((n,e)=>e.controller===(p.controller??'cc64') && inRange(e.tick)?n+1:n,0)
+            : clip.notes.reduce((n,note)=>inRange(note.start)?n+1:n,0);
+          if(count) return n+Math.max(Math.ceil(bars/16),Math.ceil(count/128));
+        }
+      }
+      return n+(crowded && p.role==='drums'?Math.ceil(bars/8):nominal[i]);
+    },0);
+  });
   const ids = $derived(parts.map(p => options.find(o=>o.clip===p.clip)?.track));
   const assignments=$derived(parts.map(p=>({
     role:p.role,choices:p.role==='instrument'?p.choices:undefined,controller:p.role==='expression'?p.controller??'cc64':undefined,clip:p.clip,replace:!whole(p) && !!p.replace,
+    allow_pan:p.role==='mix' && p.allow_pan?true:undefined,
     instruction:p.instruction?.trim()||undefined,
     first_bar:explicit?p.first_bar??first:undefined,
     last_bar:explicit?p.last_bar??last:undefined,
     depends_on:explicit?p.depends_on?.map(n=>n+(appending?team?.parts.length??0:0)):undefined
   })));
-  const invalid = $derived(ids.includes(undefined) || slots+(appending?team?.parts.length??0:0)>256 || last<first || last-first>=128
+  const invalid = $derived(ids.includes(undefined) || (explicit && slots+(appending?team?.parts.length??0:0)>256) || last<first || last-first>=128
     || new Set(ids).size>16 || assignments.some((p,i)=>{
       const lo=p.first_bar??first,hi=p.last_bar??last;
       if (explicit && (lo<first || hi>last || lo>hi || (!whole(p) && hi-lo>=16))) return true;
@@ -98,7 +124,7 @@
   const resume = (id:string,redo?:number) => control({op:'team_resume',id,redo,title:versionTitle.trim()||undefined,window:redo!=null&&redo===localSlot?[lo,hi]:undefined,...limits,guidance:redo==null?undefined:guidance.trim()||undefined,
     selection:switchConnection ? selection : undefined, token_budget:budget, clear_cost_budget:clearLimit});
   let prior = $state('');
-  $effect(()=>{ if(team?.id && prior!==team.id) {prior=team.id; budget=team.token_budget; picks=[]; previewed=''; appending=false; reviewer=undefined; batch=team.batch_size??256; renders=team.render_budget??Math.max(12,team.renders+3); switchConnection=false; clearLimit=false; refreshSlots=[]; preserve=[]; manualPriority=[]; localSlot=undefined; guidance=''; versionTitle='';} });
+  $effect(()=>{ if(team?.id && prior!==team.id) {prior=team.id; budget=team.token_budget; picks=[]; previewed=''; appending=false; reviewer=undefined; reviewAudio=false; batch=team.batch_size??256; renders=team.render_budget??Math.max(12,team.renders+3); switchConnection=false; clearLimit=false; refreshSlots=[]; preserve=[]; manualPriority=[]; localSlot=undefined; guidance=''; versionTitle='';} });
 </script>
 
 {#if options.length || active}
@@ -127,7 +153,8 @@
         {@const length=barStart(part.last_bar!+1,timeline)-barStart(part.first_bar!,timeline)}
         <div>
           {#if outdated}<input type="checkbox" aria-label={t('允许重算')+' '+i} value={i} bind:group={refreshSlots}/>{/if}
-          <span><strong>G{part.group} · {team.review?.targets?.includes(i)?'⚑ ':''}{i} · {part.first_bar}–{part.last_bar}</strong> {t(roles[part.role])} #{part.clip} · {part.summary ?? '…'} {part.instrument ?? part.controller ?? ''} {part.points ?? part.notes ?? ''} {part.db == null ? '' : part.db+' dB'}</span>
+          <span><strong>G{part.group} · {team.review?.targets?.includes(i)?'⚑ ':''}{i} · {part.first_bar}–{part.last_bar}</strong> {t(roles[part.role])} #{part.clip} · {part.summary ?? '…'} {part.instrument ?? part.controller ?? ''} {part.points ?? part.notes ?? ''} {part.db == null ? '' : part.db+' dB'}
+            {#if part.allow_pan} · {part.pan == null ? '已授权声像' : '声像'+panLabel(part.pan)}{/if}</span>
           {#if outdated && part.notes!=null && !part.replace}
             <label><input type="checkbox" value={i} bind:group={preserve}/>保留插音</label>
           {/if}
@@ -200,6 +227,10 @@
       {/each}
       {#if team.meter}
         {@const m = team.meter}
+        {#if team.review_audio}
+          <p>复核音频已送达 {m.delivered_windows?.length ?? 0} / {m.windows?.length ?? 1} 窗
+            {#if !m.audio_delivered && m.audio_reason} · {audioReasons[m.audio_reason] ?? m.audio_reason}，仅依据谱面与测量复核{/if}</p>
+        {/if}
         {#each m.controllers ?? [] as cc}
           {#if !cc.declared}<p>#{cc.track} · {cc.controller} · {t('当前音源尚未声明支持，请试听确认')}</p>{/if}
         {/each}
@@ -207,7 +238,10 @@
           <p>{t(hit.together && hit.interval===0?'同起同音':'同音或邻音重叠')} · {hit.bar} {hit.in_review_window===false?t('抽测窗外'):''} · #{hit.first.track} ({hit.first.pitch}) / #{hit.second.track} ({hit.second.pitch}) · {hit.overlap_ticks} ticks</p>
         {/each}
         {#each m.track_gains ?? [] as gain}
-          <p>#{gain.track} · {gain.before_db} → {gain.after_db} dB (Δ {gain.delta_db} dB)</p>
+          <p>#{gain.track} · {gain.before_db} → {gain.after_db} dB (Δ {gain.delta_db} dB)
+            {#if gain.before_pan!=null && gain.after_pan!=null && gain.delta_pan}
+              · 声像 {panLabel(gain.before_pan)} → {panLabel(gain.after_pan)}
+            {/if}</p>
         {/each}
         {#each m.windows ?? [m] as win}
           <p>{t('合奏测量')} {win.first_bar}–{win.last_bar} · {win.true_peak_dbtp?.toFixed(1) ?? '—'} dBTP · {win.integrated_lufs?.toFixed(1) ?? '—'} LUFS</p>
@@ -218,26 +252,28 @@
       {/if}
       {#if team.error}<p role="alert">{team.error}</p>{/if}
     {:else}
-      <p>长曲自动分段，同轨写谱或同一控制器的范围不能重叠。改编替换选区内容，混音影响整轨。</p>
+      <p>同轨写谱或同一控制器的范围不能重叠。改编替换选区内容，混音影响整轨。</p>
       {#if appending}
         <p>追加到当前待审作品，配器和混音影响整轨。沿用现有模型和累计预算。</p>
       {:else}
       <textarea aria-label="共同制作目标" placeholder="共同制作目标" bind:value={prompt} maxlength="2400"></textarea>
       <input aria-label="共同音色方向" placeholder="共同音色方向" maxlength="500" bind:value={palette} />
       <label><input type="checkbox" bind:checked={distinct} />配器声部音色不重复</label>
+      <label><input type="checkbox" bind:checked={reviewAudio} />把抽测音频发给复核模型（需启用音频听评且提供方支持音频输入）</label>
       <div>
         <label>起始小节 <input type="number" min="1" bind:value={first}/></label>
         <label>结束小节 <input type="number" min={first} max={first+127} bind:value={last}/></label>
       </div>
       <label><input type="checkbox" bind:checked={explicit}/>指定分段与依赖</label>
+      {#if !explicit}<p>鼓组默认每 4 小节一段，预计超过 256 项时放宽到 8 小节。和弦每 8 小节，其余局部任务每 16 小节。改编时按原谱密度和延音调整，每段最多 128 音。后列声部参考前段和前面声部的同段乐谱。</p>{/if}
       {/if}
-      <p>{t('制作任务数')} {slots} / 256 · {t("候选组上限")} {limit} · {t('另含一次独立复核')}</p>
+      <p>{explicit?'':'预计'}{t('制作任务数')} {slots+(appending?team?.parts.length??0:0)} / 256 · {t("候选组上限")} {limit} · {t('另含一次独立复核')}</p>
       {#if slots>limit}<p>{t('相邻同授权写谱可合组，开始前会核对组数。')}</p>{/if}
       <section class="members">
       {#each parts as part,i}
         <div>
           <strong>#{i}</strong>
-          <select aria-label="成员角色" bind:value={part.role} onchange={()=>{part.replace=false;part.choices=[];}}>
+          <select aria-label="成员角色" bind:value={part.role} onchange={()=>{part.replace=false;part.choices=[];part.allow_pan=false;}}>
             {#each Object.entries(roles) as [key,label]}<option value={key}>{t(label)}</option>{/each}
           </select>
           {#if part.role==='expression'}
@@ -245,10 +281,16 @@
               {#each ['cc64','cc11','cc1','pitch_bend','program'] as cc}<option value={cc}>{cc}</option>{/each}
             </select>
           {/if}
-          <select aria-label="目标片段" bind:value={part.clip} onchange={()=>part.choices=[]}>
+          <select aria-label="目标片段" bind:value={part.clip} onchange={()=>{part.choices=[];part.allow_pan=false;}}>
             <option value={0}>选择片段</option>
             {#each options as o}<option value={o.clip}>{o.title || '#'+o.track} · #{o.clip}</option>{/each}
           </select>
+          {#if part.role==='mix'}
+            {@const automated=tracks.find(track=>track.id===ids[i])?.mixAutomation.some(lane=>lane.target.kind==='pan')}
+            <label><input type="checkbox" disabled={!part.clip || (automated && !part.allow_pan)} bind:checked={part.allow_pan}/>
+              {automated?'声像由自动化控制，仅可调整增益':'除增益外允许整轨声像移动最多 25（范围 −100 到 100）'}
+            </label>
+          {/if}
           {#if part.role==='instrument'}
             {@const current=tracks.find(track=>track.clips.some(c=>c.id===part.clip))?.instrumentProfile?.id}
             <label>{t('可选音色（最多 8 个）')}
@@ -357,7 +399,7 @@
       {:else}
         <button disabled={parts.length>=(explicit?256:16)} onclick={()=>parts.push({role:'bass',clip:0})}>添加成员</button>
         <button disabled={blocked || invalid || !prompt.trim() || !budget || !first || !last || !selection.model}
-          onclick={()=>control({op:'team_start',plan:{...limits,revision:conversation.script_limits.revision,prompt,palette:palette.trim()||undefined,distinct_instruments:distinct,first_bar:first,last_bar:last,parts:assignments,selection,token_budget:budget}})}>开始协作</button>
+          onclick={()=>control({op:'team_start',plan:{...limits,revision:conversation.script_limits.revision,prompt,palette:palette.trim()||undefined,distinct_instruments:distinct,review_audio:reviewAudio,first_bar:first,last_bar:last,parts:assignments,selection,token_budget:budget}})}>开始协作</button>
       {/if}
     </div>
   </details>

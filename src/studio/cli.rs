@@ -12,7 +12,7 @@ use barstride_studio::{
 
 const HELP: &str = r#"BarStride Studio CLI
 barstride --project <工程.bar> [--attach] [--candidate-only] [--safe-plugins]
-安全启动跳过 VST3，独占打开。快照 skippedPlugins。restore_plugin（track、slot）仅在本次会话显式恢复单槽，有崩溃风险。
+安全启动跳过 VST3，独占打开。快照 skippedPlugins。restore_plugin（track、slot、isolate?）显式恢复单槽，默认宿主加载。isolate:true 在子进程运行受支持的立体声效果，重复调用可重启；skip_isolated_plugin（track、slot）解除隔离并保留跳过。
 桌面已打开同一工程时自动连接，--attach 要求桌面在线。在线或 --candidate-only 使用内置 Agent 的制作权限，quit 只断开在线连接。
 先用 snapshot(reply:compact) 取得 context_id，再调用 agent_tool(context_id,name,args,scope?)。后续使用最新回执，scope 仅在本轮开始指定。
 整轨授权后可用 propose_mix_calibration（tracks 为 1–8 条来源轨 ID、first_bar、last_bar，可选 check_windows 为最多两个 {first_bar,last_bar}）实测并暂存推子。
@@ -176,8 +176,10 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
   write_automation（track、target.kind=volume|pan|send|plugin、mode=touch|latch、value 为 dB 或声像整数、release?）
   send 填 bus，plugin 填 parameter 和可选 effect_id，插件 value 为 0..1000000
   agent_control.operation.op=project_quota(tasks?,tokens?,reset?)，工程对话共用，在任务启动前检查。留空为不限，reset 清零已用计数
-  finish_automation（cancel? 取消），非循环正式播放时写入；calibrate_input（config、residual_frames，偏晚为正）
+  write_automations（updates）同 tick 写入 1–64 个不同目标，沿用 write_automation 参数，整体一次撤销。
+  finish_automation（可选 track、target 限定，cancel? 取消），非循环正式播放时写入；calibrate_input（config、residual_frames，偏晚为正）
   set_track_inputs（inputs 全量替换，每轨 track、channel 从 0 起按已启用通道计、stereo、armed、monitor=off|auto|in，空数组断开）
+  最多 64 路输入和单路或 32 对输出。各轨可共享输入。cue_output 为启用输出对起始索引 2、4 等，cue_db 为 −960 到 60 的 0.1 dB 整数。
   record_armed（start、end?、looping?，循环需 end 且至少两秒），stop_recording 同组提交
   comp_takes（segments 为 2–128 个 {clip,start,end}，绝对 tick，交叠淡化。linked? 多麦联动，track? 重选原合成组时必传 stamp）
   switch_take（group、output、index、stamp、clip，原合成组内替换一段。fork:true 从原录音另建合成轨，保留当前手改）
@@ -229,6 +231,7 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
   propose_orchestration（style、两组 directions，各含 title、parts 的 track、role、instrument 和可选 effects）暂存同谱配器。
   agent_tool.propose_performance（clip、pedal、breath、bend）设计演奏表情。match_timbre 可传 references 追加不同风格参考。
   add_instrument_track（profile）从内置或个人预设建轨。apply_template 支持 acoustic、synth_pop、lo_fi、band、cinematic。
+  set_note_expressions（clip、edits）最多 512 个不同 note 和必填 expression，一次撤销。双区 MIDI 导入按区分轨。
   set_note_expression（clip、note、expression）写入逐音 MPE，含 lift 和 points[tick,bend_cents,pressure,slide]，null 清除。
   propose_transpose、propose_insert、propose_arrangement、propose_variants、toggle_candidate_group
   propose_melody_variation（clip、steps；可选 first_bar、last_bar、note_ids、replace）
@@ -255,8 +258,9 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
     goal_start、goal_pause、goal_resume、goal_redo_part、goal_steer、goal_review、goal_cancel、connection、auth_open、auth_reply、connection_cancel）
     全工程或限定小节计划可提交 audio_plan 里程碑，参数同 propose_audio_plan。冲突查看 resume_milestone。
     team_start {plan:{revision,prompt,first_bar,last_bar,parts:[{clip,role,choices?,controller?,points?,notes?,first_bar?,last_bar?,replace?,depends_on?,instruction?}],selection,review_selection?,batch_size?,render_budget?,token_budget,cost_budget_usd?}} 支持 1–128 小节、最多 16 轨、256 项，超过 64 项后自动合并相邻同授权写谱（组上限仍生效）。
-    自动分段时最多两个任务并行。显式分段时每个写谱任务最多 16 小节，同轨同类写入不重叠。depends_on 为前序任务的零基序号，replace:true 允许改编范围内已有 MIDI。
-    role 为 melody/chords/bass/drums（空白范围，notes 可传相对窗口的 [start,length,pitch,velocity] 列表）或 mix（整轨静态增益）。
+    默认鼓组按 4 小节、和弦按 8 小节、其他至多 16 小节自动切分；导入和替换按密度选择安全边界，每项至多 128 音。自动分段时最多两个任务并行。显式分段时每个写谱任务最多 16 小节，同轨同类写入不重叠。depends_on 为前序任务的零基序号，replace:true 允许改编范围内已有 MIDI。
+    role 为 melody/chords/bass/drums（空白范围，notes 可传相对窗口的 [start,length,pitch,velocity] 列表）或 mix（整轨静态增益，allow_pan:true 可授权声像移动至多 25）。
+    plan.review_audio:true 在模型支持且连接已授权时附复核窗口。meter.audio_delivered 和 delivered_windows 记录实际附带情况。
     expression 仅编辑 controller，points?:[{tick,value}] 使用任务内相对位置。batch_size 每批制作调用数，render_budget 累计抽测次数，review_selection 只读复核模型，续跑与重算均可设置三项。
     复核后 team_resume 可单独传 append:[任务] 续作，使用全局任务序号。instrument 从 choices 的 1–8 个内置音色中选择，mix 须排在该轨最后。配器和混音自动跟随同轨任务。attempts.usage 为输入、输出、缓存读、缓存写，缺失时为 null。
     team_restore 回到共同起点后可用 team_resume 的 title 命名新版本，versions[].changed 标出结果有差异的任务序号。

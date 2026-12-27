@@ -135,12 +135,12 @@ export type PerceptionTask = {
 };
 export type PerceptionState = PerceptionTask & { next_requested?: PerceptionAssist; last_task?: PerceptionTask };
 
-export type TeamPart = {clip: number; first_bar?:number; last_bar?:number; replace?:boolean; instruction?:string; depends_on?:number[]; controller?:string; choices?:string[]; role: 'melody' | 'chords' | 'bass' | 'drums' | 'mix' | 'expression' | 'instrument'};
+export type TeamPart = {clip: number; first_bar?:number; last_bar?:number; replace?:boolean; allow_pan?:boolean; instruction?:string; depends_on?:number[]; controller?:string; choices?:string[]; role: 'melody' | 'chords' | 'bass' | 'drums' | 'mix' | 'expression' | 'instrument'};
 type TeamSelection = {connection: string; model: string; thinking?: string};
 export type MergePick = {version:string;task:number;window?:[number,number]};
 type TeamLimits = {review_selection?:TeamSelection;batch_size?:number;render_budget?:number};
 export type AgentControl =
-  | {op:'team_start'; plan:TeamLimits & {revision:number; prompt:string; palette?:string; distinct_instruments?:boolean; first_bar:number; last_bar:number; parts:TeamPart[]; selection:TeamSelection; token_budget:number}}
+  | {op:'team_start'; plan:TeamLimits & {revision:number; prompt:string; palette?:string; distinct_instruments?:boolean; review_audio?:boolean; first_bar:number; last_bar:number; parts:TeamPart[]; selection:TeamSelection; token_budget:number}}
   | TeamLimits & {op:'team_resume'; id:string; title?:string; window?:[number,number]; append?:TeamPart[]; selection?:TeamSelection; redo?:number; guidance?:string; token_budget:number; clear_cost_budget?:boolean}
   | TeamLimits & {op:'team_rebase'; preview?:boolean; id:string; revision:number; refresh:number[]; preserve?:number[]; manual_priority?:number[]; selection?:TeamSelection; token_budget:number; clear_cost_budget?:boolean}
   | {op:'team_cancel' | 'team_stage' | 'team_goal'; id:string}

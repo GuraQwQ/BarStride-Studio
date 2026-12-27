@@ -85,6 +85,7 @@ dependencies = [
 name = "barstride-studio"
 version = "0.1.0-alpha.3"
 dependencies = [
+ "base64 0.23.1",
  "libloading",
  "pitch-estimate",
  "quick-xml 0.39.4",

@@ -123,10 +123,21 @@ impl StudioSession {
     }
 
     // 轮询不返回编辑凭证，避免重复散列整首工程和候选。
+    pub fn isolated_status(&self)->Vec<Value>{
+        let wb=&self.workbench;
+        if !wb.engine.has_isolated_effects(){return Vec::new();}
+        wb.project.vst3_slots().filter(|(t,s,_,_)|wb.engine.is_isolated_effect(*t,*s)).map(|(track,slot,_,_)|{
+            let info=wb.engine.plugin_info(track,slot).ok();
+            let report=info.as_ref().map(|v|&v["isolation"]);
+            json!({"track":track,"slot":slot,"status":report.and_then(|v|v["status"].as_str()).unwrap_or("unavailable"),
+                "wet_frames":report.map(|v|&v["wet_frames"]),"dry_frames":report.map(|v|&v["dry_frames"])})
+        }).collect()
+    }
+
     pub fn activity(&self) -> Value {
         let wb=&self.workbench;
         let thread=self.conversations.active();
-        json!({"revision":wb.project.revision,"edit_timings":wb.timings,"playback_revision":wb.playback_revision,"sync_error":wb.sync_error,"active_thread":self.conversations.active_id(),"saving":wb.saving(),"autosaving":wb.autosaving(),"save_error":wb.save_error,"saved_revision":wb.saved_revision,
+        json!({"revision":wb.project.revision,"isolated_effects":self.isolated_status(),"edit_timings":wb.timings,"playback_revision":wb.playback_revision,"sync_error":wb.sync_error,"active_thread":self.conversations.active_id(),"saving":wb.saving(),"autosaving":wb.autosaving(),"save_error":wb.save_error,"saved_revision":wb.saved_revision,
             "busy":self.conversations.busy(),"task":{"running":thread.is_running() || thread.goal_running(),"error":thread.error},
             "team":thread.team_view(),"probe":self.probe.status,"export":self.export_job.as_ref().map(|j|j.activity()),
             "long_analysis_running":self.long_analysis.running(),"separation":self.separation.status(),
@@ -164,6 +175,8 @@ impl StudioSession {
         let thread = self.conversations.active();
         let mut state = json!({
             "safe_plugins":wb.engine.safe_mode(),"interrupted_load":wb.engine.interrupted_load,
+            "has_isolated_effects":wb.engine.has_isolated_effects(),
+            "isolated_slots":wb.project.vst3_slots().filter(|(t,s,_,_)|wb.engine.is_isolated_effect(*t,*s)).map(|(t,s,_,_)|json!({"track":t,"slot":s})).collect::<Vec<_>>(),
             "skipped_plugins":wb.engine.skipped_plugins(&wb.project).map(|(track,slot,path)|json!({"track":track,"slot":slot,"path":path})).collect::<Vec<_>>(),
             "memory_enabled": self.conversations.memory_enabled(),
             "creative_rules":wb.project.creative_rules, "group_limits":wb.group_limits, "project_path":wb.path.to_string_lossy(),
@@ -174,7 +187,7 @@ impl StudioSession {
             "thread_id":id, "active_thread":active, "perception":self.conversations.perception(id)?,
             "busy":self.conversations.busy() || self.conversations.goal_busy(),
             "recording":wb.recording.is_some() || wb.recording_pending(),
-            "layout":wb.project.layout,"track_inputs":wb.inputs,"bank_active":wb.bank_active,"automation_write":wb.gesture,"punch_end":wb.punch_end,
+            "layout":wb.project.layout,"track_inputs":wb.inputs,"bank_active":wb.bank_active,"automation_write":wb.gesture.as_ref().map(|g|g.view()),"punch_end":wb.punch_end,
             "recording_pending":wb.recording_pending(),
             "stretch_processing":wb.stretch_processing(), "stretch_error":wb.stretch_error,
             "humming_processing":wb.humming_processing(), "humming_error":wb.humming_error,
@@ -407,7 +420,8 @@ impl StudioSession {
         snapshot["portablePlugins"]=json!(workbench.portable && !super::engine::Engine::safe_plugins() && !workbench.engine.interrupted_load);
         snapshot["preflight"]=json!(self.preflight.as_ref().filter(|r|r["revision"]==workbench.project.revision));
         snapshot["packageCheck"]=json!(self.package_check);
-        snapshot["automationWrite"] = json!(workbench.gesture);
+        snapshot["isolatedSlots"] = json!(song.vst3_slots().filter(|(t,s,_,_)|workbench.engine.is_isolated_effect(*t,*s)).map(|(t,s,_,_)|json!({"track":t,"slot":s})).collect::<Vec<_>>());
+        snapshot["automationWrite"] = json!(workbench.gesture.as_ref().map(|g|g.view()));
         snapshot["bankActive"] = json!(workbench.bank_active);
         snapshot["punchEnd"] = json!(workbench.punch_end);
         snapshot["project"]["tracks"] = Value::Array(tracks);

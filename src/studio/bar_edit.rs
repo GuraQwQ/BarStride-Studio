@@ -4,7 +4,7 @@ use super::super::song::{
     TimingPoint,
 };
 use crate::project::{Result, ensure};
-use std::{collections::HashSet, ops::Range, sync::Arc};
+use std::{collections::{BTreeMap, HashSet}, ops::Range, sync::Arc};
 
 #[derive(schemars::JsonSchema, serde::Deserialize, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
@@ -104,7 +104,7 @@ pub(super) fn edit(
     first: u32,
     last: u32,
     before: Option<u32>,
-) -> Result<()> {
+) -> Result<BTreeMap<u32, u32>> {
     use Action::*;
     let map = song.timing();
     ensure(
@@ -285,6 +285,7 @@ pub(super) fn edit(
         }
     }
     let mut locks = Vec::new();
+    let mut copies = BTreeMap::new();
     for index in 0..song.tracks.len() {
         let mut track = song.tracks[index].clone();
         let mut controls: Vec<_> = track
@@ -361,26 +362,16 @@ pub(super) fn edit(
                     || song.layout.comps.iter().any(|c| {
                         c.track == track.id || c.segments.iter().any(|p| p.clip == clip.id)
                     });
-            if linked {
-                ensure(
-                    spans
-                        .iter()
-                        .filter(|s| s.overlap(clip.start, finish).is_some())
-                        .count()
-                        == 1
-                        && spans.iter().any(|s| {
-                            s.at == s.source.start
-                                && !s.copy
-                                && s.source.start <= clip.start
-                                && s.source.end >= finish
-                        }),
-                    "范围涉及联动录音或选遍，请先回轨为独立素材",
-                )?;
-            }
+            let mut kept = false;
             for s in &spans {
                 let Some(part) = s.overlap(clip.start, finish) else {
                     continue;
                 };
+                if linked {
+                    ensure(part.start == clip.start && part.end == finish && clip.start_tick() >= f64::from(s.source.start),
+                        "小节切点穿过联动录音或选遍，请保留完整片段")?;
+                    kept |= !s.copy;
+                }
                 let mut out = clip.clone();
                 if part.start > clip.start {
                     out.fade_in_ms = Default::default();
@@ -391,11 +382,15 @@ pub(super) fn edit(
                 out.trim(part.start, part.end, &map)?;
                 out.id = id(song, &mut seen, s, clip.id)?;
                 out.start = s.map(out.start);
+                if linked && s.copy {
+                    copies.insert(clip.id, out.id);
+                }
                 if locked {
                     locks.push(out.id);
                 }
                 track.audio_clips.push(out);
             }
+            ensure(!linked || kept, "小节编辑会移除联动录音或选遍来源，请先调整范围")?;
         }
         for l in &mut track.automation {
             curve(&map, &spans, &mut l.points, false)?;
@@ -519,5 +514,5 @@ pub(super) fn edit(
     for clip in locks {
         song.set_clip_agent_lock(clip, true)?;
     }
-    Ok(())
+    Ok(copies)
 }

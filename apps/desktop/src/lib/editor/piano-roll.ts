@@ -3,7 +3,7 @@ import { beatPosition, meterAt, meterSegments, pitchName } from '../studio';
 import type { CandidateEdit, Clip, MidiControlPoint, MidiController, Note, Timeline } from '../studio';
 import { clamp, roundDelta } from './editor-grid';
 import type { LoopRange } from './timeline-ruler';
-import { midiControllers } from './midi-controls';
+import { curveRatio, midiControllers, type CurveShape } from './midi-controls';
 
 export const VISIBLE_PITCHES = 30;
 export const DEFAULT_LOW_PITCH = 48;
@@ -540,7 +540,7 @@ type PaintState = {
   clip: Clip; tick: number; edits: CandidateEdit[]; focus: CandidateEdit | null; selected: ReadonlySet<number>;
   preview: Note[]; ghosts: Note[]; scale: ReadonlySet<number> | null; chords?: ChordSpan[]; step: number;
   marquee: { origin: Point; point: Point } | null;
-  ramp?: { origin: Point; point: Point };
+  ramp?: { origin: Point; point: Point; shape: CurveShape };
   comparisonRole?: 'original' | 'candidate';
   drumMap?: Map<number, string>;
   controlLane?: { controller: MidiController; points: MidiControlPoint[]; selected: number | null; original?: MidiControlPoint[] };
@@ -785,9 +785,17 @@ export function paintRoll(ctx: CanvasRenderingContext2D, layout: RollLayout, sta
     }
   }
   if (ramp) {
-    const { origin, point } = ramp;
-    const boundY = (y: number) => clamp(y, gridBottom + 1, height - 1);
-    line(ctx, palette.blue, origin.x, boundY(origin.y), clamp(point.x, layout.keyboardWidth, width), boundY(point.y), 1.5);
+    const { origin, point, shape } = ramp;
+    const y = velocityY(layout, velocityAt(layout, origin.y));
+    const dy = velocityY(layout, velocityAt(layout, point.y)) - y;
+    ctx.beginPath();
+    ctx.moveTo(origin.x, y);
+    for (let i = 1; i <= 32; i++) {
+      ctx.lineTo(origin.x + (point.x - origin.x) * i / 32, y + dy * curveRatio(shape, i / 32));
+    }
+    ctx.strokeStyle = palette.blue;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
   }
   if (marquee) {
     const box = area(marquee.origin, marquee.point);

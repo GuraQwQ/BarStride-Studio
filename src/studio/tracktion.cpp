@@ -52,6 +52,7 @@ namespace te = tracktion::engine;
 constexpr double ticksPerBeat = 960.0;
 constexpr float parameterScale = 1000000.0f;
 constexpr int testBlock = 256;
+constexpr int maxChannelCount = 64;
 constexpr auto computerMidiId = "computer-keyboard";
 constexpr auto computerMidiName = "BarStride Computer Keyboard";
 
@@ -293,6 +294,12 @@ public:
     explicit Settings(juce::File path) : PropertyStorage("BarStride Studio"), folder(std::move(path)) {}
     juce::File getAppPrefsFolder() override { return folder; }
     juce::File getAppCacheFolder() override { return folder; }
+    juce::var getProperty(te::SettingID setting, const juce::var& fallback) override
+    {
+        // 工作台只写显式录音，逐轨保留默认的 30 秒回溯缓存会随输入数放大。
+        if (setting == te::SettingID::retrospectiveRecord) return 0;
+        return PropertyStorage::getProperty(setting, fallback);
+    }
 private:
     juce::File folder;
 };
@@ -301,6 +308,29 @@ class DeviceBehaviour final : public te::EngineBehaviour
 {
 public:
     explicit DeviceBehaviour(std::uint32_t threads) : hostedThreads(threads) {}
+    std::vector<te::WaveDeviceDescription> routedInputs;
+
+    bool isDescriptionOfWaveDevicesSupported() override { return true; }
+    void describeWaveDevices(std::vector<te::WaveDeviceDescription>& devices, juce::AudioIODevice& device, bool input) override
+    {
+        // JUCE 将已启用的物理通道压紧。每个录音目标独占一个逻辑输入，允许同源单双声道并录。
+        const auto count = (input ? device.getActiveInputChannels() : device.getActiveOutputChannels()).countNumberOfSetBits();
+        if (input)
+        {
+            if (!routedInputs.empty())
+            {
+                for (const auto& route : routedInputs)
+                    if (route.channels.back().indexInDevice >= count) return;
+                devices = routedInputs;
+            }
+            else if (count > 0)
+                devices.emplace_back("BarStride Input", 0, count == 2 ? 1 : -1, true);
+            return;
+        }
+        for (int i = 0; i < count; i += 2)
+            devices.emplace_back("BarStride Output " + juce::String(i + 1), i, i + 1 < count ? i + 1 : -1, true);
+    }
+
     juce::MidiMessageSequence createPlaybackMidiSequence(const te::MidiList& list, te::MidiClip& clip, te::MidiList::TimeBase tb, bool mpe) override
     {
         const auto events=clip.state.getProperty("barstrideMPE");
@@ -2146,7 +2176,13 @@ struct ProjectEdit
         // 补齐工厂采样后，下次同步必须重新加载原音色。
         const auto restored = slot.fallback && factorySfz(builtin).file
             && factory.getChildFile(factorySfz(builtin).file).existsAsFile();
+        const auto remote = std::ranges::find_if(isolated, [&](const auto& link) {
+            return id != 0 && id == link->slot && (link->track == 0 ? &runtime == &master
+                : tracks.contains(link->track) && &runtime == &tracks.at(link->track));
+        });
+        const auto* proxy = dynamic_cast<slot_bridge::Insert*>(slot.plugin.get());
         const auto samePlugin = slot.plugin && !restored && slot.path == path && slot.classUid == classUid
+            && (remote == isolated.end() ? !proxy : proxy && proxy->link == *remote)
             && (path.isNotEmpty() || (slot.builtinInstrument == builtin && slot.builtinEffect == effect));
         if (samePlugin)
         {
@@ -2160,16 +2196,12 @@ struct ProjectEdit
 
         const auto instrument = id == 0;
         std::optional<BuiltinInstrument> fallback;
-        const auto remote = std::ranges::find_if(isolated, [&](const auto& link) {
-            return id != 0 && id == link->slot && (link->track == 0 ? &runtime == &master
-                : tracks.contains(link->track) && &runtime == &tracks.at(link->track));
-        });
         auto plugin = remote != isolated.end() ? edit->getPluginCache().createNewPlugin(slot_bridge::Insert::xmlTypeName,{})
                              : createPlugin(*edit, factory, path, instrument, builtin, effect, fallback, classUid);
         if (remote != isolated.end())
         {
             auto* proxy = dynamic_cast<slot_bridge::Insert*>(plugin.get());
-            if (!proxy || !state.isEmpty()) return false;
+            if (!proxy || !state.isEmpty() || classUid.isEmpty() || !path.endsWithIgnoreCase(".vst3")) return false;
             proxy->link = *remote;
         }
         if (!plugin && !path.endsWithIgnoreCase(".vst3"))
@@ -2689,7 +2721,7 @@ struct Session
         {
             auto& device = engine.getDeviceManager().getHostedAudioDeviceInterface();
             te::HostedAudioDeviceInterface::Parameters params;
-            params.inputChannels = 4;
+            params.inputChannels = params.outputChannels = 4;
             params.sampleRate = 48000.0;
             params.blockSize = testBlock;
             device.initialise(params);
@@ -2839,7 +2871,7 @@ struct Session
         device.recordToNoteAutomation = take.expression;
         device.quantisation.setType(take.quantisation);
         clearLiveNotes();
-        restoreRecordingDevice();
+        restoreRecordingDevice(true);
     }
 
     bool openRecordingInput()
@@ -2874,25 +2906,27 @@ struct Session
         return devices.getNumWaveInDevices() > 0;
     }
 
-    void restoreRecordingDevice()
+    void restoreRecordingDevice(bool keepInputs = false)
     {
         project->edit->setCountInBeatsOverride(0);
         project->edit->setClickTrackRange({});
         auto& manager = engine.getDeviceManager();
         if (auto interval = std::exchange(midiScanInterval, std::nullopt))
             manager.setMidiDeviceScanIntervalSeconds(*interval);
-        if (!previousInputPairs.empty())
+        if (keepInputs)
         {
-            for (const auto& [channel, stereo] : previousInputPairs)
-                manager.setDeviceInChannelStereo(channel, stereo);
-            previousInputPairs.clear();
+            applyLoop();
+            return;
+        }
+        for (auto& cue : cueTracks)
+            cue->edit.deleteTrack(cue.get());
+        cueTracks.clear();
+        auto& inputs = static_cast<DeviceBehaviour&>(engine.getEngineBehaviour()).routedInputs;
+        if (!inputs.empty())
+        {
+            inputs.clear();
+            manager.rescanWaveDeviceList();
             manager.dispatchPendingUpdates();
-            if (auto* wave = manager.getWaveInDevice(0))
-            {
-                wave->setEnabled(true);
-                manager.dispatchPendingUpdates();
-                if (auto* first = manager.getWaveInDevice(0)) manager.setDefaultWaveInDevice(first->getDeviceID());
-            }
         }
         if (auto setup = std::exchange(previousRecordingSetup, std::nullopt))
         {
@@ -2939,7 +2973,7 @@ struct Session
     int calibrationFrames = 0;
     int initialXruns = -1, lastXruns = -1;
     int initialOverloads = -1, lastOverloads = -1;
-    std::vector<std::pair<int, bool>> previousInputPairs;
+    std::vector<te::AudioTrack::Ptr> cueTracks;
     std::optional<int> midiScanInterval;
     struct WaveformScan
     {
@@ -2977,11 +3011,16 @@ extern "C" __declspec(dllexport) const char* ma_slot_create(Session* s, unsigned
 {
     try
     {
-        if (!s->hosted || !slot || s->project->isolatedSlot(track,slot)) return nullptr;
+        auto* device = s->engine.getDeviceManager().deviceManager.getCurrentAudioDevice();
+        if (!device || !device->isOpen() || device->getCurrentSampleRate() <= 0
+            || device->getCurrentBufferSizeSamples() > 8 * testBlock
+            || s->playingDifference || s->recording || s->project->edit->getTransport().isPlaying()
+            || !slot || s->project->isolatedSlot(track,slot)) return nullptr;
         auto link=std::make_shared<slot_bridge::Link>(juce::String("Local\\BarStrideSlot-")+juce::Uuid().toString());
         if (!link->open(true)) return nullptr;
         link->track=track;
         link->slot=slot;
+        link->data->sampleRate=device->getCurrentSampleRate();
         // 多槽虚拟走带允许加载失败的槽保留等延迟干声。加载成功后用实际补偿覆盖。
         link->fixedDelay=12*testBlock;
         s->project->isolated.push_back(link);
@@ -2989,6 +3028,16 @@ extern "C" __declspec(dllexport) const char* ma_slot_create(Session* s, unsigned
         return s->response.toRawUTF8();
     }
     catch (...) {return nullptr;}
+}
+
+extern "C" __declspec(dllexport) unsigned ma_slot_release(Session* s, unsigned track, unsigned slot) noexcept
+{
+    // 原播放节点持有共享映射直到下一次同步完成，结束进程时仍可输出对齐干声。
+    auto& project = s->playingDifference ? *s->otherEdit : *s->project;
+    std::erase_if(project.isolated, [&](const auto& link) {
+        return link->track == track && link->slot == slot;
+    });
+    return 1;
 }
 
 // 旧子进程已退出，虚拟走带在两次回调之间重置通信队列，保留播放图和干声延迟线。
@@ -3050,8 +3099,8 @@ extern "C" __declspec(dllexport) unsigned ma_slot_run(Session* s,const wchar_t* 
         }
         instance->disableNonMainBuses();
         if (instance->getTotalNumInputChannels()!=2 || instance->getTotalNumOutputChannels()!=2) return 0;
-        instance->setRateAndBufferSizeDetails(48000.,testBlock);
-        instance->prepareToPlay(48000.,testBlock);
+        instance->setRateAndBufferSizeDetails(data.sampleRate,testBlock);
+        instance->prepareToPlay(data.sampleRate,testBlock);
         auto latency=static_cast<unsigned>(instance->getLatencySamples());
         if (latency>slot_bridge::history-14*testBlock) return 0;
         // 固定宿主补偿，允许插件在预留窗口内变更自身延迟。
@@ -3176,12 +3225,22 @@ extern "C" __declspec(dllexport) std::uint32_t ma_refresh_midi(
             if (it == project.tracks.end() || it->second.audioClips.size() != value.audioClipCount
                 || it->second.clips.size() != value.clipCount)
                 return 0;
+            // 可用素材投影可能在两次手势间切换音源或鼓垫映射。只有实际加载的身份未变才能复用。
+            const auto& instrument = it->second.instrument;
+            if (!value.bus && !value.audio && (instrument.path != juce::String(value.instrument)
+                || instrument.classUid != juce::String(value.instrumentUid)
+                || instrument.builtinInstrument != value.builtinInstrument))
+                return 0;
             for (const auto& clip : std::span(value.audioClips, value.audioClipCount))
             {
                 const auto item = it->second.audioClips.find(clip.id);
                 if (item == it->second.audioClips.end() || !item->second
                     || item->second->getOriginalFile() != juce::File(juce::String(clip.path))
                     || !item->second->getOriginalFile().existsAsFile())
+                    return 0;
+                // 冻结件的播放时长会随工程末端截短，长度变化须重设音频节点。
+                if (clip.frozen && item->second->getPosition().getLength()
+                    != tracktion::TimeDuration::fromSeconds(double(clip.frames) / clip.sampleRate))
                     return 0;
                 audioEnd = std::max(audioEnd, clip.end);
             }
@@ -3377,7 +3436,8 @@ extern "C" __declspec(dllexport) TransportState ma_state(Session* session) noexc
 
 struct InputRoute
 {
-    std::uint32_t track, channel, stereo, armed, monitor;
+    std::uint32_t track, channel, stereo, armed, monitor, cueOutput;
+    std::int32_t cueDb;
 };
 
 static void disconnectInputs(Session& session)
@@ -3418,13 +3478,13 @@ static juce::File recordingFolder(const wchar_t* folder)
 }
 
 // 仅在用户显式设置监听或开始录音时连接输入。回放、离线渲染不读取设备路由。
-extern "C" __declspec(dllexport) std::uint32_t ma_input_routes(Session* session, const InputRoute* routes,
+extern "C" __declspec(dllexport) std::uint32_t ma_input_routes_v2(Session* session, const InputRoute* routes,
     std::size_t size, const wchar_t* folder, std::uint32_t start, std::uint32_t countIn, std::uint32_t loopEnd) noexcept
 {
     try
     {
         const juce::ScopeGuard clearTag{[&] { if (folder) session->captureTag.clear(); }};
-        if (session->recording || size > 32)
+        if (session->recording || size > maxChannelCount)
             return 0;
         disconnectInputs(*session);
         session->restoreRecordingDevice();
@@ -3449,49 +3509,51 @@ extern "C" __declspec(dllexport) std::uint32_t ma_input_routes(Session* session,
         auto& devices = session->engine.getDeviceManager();
         auto* device = devices.deviceManager.getCurrentAudioDevice();
         if (!device) return 2;
-        const auto count = device->getActiveInputChannels().countNumberOfSetBits();
+        const auto count = static_cast<unsigned>(device->getActiveInputChannels().countNumberOfSetBits());
+        const auto outputs = static_cast<unsigned>(device->getActiveOutputChannels().countNumberOfSetBits());
         const std::span<const InputRoute> plan(routes, size);
+        auto& inputs = static_cast<DeviceBehaviour&>(session->engine.getEngineBehaviour()).routedInputs;
+        std::unordered_set<std::uint32_t> targets;
         for (const auto& r : plan)
         {
-            if (!session->findTrack(r.track) || r.channel + r.stereo >= static_cast<unsigned>(count)) return 2;
+            if (!session->findTrack(r.track) || !targets.insert(r.track).second || r.channel >= count
+                || r.stereo > 1 || (r.stereo && (r.channel % 2 || r.channel + 1 >= count))
+                || r.monitor > 2 || r.armed > 1) return 2;
+            if (r.cueDb < -960 || r.cueDb > 60 || (r.cueOutput != UINT32_MAX
+                && (r.cueOutput < 2 || r.cueOutput % 2 || r.cueOutput >= outputs || r.cueOutput + 1 >= outputs))) return 6;
             const int channel = static_cast<int>(r.channel);
-            if (devices.isDeviceInChannelStereo(channel) != (r.stereo != 0))
-            {
-                session->previousInputPairs.emplace_back(channel, devices.isDeviceInChannelStereo(channel));
-                devices.setDeviceInChannelStereo(channel, r.stereo != 0);
-            }
+            inputs.emplace_back("BarStride Input " + juce::String(r.track), channel, r.stereo ? channel + 1 : -1, true);
         }
+        devices.rescanWaveDeviceList();
         devices.dispatchPendingUpdates();
-        auto waveFor = [&](const InputRoute& r) -> te::WaveInputDevice*
-        {
-            for (int i = 0; i < devices.getNumWaveInDevices(); ++i)
-            {
-                auto* wave = devices.getWaveInDevice(i);
-                const auto& channels = wave->getChannels();
-                if (channels.size() == r.stereo + 1 && channels.front().indexInDevice == static_cast<int>(r.channel))
-                    return wave;
-            }
-            return nullptr;
-        };
-        for (const auto& r : plan)
-        {
-            auto* wave = waveFor(r);
-            if (!wave) return 2;
-            wave->setEnabled(true);
-            devices.dispatchPendingUpdates();
-        }
+        if (devices.getNumWaveInDevices() != static_cast<int>(size)) return 2;
         auto& edit = *session->project->edit;
         auto& transport = edit.getTransport();
         transport.ensureContextAllocated();
-        for (const auto& r : plan)
+        for (size_t i = 0; i < size; ++i)
         {
-            auto* wave = waveFor(r);
-            if (!wave) return 2;
+            const auto& r = plan[i];
+            auto* wave = devices.getWaveInDevice(static_cast<int>(i));
+            if (!wave || wave->getName() != inputs[i].name || wave->getChannels() != inputs[i].channels) return 2;
             const bool capture = folder && r.armed;
             const bool listen = r.monitor == 2 || (r.monitor == 1 && r.armed);
             wave->setMonitorMode(listen ? te::InputDevice::MonitorMode::on : te::InputDevice::MonitorMode::off);
             if (!capture && !listen) continue;
-            const auto id = session->findTrack(r.track)->track->itemID;
+            auto id = session->findTrack(r.track)->track->itemID;
+            if (listen && r.cueOutput != UINT32_MAX)
+            {
+                // 临时监听轨只进耳返。写盘仍取输入原声，正式工程按 owner 接收录音。
+                auto* output = devices.getWaveOutDevice(static_cast<int>(r.cueOutput / 2));
+                if (!output || !output->isEnabled() || output == devices.getDefaultWaveOutDevice()
+                    || output->getChannels().size() != 2 || output->getChannels().front().indexInDevice != static_cast<int>(r.cueOutput)) return 6;
+                auto cue = edit.insertNewAudioTrack(te::TrackInsertPoint::getEndOfTracks(edit), nullptr);
+                if (!cue) return 6;
+                session->cueTracks.push_back(cue);
+                cue->getOutput().setOutputToDeviceID(output->getDeviceID());
+                if (cue->getOutput().getOutputDevice(false) != output || !cue->getVolumePlugin()) return 6;
+                cue->getVolumePlugin()->setVolumeDb(static_cast<float>(r.cueDb) * 0.1f);
+                id = cue->itemID;
+            }
             te::InputDeviceInstance* input = nullptr;
             for (auto* candidate : edit.getAllInputDevices())
                 if (&candidate->getInputDevice() == wave) input = candidate;
@@ -4573,6 +4635,7 @@ extern "C" __declspec(dllexport) const char* ma_plugin_info(
             juce::DynamicObject::Ptr stats(new juce::DynamicObject());
             const auto set=[&](auto key, unsigned v){stats->setProperty(key,static_cast<juce::int64>(v));};
             set("worker_ready",shared.ready.load());set("restart_ack",link.restarts.load());
+            set("sample_rate",static_cast<unsigned>(shared.sampleRate));set("device_mismatch",link.deviceMismatch.load());
             set("sent",link.sent.load()); set("processed",shared.processed.load());
             set("parameter_ack",shared.applied.load()); set("parameter_rejected",shared.rejected.load());
             set("wet_frames",link.wetFrames.load()); set("wet_returns",link.returns.load());
@@ -4910,7 +4973,7 @@ extern "C" __declspec(dllexport) float ma_test_midi_block(Session* session, std:
 {
     if (!session->hosted || status > 0xef || data1 > 127 || data2 > 127)
         return 0.0f;
-    juce::AudioBuffer<float> audio(2, testBlock);
+    juce::AudioBuffer<float> audio(4, testBlock);
     juce::MidiBuffer midi;
     audio.clear();
     if (status >= 0x80)
@@ -4919,17 +4982,17 @@ extern "C" __declspec(dllexport) float ma_test_midi_block(Session* session, std:
     return audio.getRMSLevel(0, 0, testBlock);
 }
 
-extern "C" __declspec(dllexport) float ma_hosted_block(Session* session, std::uint64_t* elapsedNs, float* right) noexcept
+static float hostedBlock(Session* session, std::uint64_t* elapsedNs, float* right, float* cue) noexcept
 {
     if (!session->hosted)
         return 0.0f;
     juce::AudioBuffer<float> audio(4, testBlock);
     juce::MidiBuffer midi;
     audio.clear();
-    if (session->recording && !session->recording->midiDevice)
+    if (cue || (session->recording && !session->recording->midiDevice))
     {
-        const auto base = session->recording->testFrames < 96000 ? 750.0 : 1500.0;
-        session->recording->testFrames += testBlock;
+        const auto base = !session->recording || session->recording->testFrames < 96000 ? 750.0 : 1500.0;
+        if (session->recording) session->recording->testFrames += testBlock;
         for (int channel = 0; channel < audio.getNumChannels(); ++channel)
             for (int frame = 0; frame < testBlock; ++frame)
                 audio.setSample(channel, frame, 0.35f * std::sin(6.28318530718 * (base + channel * 375.0) * frame / 48000.0));
@@ -4938,7 +5001,23 @@ extern "C" __declspec(dllexport) float ma_hosted_block(Session* session, std::ui
     session->engine.getDeviceManager().getHostedAudioDeviceInterface().processBlock(audio, midi);
     *elapsedNs = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begin).count());
     *right = audio.getRMSLevel(1, 0, testBlock);
+    if (cue)
+    {
+        cue[0] = audio.getRMSLevel(2, 0, testBlock);
+        cue[1] = audio.getRMSLevel(3, 0, testBlock);
+    }
     return audio.getRMSLevel(0, 0, testBlock);
+}
+
+extern "C" __declspec(dllexport) float ma_hosted_block(Session* session, std::uint64_t* elapsedNs, float* right) noexcept
+{
+    return hostedBlock(session, elapsedNs, right, nullptr);
+}
+
+extern "C" __declspec(dllexport) void ma_test_cue_block(Session* session, float* levels) noexcept
+{
+    std::uint64_t ns{};
+    levels[0] = hostedBlock(session, &ns, levels + 1, levels + 2);
 }
 
 #include "devices.inc"

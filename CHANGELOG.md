@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Split dense writing assignments by score and role. Share per-bar evidence, protect the sound of locked tracks and offer audio excerpts to authorized reviewers.
+- Record multiple automation targets in one pass, draw CC, velocity and MPE curves, and import two MPE zones as separate tracks.
+- Route shared inputs and cue pairs, move or copy complete linked takes, and restore eligible stereo effects in isolated workers for regular playback.
+
 - Compare two orchestrations at matched loudness, share a palette between team members and test one phrase against multiple references.
 - Edit per-note expression and exchange single-zone MPE tracks. Format 12 also reuses unchanged patterns in the first history entry. Back up projects for older versions.
 - Choose new-track sounds, band and cinematic templates and view replacement suggestions for missing instruments.

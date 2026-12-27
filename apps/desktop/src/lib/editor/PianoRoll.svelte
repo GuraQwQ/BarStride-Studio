@@ -11,7 +11,8 @@
   import type { ChordSpan, NoteEdge, Point, RollHover, RollWindow } from './piano-roll';
   import { loopHandle, RulerDrag } from './timeline-ruler';
   import type { LoopRange } from './timeline-ruler';
-  import { compareControlPoints, describeControlValue, midiControllerIds, midiControllers, replaceControlPoint, takeControlPoints } from './midi-controls';
+  import { compareControlPoints, curveRatio, curveShapes, describeControlValue, drawSegment, midiControllerIds, midiControllers, replaceControlPoint, takeControlPoints, type Brush } from './midi-controls';
+  import NoteExpression from './NoteExpression.svelte';
   import Icon from '../ui/Icon.svelte';
   import { hint } from '../ui/hint.svelte';
 
@@ -63,7 +64,11 @@
   );
   const grids = [['1/4', 960], ['1/8', 480], ['1/16', 240], ['1/32', 120], ['1/8T', 320], ['1/16T', 160], ['自由', 1]] as const;
 
-  type ControlDrag = { pointerId: number; clipId: number; controller: MidiController; previous: number | null; origin: Point; point: Point; next: MidiControlPoint };
+  type ControlDrag = {
+    pointerId: number; clipId: number; controller: MidiController; previous: number | null;
+    origin: Point; point: Point; next: MidiControlPoint; original: MidiControlPoint[];
+    stroke?: { start: MidiControlPoint; points: MidiControlPoint[] };
+  };
 
   let {
     clip, clipLabel = '', tick, edits, focus, selectedIds, onSelect, onEdit, trackId = null, tracks = [], sections = [],
@@ -88,28 +93,14 @@
   let noteMenuOpen = $state(false);
   let switchPitch = $state(24);
   let destination = $state(74);
-  let mpeDialog:HTMLDialogElement;
-  let expression=$state<NonNullable<Clip['expression']>[number]>({lift:64,points:[]});
-  let target=$state<{clip:number;note:number;length:number;original:string}>();
-  function openExpression(c:Clip,n:Note){
-    const current=c.expression?.[n.id];
-    target={clip:c.id,note:n.id,length:n.length,original:JSON.stringify(current??null)};
-    expression=current ? $state.snapshot(current) : {lift:64,points:[{tick:0,bend_cents:0,pressure:0,slide:64}]};
-    noteMenuOpen=false;
-    mpeDialog.showModal();
-  }
-  function applyExpression(clear=false){
-    if(!target || clip?.id!==target.clip || selectedNote?.id!==target.note || selectedNote.length!==target.length
-       || JSON.stringify(clip.expression?.[target.note]??null)!==target.original || !canEditNotes || !canEditControls) return;
-    onEdit({kind:'set_note_expression',clip:target.clip,note:target.note,expression:clear?null:$state.snapshot(expression)});
-    mpeDialog.close();
-  }
+  let expressionOpen = $state(false);
   function perform(style: Extract<StudioAction, {kind:'perform_notes'}>['style']) {
     if (!clip || !selectedNotes.length || !canEditNotes) return;
     onEdit({kind:'perform_notes', clip:clip.id, ids:selectedNotes.map(note => note.id), style});
     noteMenuOpen = false;
   }
-  let ramp = $state(false);
+  let brush = $state<Brush | ''>('');
+  const ramp = $derived(brush && brush !== 'free' ? brush : null);
   let noteStatus = $state('');
   let menu = $state<{ x: number; y: number } | null>(null);
   let hover = $state<RollHover | null>(null);
@@ -172,11 +163,11 @@
   const controllerLabel = (id: MidiController) => midiControllers[id].label + (mappedControllers && !mappedControllers.includes(id) ? ' · 当前音色未映射' : '');
   const config = $derived(controller && midiControllers[controller]);
   const controlPoints = $derived(controller ? takeControlPoints(clip?.midiControls, controller) : []);
-  const orderedCC = $derived(controller && /^cc(6|38|9[6-9]|10[01])$/.test(controller) && (
-    clip?.midiControls?.some(event => /^cc(9[89]|10[01])$/.test(event.controller)) ||
-    controlPoints.some((point,i) => point.tick === controlPoints[i-1]?.tick)));
+  const orderedCC = $derived(controlPoints.some((point,i) => point.tick === controlPoints[i-1]?.tick) ||
+    controller && /^cc(6|38|9[6-9]|10[01])$/.test(controller) && clip?.midiControls?.some(event => /^cc(9[89]|10[01])$/.test(event.controller)));
+  const continuous = $derived(!controller || !config?.pedal && !/^(program|cc(0|32|6|38|9[6-9]|10[01]))$/.test(controller));
   const selectedPoint = $derived(controlPoints.find(point => point.tick === controlTick));
-  const paintedPoints = $derived(controlDrag ? replaceControlPoint(controlPoints, controlDrag.previous, controlDrag.next) : comparisonPoints ?? controlPoints);
+  const paintedPoints = $derived(controlDrag ? controlDrag.stroke?.points ?? replaceControlPoint(controlPoints, controlDrag.previous, controlDrag.next) : comparisonPoints ?? controlPoints);
   const editablePoint = $derived(Boolean(clip && config && Number.isInteger(editTick) && editTick! >= 0 && editTick! < clip.length
     && Number.isInteger(editValue) && editValue! >= 0 && editValue! <= config.max
     && (selectedPoint?.tick !== editTick || selectedPoint?.value !== editValue)
@@ -297,7 +288,7 @@
     paintRoll(ctx, layout, {
       clip, tick, edits, focus, selected, preview, ghosts, scale: scaleTones, chords: activeChords, step: snap,
       marquee: gesture?.kind === 'marquee' ? gesture : null,
-      ramp: gesture?.kind === 'velocity' && gesture.mode === 'ramp' ? gesture : undefined,
+      ramp: gesture?.kind === 'velocity' && gesture.mode === 'ramp' && ramp ? { ...gesture, shape: ramp } : undefined,
       comparisonRole, loopRange: loopPreview ?? loopRange, drumMap, hover: readOnly ? null : hover,
       controlLane: controller ? { controller, points: paintedPoints, selected: controlDrag?.next.tick ?? controlTick, original: comparisonOriginal } : undefined,
     });
@@ -465,7 +456,7 @@
     if (!zone || (readOnly && (zone !== 'ruler' || !onLoopRange))) return;
     if (!readOnly) canvas.parentElement?.focus({ preventScroll: true });
     if (zone === 'velocity' && controller) {
-      if (canEditControls) {
+      if (canEditControls && !orderedCC) {
         hover = null;
         startControlDrag(event, origin, controller);
       }
@@ -491,10 +482,10 @@
       return;
     }
     if (!canEditNotes) return;
-    if (zone === 'velocity' && ramp) {
+    if (zone === 'velocity' && brush) {
       canvas.setPointerCapture(event.pointerId);
       hover = null;
-      gesture = { ...base, kind: 'velocity', notes: selectedNotes.length ? [...selectedNotes] : clip.notes, mode: 'ramp', values: {} };
+      gesture = { ...base, kind: 'velocity', notes: selectedNotes.length ? selectedNotes : clip.notes, mode: ramp ? 'ramp' : 'sweep', values: {} };
       return;
     }
     const velocity = zone === 'velocity' ? hitVelocity(layout, clip.notes, origin) : null;
@@ -538,7 +529,8 @@
 
   function chooseLane(event: Event) {
     const next = (event.currentTarget as HTMLSelectElement).value as typeof lane;
-    cancelControlDrag();
+    cancelGesture();
+    brush = '';
     lane = next;
     if (next !== 'velocity') resetControlPoint(next);
   }
@@ -549,10 +541,8 @@
     editValue = point?.value ?? editValue;
   }
 
-  function submitControl(change: MidiController, previous: number | null, next?: MidiControlPoint) {
-    if (!clip || !canEditControls) return;
-    if (orderedCC) return;
-    const points = replaceControlPoint(controlPoints, previous, next);
+  function submitControl(change: MidiController, points: MidiControlPoint[]) {
+    if (!clip || readOnly || !canEditControls || orderedCC) return;
     if (!compareControlPoints(controlPoints, points).length) return;
     onEdit({ kind: 'set_midi_controls', clip: clip.id, controller: change, points: points.map(({tick, value}) => ({tick, value})) });
   }
@@ -561,29 +551,39 @@
     event.preventDefault();
     if (!controller || !editablePoint) return;
     const next = { tick: editTick!, value: editValue! };
-    submitControl(controller, controlTick, next);
+    submitControl(controller, replaceControlPoint(controlPoints, controlTick, next));
     selectControlPoint(next);
   }
 
   function deleteControlPoint() {
     if (!controller || !selectedPoint || !canEditControls) return;
-    submitControl(controller, selectedPoint.tick);
+    submitControl(controller, replaceControlPoint(controlPoints, selectedPoint.tick));
     resetControlPoint(controller);
   }
 
   function startControlDrag(event: PointerEvent, origin: Point, change: MidiController) {
     if (!clip || !layout || !canvas) return;
-    const hit = hitControlPoint(layout, origin, change, controlPoints);
-    const next = hit ?? controlPointAt(layout, origin, change, clip, event.altKey ? 1 : snap);
-    const atTick = hit ?? controlPoints.find(point => point.tick === next.tick);
-    controlDrag = { pointerId: event.pointerId, clipId: clip.id, controller: change, previous: atTick?.tick ?? null, origin, point: origin, next };
-    selectControlPoint(atTick);
+    const drawing = continuous && brush;
+    const hit = !drawing && hitControlPoint(layout, origin, change, controlPoints);
+    const next = hit || controlPointAt(layout, origin, change, clip, drawing === 'free' || event.altKey ? 1 : snap);
+    const atTick = hit || controlPoints.find(point => point.tick === next.tick);
+    controlDrag = { pointerId: event.pointerId, clipId: clip.id, controller: change, previous: atTick?.tick ?? null, origin, point: origin, next,
+      original: controlPoints, stroke: drawing ? { start: next, points: replaceControlPoint(controlPoints, null, next) } : undefined };
+    if (!drawing) selectControlPoint(atTick);
     canvas.setPointerCapture(event.pointerId);
   }
 
   function updateControlDrag(event: PointerEvent, point: Point) {
     if (!controlDrag || !clip || !layout || controlDrag.pointerId !== event.pointerId) return;
     controlDrag.point = point;
+    const stroke = controlDrag.stroke;
+    if (stroke && brush) {
+      const free = brush === 'free';
+      const next = controlPointAt(layout, point, controlDrag.controller, clip, free || event.altKey ? 1 : snap);
+      stroke.points = drawSegment(free ? stroke.points : controlDrag.original, free ? controlDrag.next : stroke.start, next, brush, layout.end - layout.start);
+      controlDrag.next = next;
+      return;
+    }
     if (Math.hypot(point.x - controlDrag.origin.x, point.y - controlDrag.origin.y) < 3 && controlDrag.previous === controlDrag.next.tick) return;
     const next = controlPointAt(layout, point, controlDrag.controller, clip, event.altKey ? 1 : snap);
     if (controlPoints.some(item => item.tick === next.tick && item.tick !== controlDrag?.previous)) return;
@@ -642,10 +642,10 @@
       const a = tickAt(layout, prior.x);
       const b = tickAt(layout, point.x);
       const slop = 4 / layout.tickWidth;
-      for (const note of clip.notes) {
+      for (const note of brush === 'free' ? current.notes : clip.notes) {
         if (!containsPitch(layout, note.pitch) || note.start < layout.start || note.start >= layout.end
           || note.start + slop < Math.min(a, b) || note.start - slop > Math.max(a, b)) continue;
-        if (!Object.hasOwn(current.values, note.id) && !current.notes.some(item => item.id === note.id)) current.notes.push(note);
+        if (brush !== 'free' && !Object.hasOwn(current.values, note.id) && !current.notes.some(item => item.id === note.id)) current.notes.push(note);
         const ratio = a === b ? 1 : clamp((note.start - a) / (b - a), 0, 1);
         current.values[note.id] = velocityAt(layout, prior.y + (point.y - prior.y) * ratio);
       }
@@ -695,7 +695,7 @@
     }
     if (zone === 'velocity' && controller) {
       updateHover(null);
-      cursor = !canEditControls ? 'default' : hitControlPoint(layout, point, controller, controlPoints) ? 'grab' : 'crosshair';
+      cursor = !canEditControls || orderedCC ? 'default' : !brush && hitControlPoint(layout, point, controller, controlPoints) ? 'grab' : 'crosshair';
       return;
     }
     const hit = zone === 'grid' ? hitNote(layout, clip.notes, point) : null;
@@ -708,7 +708,7 @@
       edge: hit?.edge ?? null,
     } : null);
     if (!hit && zone === 'grid' && hitNote(layout, ghosts, point)) { cursor = 'pointer'; return; }
-    if (zone === 'velocity' && ramp) { cursor = 'crosshair'; return; }
+    if (zone === 'velocity' && brush) { cursor = 'crosshair'; return; }
     cursor = hit ? (hit.edge === 'body' ? 'grab' : 'ew-resize')
       : velHit ? 'ns-resize'
         : zone === 'keys' ? 'pointer' : zone === 'grid' ? 'crosshair' : 'default';
@@ -766,9 +766,9 @@
         const endValue = velocityAt(canvasLayout, current.point.y);
         const slop = 2 / canvasLayout.tickWidth;
         return current.notes.map(note => {
-          if (note.start < Math.min(from, to) - slop || note.start > Math.max(from, to) + slop) return note;
+          if (note.start < canvasLayout.start || note.start >= canvasLayout.end || note.start < Math.min(from, to) - slop || note.start > Math.max(from, to) + slop) return note;
           const fraction = from === to ? 1 : clamp((note.start - from) / (to - from), 0, 1);
-          return { ...note, velocity: Math.round(startValue + (endValue - startValue) * fraction) };
+          return { ...note, velocity: Math.round(startValue + (endValue - startValue) * curveRatio(ramp ?? 'linear', fraction)) };
         });
       }
       if (current.mode === 'sweep') return current.notes.map(note => ({ ...note, velocity: current.values[note.id] ?? note.velocity }));
@@ -800,10 +800,11 @@
     }
     if (controlDrag?.pointerId === event.pointerId) {
       updateControlDrag(event, eventPoint(event));
-      const { next, previous, clipId, controller: change } = controlDrag;
+      const { next, original, clipId, controller: change } = controlDrag;
+      const points = paintedPoints;
       cancelControlDrag();
-      if (clip?.id === clipId && controller === change) {
-        submitControl(change, previous, next);
+      if (clip?.id === clipId && controller === change && !compareControlPoints(original, controlPoints).length) {
+        submitControl(change, points);
         selectControlPoint(next);
       }
       return;
@@ -1091,6 +1092,13 @@
               {#each midiControllerIds as id}<option value={id}>{controllerLabel(id)}</option>{/each}
             </select>
           </label>
+          {#if continuous && !orderedCC}
+            <select aria-label="泳道画笔" bind:value={brush} disabled={!!gesture || !!controlDrag || !(controller ? canEditControls : canEditNotes)}>
+              <option value="">常规编辑</option>
+              <option value="free">自由绘制</option>
+              {#each curveShapes as [shape, label]}<option value={shape}>{label}</option>{/each}
+            </select>
+          {/if}
           <span class="tool-sep" aria-hidden="true"></span>
           <div class="view-anchor note-actions-anchor">
             <button type="button" class="roll-icon-btn" aria-label="音符" aria-expanded={noteMenuOpen}
@@ -1107,16 +1115,16 @@
                 <button type="button" disabled={!selectedNotes.length || snap === 1 || !canEditNotes} onclick={() => { quantize(); noteMenuOpen = false; }}>量化到吸附网格</button>
                 <button type="button" disabled={!selectedNotes.length || !canEditNotes} onclick={() => { humanize(); noteMenuOpen = false; }}>人性化时序与力度</button>
                 {#if trackId != null && selectedNotes.length && canEditNotes && canEditControls}
-                  {#if selectedNote && selectedNotes.length===1}
-                    <button type="button" onclick={()=>clip && selectedNote && openExpression(clip,selectedNote)}>逐音表情 · MPE</button>
-                  {/if}
+                  <button type="button" disabled={selectedNotes.length > 512} title={selectedNotes.length > 512 ? '一次最多编辑 512 个音符' : undefined}
+                    onclick={() => { expressionOpen = true; noteMenuOpen = false; }}>逐音表情 · MPE</button>
                   <button type="button" onclick={() => perform({kind:'legato'})}>连奏至下一音</button>
                   <button type="button" onclick={() => perform({kind:'staccato'})}>断奏 · 时值减半</button>
                   <button type="button" onclick={() => perform({kind:'swing',ticks:160})}>八分摇摆 · +160 tick</button>
                   <label>切换键 <input type="number" min="0" max="127" bind:value={switchPitch} /></label>
                   <button type="button" disabled={!(switchPitch >= 0 && switchPitch <= 127)} onclick={() => perform({kind:'keyswitch',pitch:switchPitch})}>在选区前插入切换音</button>
                 {/if}
-                <button type="button" disabled={!canEditNotes} aria-pressed={ramp} onclick={() => { lane = 'velocity'; ramp = !ramp; noteMenuOpen = false; }}>直线力度</button>
+                <button type="button" disabled={!canEditNotes} aria-pressed={!controller && ramp === 'linear'}
+                  onclick={() => { cancelGesture(); brush = !controller && ramp === 'linear' ? '' : 'linear'; lane = 'velocity'; noteMenuOpen = false; }}>直线力度</button>
               </div>
             {/if}
           </div>
@@ -1214,7 +1222,12 @@
       <div class="canvas-frame" role="img" aria-label={drumMap ? '鼓件音符对照' : 'MIDI 音符对照'}
         style:min-height={drumRows ? Math.max(108, 82 + drumRows.length * 4) + 'px' : undefined}>{@render rollCanvas()}</div>
     {:else}
-      {#if ramp && !controller}<p class="roll-status">在力度泳道拖动，沿直线调整范围内的力度。<button class="plain" type="button" onclick={() => { ramp = false; }}>退出直线力度</button></p>{/if}
+      {#if brush && continuous && !orderedCC}
+        <p class="roll-status" role="status">
+          {controller ? '拖动替换范围内的控制点。' : selectedNotes.length ? '拖动调整选中音符的力度。' : '拖动调整范围内的力度。'}
+          <button class="plain" type="button" onclick={() => { cancelGesture(); brush = ''; }}>退出绘制</button>
+        </p>
+      {/if}
       {#if noteStatus}<p class="roll-status" role="status">{noteStatus}</p>{/if}
       <p id="piano-roll-instructions" class="sr-only">点击空白处写入音符，拖动调整时值。框选或按住 Shift 点击可多选。按 Shift+↑/↓ 移调半音，按 Ctrl+Shift+↑/↓ 移调八度（鼓图移 3 行）。按 Delete 删除。</p>
       {#if drumRows}<p id="piano-roll-drum-rows" class="sr-only">鼓件行 {drumRows.map(describePitch).join('、')}</p>{/if}
@@ -1289,34 +1302,12 @@
   {/if}
 </section>
 
-<dialog class="studio-dialog mpe" bind:this={mpeDialog} aria-label="逐音表情">
-  <form onsubmit={event=>{event.preventDefault();applyExpression()}}>
-    <h3>逐音表情 · MPE</h3>
-    <label>释放速度 <input type="number" required min="0" max="127" bind:value={expression.lift} /></label>
-    {#each expression.points as point,i}
-      <div>
-        <label>音内 tick <input type="number" required readonly={i===0} min={i?expression.points[i-1].tick+1:0} max={(target?.length??1)-1} bind:value={point.tick}/></label>
-        <label>弯音分 <input type="number" required min="-4800" max="4800" bind:value={point.bend_cents}/></label>
-        <label>压力 <input type="number" required min="0" max="127" bind:value={point.pressure}/></label>
-        <label>滑动 <input type="number" required min="0" max="127" bind:value={point.slide}/></label>
-        {#if i}<button type="button" onclick={()=>expression.points.splice(i,1)}>移除</button>{/if}
-      </div>
-    {/each}
-    {#if target && expression.points.length}
-      {@const last=expression.points[expression.points.length-1]}
-      <button type="button" disabled={last.tick>=target.length-1 || expression.points.length>=4096}
-        onclick={()=>expression.points.push({...last,tick:Math.min(last.tick+120,(target?.length??1)-1)})}>添加控制点</button>
-      <button type="button" disabled={target.original==='null'} onclick={()=>applyExpression(true)}>清除逐音表情</button>
-    {/if}
-    <button type="button" onclick={()=>mpeDialog.close()}>取消</button>
-    <button class="primary" type="submit">应用</button>
-  </form>
-</dialog>
+{#if expressionOpen}
+  <NoteExpression {clip} notes={selectedNotes} disabled={readOnly || !canEditNotes || !canEditControls || trackId == null}
+    {onEdit} onClose={() => expressionOpen = false} />
+{/if}
 
 <style>
-  .mpe { max-height:80vh; overflow:auto; }
-  .mpe div { display:flex; flex-wrap:wrap; gap:8px; margin-block:8px; }
-  .mpe input { width:6em; }
   .piano-roll { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; min-height: 0; background: var(--paper); }
   .roll-tools, .roll-actions, .roll-title { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
   .roll-tools { position: relative; z-index: 10; justify-content: space-between; padding: 5px 12px; border-bottom: 1px solid var(--line); background: var(--panel); }

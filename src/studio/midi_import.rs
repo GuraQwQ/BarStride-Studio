@@ -56,9 +56,18 @@ pub(super) fn apply(song: &mut Song, file: &MidiFile, start: u32) -> Result<Repo
     let mut expressive=Vec::new();
     for (index, track) in file.tracks.iter().enumerate() {
         let mut end = 0;
-        let zone=super::mpe::zone(&track.events);
-        if let Some(zone)=zone {
-            expressive.push((track,super::mpe::decode(&track.events,zone,tick_at)?));
+        let zones=super::mpe::zones(&track.events)?;
+        let first=expressive.len();
+        if !zones.is_empty(){
+            let member=|ch:u32,(master,size):(u32,u32)| ch.abs_diff(master)<=size;
+            ensure(track.events.iter().filter_map(|e|e.channel).all(|ch|zones.iter().any(|&z|member(ch,z))),
+                "MPE 文件含区域外消息，请将普通 MIDI 分轨")?;
+            for &zone in &zones{
+                let events=track.events.iter().filter(|e|e.channel.is_some_and(|ch|member(ch,zone)));
+                let mut name=track.name.chars().take(64).collect::<String>();
+                if zones.len()>1{ name=format!("{} · {}",track.name.chars().take(55).collect::<String>(),if zone.0==1{"低区"}else{"高区"}); }
+                expressive.push((name,super::mpe::decode(events,zone,tick_at)?));
+            }
         }
         for event in &track.events {
             let tick = tick_at(event.tick);
@@ -77,7 +86,7 @@ pub(super) fn apply(song: &mut Song, file: &MidiFile, start: u32) -> Result<Repo
                     }
                 }
                 "tempo" | "meter" => report.ignored_events += 1,
-                _ if zone.is_some() && event.channel.is_some()=>(),
+                _ if !zones.is_empty() && event.channel.is_some()=>(),
                 _ if event.channel.is_some() => {
                     let channel = event.channel.expect("已确认通道存在");
                     let part = parts.entry((index, channel)).or_insert_with(|| Part { name: &track.name, ..Part::default() });
@@ -101,7 +110,7 @@ pub(super) fn apply(song: &mut Song, file: &MidiFile, start: u32) -> Result<Repo
                 _ => report.ignored_events += 1,
             }
         }
-        if zone.is_some() && let Some((_,part))=expressive.last_mut(){
+        for (_,part) in &mut expressive[first..]{
             part.length=part.length.max(end);
         }
         for (_, part) in parts.range_mut((index, 0)..=(index, 16)) {
@@ -142,14 +151,14 @@ pub(super) fn apply(song: &mut Song, file: &MidiFile, start: u32) -> Result<Repo
         report.tracks.push(id);
         report.instruments.push((id, name));
     }
-    for (track,part) in expressive{
+    for (name,part) in expressive{
         ensure(part.length<=limit,"MPE 轨超出时间轴，请提前导入起点或缩短素材")?;
         let (builtin,preset,role)=instrument(1,part.program);
         let id=song.add_track(builtin)?;
         let t=song.track_mut(id)?;
         t.builtin_preset=preset;
         t.role=Some(role);
-        t.name=track.name.chars().take(64).collect();
+        t.name=name;
         let clip=song.add_midi_take(id,start,part.length,part.notes,part.controls)?;
         let p=song.editable_pattern(clip)?;
         p.expression=p.notes.iter().map(|n|n.id).zip(part.curves).collect();

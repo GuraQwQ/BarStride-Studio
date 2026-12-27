@@ -30,7 +30,7 @@ type StartInstrumentPreview = unsafe extern "C" fn(Handle, *const u16, *const Tr
 type InstrumentPreviewStatus = unsafe extern "C" fn(Handle) -> InstrumentPreviewState;
 type InstrumentFallback = unsafe extern "C" fn(Handle, u32) -> u32;
 type Play = unsafe extern "C" fn(Handle, u32, f64) -> u32;
-type InputRoutes = unsafe extern "C" fn(Handle, *const [u32; 5], usize, *const u16, u32, u32, u32) -> u32;
+type InputRoutes = unsafe extern "C" fn(Handle, *const [u32; 7], usize, *const u16, u32, u32, u32) -> u32;
 type RecordStart = unsafe extern "C" fn(Handle, u32, f64, u32, *const u16) -> u32;
 type MidiRecordStart = unsafe extern "C" fn(Handle, u32, u32, u32, *const u16, u32) -> u32;
 type SetMetronome = unsafe extern "C" fn(Handle, u32) -> u32;
@@ -477,6 +477,8 @@ pub struct Engine {
     pub(super) factory_folder: PathBuf,
     vst3_catalog: RefCell<Vec<Vst3Plugin>>,
     pub(super) restored_plugins: HashMap<(u32,u32), (String,String)>,
+    isolated_effects: HashMap<(u32, u32), super::render::offline::LiveSlot>,
+    slot_release: unsafe extern "C" fn(Handle, u32, u32) -> u32,
     state: Status,
     seek: Seek,
     set_loop: SetLoop,
@@ -634,6 +636,8 @@ impl Engine {
             let difference = *library.get(b"ma_set_difference")?;
             let play = *library.get(b"ma_play")?;
             let record_start = *library.get(b"ma_record_start")?;
+            let input_routes = *library.get(b"ma_input_routes_v2")?;
+            let slot_release = *library.get(b"ma_slot_release")?;
             let record_stop = *library.get(b"ma_finish_recording")?;
             let midi_inputs = *library.get(b"ma_midi_inputs")?;
             let midi_record_start = *library.get(b"ma_midi_record_start_v2")?;
@@ -714,7 +718,7 @@ impl Engine {
                 play,
                 prepare_capture: *library.get(b"ma_prepare_capture")?,
                 record_start,
-                input_routes: *library.get(b"ma_input_routes")?,
+                input_routes,
                 record_stop,
                 midi_inputs,
                 midi_record_start,
@@ -729,6 +733,8 @@ impl Engine {
                 factory_folder,
                 interrupted_load: false, guarded_session:false,
                 restored_plugins: HashMap::new(),
+                isolated_effects: HashMap::new(),
+                slot_release,
                 vst3_catalog: RefCell::new(super::surge::managed().into_iter().collect()),
                 state,
                 seek,
@@ -808,9 +814,27 @@ impl Engine {
         ensure(applied==1,"播放图需要完整同步")
     }
 
+    fn isolated_projection<'a>(&self, song: &'a Song, difference: bool) -> Result<std::borrow::Cow<'a, Song>> {
+        let mut view = std::borrow::Cow::Borrowed(song);
+        if !self.has_isolated_effects() { return Ok(view); }
+        for (track, slot, _, _) in song.vst3_slots() {
+            if let Some(worker) = self.isolated_effects.get(&(track, slot))
+                && !song.tracks.iter().any(|t| t.id == track && t.frozen.is_some()) {
+                ensure(!difference, "差分播放不能与正式走带共用隔离效果，请先渲染试听")?;
+                worker.project(view.to_mut(), track, slot)?;
+            }
+        }
+        Ok(view)
+    }
+
+    pub(super) fn check_isolated_effects(&self, song: &Song) -> Result<()> {
+        self.isolated_projection(song, false).map(|_| ())
+    }
+
     pub(super) fn set_playback_project(&self, song: &Song, difference: bool) -> Result<()> {
         let update = if difference { self.difference } else { self.project };
-        let result = self.with_tracks(song, |tracks, clock| unsafe {
+        let view = self.isolated_projection(song, difference)?;
+        let result = self.with_tracks(view.as_ref(), |tracks, clock| unsafe {
             update(self.handle.as_ptr(), tracks.as_ptr(), tracks.len(), clock)
         })?;
         match result {
@@ -857,9 +881,15 @@ impl Engine {
         path: &Path,
         range: Range<u32>,
     ) -> Result<()> {
-        let path = wide(path);
         self.require_plugins(song)?;
         let mut options = super::render::RenderSpec::window(range.start, range.end, false);
+        if self.contains_isolated_effect(song) {
+            let mut worker = super::render::offline::Worker::start(self, song, path.to_owned(), &mut options, 1)?
+                .ok_or("隔离效果须使用独立渲染进程")?;
+            while worker.step(&mut options)?.is_some() { self.pump_messages(); }
+            return Ok(());
+        }
+        let path = wide(path);
         let result = self.with_tracks(song, |tracks, clock| unsafe {
             (self.render_window)(
                 self.handle.as_ptr(),
@@ -1321,7 +1351,8 @@ impl Engine {
     }
 
     pub(super) fn route_inputs(&self, routes: &[super::devices::TrackInput], start: Option<u32>, count_in: bool, loop_end: u32) -> Result<()> {
-        let rows: Vec<_> = routes.iter().map(|r| [r.track, r.channel, r.stereo as u32, r.armed as u32, r.monitor as u32]).collect();
+        let rows: Vec<_> = routes.iter().map(|r| [r.track, r.channel, r.stereo as u32, r.armed as u32,
+            r.monitor as u32, r.cue_output.unwrap_or(u32::MAX), r.cue_db as u32]).collect();
         if start.is_some() { std::fs::create_dir_all(&self.asset_folder)?; }
         let folder = wide(&self.asset_folder);
         match unsafe { (self.input_routes)(self.handle.as_ptr(), rows.as_ptr(), rows.len(),
@@ -1331,6 +1362,7 @@ impl Engine {
             3 => Err("录音输入尚未接入播放图".into()),
             4 => Err("录音目标正在使用，无法重新绑定".into()),
             5 => Err("录音走带未启动，请检查待命和录音目录".into()),
+            6 => Err("独立返听不可用，请检查启用的输出对与监听增益".into()),
             _ => Err("无法建立录音输入，请核对录音目录与设备状态".into())
         }
     }
@@ -1467,6 +1499,7 @@ impl Engine {
     }
 
     pub(super) fn start_instrument_preview(&self, song: &Song, key: &str) -> Result<()> {
+        ensure(!self.contains_isolated_effect(song), "音色预览不能与正式走带共用隔离效果")?;
         let key = wide_text(Some(key));
         let status = self.with_tracks(song, |tracks, clock| unsafe {
             (self.start_instrument_preview)(self.handle.as_ptr(), key.as_ptr(), tracks.as_ptr(), tracks.len(), clock)
@@ -1559,7 +1592,11 @@ impl Engine {
 
     pub(super) fn plugin_info(&self, track: u32, slot: u32) -> Result<serde_json::Value> {
         let data = unsafe { (self.plugin_info)(self.handle.as_ptr(), track, slot) };
-        Ok(serde_json::from_str(&native_response(data, "无法读取插件端口")?)?)
+        let mut info: serde_json::Value = serde_json::from_str(&native_response(data, "无法读取插件端口")?)?;
+        if let Some(worker) = self.isolated_effects.get(&(track, slot)) && info["isolation"].is_object() {
+            worker.report(&mut info["isolation"])?;
+        }
+        Ok(info)
     }
 
     pub(super) fn vst3_parameter_ids(&self, path: &str, uid: &str) -> Result<Vec<u32>> {
@@ -1656,6 +1693,7 @@ impl Engine {
     }
 
     pub fn open_plugin_ui(&self, track: u32, slot: u32) -> Result<()> {
+        ensure(!self.is_isolated_effect(track, slot), "隔离效果暂不支持原生编辑器")?;
         ensure(
             unsafe { (self.open_plugin_ui)(self.handle.as_ptr(), track, slot) } == 1,
             "无法打开 VST3 原生编辑器",
@@ -1685,6 +1723,7 @@ impl Engine {
     }
 
     pub fn plugin_state(&self, track: u32, slot: u32) -> Result<Option<String>> {
+        ensure(!self.is_isolated_effect(track, slot), "隔离效果不支持抓取实时状态")?;
         let response = unsafe { (self.plugin_state)(self.handle.as_ptr(), track, slot) };
         let state = native_response(response, "无法读取 VST3 状态")?;
         Ok((!state.is_empty()).then_some(state))
@@ -1704,6 +1743,7 @@ impl Engine {
     }
 
     pub fn plugin_parameters(&self, track: u32, slot: u32) -> Result<Vec<PluginParameter>> {
+        ensure(!self.is_isolated_effect(track, slot), "隔离效果暂不支持参数编辑")?;
         let response = unsafe { (self.plugin_parameters)(self.handle.as_ptr(), track, slot) };
         Ok(serde_json::from_str(&native_response(
             response,
@@ -1718,6 +1758,7 @@ impl Engine {
         index: u32,
         value: f32,
     ) -> Result<()> {
+        ensure(!self.is_isolated_effect(track, slot), "隔离效果暂不支持参数编辑")?;
         ensure(
             unsafe { (self.set_plugin_parameter)(self.handle.as_ptr(), track, slot, index, value) }
                 == 1,
@@ -1739,6 +1780,7 @@ impl Engine {
     }
 
     pub(super) fn start_render(&self, song: &Song, path: &Path, options: &mut RenderOptions) -> Result<()> {
+        ensure(!self.contains_isolated_effect(song), "隔离效果须使用独立渲染进程")?;
         let path = wide(path);
         // 实际冻结投影和旁通主链不加载被跳过的槽。原生导出器继续核对实际参与发声的实例。
         let mut missing = [0u32; 2];
@@ -1784,9 +1826,56 @@ impl Engine {
         unsafe { (self.export_cancel)(self.handle.as_ptr()) }
     }
 
+    pub(super) fn has_isolated_effects(&self) -> bool {
+        !self.isolated_effects.is_empty()
+    }
+
+    pub(super) fn is_isolated_effect(&self, track: u32, slot: u32) -> bool {
+        self.isolated_effects.contains_key(&(track, slot))
+    }
+
+    fn contains_isolated_effect(&self, song: &Song) -> bool {
+        self.has_isolated_effects() && song.vst3_slots().any(|(t, s, _, _)| self.is_isolated_effect(t, s))
+    }
+
+    pub(super) fn isolate_effect(&mut self, song: &Song, track: u32, slot: u32) -> Result<()> {
+        ensure(slot != 0 && !self.is_isolated_effect(track, slot)
+            && self.skipped_plugins(song).any(|(t, s, _)| (t, s) == (track, slot)),
+            "只能隔离安全模式下未加载的 VST3 效果槽")?;
+        match super::render::offline::LiveSlot::start(self, song, track, slot) {
+            Ok(worker) => {
+                self.isolated_effects.insert((track, slot), worker);
+                Ok(())
+            }
+            Err(error) => {
+                self.release_isolated_effect(track, slot)?;
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) fn release_isolated_effect(&mut self, track: u32, slot: u32) -> Result<()> {
+        ensure(unsafe { (self.slot_release)(self.handle.as_ptr(), track, slot) } == 1, "无法断开隔离效果")?;
+        self.isolated_effects.remove(&(track, slot));
+        Ok(())
+    }
+
+    pub(super) fn retire_removed_effects(&mut self, song: &Song) {
+        self.isolated_effects.retain(|&(track, slot), _| {
+            let keep = song.vst3_slots().any(|(t, s, _, _)| (t, s) == (track, slot))
+                && !song.tracks.iter().any(|t| t.id == track && t.frozen.is_some());
+            if !keep {
+                // 撤销删除或解冻时重新请求授权，不能把旧隔离许可当作宿主内加载许可。
+                self.restored_plugins.remove(&(track, slot));
+                unsafe { (self.slot_release)(self.handle.as_ptr(), track, slot); }
+            }
+            keep
+        });
+    }
+
     pub(super) fn slot_create(&self,track:u32,slot:u32)->Result<String>{
         let create=unsafe{self._dll.get::<unsafe extern "C" fn(Handle,u32,u32)->*const c_char>(b"ma_slot_create")?};
-        native_response(unsafe{create(self.handle.as_ptr(),track,slot)},"无法建立隔离槽缓冲区")
+        native_response(unsafe{create(self.handle.as_ptr(),track,slot)},"无法建立隔离槽，请停止走带并使用不超过 2048 帧的设备缓冲")
     }
     pub(super) fn reset_slot_worker(&self,track:u32,slot:u32)->Result<()>{
         let reset=unsafe{self._dll.get::<unsafe extern "C" fn(Handle,u32,u32)->u32>(b"ma_slot_reset_worker_at")?};
@@ -1814,6 +1903,16 @@ impl Engine {
 
     #[cfg(barstride_local_verify)]
     pub fn test_block(&self)->f32 {self.hosted_block().0}
+
+    #[cfg(barstride_local_verify)]
+    pub fn test_cue_block(&self) -> [f32; 4] {
+        let mut levels = [0.; 4];
+        unsafe {
+            let block = self._dll.get::<unsafe extern "C" fn(Handle, *mut f32)>(b"ma_test_cue_block").unwrap();
+            block(self.handle.as_ptr(), levels.as_mut_ptr());
+        }
+        levels
+    }
 
     #[cfg(barstride_local_verify)]
     pub fn test_midi_block(&self, pitch: u32, velocity: u32, on: bool) -> f32 {

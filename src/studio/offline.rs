@@ -35,7 +35,7 @@ struct Request {
     isolated: Vec<(u32, u32)>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct SlotRequest {
     key: String,
     path: String,
@@ -65,7 +65,7 @@ struct SlotWorker {
 impl SlotWorker {
     fn spawn(folder: &Path, input: &mut fs::File) -> Result<Child> {
         input.rewind()?;
-        Ok(Command::new(std::env::current_exe()?)
+        Ok(Command::new(worker_executable()?)
             .arg("--barstride-offline")
             .current_dir(folder)
             .stdin(input.try_clone()?)
@@ -134,14 +134,14 @@ fn monitor(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn start_slot(
-    engine: &Engine,
-    song: &mut Song,
-    folder: &Path,
-    track: u32,
-    slot: u32,
-    allow_dry: bool,
-) -> Result<SlotWorker> {
+fn worker_executable() -> Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    #[cfg(test)]
+    let exe = exe.parent().and_then(Path::parent).ok_or("未找到测试版 CLI")?.join("barstride.exe");
+    Ok(exe)
+}
+
+fn extract_slot(song: &mut Song, track: u32, slot: u32) -> Result<SlotRequest> {
     let (effects, params, automation, lanes) = if track == 0 {
         (
             &mut song.master_effects,
@@ -178,7 +178,7 @@ fn start_slot(
     else {
         return Err("需要授权且类标识有效的 VST3 效果".into());
     };
-    let key = engine.slot_create(track, slot)?;
+    ensure(!uid.is_empty(), "隔离效果缺少类标识")?;
     let mut parameters = Vec::new();
     params.retain(|p| {
         if p.effect_id != Some(slot) {
@@ -187,13 +187,24 @@ fn start_slot(
         parameters.push([p.parameter, p.value]);
         false
     });
-    let req = SlotRequest {
-        key,
+    Ok(SlotRequest {
+        key: String::new(),
         path: path.clone(),
         uid: uid.clone(),
         state: fx.state.take(),
         parameters,
-    };
+    })
+}
+
+fn start_slot(
+    engine: &Engine,
+    mut req: SlotRequest,
+    folder: &Path,
+    track: u32,
+    slot: u32,
+    allow_dry: bool,
+) -> Result<SlotWorker> {
+    req.key = engine.slot_create(track, slot)?;
     let mut input = tempfile::tempfile_in(folder)?;
     serde_json::to_writer(&mut input, &Work::Slot(req))?;
     let child = SlotWorker::spawn(folder, &mut input)?;
@@ -223,6 +234,54 @@ fn start_slot(
         std::thread::sleep(Duration::from_millis(10));
     }
     Ok(worker)
+}
+
+// 工作台持有子进程和租约。只有播放副本移走参数，保存和离线导出保留原始插件状态。
+pub(in crate::studio) struct LiveSlot {
+    worker: std::cell::RefCell<SlotWorker>,
+    request: SlotRequest,
+    _lease: fs::File,
+    _folder: tempfile::TempDir,
+}
+
+impl LiveSlot {
+    pub(in crate::studio) fn start(engine: &Engine, song: &Song, track: u32, slot: u32) -> Result<Self> {
+        let request = extract_slot(&mut song.clone(), track, slot)?;
+        let folder = tempfile::Builder::new().prefix(".barstride-worker-")
+            .tempdir_in(engine.asset_folder.parent().ok_or("工程缺少目录")?)?;
+        let lease = fs::File::create_new(folder.path().join("slot-owner"))?;
+        lease.try_lock()?;
+        let worker = start_slot(engine, request.clone(), folder.path(), track, slot, false)?;
+        Ok(Self { worker: worker.into(), request, _lease: lease, _folder: folder })
+    }
+
+    pub(in crate::studio) fn project(&self, song: &mut Song, track: u32, slot: u32) -> Result<()> {
+        ensure(extract_slot(song, track, slot)? == self.request,
+            "隔离效果的插件身份、状态或参数已变更，请停止播放并重新授权该槽")
+    }
+
+    pub(in crate::studio) fn report(&self, stats: &mut serde_json::Value) -> Result<()> {
+        let mut worker = self.worker.borrow_mut();
+        let processed = stats["processed"].as_u64().unwrap_or_default();
+        if processed != worker.sequence || stats["sent"] == stats["processed"] {
+            worker.sequence = processed;
+            worker.last_progress = Instant::now();
+        }
+        stats["status"] = json!(if worker.child.try_wait()?.is_some() {
+            stats["worker_ready"] = json!(0);
+            "exited"
+        } else if stats["device_mismatch"] == 1 {
+            "device_mismatch"
+        } else if stats["slot_latency"].as_u64().unwrap_or_default() + 256
+            > stats["total_latency"].as_u64().unwrap_or_default() {
+            "latency_exceeded"
+        } else if worker.last_progress.elapsed() > Duration::from_millis(500) {
+            "stalled"
+        } else {
+            "active"
+        });
+        Ok(())
+    }
 }
 
 pub fn run_export_worker() -> Result<()> {
@@ -289,7 +348,7 @@ pub fn run_export_worker() -> Result<()> {
     let mut slots=Vec::new();
     let allow_dry=mode==Mode::Virtual && isolated.len()>1;
     for (track,slot) in isolated {
-        slots.push(start_slot(&engine,&mut source,&folder,track,slot,allow_dry)?);
+        slots.push(start_slot(&engine,extract_slot(&mut source,track,slot)?,&folder,track,slot,allow_dry)?);
         // 逐槽加载的时限独立计算，主图建好前也要向宿主回报进度。
         writeln!(fs::OpenOptions::new().create(true).append(true).open(folder.join("progress"))?,"loaded {track} {slot}")?;
     }
@@ -1147,14 +1206,7 @@ impl Worker {
         )?;
         input.rewind()?;
         let error = tempfile::tempfile_in(folder.path())?;
-        let exe = std::env::current_exe()?;
-        #[cfg(test)]
-        let exe = exe
-            .parent()
-            .and_then(Path::parent)
-            .ok_or("未找到测试版 CLI")?
-            .join("barstride.exe");
-        let child = Command::new(exe)
+        let child = Command::new(worker_executable()?)
             .arg("--barstride-offline")
             .current_dir(folder.path())
             .stdin(input)

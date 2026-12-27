@@ -280,7 +280,8 @@ impl Workbench {
         let moving = matches!(edit, Bars {..} | Shift { .. } | WarpSelection { .. } | LoopSelection { .. } | RegionGain { .. } | PlaceMedia { .. });
         let action = match edit {
             Bars {action,first_bar,last_bar,before_bar} => {
-                bar_edit::edit(&mut draft, action, first_bar, last_bar, before_bar)?;
+                let copies = bar_edit::edit(&mut draft, action, first_bar, last_bar, before_bar)?;
+                remap_takes(&self.project, &mut draft, &copies)?;
                 "全轨小节编辑"
             }
             Folder { tracks, name } => {
@@ -665,6 +666,7 @@ impl Workbench {
                     let start = start.checked_add_signed(ticks).ok_or("移动范围越界")?;
                     draft.apply(Change::MoveClip { clip, start })?;
                 }
+                remap_takes(&self.project, &mut draft, &BTreeMap::new())?;
                 "批量移动片段"
             }
             Marker { name, start, end } => {
@@ -697,6 +699,110 @@ impl Workbench {
         }
         Ok(created)
     }
+}
+
+// 重新按当前时间图裁切并生成交叉淡化，防止只更新签名而认可已过期的帧边界。
+fn check_comp(song: &Song, plan: &Comp) -> Result<()> {
+    let output = song.tracks.iter().find(|t| t.id == plan.track).ok_or("未找到合成轨")?;
+    let mut rebuilt = Song::empty();
+    rebuilt.bpm_tenths = song.bpm_tenths;
+    rebuilt.micros_per_quarter = song.micros_per_quarter;
+    rebuilt.time_sig_num = song.time_sig_num;
+    rebuilt.time_sig_den = song.time_sig_den;
+    rebuilt.timing_points = song.timing_points.clone();
+    let track = rebuilt.apply(Change::AddAudioTrack)?.ok_or("无法核对合成轨")?;
+    song.comp_clips(&plan.segments, |change| rebuilt.apply(change).map(Option::unwrap_or_default), track)?;
+    let expected = &mut rebuilt.track_mut(track)?.audio_clips;
+    ensure(expected.len() == output.audio_clips.len(), "原选段数量已变更")?;
+    for (clip, placed) in expected.iter_mut().zip(&output.audio_clips) {
+        clip.id = placed.id;
+        ensure(clip == placed, "选段的来源帧或交叉淡化已变化，请重新选遍")?;
+    }
+    Ok(())
+}
+
+fn remap_takes(before: &Song, draft: &mut Song, copies: &BTreeMap<u32, u32>) -> Result<()> {
+    let movement = |id| -> Result<(i64, Option<i64>)> {
+        let (owner, old) = before.audio_clip(id).ok_or("未找到联动录音")?;
+        let delta = |target| -> Result<i64> {
+            let new = draft.audio_clip(target).ok_or("联动录音已移除")?.1;
+            Ok(i64::from(new.start) - i64::from(old.start))
+        };
+        let change = (delta(id)?, copies.get(&id).copied().map(delta).transpose()?);
+        ensure(change == (0, None) || owner.frozen.is_none(), "请先解冻联动录音或合成轨")?;
+        Ok(change)
+    };
+    let mut batches = BTreeMap::new();
+    for layer in &before.layout.takes {
+        let change = movement(layer.clip)?;
+        ensure(*batches.entry(&layer.batch).or_insert(change) == change, "请一起移动或复制同批录音的全部输入和遍次")?;
+    }
+    let mut groups = BTreeMap::new();
+    for plan in &before.layout.comps {
+        let output = before.tracks.iter().find(|t| t.id == plan.track).ok_or("未找到合成轨")?;
+        for id in plan.segments.iter().map(|s| s.clip).chain(output.audio_clips.iter().map(|c| c.id)) {
+            let change = movement(id)?;
+            ensure(*groups.entry(plan.group).or_insert(change) == change, "请一起移动或复制选遍的全部来源和合成片段")?;
+        }
+        if groups[&plan.group] != (0, None) {
+            ensure(comp_stamp(before, plan.track, &plan.segments)? == plan.stamp, "合成轨或来源已手改，请重新选遍")?;
+            check_comp(before, plan)?;
+        }
+    }
+
+    let mut batch_ids = BTreeMap::new();
+    for layer in &before.layout.takes {
+        if let Some(&clip) = copies.get(&layer.clip) {
+            let batch = batch_ids.entry(&layer.batch).or_insert_with(|| {
+                use sha2::{Digest, Sha256};
+                let hash = Sha256::digest(format!("take/{}/{clip}", layer.batch));
+                super::project_assets::hex(&hash[..16])
+            });
+            draft.layout.takes.push(Layer { batch: batch.clone(), clip, ..layer.clone() });
+        }
+    }
+    // 每条合成轨只绑定一份连续计划，副本需要独立输出才能单独换遍。
+    let mut outputs = BTreeMap::new();
+    let copied: HashSet<_> = copies.values().copied().collect();
+    for plan in &before.layout.comps {
+        if groups[&plan.group].1.is_none() { continue; }
+        let mut out = draft.track_mut(plan.track)?.clone();
+        ensure(out.effects.is_empty() && out.automation.is_empty() && out.mix_automation.is_empty()
+            && out.detached_automation.is_empty() && !draft.tracks.iter().flat_map(|t| &t.effects)
+                .chain(&draft.master_effects).any(|fx| fx.sidechain.as_ref().is_some_and(|s| s.source == plan.track)),
+            "合成轨含效果、自动化或侧链依赖，无法无损复制选遍")?;
+        out.id = draft.allocate()?;
+        out.name = format!("{} 副本", out.name.chars().take(60).collect::<String>());
+        out.audio_clips.retain(|c| copied.contains(&c.id));
+        draft.track_mut(plan.track)?.audio_clips.retain(|c| !copied.contains(&c.id));
+        if let Some(folder) = draft.layout.folders.iter_mut().find(|f| f.tracks.contains(&plan.track)) {
+            folder.tracks.push(out.id);
+        }
+        outputs.insert(plan.track, out.id);
+        draft.tracks.push(out);
+    }
+    for (index, old) in before.layout.comps.iter().enumerate() {
+        let (delta, copy) = groups[&old.group];
+        for (shift, duplicate) in [(Some(delta), false), (copy, true)] {
+            let Some(shift) = shift else { continue };
+            if !duplicate && shift == 0 { continue; }
+            let mut plan = old.clone();
+            if duplicate {
+                plan.track = outputs[&old.track];
+                plan.group = outputs[&old.group];
+            }
+            for segment in &mut plan.segments {
+                if duplicate { segment.clip = copies[&segment.clip]; }
+                let moved = |tick| u32::try_from(i64::from(tick) + shift).map_err(|_| "选段移动范围越界");
+                segment.start = moved(segment.start)?;
+                segment.end = moved(segment.end)?;
+            }
+            check_comp(draft, &plan)?;
+            plan.stamp = comp_stamp(draft, plan.track, &plan.segments)?;
+            if duplicate { draft.layout.comps.push(plan); } else { draft.layout.comps[index] = plan; }
+        }
+    }
+    Ok(())
 }
 
 fn crossfade_pairs(draft:&mut Song,clips:Vec<u32>)->Result<()>{
@@ -813,4 +919,67 @@ pub(super) fn comp_stamp(song: &Song, track: u32, segments: &[TakeSegment]) -> R
         "comp",
         &serde_json::to_vec(&(&out.audio_clips, sources))?,
     ))
+}
+
+#[test]
+fn linked_bars_keep_comp_frames() -> Result<()> {
+    use super::song::{AudioClip, TimingPoint};
+    use bar_edit::Action::*;
+    let mut song = Song::empty();
+    song.timing_points = vec![TimingPoint {
+        tick: 7680, micros_per_quarter: 600_000, time_sig_num: 3, time_sig_den: 4,
+    }].into();
+    let mut group = None;
+    for _ in 0..2 {
+        let source = song.apply(Change::AddAudioTrack)?.unwrap();
+        let mut segments = Vec::new();
+        for (pass, start, end) in [(1, 3860, 7790), (2, 7700, 10240)] {
+            let track = if pass == 1 { source } else { song.apply(Change::AddAudioTrack)?.unwrap() };
+            let clip = song.apply(Change::AddAudioClip { track, clip: AudioClip {
+                file: format!("test-{source}-{pass}.wav"), start: 3840, start_remainder: 1122,
+                sample_rate: 48000, offset: 17, frames: 174997, source_frames: 192000, ..Default::default()
+            }})?.unwrap();
+            song.layout.takes.push(Layer { batch: "a".repeat(32), source, pass, clip });
+            segments.push(TakeSegment { clip, start, end });
+        }
+        let track = song.apply(Change::AddAudioTrack)?.unwrap();
+        song.clone().comp_clips(&segments, |c| song.apply(c).map(Option::unwrap_or_default), track)?;
+        let stamp = comp_stamp(&song, track, &segments)?;
+        song.layout.comps.push(Comp { track, group: *group.get_or_insert(track), segments, stamp });
+    }
+    song.validate()?;
+    let edit = |before: &Song, action, first, last, dest| -> Result<Song> {
+        let mut draft = before.clone();
+        let copies = bar_edit::edit(&mut draft, action, first, last, dest)?;
+        remap_takes(before, &mut draft, &copies)?;
+        draft.validate()?;
+        Ok(draft)
+    };
+    let inserted = edit(&song, Insert, 1, 1, None)?;
+    assert_eq!(inserted.layout.comps[0].segments[0].start, 7700);
+    assert_eq!(edit(&inserted, Delete, 1, 1, None)?.layout, song.layout);
+    let moved = edit(&song, Move, 2, 3, Some(1))?;
+    assert_eq!(moved.layout.comps[0].segments[0].start, 20);
+    assert_ne!(moved.layout.comps[0].stamp, song.layout.comps[0].stamp);
+    let copied = edit(&song, Copy, 2, 3, Some(1))?;
+    assert_eq!((copied.layout.comps.len(), copied.layout.takes.len()), (4, 8));
+    assert_ne!(copied.layout.takes[0].batch, copied.layout.takes[4].batch);
+    assert_ne!(copied.layout.comps[2].group, group.unwrap());
+    for plan in &copied.layout.comps {
+        assert_eq!(plan.stamp, comp_stamp(&copied, plan.track, &plan.segments)?);
+        check_comp(&copied, plan)?;
+        let batch = if Some(plan.group) == group { &copied.layout.takes[..4] } else { &copied.layout.takes[4..] };
+        assert!(plan.segments.iter().all(|s| batch.iter().any(|l| l.clip == s.clip)));
+    }
+    assert!(edit(&song, Copy, 2, 2, Some(1)).is_err());
+    assert!(edit(&song, Delete, 2, 3, None).is_err());
+    let mut partial = song.clone();
+    partial.tracks[0].audio_clips[0].start += 1;
+    assert!(remap_takes(&song, &mut partial, &BTreeMap::new()).is_err());
+    let mut retimed = song.clone();
+    retimed.timing_points = Default::default();
+    assert!(edit(&retimed, Insert, 1, 1, None).is_err());
+    song.tracks[0].audio_clips[0].gain_centidb = -300;
+    assert!(edit(&song, Insert, 1, 1, None).is_err());
+    Ok(())
 }

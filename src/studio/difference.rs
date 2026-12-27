@@ -108,6 +108,8 @@ fn fingerprint(files: &[PathBuf], stop: &Receiver<()>) -> Result<[u8; 32]> {
 
 #[derive(Serialize, Deserialize)]
 struct Side {
+    #[serde(default)]
+    team_review:Option<bool>,
     mix: Option<(Vec<analysis::MixAnalysisRequest>, Option<String>, analysis::Calibration)>,
     song: Song,
     assets: PathBuf,
@@ -172,6 +174,22 @@ impl Side {
                 },
             );
             if plan.tracks.is_empty() {
+                if let Some(listen)=self.team_review{
+                    let mut readings=vec![];
+                    let mut audio=vec![];
+                    for w in windows{
+                        let (data,pcm)=measure(&self.song,w)?;
+                        let levels=&data.audio;
+                        readings.push(serde_json::json!({"first_bar":w.first_bar,"last_bar":w.last_bar,
+                            "true_peak_dbtp":levels.true_peak_dbtp,"integrated_lufs":levels.integrated_lufs,
+                            "rms_dbfs":levels.rms_dbfs,"clipped_samples":levels.clipped_samples,"band_rms_dbfs":levels.band_rms_dbfs}));
+                        if listen{
+                            audio.push(serde_json::json!({"first_bar":w.first_bar,"last_bar":w.last_bar,
+                                "wav_base64":data.team_excerpt(&pcm)}));
+                        }
+                    }
+                    return Ok(serde_json::to_vec(&serde_json::json!({"windows":readings,"review_audio":listen.then_some(audio)}))?);
+                }
                 if windows.len()==1 {return Ok(serde_json::to_vec(&measure(&self.song,windows[0])?.0)?);}
                 let mut readings=Vec::new();
                 for window in windows {
@@ -329,12 +347,23 @@ impl MixJob {
         version: Option<String>,
         plan: analysis::Calibration,
     ) -> Result<Self> {
+        Self::launch(wb,song,windows,projection,version,plan,None)
+    }
+
+    pub(in crate::studio) fn start_team(wb:&Workbench,song:Song,windows:Vec<analysis::MixAnalysisRequest>,
+        projection:Option<String>,version:Option<String>,listen:bool)->Result<Self>{
+        Self::launch(wb,song,windows,projection,version,Default::default(),Some(listen))
+    }
+
+    fn launch(wb:&Workbench,song:Song,windows:Vec<analysis::MixAnalysisRequest>,projection:Option<String>,
+        version:Option<String>,plan:analysis::Calibration,team_review:Option<bool>)->Result<Self>{
         wb.engine.require_plugins(&song)?;
         let range = mix_range(&song, &windows, !plan.tracks.is_empty())?;
         let review = wb.review_id()?;
         let assets = wb.path.with_extension("barstride-audio");
         let files = dependencies([&song], &assets, &wb.engine.factory_folder);
         let side = serde_json::to_vec(&Side {
+            team_review,
             song,
             assets: assets.clone(),
             range,
@@ -489,12 +518,14 @@ fn run_pair(
         && [&request.original, &request.candidate].iter()
             .all(|song| song.tracks.len() <= 8 && can_parallelize(song));
     let first = Worker::start(Side {
+        team_review:None,
         mix: None,
         song: request.original,
         assets: request.assets.clone(),
         range: request.range.clone(),
     })?;
     let second = Side {
+        team_review:None,
         mix: None,
         song: request.candidate,
         assets: request.assets,

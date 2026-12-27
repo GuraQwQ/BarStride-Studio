@@ -11,6 +11,10 @@
   let stereo = $state(false);
   let monitor = $state<TrackInput['monitor']>('off');
   let armed = $state(true);
+  let cue = $state(0);
+  let cueDb = $state(0);
+  const outs=$derived(snapshot.audioDevices?.active?.output_channels ?? []);
+  const pairs=$derived(Array.from({length:Math.max(0,Math.floor(outs.length/2)-1)},(_,i)=>2+i*2));
   const inputs = $derived(snapshot.trackInputs);
   const route = $derived(inputs.find(r => r.track === track));
   const key = $derived(JSON.stringify([track, route]));
@@ -21,6 +25,8 @@
       stereo = route?.stereo ?? false;
       monitor = route?.monitor ?? 'off';
       armed = route?.armed ?? true;
+      cue=route?.cue_output ?? 0;
+      cueDb=(route?.cue_db ?? 0)/10;
     });
   });
   const armedCount = $derived(inputs.filter(r=>r.armed).length);
@@ -63,7 +69,7 @@
   }
   function apply(remove=false) {
     const plan = inputs.filter(r=>r.track!==track);
-    if (!remove) plan.push({track, channel:channel-1, stereo, armed, monitor});
+    if (!remove) plan.push({track, channel:channel-1, stereo, armed, monitor, cue_output:cue||null,cue_db:Math.round(cueDb*10)});
     void onAct({kind:'set_track_inputs', inputs:plan});
   }
   function capture(looping:boolean) {
@@ -74,18 +80,26 @@
 <details class="record-panel" bind:open={expanded}>
   <summary>录音输入与选段 · {armedCount} 轨待命</summary>
   <fieldset disabled={blocked}>
-    <label>输入序号<input type="number" min="1" max="32" step={stereo ? 2 : 1} bind:value={channel}/></label>
+    <label>输入序号<input type="number" min="1" max="64" step={stereo ? 2 : 1} bind:value={channel}/></label>
     <label><input type="checkbox" bind:checked={stereo}/>立体声对</label>
     <label><input type="checkbox" bind:checked={armed}/>待命</label>
     <label>软件监听<select bind:value={monitor}>
       <option value="off">关闭</option><option value="auto">待命时</option><option value="in">常开</option>
     </select></label>
-    <button disabled={!Number.isInteger(channel)||channel<1||channel>32||(stereo&&channel%2===0)} onclick={()=>apply()}>应用到当前轨</button>
+    {#if monitor!=='off'}
+      <label>输入直监听输出<select bind:value={cue}>
+        <option value={0}>跟随主混音</option>
+        {#each pairs as out}<option value={out}>独立返听 · {outs[out]+1} + {outs[out+1]+1}</option>{/each}
+      </select></label>
+      {#if cue}<label>返听增益 dB<input type="number" step="0.1" min="-96" max="6" bind:value={cueDb}/></label>
+      {:else if !pairs.length}<small>在音频设置中启用至少两对输出，可独立监听输入。</small>{/if}
+    {/if}
+    <button disabled={!Number.isInteger(channel)||channel<1||channel>64||!Number.isFinite(cueDb)||cueDb< -96||cueDb>6||(stereo&&channel%2===0)} onclick={()=>apply()}>应用到当前轨</button>
     {#if route}<button onclick={()=>apply(true)}>断开当前轨</button>{/if}
     {#if inputs.length}<button onclick={()=>void onAct({kind:'set_track_inputs',inputs:[]})}>全部断开</button>{/if}
-    <small>按设备设置中已启用通道的顺序编号。耳机监听可避免扬声器回授。切换音频设备或重开后请重新绑定。</small>
+    <small>按设备设置中已启用通道的顺序编号。耳机监听可避免扬声器回授。切换设备前请断开录音路由。</small>
     {#each inputs as r}
-      <span>#{r.track} · 输入 {r.channel+1}{r.stereo ? ' + '+(r.channel+2) : ''} · {r.armed ? '待命' : '未待命'} · {r.monitor}</span>
+      <span>#{r.track} · 输入 {r.channel+1}{r.stereo ? ' + '+(r.channel+2) : ''} · {r.armed ? '待命' : '未待命'} · {r.monitor} {r.cue_output ? ' · '+((outs[r.cue_output]??r.cue_output)+1)+' + '+((outs[r.cue_output+1]??(r.cue_output+1))+1)+' · '+(r.cue_db??0)/10+' dB':''}</span>
     {/each}
   </fieldset>
   <fieldset disabled={blocked || !armedCount}>

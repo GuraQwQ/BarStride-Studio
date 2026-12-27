@@ -14,9 +14,9 @@ juce::Array<juce::var> indices(const juce::BigInteger& bits)
     return result;
 }
 
-bool readChannels(const juce::var& values, int limit, juce::BigInteger& channels, int maximum = 2)
+bool readChannels(const juce::var& values, int limit, juce::BigInteger& channels)
 {
-    if (!values.isArray() || values.size() > maximum)
+    if (!values.isArray() || values.size() > maxChannelCount)
         return false;
     int previous = -1;
     for (const auto& value : *values.getArray())
@@ -55,13 +55,11 @@ juce::var capabilities(juce::AudioIODevice* device)
 
 juce::String route(te::DeviceManager& devices, const Setup& setup)
 {
-    // JUCE 将选中的物理通道按索引压紧，Tracktion 的逻辑起点始终是第一个回调通道。
     const bool input = !setup.inputChannels.isZero();
-    devices.setDeviceOutChannelStereo(0, setup.outputChannels.countNumberOfSetBits() == 2);
-    devices.setDeviceInChannelStereo(0, setup.inputChannels.countNumberOfSetBits() == 2);
     devices.rescanWaveDeviceList();
     devices.dispatchPendingUpdates();
-    if (devices.getNumWaveOutDevices() == 0 || (input && devices.getNumWaveInDevices() == 0))
+    if (devices.getNumWaveOutDevices() == 0 || (input && devices.getNumWaveInDevices() == 0)
+        || devices.getNumWaveOutDevices() != (setup.outputChannels.countNumberOfSetBits() + 1) / 2)
         return juce::String::fromUTF8("无法建立通道映射");
     devices.getWaveOutDevice(0)->setEnabled(true);
     devices.dispatchPendingUpdates();
@@ -144,10 +142,11 @@ juce::String select(Session& session, juce::AudioIODeviceType* type,
         limits = capabilities(device);
         if (!operation)
             return {};
-        if (!readChannels(config["input_channels"], device->getInputChannelNames().size(), setup.inputChannels, 32)
+        if (!readChannels(config["input_channels"], device->getInputChannelNames().size(), setup.inputChannels)
             || !readChannels(config["output_channels"], device->getOutputChannelNames().size(), setup.outputChannels)
+            || (setup.outputChannels.countNumberOfSetBits() > 1 && setup.outputChannels.countNumberOfSetBits() % 2 != 0)
             || setup.outputChannels.isZero() || (setup.inputDeviceName.isEmpty() != setup.inputChannels.isZero()))
-            return juce::String::fromUTF8("输入支持 1–32 个通道，输出支持 1–2 个通道，请按升序选择");
+            return juce::String::fromUTF8("输入最多 64 路，输出可选单声道或最多 32 对，请按升序选择");
         setup.sampleRate = static_cast<double>(config["sample_rate"]);
         setup.bufferSize = static_cast<int>(config["buffer_size"]);
         if ((setup.sampleRate && !device->getAvailableSampleRates().contains(setup.sampleRate)

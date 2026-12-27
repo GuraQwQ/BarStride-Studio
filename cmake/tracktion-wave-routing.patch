@@ -1,0 +1,9 @@
+--- a/modules/tracktion_engine/audio_files/tracktion_AudioFileCache.cpp
++++ b/modules/tracktion_engine/audio_files/tracktion_AudioFileCache.cpp
+@@ -911,4 +911,5 @@
+     // This may need to deal with the generic surround case if destBuffer number of channels > channelsToUse.size()
+-    if (cache.engine.getEngineBehaviour().isDescriptionOfWaveDevicesSupported())
++    // 自定义设备映射只分配物理端口，仍按原有规则将单声道素材复制到左右声道。
++    if ((numDestChans > 2 || sourceBufferChannels.size() > 2) && cache.engine.getEngineBehaviour().isDescriptionOfWaveDevicesSupported())
+     {
+         static constexpr int maxNumChannels = 32;

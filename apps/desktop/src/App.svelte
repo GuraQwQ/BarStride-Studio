@@ -116,6 +116,22 @@
   function slotKey(p: Snapshot['skippedPlugins'][number]) {
     return JSON.stringify([snapshot?.project.path,snapshot?.project.revision,p.track,p.slot,p.path]);
   }
+  let liveSlots=$state.raw<{track:number;slot:number;status:string}[]>([]);
+  let checkingSlots=false;
+  const slotFault=$derived(liveSlots.some(p=>!['active','starting'].includes(p.status)));
+  async function refreshSlots(){
+    if(checkingSlots || projectSwitching || !snapshot?.isolatedSlots.length){
+      if(!snapshot?.isolatedSlots.length)liveSlots=[];
+      return;
+    }
+    const stamp=mutation;
+    checkingSlots=true;
+    try{
+      const rows=await invoke<typeof liveSlots>('studio_isolated_status');
+      if(stamp===mutation)liveSlots=rows;
+    }catch(cause){error=String(cause);}
+    finally{checkingSlots=false;}
+  }
   const selectedSlots=$derived(snapshot?.skippedPlugins.filter(p=>p.slot!==0 && isolatedSlots.includes(slotKey(p))) ?? []);
   function probeSelected() {
     if(!snapshot || selectedSlots.length<2 || selectedSlots.length>4) return;
@@ -951,6 +967,7 @@
         || ['running','cancelling'].includes(snapshot?.longAnalysis?.state??'') || snapshot?.probe?.state==='running'
         || snapshot?.separation?.state === 'running' || snapshot?.exportJob?.running || snapshot?.hummingProcessing || snapshot?.stretchProcessing || recording) void refresh();
     }, 150);
+    const slotTimer=setInterval(()=>{if(snapshot?.isolatedSlots.length || liveSlots.length)void refreshSlots()},750);
     const idle = setInterval(() => { if (!transport.playing && !transport.countingIn && !transport.instrumentPreviewPlaying) void refreshTransport(); }, 600);
     window.addEventListener('keydown', computerKeyDown, true);
     window.addEventListener('keyup', computerKeyUp, true);
@@ -970,6 +987,7 @@
       clearInterval(playing);
       clearInterval(conversation);
       clearInterval(idle);
+      clearInterval(slotTimer);
       clearTimeout(markTimer);
       pendingMix = null;
       clearTimeout(mixTimer);
@@ -1777,7 +1795,15 @@
   <dialog id="safe-plugins" class="studio-dialog" aria-label="恢复插件">
     <form method="dialog"><button>关闭</button></form>
     <h2>安全模式 · 已跳过的 VST3</h2>
-    <p>请先保存。恢复会在当前进程实际加载插件，故障插件可能导致程序退出。</p>
+    <p>普通恢复在宿主内加载插件。隔离恢复只对本次会话有效，适用于无侧链及参数自动化的立体声效果器。</p>
+    {#each snapshot?.isolatedSlots ?? [] as plugin}
+      {@const report=liveSlots.find(p=>p.track===plugin.track && p.slot===plugin.slot) ?? snapshot?.pluginInfo.find(p=>p.track===plugin.track && p.slot===plugin.slot)?.isolation}
+      <p>#{plugin.track} · {plugin.slot} · {report?.status ?? '—'}
+        <button disabled={busy || recording || transport.playing} onclick={()=>void act({kind:'skip_isolated_plugin',track:plugin.track,slot:plugin.slot})}>停止隔离并跳过</button>
+        <button disabled={busy || recording || transport.playing} onclick={()=>void act({kind:'restore_plugin',track:plugin.track,slot:plugin.slot,isolate:true})}>重启隔离进程</button>
+        <button disabled={busy || recording || transport.playing} onclick={()=>void act({kind:'restore_plugin',track:plugin.track,slot:plugin.slot})}>切回宿主加载</button>
+      </p>
+    {/each}
     {#if snapshot?.interruptedLoad}
       <p>上次插件加载中断。可逐槽确认恢复，或排除故障后再允许下次启动尝试全部插件。</p>
       <button disabled={busy || recording} onclick={()=>void act({kind:'retry_plugin_startup'})}>下次重开尝试正常加载</button>
@@ -1838,7 +1864,8 @@
         <button disabled={busy || recording || snapshot?.probe?.state==='running'}
           onclick={() => snapshot && void act({kind:'probe_playback',start:0,audible:true,bridge:true,bypass:{...plugin,revision:snapshot.project.revision}})}>仅本次旁通此效果</button>
       {/if}
-      <button disabled={busy || recording} onclick={() => void act({kind:'restore_plugin', track:plugin.track, slot:plugin.slot})}>恢复轨道 #{plugin.track} · 槽 #{plugin.slot}</button> {plugin.path}</p>
+      {#if plugin.slot!==0}<button disabled={busy || recording || transport.playing} onclick={()=>void act({kind:'restore_plugin',track:plugin.track,slot:plugin.slot,isolate:true})}>隔离恢复</button>{/if}
+      <button disabled={busy || recording || transport.playing} onclick={() => void act({kind:'restore_plugin', track:plugin.track, slot:plugin.slot})}>恢复轨道 #{plugin.track} · 槽 #{plugin.slot}</button> {plugin.path}</p>
     {:else}<p>本工程没有跳过的插件。</p>{/each}
     {#if snapshot?.probe?.state==='running' && (snapshot.probe.audible || snapshot.probe.bridge)}
       <button onclick={()=>void act({kind:'cancel_probe'})}>停止隔离试听</button>
@@ -1848,7 +1875,7 @@
   <footer class="statusbar" role="status" title={snapshot?.saveError || snapshot?.hummingError || snapshot?.syncError || undefined}>
     {#if snapshot}
       {#if snapshot.automationWrite}
-        <span>写入 #{snapshot.automationWrite.track} · {snapshot.automationWrite.mode}</span>
+        <span title={snapshot.automationWrite.targets.map(g=>'#'+g.track+' '+g.target.kind+' '+g.mode).join(' / ')}>写入 · {snapshot.automationWrite.targets.length} 个参数</span>
         <button disabled={busy} onclick={() => void act({kind:'finish_automation',cancel:false})}>结束写入</button>
         <button disabled={busy} onclick={() => void act({kind:'finish_automation',cancel:true})}>取消写入</button>
       {/if}
@@ -1856,7 +1883,7 @@
         <button onclick={()=>void act({kind:'cancel_probe'})}>停止隔离试听</button>
       {/if}
       {#if snapshot.safePlugins}
-        <button onclick={() => document.querySelector<HTMLDialogElement>('#safe-plugins')?.showModal()}>安全模式 · 跳过 {snapshot.skippedPlugins.length}</button>
+        <button onclick={() => {void refreshSlots();document.querySelector<HTMLDialogElement>('#safe-plugins')?.showModal()}}>安全模式 · 跳过 {snapshot.skippedPlugins.length}{slotFault?' · 隔离异常，请检查干声回退':''}</button>
       {/if}
       <button class="plain follow-switch" aria-pressed={preferences.followAgent}
         onclick={() => updatePreferences({ ...preferences, followAgent: !preferences.followAgent })}>跟随 Agent</button>

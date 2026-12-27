@@ -266,11 +266,11 @@ export interface Conversation {
     batch_size:number|null;render_budget:number|null;group_count:number;review_selection:{connection:string|null;model:string|null}|null;
     id: string; revision:number; status: 'running' | 'paused' | 'ready' | 'staged' | 'goal' | 'cancelled'; error: string | null;
     selection:{connection:string|null;model:string|null}; can_restore:boolean; cost_budget_usd:number|null;
-    prompt: string; palette?:string; distinct_instruments?:boolean; first_bar:number; last_bar:number; tokens_used:number; token_budget:number;
+    prompt: string; review_audio:boolean; palette?:string; distinct_instruments?:boolean; first_bar:number; last_bar:number; tokens_used:number; token_budget:number;
     cost_unknown:number; cost_usd:number|null; known_cost_usd:number; renders:number;
-    parts: (import('./agent/controls').TeamPart & {group:number;instrument?:string|null;points:number|null;summary:string|null; notes:number|null; db:number|null})[];
+    parts: (import('./agent/controls').TeamPart & {group:number;instrument?:string|null;points:number|null;summary:string|null; notes:number|null; db:number|null; pan:number|null})[];
     review: {summary:string; revise:boolean;targets:number[]} | null;
-    meter: {controllers?:{task:number;track:number;controller:string;instrument:string|null;declared:boolean|null}[];overlaps?:{interval?:number;together?:boolean;in_review_window?:boolean;bar:number;overlap_ticks:number;first:{track:number;pitch:number};second:{track:number;pitch:number}}[];windows:{first_bar:number;last_bar:number;true_peak_dbtp:number|null;integrated_lufs:number|null}[]; first_bar:number; last_bar:number; track_gains:{track:number;before_db:number;after_db:number;delta_db:number}[]; true_peak_dbtp:number|null; integrated_lufs:number|null} | null;
+    meter: {audio_delivered?:boolean; delivered_windows?:string[]; audio_reason?:string; controllers?:{task:number;track:number;controller:string;instrument:string|null;declared:boolean|null}[];overlaps?:{interval?:number;together?:boolean;in_review_window?:boolean;bar:number;overlap_ticks:number;first:{track:number;pitch:number};second:{track:number;pitch:number}}[];windows:{first_bar:number;last_bar:number;true_peak_dbtp:number|null;integrated_lufs:number|null}[]; first_bar:number; last_bar:number; track_gains:{track:number;before_db:number;after_db:number;delta_db:number;before_pan?:number;after_pan?:number;delta_pan?:number}[]; true_peak_dbtp:number|null; integrated_lufs:number|null} | null;
   } | null;
   goal?: AgentGoal | null;
   past_goals?: AgentGoal[];
@@ -310,6 +310,7 @@ export interface Conversations {
 
 type PluginBus = { port: number; name: string; channels: number; enabled: boolean };
 export type PluginInfo = {
+  isolation?:{status:string;wet_frames:number;dry_frames:number;worker_ready:number};
   track: number; slot: number; class_uid: string | null; pendingMigration: boolean; missing: boolean; name?: string; unavailableParameters: number[];
   inputs: PluginBus[]; outputs: PluginBus[]; latencySamples: number; tailSeconds: number;
 };
@@ -330,7 +331,7 @@ export type RenderSpec = {
 };
 
 type PatternData = Pick<Clip, 'notes' | 'midiControls' | 'expression'> & {packed?:number[]};
-export type TrackInput = {track:number; channel:number; stereo:boolean; armed:boolean; monitor:'off'|'auto'|'in'};
+export type TrackInput = {track:number; channel:number; stereo:boolean; armed:boolean; monitor:'off'|'auto'|'in'; cue_output?:number|null; cue_db?:number};
 export type TakeSegment = {clip:number; start:number; end:number};
 export type Layout = {
   tags?:Record<string,string[]>;
@@ -341,12 +342,13 @@ export type Layout = {
   comps:{track:number; group:number; segments:TakeSegment[]; stamp:string}[];
 };
 export interface Snapshot {
-  automationWrite: {track:number; target:ParamTarget; mode:'touch'|'latch'} | null;
+  automationWrite: {track:number; target:ParamTarget; mode:'touch'|'latch'; failed:boolean; targets:{track:number;target:ParamTarget;mode:'touch'|'latch'}[]} | null;
   interruptedLoad:boolean;
   trackInputs:TrackInput[];
   bankActive:boolean;
   punchEnd:number|null;
   safePlugins: boolean;
+  isolatedSlots: {track:number;slot:number}[];
   skippedPlugins: {track:number; slot:number; path:string}[];
   agentPreview?: { token: string; track: number; group: number; title: string; clip: Clip | null; edits: CandidateEdit[] };
   patternTable?: { token: number; base: number; items: Record<string, PatternData | null> };
@@ -531,10 +533,12 @@ export type StudioAction =
   | { kind: 'clone_track'; track: number }
   | { kind:'add_instrument_track'; profile:string }
   | { kind:'propose_orchestration'; style:string; directions:{title:string;parts:{track:number;role:string;instrument:string}[]}[] }
+  | { kind:'set_note_expressions'; clip:number; edits:{note:number;expression:NonNullable<Clip['expression']>[number]|null}[] }
   | { kind:'set_note_expression'; clip:number; note:number; expression:NonNullable<Clip['expression']>[number] | null }
   | { kind: 'apply_template'; template: StudioTemplate }
   | { kind: 'set_audio_warp'; clip: number; markers: [number,number][] }
-  | { kind: 'restore_plugin'; track:number; slot:number }
+  | { kind:'skip_isolated_plugin';track:number;slot:number }
+  | { kind: 'restore_plugin'; track:number; slot:number; isolate?:boolean }
   | { kind: 'bounce_track'; track: number; spec: RenderSpec }
   | { kind: 'set_audio_stretch'; clip: number; beats?: number; semitones: number }
   | { kind: 'clean_stretch_cache' | 'clean_project_assets' }

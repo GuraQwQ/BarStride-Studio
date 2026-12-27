@@ -190,6 +190,11 @@ fn studio_snapshot(pattern_base: Option<u64>) -> Result<Value, String> {
 }
 
 #[tauri::command]
+fn studio_isolated_status()->Result<Vec<Value>,String>{
+    with_session(|s|Ok(s.isolated_status()))
+}
+
+#[tauri::command]
 fn studio_activity() -> Result<Value, String> {
     with_session(|session| {
         session.poll();
@@ -488,6 +493,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             studio_choose_project,
             studio_switch_project,
             studio_activity,
+            studio_isolated_status,
             studio_transport,
             studio_analyze_section_harmony,
             studio_audio_waveform,
