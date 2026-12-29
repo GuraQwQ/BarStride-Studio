@@ -867,6 +867,8 @@ pub struct Pattern {
     pub id: u32,
     pub length: u32,
     pub notes: Vec<Note>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_grid: Option<super::agent_tools::sequencer::GridBinding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub midi_controls: Vec<MidiControlEvent>,
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
@@ -1177,6 +1179,8 @@ pub struct NoteEdit {
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Change {
+    EditRange { edit: super::arrangement_edit::RangeEdit },
+    SetStepGrid { clip: u32, grid: super::agent_tools::sequencer::StepGrid },
     Batch {
         changes: Vec<Change>,
     },
@@ -1853,10 +1857,16 @@ impl Song {
                 let mut pattern = self.pattern(clip).clone();
                 pattern.id = self.allocate()?;
                 let mut expression=std::mem::take(&mut pattern.expression);
+                let mut remap = BTreeMap::new();
                 for note in &mut pattern.notes {
                     let curve=expression.remove(&note.id);
+                    let old = note.id;
                     note.id=self.allocate()?;
+                    if pattern.step_grid.is_some() { remap.insert(old, note.id); }
                     if let Some(curve)=curve {pattern.expression.insert(note.id,curve);}
+                }
+                if let Some(binding) = &mut pattern.step_grid {
+                    for id in &mut binding.ids { *id = remap.get(id).copied().unwrap_or(0); }
                 }
                 let copy = pattern.id;
                 patterns.insert(clip.pattern, copy);
@@ -1937,7 +1947,7 @@ impl Song {
         let mut seen = std::collections::HashSet::new();
         controls.retain(|e| e.controller.ordered() || seen.insert((e.tick, e.controller)));
         controls.reverse();
-        self.patterns.push(Arc::new(Pattern { id: pattern, length, notes, midi_controls: controls, expression:Default::default() }));
+        self.patterns.push(Arc::new(Pattern { id: pattern, length, notes, step_grid: None, midi_controls: controls, expression:Default::default() }));
         self.track_mut(track)?.clips.push(Clip { id: clip, start, pattern });
         Ok(clip)
     }
@@ -1951,6 +1961,8 @@ impl Song {
 
     pub fn apply(&mut self, edit: Change) -> Result<Option<u32>> {
         match edit {
+            Change::EditRange { edit } => { edit.apply(self)?; Ok(None) }
+            Change::SetStepGrid { clip, grid } => { grid.write(self, clip)?; Ok(None) }
             Change::Batch { changes } => {
                 ensure(!changes.is_empty(), "改动组为空")?;
                 let mut draft = self.clone();
@@ -2240,6 +2252,7 @@ impl Song {
                     id: pattern,
                     length,
                     notes: Vec::new(),
+                    step_grid: None,
                     midi_controls: Vec::new(),
                     expression: Default::default(),
                 }));
@@ -2827,6 +2840,7 @@ impl Song {
                 "无效的 MIDI 控制点",
             )?;
             super::mpe::check(pattern)?;
+            if let Some(binding) = &pattern.step_grid { binding.validate(self.next_id)?; }
             let ordered=pattern.notes.windows(2).all(|w|w[0].id<w[1].id);
             let mut note_ids = HashSet::new();
             for n in &pattern.notes {

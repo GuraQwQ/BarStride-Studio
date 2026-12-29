@@ -32,6 +32,8 @@ Press **Ctrl+,** and choose **English** in the first language menu. Select **Res
 
 ## From composition to delivery
 
+The source build adds a step grid, MIDI transforms, recorded vocal melismas, cross-track range edits, parallel returns, independent cue mixes, isolated automation, local media previews, video cuts and a render queue. Customize shortcuts, toolbar actions and side panel placement. [See the workflow guide](docs/cli.md#step-patterns-and-edits).
+
 In the source build, reuse reviewed phrases, align recorded syllables to a guide and rework a passage in a staged candidate. [See the CLI workflow](docs/cli.md#lead-sheets-continuous-vocals-and-local-review) for vocal production and optional local video delivery.
 
 | Workflow | What you can do |

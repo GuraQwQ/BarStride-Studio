@@ -222,7 +222,7 @@ pub(super) fn edit(
         )?;
     }
     for item in &mut song.automation_clips {
-        item.remap(|start, end| {
+        item.remap(|_,start, end| {
             let mut positions = Vec::new();
             for span in &spans {
                 if span.overlap(start, end + 1).is_none() {
@@ -239,13 +239,6 @@ pub(super) fn edit(
         })?;
     }
     let mut seen = HashSet::new();
-    let id = |song: &mut Song, seen: &mut HashSet<u32>, span: &Span, old: u32| {
-        if span.copy || !seen.insert(old) {
-            song.allocate()
-        } else {
-            Ok(old)
-        }
-    };
     for section in std::mem::take(&mut song.sections) {
         let (from, to) = section.bar_range();
         let r = map.bars(from, to);
@@ -284,9 +277,87 @@ pub(super) fn edit(
             }
         }
     }
+    project_tracks(song, map, spans, seen, None)
+}
+
+fn id(song: &mut Song, seen: &mut HashSet<u32>, span: &Span, old: u32)->Result<u32> {
+        if span.copy || !seen.insert(old) {
+            song.allocate()
+        } else {
+            Ok(old)
+        }
+    }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all="snake_case")]
+pub enum RangeMode { Split, Erase, Insert, RippleDelete, Duplicate }
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RangeEdit {
+    pub tracks: Vec<u32>,
+    pub start:u32,
+    pub end:u32,
+    pub mode:RangeMode,
+}
+
+impl RangeEdit {
+    pub(crate) fn apply(&self,song:&mut Song)->Result<()> {
+        use RangeMode::*;
+        let map=song.timing();
+        let (a,b,limit)=(self.start,self.end,map.end_tick());
+        ensure(a<b && b<=limit && (1..=128).contains(&self.tracks.len()),"请选择 1–128 轨和有效的区间")?;
+        let tracks: HashSet<_>=self.tracks.iter().copied().collect();
+        ensure(tracks.len()==self.tracks.len(),"区间编辑轨道重复")?;
+        let before=song.clone();
+        for id in &tracks {
+            let t=song.tracks.iter().find(|t|t.id==*id).ok_or("区间编辑缺少轨道")?;
+            ensure(t.frozen.is_none() && !t.clips.iter().any(|c|song.clip_agent_locked(c.id))
+                && !t.audio_clips.iter().any(|c|song.clip_agent_locked(c.id)),"请排除冻结或受保护的轨道")?;
+            if matches!(self.mode,Insert|RippleDelete|Duplicate)
+                && map.points.iter().any(|p|p.tick>a) && !t.audio_clips.is_empty() {
+                return Err("跨变速点移动录音请使用全轨小节重排".into());
+            }
+        }
+        let mut spans=Vec::new();
+        let mut add=|source:Range<u32>,at:u32,copy:bool| {
+            if !source.is_empty(){spans.push(Span{source,at,copy});}
+        };
+        add(0..a,0,false);
+        if matches!(self.mode,Split|Duplicate){add(a..b,a,false);}
+        if self.mode==Duplicate {add(a..b,b,true);}
+        match self.mode {
+            Insert=>add(a..limit,b,false),
+            RippleDelete=>add(b..limit,a,false),
+            Duplicate=>add(b..limit,b.checked_add(b-a).ok_or("复制超出时间轴")?,false),
+            _=>add(b..limit,b,false),
+        }
+        if self.mode!=Split {
+            for item in &mut song.automation_clips {
+                item.remap(|track,start,end|{
+                    if !tracks.contains(&track){return Ok(vec![start]);}
+                    let mut moved=Vec::new();
+                    for span in &spans {
+                        if span.overlap(start,end+1).is_none(){continue;}
+                        ensure(span.source.start<=start && end<span.source.end,"区间切过联动自动化，请先解除关联")?;
+                        moved.push(span.map(start));
+                    }
+                    Ok(moved)
+                })?;
+            }
+        }
+        project_tracks(song,map,spans,HashSet::new(),Some((&tracks,&before,self.mode)))?;
+        song.validate()
+    }
+}
+
+fn project_tracks(song:&mut Song,map:TimeMap,spans:Vec<Span>,mut seen:HashSet<u32>,
+    scope:Option<(&HashSet<u32>,&Song,RangeMode)>)->Result<BTreeMap<u32,u32>> {
+    let mut pieces=BTreeMap::new();
     let mut locks = Vec::new();
     let mut copies = BTreeMap::new();
     for index in 0..song.tracks.len() {
+        if scope.is_some_and(|(ids,_,_)|!ids.contains(&song.tracks[index].id)){continue;}
         let mut track = song.tracks[index].clone();
         let mut controls: Vec<_> = track
             .clips
@@ -322,6 +393,7 @@ pub(super) fn edit(
                 if r.len() != pattern.length as usize {
                     let mut p = pattern.clone();
                     p.id = song.allocate()?;
+                    p.step_grid = None;
                     p.length = r.len() as u32;
                     p.notes
                         .retain(|n| n.start < r.end && n.start + n.length > r.start);
@@ -367,7 +439,7 @@ pub(super) fn edit(
                 let Some(part) = s.overlap(clip.start, finish) else {
                     continue;
                 };
-                if linked {
+                if linked && scope.is_none() {
                     ensure(part.start == clip.start && part.end == finish && clip.start_tick() >= f64::from(s.source.start),
                         "小节切点穿过联动录音或选遍，请保留完整片段")?;
                     kept |= !s.copy;
@@ -382,6 +454,9 @@ pub(super) fn edit(
                 out.trim(part.start, part.end, &map)?;
                 out.id = id(song, &mut seen, s, clip.id)?;
                 out.start = s.map(out.start);
+                if linked && scope.is_some(){
+                    pieces.insert((clip.id,s.at),out.id);
+                }
                 if linked && s.copy {
                     copies.insert(clip.id, out.id);
                 }
@@ -390,8 +465,9 @@ pub(super) fn edit(
                 }
                 track.audio_clips.push(out);
             }
-            ensure(!linked || kept, "小节编辑会移除联动录音或选遍来源，请先调整范围")?;
+            ensure(scope.is_some() || !linked || kept, "小节编辑会移除联动录音或选遍来源，请先调整范围")?;
         }
+        if !scope.is_some_and(|(_,_,mode)|mode==RangeMode::Split) {
         for l in &mut track.automation {
             curve(&map, &spans, &mut l.points, false)?;
         }
@@ -407,9 +483,10 @@ pub(super) fn edit(
                 matches!(l.target, ParamTarget::Mute | ParamTarget::Bypass { .. }),
             )?;
         }
+        }
         song.tracks[index] = track;
         // 控制器按通道延续。即使整片段移动，也要追查上一个片段的末值。
-        if !controls.is_empty() {
+        if !controls.is_empty() && !scope.is_some_and(|(_,_,mode)|mode==RangeMode::Split) {
             let track_id = song.tracks[index].id;
             let mut active = std::collections::HashMap::new();
             let mut prior_end = 0;
@@ -495,6 +572,9 @@ pub(super) fn edit(
             song.tracks[index].clips.sort_by_key(|c| c.start);
         }
     }
+    if let Some((tracks,before,_))=scope {
+        remap_ranges(before,song,tracks,&spans,&pieces)?;
+    } else {
     for l in &mut song.master_automation {
         curve(&map, &spans, &mut l.points, false)?;
     }
@@ -510,9 +590,63 @@ pub(super) fn edit(
             matches!(l.target, ParamTarget::Bypass { .. }),
         )?;
     }
+    }
     song.collect_patterns();
     for clip in locks {
         song.set_clip_agent_lock(clip, true)?;
     }
     Ok(copies)
+}
+
+// 来源和合成轨采用同一张切分表。跨越切点的录音分层按原批次和目标区段重新关联。
+fn remap_ranges(before:&Song,song:&mut Song,tracks:&HashSet<u32>,spans:&[Span],
+    pieces:&BTreeMap<(u32,u32),u32>)->Result<()> {
+    use super::{check_comp,comp_stamp,TakeSegment};
+    use sha2::{Sha256,Digest};
+    let selected=|clip|before.audio_clip(clip).is_some_and(|(t,_)|tracks.contains(&t.id));
+    let mut batches=BTreeMap::new();
+    let mut layers=Vec::new();
+    let mut first_spans=BTreeMap::new();
+    for layer in &before.layout.takes {
+        let hit=selected(layer.clip);
+        ensure(*batches.entry(&layer.batch).or_insert(hit)==hit,"请一起选择同批录音的所有输入与遍次")?;
+        if !hit{layers.push(layer.clone());continue;}
+
+        for span in spans {
+            let Some(&clip)=pieces.get(&(layer.clip,span.at)) else {continue};
+            let mut part=layer.clone();
+            part.clip=clip;
+            if *first_spans.entry(&layer.batch).or_insert(span.at)!=span.at {
+                part.batch=super::super::project_assets::hex(&Sha256::digest(format!("{}:{}:{}",part.batch,span.at,before.next_id))[..16]);
+            }
+
+            layers.push(part);
+        }
+    }
+    song.layout.takes=layers;
+    let mut groups=BTreeMap::new();
+    for (i,plan) in before.layout.comps.iter().enumerate() {
+        let hit=tracks.contains(&plan.track);
+        ensure(*groups.entry(plan.group).or_insert(hit)==hit && plan.segments.iter().all(|seg|selected(seg.clip)==hit),
+            "请一起选择联动选遍的来源轨与合成轨")?;
+        if !hit{continue;}
+        ensure(comp_stamp(before,plan.track,&plan.segments)?==plan.stamp,"原选遍已经手改，请先核对来源")?;
+        check_comp(before,plan)?;
+        let mut sections=Vec::new();
+        for span in spans {
+            for seg in &plan.segments {
+                if let Some(r)=span.overlap(seg.start,seg.end) {
+                    let clip=*pieces.get(&(seg.clip,span.at)).ok_or("选遍分段缺少录音来源")?;
+                    sections.push(TakeSegment{clip,start:span.map(r.start),end:span.map(r.end)});
+                }
+            }
+        }
+        let mut next=plan.clone();
+        next.segments=sections;
+        song.track_mut(plan.track)?.audio_clips.sort_by_key(|c|c.start);
+        check_comp(song,&next)?;
+        next.stamp=comp_stamp(song,plan.track,&next.segments)?;
+        song.layout.comps[i]=next;
+    }
+    Ok(())
 }

@@ -42,6 +42,7 @@ struct SlotRequest {
     uid: String,
     state: Option<String>,
     parameters: Vec<[u32; 2]>,
+    lanes: Vec<u32>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -141,10 +142,39 @@ fn worker_executable() -> Result<PathBuf> {
     Ok(exe)
 }
 
+fn slot_automation(song: &Song, track: u32, slot: u32) -> Result<Vec<u32>> {
+    let automation = if track == 0 {
+        &song.master_automation
+    } else {
+        &song.tracks.iter().find(|t| t.id == track).ok_or("未找到目标轨道")?.automation
+    };
+    let mut ids: Vec<_> = automation.iter().filter(|a| a.effect_id.unwrap_or(0) == slot).map(|a| a.parameter).collect();
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+#[test]
+fn isolation_automation_is_scoped_to_the_requested_slot() -> Result<()> {
+    use crate::studio::song::{AutomationLane, Change};
+    let mut song = Song::empty();
+    let track = song.apply(Change::AddTrack)?.unwrap();
+    let lane = |effect_id: Option<u32>, parameter| AutomationLane {
+        instrument: effect_id.is_none(), effect_id, parameter, points: vec![],
+    };
+    song.track_mut(track)?.automation = vec![lane(None, 7), lane(Some(2), 7), lane(None, 3)];
+    song.master_automation = vec![lane(Some(3), 11)];
+    assert_eq!(slot_automation(&song, track, 0)?, [3, 7]);
+    assert_eq!(slot_automation(&song, track, 2)?, [7]);
+    assert_eq!(slot_automation(&song, 0, 3)?, [11]);
+    assert!(slot_automation(&song, track, 3)?.is_empty());
+    Ok(())
+}
+
 fn extract_slot(song: &mut Song, track: u32, slot: u32) -> Result<SlotRequest> {
+    let ids = slot_automation(song, track, slot)?;
     if slot==0 {
         let t=song.track_mut(track)?;
-        ensure(t.frozen.is_none() && !t.automation.iter().any(|v|v.instrument), "请先解除冻结和乐器参数自动化")?;
+        ensure(t.frozen.is_none(), "请先解除乐器冻结")?;
         let path=t.instrument.clone().ok_or("缺少外部乐器")?;
         let uid=t.instrument_uid.clone().filter(|s|!s.is_empty()).ok_or("隔离乐器缺少类标识")?;
         let mut parameters=Vec::new();
@@ -152,13 +182,12 @@ fn extract_slot(song: &mut Song, track: u32, slot: u32) -> Result<SlotRequest> {
             if !p.instrument {return true;}
             parameters.push([p.parameter,p.value]); false
         });
-        return Ok(SlotRequest{ key:String::new(),path,uid,state:t.instrument_state.take(),parameters });
+        return Ok(SlotRequest{ key:String::new(),path,uid,state:t.instrument_state.take(),parameters,lanes:ids });
     }
-    let (effects, params, automation, lanes) = if track == 0 {
+    let (effects, params, lanes) = if track == 0 {
         (
             &mut song.master_effects,
             &mut song.master_parameters,
-            &song.master_automation,
             &song.master_mix_automation,
         )
     } else {
@@ -167,7 +196,6 @@ fn extract_slot(song: &mut Song, track: u32, slot: u32) -> Result<SlotRequest> {
         (
             &mut t.effects,
             &mut t.plugin_parameters,
-            &t.automation,
             &t.mix_automation,
         )
     };
@@ -177,11 +205,10 @@ fn extract_slot(song: &mut Song, track: u32, slot: u32) -> Result<SlotRequest> {
         .ok_or("找不到隔离效果")?;
     ensure(
         fx.sidechain.is_none()
-            && !automation.iter().any(|a| a.effect_id == Some(slot))
             && !lanes
                 .iter()
                 .any(|a| a.target == (ParamTarget::Bypass { effect_id: slot })),
-        "隔离槽暂不支持侧链或实时自动化",
+        "隔离槽暂不支持侧链或旁通自动化",
     )?;
     let crate::studio::song::EffectSource::Vst3 {
         path,
@@ -205,6 +232,7 @@ fn extract_slot(song: &mut Song, track: u32, slot: u32) -> Result<SlotRequest> {
         uid: uid.clone(),
         state: fx.state.take(),
         parameters,
+        lanes: ids,
     })
 }
 
@@ -216,7 +244,7 @@ fn start_slot(
     slot: u32,
     allow_dry: bool,
 ) -> Result<SlotWorker> {
-    req.key = engine.slot_create(track, slot)?;
+    req.key = engine.slot_create(track, slot, &req.lanes)?;
     let mut input = tempfile::tempfile_in(folder)?;
     serde_json::to_writer(&mut input, &Work::Slot(req))?;
     let child = SlotWorker::spawn(folder, &mut input)?;
@@ -232,7 +260,7 @@ fn start_slot(
     while !engine.slot_ready(track,slot)? {
         ensure(!folder.join("stop-slot").is_file(),"已取消隔离槽加载")?;
         let failed=if worker.child.try_wait()?.is_some(){
-            Some("隔离槽加载失败，请核对双声道布局、参数和插件状态")
+            Some("隔离槽加载失败，请核对单声道或双声道布局、可自动化参数和插件状态")
         } else if start.elapsed()>=Duration::from_secs(15){
             worker.child.kill()?;
             worker.child.wait()?;
@@ -881,6 +909,8 @@ impl Probe {
         ensure(self.bridged() && self.status["probe_id"]==probe_id && slot.revision==wb.project.revision && value<=1_000_000
             && row["restart_ack"]==generation && row["restarts"].as_u64().unwrap_or_default()==u64::from(generation)
             && matches!(row["status"].as_str(),Some("active"|"latency_exceeded")),"请核对诊断槽的状态、代次与参数范围")?;
+        ensure(!slot_automation(&wb.project, slot.track, slot.slot)?.contains(&parameter),
+            "该参数正由自动化曲线控制，请选择其他参数进行诊断")?;
         let seq=u32::try_from(row["parameter_ack"].as_u64().ok_or("缺少参数回执")?)?;
         ensure(row["parameter_sequence"].as_u64().unwrap_or_default()==u64::from(seq),"请等待上一次参数回执")?;
         let next=seq.checked_add(1).ok_or("请重新启动诊断")?;

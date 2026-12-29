@@ -59,9 +59,10 @@ pub enum Action {
     AddTrack,
     AddInstrumentTrack { profile:String },
     AddBus,
+    MixerEdit { edit: super::routing::MixerEdit },
     AddAudioTrack,
     ImportMidi { path: PathBuf, start: u32 },
-    ImportAudio { track: Option<u32>, path: PathBuf, start: u32 },
+    ImportAudio { track: Option<u32>, path: PathBuf, start: u32, library: Option<super::media_library::Selection> },
     AnalyzeLong { clip:u32, redo:Option<[u64;2]> },
     PageLongRisks { clip: u32, source_id: String, offset: usize },
     CancelLong,
@@ -377,6 +378,7 @@ pub enum Action {
         #[serde(default)]
         spec: RenderSpec,
     },
+    StartRenderQueue {revision:u32,review_id:Option<String>,entries:Vec<super::render::QueueEntry>},
     CancelExport,
     ScanPlugins { #[serde(default)] retry: bool, path: Option<String> },
     RelinkPlugin { track: u32, slot: u32, path: String, class_uid: Option<String> },
@@ -1541,6 +1543,7 @@ impl StudioSession {
                 }
                 Command::Edit(Change::Batch{changes})
             }
+            Action::MixerEdit { edit } => Command::Edit(Change::Batch { changes: workbench.project.mixer_changes(edit)? }),
             Action::AddBus => Command::Edit(Change::AddBus),
             Action::AddAudioTrack => Command::Edit(Change::AddAudioTrack),
             Action::ImportMidi { .. } | Action::SetParamAutomation { .. } => unreachable!(),
@@ -1560,7 +1563,10 @@ impl StudioSession {
                     && !self.export_job.as_ref().is_some_and(|job| job.running), "请先结束制作、录音、导出和候选审查")?;
                 return self.separation.start(workbench,clip).map(|()|None);
             }
-            Action::ImportAudio { track, start, path } => return workbench.import_audio(track, start, &path).map(Some),
+            Action::ImportAudio { track, start, path, library } => {
+                let _guard = library.map(|item| item.hold(&path)).transpose()?;
+                return workbench.import_audio(track, start, &path).map(Some);
+            }
             Action::SliceSample { track, key, count, transient, boundaries, midi_start } =>
                 return workbench.slice_sample(track, key, count, transient, boundaries, midi_start),
             Action::PreviewSlice { .. } | Action::RestorePlugin { .. } | Action::SkipIsolatedPlugin {..} => unreachable!(),
@@ -2124,6 +2130,7 @@ impl StudioSession {
             }
             Action::BounceTrack { track, spec } => self.begin_bounce(track, spec),
             Action::StartExport { path, spec, overwrite } => self.begin_render(path.into(), spec, false, overwrite, false),
+            Action::StartRenderQueue { revision,review_id,entries } => self.begin_queue(revision,review_id,entries),
             Action::StartStems { directory, spec } => self.begin_render(directory, spec, true, false, false),
             Action::RelinkPlugin { track, slot, path, class_uid } => {
                 let mut pending = workbench.project.clone();

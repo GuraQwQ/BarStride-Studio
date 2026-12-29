@@ -164,29 +164,115 @@
   let lyrics = $state('');
   let pitches = $state('');
   let duration = $state(960);
-  let manual = $state<number[]>([]);
+  let manual = $state<(number|undefined)[]>([]);
+  let vowels = $state<(number|undefined)[]>([]);
+  let phonemes = $state<string[]>([]);
+  let guides = $state<Awaited<ReturnType<typeof studio.voiceGuides>>>([]);
+  let midi = $state(0);
+  let guideOffset = $state(0);
+  type Block = {word:number;pitch?:number;start:number;length:number};
+  let blocks=$state<Block[]>([]);
+  let selected=$state(0);
+  const block=$derived(blocks[selected]);
   let aligned = $state<VoiceGuide['phrase']>();
   let alignmentKey = $state('');
-  const words = $derived(lyrics.trim().split(/\s+/).filter(Boolean));
-  const melody = $derived(pitches.trim().split(/\s+/).filter(Boolean));
-  const phraseKey = $derived(JSON.stringify([clip.id,from,to,start,lyrics,pitches,duration,manual]));
+  const tokens = $derived(lyrics.trim().split(/\s+/).filter(Boolean));
+  const words = $derived(tokens.map(s=>s.replace(/\++$/,'')));
+  const phraseKey = $derived(JSON.stringify([clip.id,from,to,start,words,blocks,manual,vowels,phonemes,timeline]));
   const phrase = $derived(alignmentKey===phraseKey ? aligned : undefined);
-  async function alignVoice() {
-    if (!valid || !words.length || loading || busy) return;
-    if (melody.length && (melody.length!==words.length || melody.some(s=>s!=='-' && !(+s>=0 && +s<=127)))) {
+  const span=$derived(Math.max(1,...blocks.map(b=>b.start+b.length-blocks[0].start)));
+  const high=$derived(Math.max(0,...blocks.map(b=>b.pitch??60)));
+  const low=$derived(Math.min(127,...blocks.map(b=>b.pitch??60)));
+  const rowHeight=$derived(Math.min(15,132/Math.max(1,high-low)));
+  async function readGuides() {
+    try {guides=await studio.voiceGuides(); midi=guides[0]?.clip??0;}
+    catch(e) {message=String(e);}
+  }
+  async function prepare() {
+    if (loading||busy||!words.length||words.length>64) return;
+    const melody=pitches.trim().split(/\s+/).filter(Boolean);
+    if (!midi && melody.length && (melody.length!==words.length || melody.some(s=>s!=='-' && !(+s>=0 && +s<=127)))) {
       message='请按字填写 MIDI 音高，用横线保留原声'; return;
     }
+    const key=JSON.stringify([lyrics,pitches,midi,guideOffset,start,duration]);
+    loading=true;
+    try {
+      const notes=midi ? (await studio.voiceGuides(midi,guideOffset))[0].notes : [];
+      if (key!==JSON.stringify([lyrics,pitches,midi,guideOffset,start,duration])) return;
+      const next:Block[]=[];
+      for (const [i,word] of words.entries()) {
+        const count=midi ? tokens[i].length-word.length+1 : 1;
+        if (!word || count>16) throw Error('每字限 1–16 音');
+        for (let j=0;j<count;j++) {
+          const n=notes[next.length], prev=next.at(-1);
+          if (midi && !n) throw Error('引导音符不足');
+          if (midi && prev && (n.start<prev.start+prev.length || j && n.start!==prev.start+prev.length))
+            throw Error('请选择单声部 MIDI，拖腔内的音符需首尾相接');
+          next.push({word:i,...(midi?n:{start:start+i*duration,length:duration,pitch:melody[i] && melody[i]!=='-' ? +melody[i] : undefined})});
+        }
+      }
+      blocks=next; selected=0;
+    } catch(e) {message=String(e);return;}
+    finally {loading=false;}
+    await alignVoice();
+  }
+  async function alignVoice() {
+    if (!valid || !blocks.length || loading || busy) return;
     loading=true;
     message='';
     const key = phraseKey;
     try {
-      const notes = words.map((label,i)=>({label,start:start+i*duration,length:duration,
-        pitch:melody[i] && melody[i]!=='-' ? +melody[i] : undefined,from_frame:i ? manual[i] : undefined}));
+      const notes = words.map((label,i)=>{
+        const [first,...rest]=blocks.filter(b=>b.word===i);
+        if (rest.length && (first.pitch==null || rest.some(b=>b.pitch==null))) throw Error('拖腔中的每个音块都需要目标音高');
+        const last=rest.at(-1)??first;
+        return {label,start:first.start,length:last.start+last.length-first.start,pitch:first.pitch,
+          from_frame:i ? manual[i] : undefined,vowel_frame:vowels[i],phoneme:phonemes[i]?.trim()||undefined,
+          melisma:rest.map(b=>[b.start-first.start,b.pitch!] as [number,number])};
+      });
       const data = await studio.voiceGuide({clip:clip.id,from,to,rendered:false,phrase:notes});
       if (key===phraseKey) { guide=data; aligned=data.phrase; alignmentKey=key; }
     } catch(e) {message=String(e);}
     finally {loading=false;}
   }
+  function resizeTone(i:number,length:number) {
+    if (!Number.isSafeInteger(length)||length<1) return;
+    const delta=length-blocks[i].length;
+    blocks[i].length=length;
+    for (let j=i+1;j<blocks.length;j++) blocks[j].start+=delta;
+  }
+  function splitTone() {
+    const length=Math.floor(block.length/2);
+    if (!length || block.pitch==null) return;
+    const next={...block,start:block.start+length,length:block.length-length};
+    block.length=length;
+    blocks.splice(selected+1,0,next);selected++;
+  }
+  function joinTone() {
+    blocks[selected-1].length+=block.length;
+    blocks.splice(selected,1);selected--;
+  }
+  let drag:{id:number;mode:'cut'|'note'|'length';i:number;x:number;y:number;scale:number;row:number;base:number}|undefined;
+  function grab(e:PointerEvent,mode:'cut'|'note'|'length',i:number) {
+    if (busy||loading||e.button!==0) return;
+    const el=e.currentTarget as HTMLElement;
+    selected=mode==='cut'?blocks.findIndex(b=>b.word===i):i;
+    const base=mode==='cut'?manual[i]??aligned!.syllables[i].from_frame:mode==='note'?block.pitch??60:block.length;
+    drag={id:e.pointerId,mode,i,x:e.clientX,y:e.clientY,scale:(mode==='cut'?to-from:span)/el.parentElement!.clientWidth,row:rowHeight,base};
+    el.setPointerCapture(e.pointerId);
+  }
+  function move(e:PointerEvent) {
+    if (!drag||drag.id!==e.pointerId||busy||loading) return;
+    const {mode,i,x,y,scale,row,base}=drag;
+    const value=base+Math.round((e.clientX-x)*scale);
+    if (mode==='cut') {
+      const gap=Math.ceil(audio.sampleRate/25);
+      const edge=(j:number)=>manual[j]??aligned?.syllables[j]?.from_frame??to;
+      manual[i]=Math.max(edge(i-1)+gap,Math.min(edge(i+1)-gap,value));
+    } else if (mode==='note') blocks[i].pitch=Math.min(127,Math.max(0,base-Math.round((e.clientY-y)/row)));
+    else resizeTone(i,Math.max(1,value));
+  }
+  function drop() { if (drag && !phrase) void alignVoice(); drag=undefined; }
   function placePhrase() {
     if (!phrase?.operations || dirty || busy) return;
     void onAct({kind:'arrange',edit:{op:'remix',plan:{lanes:[{title:'逐字演唱',new_track:'逐字演唱',operations:phrase.operations}]}}});
@@ -228,7 +314,9 @@
     return centers.filter((f,i)=>i>0 && f-centers[i-1]>audio.sampleRate*.065)
       .map((f)=>Math.round(f-audio.sampleRate*.028)).filter(f=>f>from && f<to).slice(0,15);
   });
-  $effect(()=>{void from; void to; manual=[]; aligned=undefined; if(untrack(()=>boundaries.length)) resetPattern(4);});
+  $effect(()=>{void from; void to; manual=[]; vowels=[]; aligned=undefined; if(untrack(()=>boundaries.length)) resetPattern(4);});
+  $effect(()=>{void lyrics; void pitches; void duration; void midi; void guideOffset; void start; blocks=[]; aligned=undefined;});
+  $effect(()=>{void lyrics; manual=[]; vowels=[]; phonemes=[];});
 
   function apply() {
     if (!busy && !invalid && dirty) void onAct({kind:'set_audio_stretch',clip:clip.id,beats:audio.stretchBeats??undefined,semitones:coarse,tuning:$state.snapshot(draft)});
@@ -297,25 +385,69 @@
     <details class="slicer">
       <summary>逐字演唱</summary>
       <div class="tools">
-        <label>字或音素<input placeholder="你 好 啊" bind:value={lyrics} oninput={()=>manual=[]} /></label>
-        <label>目标 MIDI<input placeholder="60 64 62" bind:value={pitches} /></label>
-        <label>每字 tick<input type="number" min="1" bind:value={duration}/></label>
-        <button disabled={loading||busy||!valid||!words.length||words.length>64||!Number.isSafeInteger(duration)||duration<1} onclick={alignVoice}>对齐原声</button>
+        <label>歌词<input placeholder="你 好 啊" bind:value={lyrics} /></label>
+        <button disabled={loading||busy} onclick={readGuides}>读取引导 MIDI</button>
+        {#if guides.length}
+          <label>旋律<select bind:value={midi}><option value={0}>手填</option>
+            {#each guides as g}<option value={g.clip}>{g.name} · #{g.clip}</option>{/each}
+          </select></label>
+        {/if}
+        {#if midi}
+          <label>跳过音符<input type="number" min="0" bind:value={guideOffset}/></label>
+        {:else}
+          <label>目标 MIDI<input placeholder="60 64 62" bind:value={pitches} /></label>
+          <label>每字 tick<input type="number" min="1" bind:value={duration}/></label>
+        {/if}
+        <button disabled={loading||busy||!valid||!words.length||words.length>64||(!midi&&(!Number.isSafeInteger(duration)||duration<1))} onclick={prepare}>对齐原声</button>
       </div>
-      <small>按空格分字。横线保留原声，分界按能量低谷估计。</small>
-      {#if aligned && words.length===aligned.syllables.length}
-        <div class="tools">
-          {#each aligned.syllables as note,i}
-            <label>{words[i]}
-              <input class="frames" type="number" min={from} max={to} disabled={!i} aria-label={words[i]+' · 起始帧'}
-                value={i ? manual[i]??note.from_frame : from}
-                onchange={e=>{manual[i]=e.currentTarget.valueAsNumber;void alignVoice()}} />
-              {#if phrase}<small>{note.root?.toFixed(1)??'–'}{note.review_boundary?' · 核对字界':''} {note.issue??''}</small>{/if}
-            </label>
-          {/each}
-          <button disabled={busy||loading||!valid||dirty||!phrase?.operations} onclick={placePhrase}>演唱到新轨</button>
-          <button disabled={loading} onclick={()=>{manual=[];void alignVoice()}}>重算字界</button>
+      <small>按空格分字。{midi?'每个 + 多用一个相连的引导音，如「你+ 好」。使用引导音的工程位置。':'横线保留原声。可拆分音块添加拖腔。'}</small>
+      {#if block}
+        {#if aligned && current}
+          <div class="board source">
+            <svg viewBox="0 0 1000 170" preserveAspectRatio="none" role="img" aria-label="字界与原声波形"><path class="base" d={peaks}/></svg>
+            {#each aligned.syllables as note,i}
+              {#if i}
+                <button class="edge" style:left={x(manual[i]??note.from_frame)/10+'%'} aria-label={'拖动字界 · '+words[i]}
+                  onpointerdown={e=>grab(e,'cut',i)} onpointermove={move} onlostpointercapture={drop}
+                  onclick={()=>selected=blocks.findIndex(b=>b.word===i)}>{words[i]}</button>
+              {/if}
+            {/each}
+          </div>
+        {/if}
+        <small>拖竖线调字界。上下拖动音块调音高，拖右端调时长，后续音符跟随。</small>
+        <div class="scroll">
+          <div class="board roll" style:min-width={blocks.length*48+'px'}>
+            {#each blocks as b,i}
+              {@const left=(b.start-blocks[0].start)*100/span}
+              {@const width=b.length*100/span}
+              {@const top=8+(high-(b.pitch??60))*rowHeight}
+              <button class="tone" class:chosen={selected===i} style:left={left+'%'} style:width={width+'%'} style:top={top+'px'}
+                onpointerdown={e=>grab(e,'note',i)} onpointermove={move} onlostpointercapture={drop}
+                onclick={()=>selected=i}>{words[b.word]} {b.pitch??'–'}</button>
+              <button class="grip" aria-label={'调整第 '+(i+1)+' 音时长'} style:left={left+width+'%'} style:top={top+'px'}
+                onpointerdown={e=>grab(e,'length',i)} onpointermove={move} onlostpointercapture={drop} onclick={()=>selected=i}>Ⅰ</button>
+            {/each}
+          </div>
         </div>
+        <div class="tools">
+          <strong>{words[block.word]} · 第 {selected+1} 音 · {block.start} tick</strong>
+          <label>音素<input class="phones" placeholder="可选" bind:value={phonemes[block.word]}/></label>
+          <label>字头帧<input class="frames" type="number" min={from} max={to-1} disabled={!block.word}
+            value={block.word ? manual[block.word]??aligned?.syllables[block.word]?.from_frame : from}
+            onchange={e=>manual[block.word]=e.currentTarget.value?e.currentTarget.valueAsNumber:undefined}/></label>
+          <label>元音帧<input class="frames" type="number" min={from} max={to-1}
+            placeholder={String(aligned?.syllables[block.word]?.voiced_start??'自动')} bind:value={vowels[block.word]}/></label>
+          <label>MIDI<input type="number" min="0" max="127" step=".01" bind:value={block.pitch} placeholder="原声"/></label>
+          <label>时长 tick<input type="number" min="1" value={block.length} onchange={e=>resizeTone(selected,e.currentTarget.valueAsNumber)}/></label>
+          <button disabled={block.pitch==null||block.length<2||blocks.filter(b=>b.word===block.word).length>=16} onclick={splitTone}>拆分拖腔</button>
+          <button disabled={blocks[selected-1]?.word!==block.word} onclick={joinTone}>合并前音</button>
+          <button disabled={busy||loading||!valid} onclick={alignVoice}>更新演唱</button>
+          <button disabled={busy||loading||!valid||dirty||!phrase?.operations} onclick={placePhrase}>演唱到新轨</button>
+          <button disabled={busy||loading} onclick={()=>{manual=[];vowels=[];void alignVoice()}}>重算字界</button>
+        </div>
+        {#each phrase?.syllables??[] as n,i}
+          {#if n.issue||n.review_boundary}<button onclick={()=>selected=blocks.findIndex(b=>b.word===i)}>{i+1} · {n.label} · {n.issue??'核对字界'}</button>{/if}
+        {/each}
       {/if}
     </details>
     <details class="slicer">
@@ -369,6 +501,16 @@
   .slicer { border-top:1px solid var(--line); padding-top:8px; }
   .steps button { min-width:30px; padding-inline:5px; font-variant-numeric:tabular-nums; }
   .steps button:not(.rest) { color:var(--brand-text); background:var(--selection); }
+  .phones { width:85px; }
+  .scroll { overflow-x:auto; }
+  .board { position:relative; background:var(--canvas); margin-block:6px; }
+  .roll { height:174px; background:repeating-linear-gradient(var(--canvas) 0 14px,var(--line-soft) 14px 15px); }
+  .source svg { height:68px; cursor:default; }
+  .board button { position:absolute; touch-action:none; overflow:hidden; white-space:nowrap; min-width:0; padding:0; }
+  .tone { cursor:ns-resize; background:var(--panel); padding-right:9px; }
+  .chosen { color:var(--brand-text); border-color:currentColor; background:var(--selection); }
+  .grip { width:10px; margin-left:-10px; cursor:ew-resize; border:0; background:transparent; }
+  .edge { top:0; height:100%; width:22px; color:var(--brand-text); cursor:ew-resize; border:0; border-left:2px solid currentColor; background:transparent; }
   strong { color:var(--brand-text); }
   svg { display:block; width:100%; height:170px; background:var(--canvas); touch-action:none; cursor:crosshair; }
   path { fill:none; stroke:var(--line); stroke-width:1; vector-effect:non-scaling-stroke; }

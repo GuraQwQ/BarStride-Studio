@@ -241,6 +241,26 @@ fn studio_sample_slices(track: u32, key: u8, count: u8, transient: bool) -> Resu
 }
 
 #[tauri::command]
+fn studio_choose_library(remove:Option<String>) -> Result<Option<String>,String> {
+    let folder=if remove.is_none() {
+        with_session(|s|s.choose_media("stems").map_err(|e|e.to_string()))?.map(PathBuf::from)
+    } else {None};
+    barstride_studio::studio::media_library::register(folder,remove).map_err(|e|e.to_string())
+}
+
+#[tauri::command]
+async fn studio_media_library(app:tauri::AppHandle, request:barstride_studio::studio::media_library::Query) -> Result<Value,String> {
+    let (tx,rx)=std::sync::mpsc::sync_channel(1);
+    app.run_on_main_thread(move || {
+        let _=tx.send(with_session(|s|s.prepare_library(request,true).map_err(|e|e.to_string())));
+    }).map_err(|e|e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let browse=rx.recv().map_err(|_|"工作台已关闭".to_string())??;
+        browse.read().map_err(|e|e.to_string())
+    }).await.map_err(|e|e.to_string())?
+}
+
+#[tauri::command]
 fn studio_choose_video() -> Result<Option<String>,String> {
     with_session(|session| session.choose_media("video").map_err(|e|e.to_string()))
 }
@@ -252,7 +272,7 @@ async fn studio_video_index(video:std::path::PathBuf) -> Result<Value,String> {
 }
 
 #[tauri::command]
-async fn studio_mux_video(app:tauri::AppHandle,video:std::path::PathBuf,audio:std::path::PathBuf,start:u32,fingerprint:String) -> Result<Value,String> {
+async fn studio_mux_video(app:tauri::AppHandle,video:std::path::PathBuf,audio:std::path::PathBuf,start:u32,fingerprint:String,cuts:Option<Vec<barstride_studio::studio::video::Cut>>) -> Result<Value,String> {
     let (tx,rx)=std::sync::mpsc::sync_channel(1);
     let wav=audio.clone();
     app.run_on_main_thread(move || {
@@ -261,13 +281,18 @@ async fn studio_mux_video(app:tauri::AppHandle,video:std::path::PathBuf,audio:st
     let offset=tauri::async_runtime::spawn_blocking(move ||rx.recv()).await.map_err(|e|e.to_string())?
         .map_err(|_|"工作台已关闭".to_string())??;
     let path=audio.with_extension("mp4");
-    tauri::async_runtime::spawn_blocking(move || barstride_studio::studio::video::mux(&video,&audio,&path,offset,Some(&fingerprint))
+    tauri::async_runtime::spawn_blocking(move || barstride_studio::studio::video::mux(&video,&audio,&path,offset,Some(&fingerprint),cuts.as_deref())
         .map_err(|e|e.to_string())).await.map_err(|e|e.to_string())?
 }
 
 #[tauri::command]
 fn studio_time_map(input:barstride_studio::studio::time_map::TimeQuery) -> Result<Value,String> {
     with_session(|session| session.time_map(input).map_err(|e|e.to_string()))
+}
+
+#[tauri::command]
+fn studio_voice_guides(clip:Option<u32>,offset:Option<usize>) -> Result<Value,String> {
+    with_session(|s|s.voice_guides(clip,offset.unwrap_or_default()).map_err(|e|e.to_string()))
 }
 
 #[tauri::command]
@@ -557,10 +582,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             studio_analyze_section_harmony,
             studio_audio_waveform,
             studio_choose_video,
+            studio_choose_library,
+            studio_media_library,
             studio_video_index,
             studio_mux_video,
             studio_time_map,
             studio_voice_guide,
+            studio_voice_guides,
             studio_effect_parameters,
             studio_sample_slices,
             studio_dispatch,

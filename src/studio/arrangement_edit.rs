@@ -1,5 +1,6 @@
 #[path = "bar_edit.rs"]
 mod bar_edit;
+pub use bar_edit::{RangeEdit,RangeMode};
 
 use super::{
     analysis::content_id,
@@ -71,6 +72,7 @@ pub(super) struct Comp {
 #[derive(schemars::JsonSchema, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Edit {
+    Range { #[serde(flatten)] edit:RangeEdit },
     Bars {
         action: bar_edit::Action,
         first_bar: u32,
@@ -279,8 +281,9 @@ impl Workbench {
                 "请先选择有效且不重复的轨道",
             )?;
         }
-        let moving = matches!(edit, Bars {..} | Shift { .. } | WarpSelection { .. } | LoopSelection { .. } | RegionGain { .. } | Remix { .. } | PlaceMedia { .. });
+        let moving = matches!(edit, Range {..} | Bars {..} | Shift { .. } | WarpSelection { .. } | LoopSelection { .. } | RegionGain { .. } | Remix { .. } | PlaceMedia { .. });
         let action = match edit {
+            Range {edit} => {edit.apply(&mut draft)?; "跨轨区间编辑"}
             Bars {action,first_bar,last_bar,before_bar} => {
                 let copies = bar_edit::edit(&mut draft, action, first_bar, last_bar, before_bar)?;
                 remap_takes(&self.project, &mut draft, &copies)?;
@@ -722,7 +725,7 @@ fn check_comp(song: &Song, plan: &Comp) -> Result<()> {
     rebuilt.time_sig_den = song.time_sig_den;
     rebuilt.timing_points = song.timing_points.clone();
     let track = rebuilt.apply(Change::AddAudioTrack)?.ok_or("无法核对合成轨")?;
-    song.comp_clips(&plan.segments, |change| rebuilt.apply(change).map(Option::unwrap_or_default), track)?;
+    song.replay_comp(&plan.segments, |change| rebuilt.apply(change).map(Option::unwrap_or_default), track,true)?;
     let expected = &mut rebuilt.track_mut(track)?.audio_clips;
     ensure(expected.len() == output.audio_clips.len(), "原选段数量已变更")?;
     for (clip, placed) in expected.iter_mut().zip(&output.audio_clips) {
@@ -966,6 +969,22 @@ fn linked_bars_keep_comp_frames() -> Result<()> {
         draft.validate()?;
         Ok(draft)
     };
+    for mode in [RangeMode::Split,RangeMode::Erase,RangeMode::Insert,RangeMode::RippleDelete,RangeMode::Duplicate] {
+        let mut sliced=song.clone();
+        sliced.timing_points=Default::default();
+        for plan in &song.layout.comps {
+            let ids=sliced.track_mut(plan.track)?.audio_clips.iter().map(|c|c.id).collect::<Vec<_>>();
+            sliced.track_mut(plan.track)?.audio_clips.clear();
+            let snap=sliced.clone();
+            snap.comp_clips(&plan.segments,|change|sliced.apply(change).map(Option::unwrap_or_default),plan.track)?;
+            for (c,id) in sliced.track_mut(plan.track)?.audio_clips.iter_mut().zip(ids){c.id=id;}
+            let stamp=comp_stamp(&sliced,plan.track,&plan.segments)?;
+            sliced.layout.comps.iter_mut().find(|c|c.track==plan.track).unwrap().stamp=stamp;
+        }
+        let tracks=sliced.tracks.iter().map(|t|t.id).collect();
+        RangeEdit{start:5000,end:5300,mode,tracks}.apply(&mut sliced).map_err(|e|format!("{mode:?} {e}"))?;
+        for plan in &sliced.layout.comps {check_comp(&sliced,plan)?;}
+    }
     let inserted = edit(&song, Insert, 1, 1, None)?;
     assert_eq!(inserted.layout.comps[0].segments[0].start, 7700);
     assert_eq!(edit(&inserted, Delete, 1, 1, None)?.layout, song.layout);

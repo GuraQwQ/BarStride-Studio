@@ -243,6 +243,19 @@ fn mid_band(data:&[u8]) -> Vec<f64> {
 pub(super) struct Calibration {
     pub tracks: Vec<u32>,
     pub restore_backing: bool,
+    pub lead: Option<u32>,
+    pub max_boost_db: Option<u32>,
+}
+
+impl Calibration {
+    // 临时主奏仅影响本次测量，用户原有的工程角色保持不变。
+    pub(super) fn role(&self,track:&super::song::Track)->Option<TrackRole> {
+        match self.lead {
+            Some(id) if id==track.id => Some(TrackRole::Lead),
+            Some(_) => track.role.or(Some(TrackRole::Chords)),
+            None => track.role,
+        }
+    }
 }
 
 pub(super) fn is_backing(role: Option<TrackRole>) -> bool {
@@ -356,11 +369,11 @@ pub(super) fn calibrate(
     use serde_json::json;
     let selected = plan.tracks.iter().map(|id| song.tracks.iter().find(|t| t.id == *id)
         .ok_or("未找到目标轨道")).collect::<std::result::Result<Vec<_>, _>>()?;
-    let check_mid = windows.len() > 1 && selected.iter().any(|t| t.role == Some(TrackRole::Lead))
-        && selected.iter().any(|t| is_backing(t.role));
+    let check_mid = windows.len() > 1 && selected.iter().any(|t| plan.role(t) == Some(TrackRole::Lead))
+        && selected.iter().any(|t| is_backing(plan.role(t)));
     if plan.restore_backing {
         ensure(check_mid, "伴奏回升需要主奏、和声或贝斯，以及至少一个复核窗")?;
-        let compared = selected.iter().filter(|t| is_backing(t.role) || t.role == Some(TrackRole::Lead)).count();
+        let compared = selected.iter().filter(|t| is_backing(plan.role(t)) || plan.role(t) == Some(TrackRole::Lead)).count();
         ensure(1 + selected.len() + windows.len() + (windows.len()-1) * compared <= 14,
             "伴奏回升将超过 14 次渲染，请减少轨道或复核窗")?;
         for (i, w) in windows.iter().enumerate() {
@@ -375,20 +388,20 @@ pub(super) fn calibrate(
     for (w, &request) in windows.iter().enumerate() {
         let mut mid = MidWindow::default();
         for (i, track) in selected.iter().enumerate() {
-            let lead = track.role == Some(TrackRole::Lead);
-            let compare = check_mid && (lead || is_backing(track.role));
+            let lead = plan.role(track) == Some(TrackRole::Lead);
+            let compare = check_mid && (lead || is_backing(plan.role(track)));
             if w != 0 && !compare { continue; }
             let (stem, pcm) = render(song, MixAnalysisRequest { track: Some(track.id), ..request })?;
             if w == 0 {
                 let lufs = stem.audio.integrated_lufs.filter(|v| v.is_finite() && *v > -60.)
                     .ok_or_else(|| format!("轨道 #{} 在主窗口内信号不足，请检查静音、路由或选区", track.id))?;
-                let target_lufs = match track.role {
+                let target_lufs = match plan.role(track) {
                     Some(TrackRole::Lead) => -35.,
                     Some(TrackRole::Bass | TrackRole::Drums) => -37.,
                     _ => -39.,
                 };
                 let before_db = track.mix.db;
-                let db = (before_db + (target_lufs - lufs).round().clamp(-18., 18.) as i32).clamp(-60, 6);
+                let db = (before_db + (target_lufs - lufs).round().clamp(-18., f64::from(plan.max_boost_db.unwrap_or(18))) as i32).clamp(-60, 6);
                 tracks.push(Fader { track: track.id, lufs, target_lufs, before_db, db, volume_points: vec![] });
             }
             if compare {
@@ -783,7 +796,7 @@ pub(super) fn source_onsets(envelope: &[f64]) -> Vec<(usize, f64)> {
     hits
 }
 
-fn estimate_source_bpm(hits: &[(usize, f64)], hop_seconds: f64) -> Option<f64> {
+pub(super) fn estimate_source_bpm(hits: &[(usize, f64)], hop_seconds: f64) -> Option<f64> {
     if hits.len() < 5 {
         return None;
     }

@@ -115,6 +115,7 @@ fn access(command: &str) -> &'static str {
         | "dispatch.export_wav"
         | "dispatch.start_candidate_preview"
         | "dispatch.start_export"
+        | "dispatch.start_render_queue"
         | "dispatch.start_stems"
         | "dispatch.collect_project" => "output",
         "dispatch.preflight_export" | "dispatch.verify_package" | "dispatch.measure_loopback" | "dispatch.get_plugin_parameters" | "dispatch.audio_devices" => "read",
@@ -279,8 +280,11 @@ fn contract(name: &str, access: &str) -> Value {
         "match_timbre" => vec!["phrase","render_budget","coverage","matches","personal","optimization","cache_hits","skipped","context_id"],
         "compare_transcription" => vec!["summary","voices","bars","repair_windows","local_recheck","reference_reused","render_budget","retest","context_id"],
         "analyze_transcription" => vec!["source","algorithm","context_id"],
-        "video_index" => vec!["file","bytes","frames","timestamps_us","fingerprint"],
-        "mux_video" => vec!["path","bytes","audio_offset_seconds","video_codec","audio_codec"],
+        "match_media_timing" => vec!["target_bpm","target_key","tempo_ratio","semitones"],
+        "plan_render_queue" => vec!["revision","entries","written"],
+        "browse_media" => vec!["banks","items","total","next_offset","analysis"],
+        "video_index" => vec!["file","bytes","frames","timestamps_us","fingerprint","duration_us"],
+        "mux_video" => vec!["path","bytes","audio_offset_seconds","video_codec","audio_codec","cuts","edited_frames"],
         "measure_render" => vec!["delivery","comparison","stem_balance","mono_power_ratio","stereo_correlation","active_400ms_lufs","algorithm","sample_rate","channels","frames","integrated_lufs",
             "true_peak_dbtp","peak_dbfs","rms_dbfs","clipped_samples","full_scale_samples"],
         "submit_blind_review" => vec!["judgment", "judgment_status", "mapping", "source"],

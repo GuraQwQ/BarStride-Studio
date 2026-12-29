@@ -1,5 +1,7 @@
 # Architecture
 
+Step data expands into normal MIDI events on the Rust side. A stored binding separates generated notes from hand edits. Range edits share the bar editor’s projection for note expression, CC, audio and automation. The render queue runs one item at a time and rechecks the project revision and candidate identity before continuing.
+
 The team projects each vocal phrase into a dependent audio group. Projection checks the original recording, destination permissions and occupancy again before commit. Reprises store an independent score. Isolated instruments and effects exchange bounded audio and MIDI blocks with a local worker. Optional video indexing and muxing run off the desktop UI thread and share the project tempo map.
 
 The workbench checks merge selections and their dependencies before running a production pass. Preview reports are transient. Pinning protects a stored version across interrupted reviews. Pending changes stay outside the accepted song.

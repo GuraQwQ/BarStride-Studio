@@ -35,7 +35,8 @@ impl DesktopPatterns {
             } else {
                 // 桌面按乐句一次解包，避免大工程首帧为每个音符构造 JSON 对象。
                 let packed:Vec<_>=pattern.notes.iter().flat_map(|n|[n.id,n.start,n.length,n.pitch,n.velocity]).collect();
-                json!({"packed":packed,"midiControls":pattern.midi_controls,"expression":pattern.expression})
+                json!({"packed":packed,"midiControls":pattern.midi_controls,"expression":pattern.expression,
+                    "stepGrid":pattern.step_grid.as_ref().map(|binding| &binding.grid)})
             };
             payload.insert(id.clone(), value);
         }
@@ -130,7 +131,8 @@ impl StudioSession {
             let info=wb.engine.plugin_info(track,slot).ok();
             let report=info.as_ref().map(|v|&v["isolation"]);
             json!({"track":track,"slot":slot,"status":report.and_then(|v|v["status"].as_str()).unwrap_or("unavailable"),
-                "wet_frames":report.map(|v|&v["wet_frames"]),"dry_frames":report.map(|v|&v["dry_frames"])})
+                "automation_lanes":report.map(|v|&v["automation_lanes"]),"automation_writes":report.map(|v|&v["automation_writes"]),
+                "midi_lost":report.map(|v|&v["midi_lost"]),"wet_frames":report.map(|v|&v["wet_frames"]),"dry_frames":report.map(|v|&v["dry_frames"])})
         }).collect()
     }
 
@@ -453,6 +455,7 @@ fn track_views(song: &Song, peaks: &[TrackPeak], mut table: Option<&mut DesktopP
                 item["notes"] = json!(pattern.notes);
                 item["midiControls"] = json!(pattern.midi_controls);
                 item["expression"]=json!(pattern.expression);
+                if let Some(binding) = &pattern.step_grid { item["stepGrid"] = json!(binding.grid); }
             }
             item
         }).collect();
@@ -493,7 +496,7 @@ fn track_views(song: &Song, peaks: &[TrackPeak], mut table: Option<&mut DesktopP
 #[test]
 fn bs_19_patterns_resync_on_missed_reply_and_project_switch() {
     let original = Arc::new(Pattern {
-        id: 3, length: 960, notes: vec![], midi_controls: vec![], expression:Default::default(),
+        id: 3, length: 960, notes: vec![], step_grid: None, midi_controls: vec![], expression:Default::default(),
     });
     let mut edited = original.clone();
     Arc::make_mut(&mut edited).notes.push(super::song::Note {

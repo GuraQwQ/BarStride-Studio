@@ -9,7 +9,7 @@
   import ClipWaveform from './ClipWaveform.svelte';
   import AutomationLane from './AutomationLane.svelte';
   import { trackAccent, barNumber, barStart, beatPosition, defaultTimeline, meterAt, meterSegments, millisecondsAt, tickAtMilliseconds } from '../studio';
-  import type { Clip, Mix, Section, Snapshot, StudioAction, StudioTemplate, Timeline, Track } from '../studio';
+  import type { Clip, LibraryImport, Mix, Section, Snapshot, StudioAction, StudioTemplate, Timeline, Track } from '../studio';
   import { clamp, DragSnap, gridPosition, gridTick, roundDelta } from './editor-grid';
   import type { GridUnit } from './editor-grid';
   import { loopHandle, RulerDrag, rulerStep } from './timeline-ruler';
@@ -72,7 +72,7 @@
   type Menu = { x: number; y: number; track: Track; clip?: Clip };
   const palette = [0x327ab6, 0x24806a, 0xb65a31, 0x7456a1, 0x926f26, 0x526e87];
   let addTrackOpen = $state(false);
-  let poolClip = $state<number>();
+  let poolClip = $state<number|LibraryImport>();
   let mediaPoolOpen = $state(false);
   let layers = $state<number>();
   let volumePreview = $state<Record<number, number>>({});
@@ -80,12 +80,13 @@
   const projectPath = $derived(project.path);
   $effect(()=>{ void projectPath; picked=[]; layers=undefined; poolClip=undefined; volumePreview={}; });
   function dropMedia(event:DragEvent, track:Track) {
-    if (display.ratio !== window.devicePixelRatio || !poolClip || track.kind!=='audio'||track.frozen||busy || event.dataTransfer?.getData('text/x-barstride-clip')!==String(poolClip)) return;
+    if (display.ratio !== window.devicePixelRatio || !poolClip || track.kind!=='audio'||track.frozen||busy || event.dataTransfer?.getData('text/x-barstride-clip')!==(typeof poolClip==='number'?String(poolClip):poolClip.library.media_id)) return;
     event.preventDefault();
     const x=event.clientX-(event.currentTarget as HTMLElement).getBoundingClientRect().left;
     const pos=clamp(x/tickWidth,0,timelineLimit-1), step=effectiveSnap(event.altKey);
     const start=step===1 ? Math.round(pos) : gridTick(Math.round(gridPosition(pos,step,timeline)),step,timeline);
-    onAct({kind:'arrange',edit:{op:'place_media',clip:poolClip,track:track.id,start}});
+    if (typeof poolClip==='object') onAct({kind:'import_audio',...poolClip,track:track.id,start});
+    else onAct({kind:'arrange',edit:{op:'place_media',clip:poolClip,track:track.id,start}});
     poolClip=undefined;
   }
   let mediaOpen = $state(false);
@@ -221,25 +222,25 @@
     : trackDensity === 'compact' ? 48 : trackDensity === 'tall' ? 84 : 62);
   const mixById = $derived(new Map(mixTracks.map(t => [t.id, t.mix])));
   // 保留各行的网格位置和拖放目标。只在视口附近挂载密集控件、波形和乐谱缩略图。
-  const distant = new SvelteSet<number>();
+  const nearby = new SvelteSet<number>();
   let observer: IntersectionObserver | undefined;
   function observeLane(node:HTMLElement,id:number) {
     const root=node.closest('.timeline-scroll');
     if (observer && observer.root!==root) {
       observer.disconnect();
       observer=undefined;
-      distant.clear();
+      nearby.clear();
     }
     observer ??= new IntersectionObserver(entries=>{
       for(const {target,isIntersecting} of entries) {
         if (!target.isConnected) continue;
         const key=Number((target as HTMLElement).dataset.track);
-        if (isIntersecting || target.matches(':focus-within') || target.previousElementSibling?.matches(':focus-within')) distant.delete(key);
-        else distant.add(key);
+        if (isIntersecting || target.matches(':focus-within') || target.previousElementSibling?.matches(':focus-within')) nearby.add(key);
+        else nearby.delete(key);
       }
     },{root, rootMargin:'360px 0px'});
     observer.observe(node);
-    return {destroy(){observer?.unobserve(node); distant.delete(id);}};
+    return {destroy(){observer?.unobserve(node); nearby.delete(id);}};
   }
   const templateAvailable = $derived(!tracks.length && !sections.length);
   const selectedAudio = $derived(tracks.some(track => track.id === trackId && track.kind === 'audio'));
@@ -871,7 +872,7 @@
       <button aria-pressed={task === 'arrange'} use:hint={{title:'编曲布局',detail:'总览全曲，单击片段在卷帘中查看附近乐句'}} onclick={() => { trackDensity=null; onTask('arrange'); }}>编曲</button>
       <button aria-pressed={task === 'perform'} use:hint={{title:'奏法布局',detail:'扩大卷帘，记住这套布局的分隔位置'}} onclick={() => { trackDensity=null; onTask('perform'); }}>奏法</button>
     </div>
-    {#key project.path}<MediaPool {project} {assets} {trackId} {tick} {busy} {onAct} bind:dragging={poolClip} bind:open={mediaPoolOpen}/>
+    {#key project.path}<MediaPool {project} {assets} {trackId} {tick} {playing} {busy} {onAct} bind:dragging={poolClip} bind:open={mediaPoolOpen}/>
     <ArrangementTools {loopback} bind:picked {project} {tick} {trackId} {clipId} loop={loopRange} {busy} {onAct}/>{/key}
     <div class="add-clip-anchor add-track-anchor">
       <button type="button" class="tool-icon-btn accent-add" disabled={busy} aria-label="添加轨道" aria-expanded={addTrackOpen}
@@ -1089,7 +1090,7 @@
           {/if}
         </div>
         {#each visibleTracks as track, index (track.id)}
-          {@const show = visibleTracks.length<=32 || trackId===track.id || rename?.id===track.id || drag?.source===track.id || drag?.target===track.id || track.id in volumePreview || !distant.has(track.id)}
+          {@const show = (visibleTracks.length<=32 && track.clips.length<=64) || trackId===track.id || rename?.id===track.id || drag?.source===track.id || drag?.target===track.id || track.id in volumePreview || nearby.has(track.id)}
           {@const tint = trackAccent(track.color)}
           {@const dim = !track.routed}
           {@const folder = folderByTrack.get(track.id)}

@@ -2,7 +2,7 @@
   import DialogClose from './ui/DialogClose.svelte';
   import { settingsTabs } from './settingsTabs';
   import { invoke } from '@tauri-apps/api/core';
-  import { chord, commandIds, commands, defaults, reserved, type CommandId } from './shortcuts';
+  import { chord, commandIds, commands, defaults, reserved, toolbarIds, type ToolbarId, type CommandId } from './shortcuts';
   import { DEFAULT_PREFERENCES } from './preferences';
   import type { AppPreferences, DefaultView, DensityPreference, MotionPreference, ThemePreference } from './preferences';
   import { studio } from './studio';
@@ -103,7 +103,7 @@
     (!limits || limits.batch === 24 && limits.candidate === 128)
     && commandIds.every(id => preferences.shortcuts[id] === defaults[id])
     && (Object.keys(DEFAULT_PREFERENCES) as (keyof AppPreferences)[])
-      .every(key => key === 'shortcuts' || preferences[key] === DEFAULT_PREFERENCES[key])
+      .every(key => key === 'toolbar' ? !preferences.toolbar.length : key === 'shortcuts' || preferences[key] === DEFAULT_PREFERENCES[key])
   );
 
   function displayPath(path: string) {
@@ -113,6 +113,12 @@
 
   function update(patch: Partial<AppPreferences>) {
     onChange({ ...preferences, ...patch });
+  }
+
+  function moveTool(index: number, delta: number) {
+    const toolbar = [...preferences.toolbar];
+    toolbar.splice(index + delta, 0, toolbar.splice(index, 1)[0]);
+    update({toolbar});
   }
 
   export function show(initialTab: SettingsTab = 'general') {
@@ -260,6 +266,36 @@
         </div>
       {:else if tab === 'workspace'}
         <div id="settings-panel-workspace" role="tabpanel" aria-labelledby="settings-tab-workspace" class="settings-panel">
+          <h3>停靠与常用操作</h3>
+          <div class="field-group workspace-options">
+            <div class="field-row">
+              <span class="field-label"><strong id="dock-side-label">工作区侧栏</strong><small>轨道检查、工程信息和停靠对话共用此位置</small></span>
+              <div class="seg-group" role="group" aria-labelledby="dock-side-label">
+                <button type="button" aria-pressed={preferences.dockSide==='left'} onclick={()=>update({dockSide:'left'})}>靠左</button>
+                <button type="button" aria-pressed={preferences.dockSide==='right'} onclick={()=>update({dockSide:'right'})}>靠右</button>
+              </div>
+            </div>
+            <label class="field-row">
+              <span class="field-label"><strong>常用工具栏</strong><small>添加后显示在走带下方，在快捷键页设置对应按键</small></span>
+              <select value="" disabled={toolbarIds.length===preferences.toolbar.length} onchange={e=>{
+                const id=e.currentTarget.value as ToolbarId;
+                if(id) update({toolbar:[...preferences.toolbar,id]});
+                e.currentTarget.value='';
+              }}>
+                <option value="">添加操作…</option>
+                {#each toolbarIds.filter(id=>!preferences.toolbar.includes(id)) as id}<option value={id}>{commands[id][0]}</option>{/each}
+              </select>
+            </label>
+            {#each preferences.toolbar as id,i (id)}
+              {@const label = commands[id][0]}
+              <div class="field-row tool-row">
+                <span>{i+1} · {label}</span>
+                <button class="plain" aria-label={'上移 '+label} disabled={i===0} onclick={()=>moveTool(i,-1)}>↑</button>
+                <button class="plain" aria-label={'下移 '+label} disabled={i===preferences.toolbar.length-1} onclick={()=>moveTool(i,1)}>↓</button>
+                <button class="plain" aria-label={'移除 '+label} onclick={()=>update({toolbar:preferences.toolbar.filter(tool=>tool!==id)})}>移除</button>
+              </div>
+            {/each}
+          </div>
           <h3>编曲与混音</h3>
           <div class="field-group workspace-options">
             <div class="field-row">
@@ -490,6 +526,8 @@
     min-width: 0;
   }
   .workspace-options .field-row + .field-row { border-top: 1px solid var(--line-soft); padding-top: 10px; }
+  .field-row.tool-row {display:flex;align-items:center;gap:6px}
+  .tool-row span {flex:1}
   .field-row .seg-group { flex: none; }
   .field-row .seg-group button { min-width: 56px; font-variant-numeric: tabular-nums; }
   .field-label {

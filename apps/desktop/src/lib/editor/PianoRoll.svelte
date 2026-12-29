@@ -15,11 +15,13 @@
   import type { LoopRange } from './timeline-ruler';
   import { compareControlPoints, curveRatio, curveShapes, describeControlValue, drawSegment, midiControllerIds, midiControllers, replaceControlPoint, takeControlPoints, type Brush } from './midi-controls';
   import NoteExpression from './NoteExpression.svelte';
+  import SequenceEditor from './SequenceEditor.svelte';
   import Icon from '../ui/Icon.svelte';
   import { hint } from '../ui/hint.svelte';
 
   interface Props {
     clip: Clip | null;
+    revision?: number;
     clipLabel?: string;
     rememberedViews?: Map<number, RollMemory>;
     phraseBars?: number;
@@ -78,7 +80,7 @@
   };
 
   let {
-    clip, clipLabel = '', phraseBars = 8, previewEdits = true, rememberedViews = new Map<number, RollMemory>(), onRange, tick, edits, focus, selectedIds, onSelect, onEdit, trackId = null, tracks = [], sections = [],
+    clip, revision, clipLabel = '', phraseBars = 8, previewEdits = true, rememberedViews = new Map<number, RollMemory>(), onRange, tick, edits, focus, selectedIds, onSelect, onEdit, trackId = null, tracks = [], sections = [],
     timeline = defaultTimeline, readOnly = false, comparison, comparisonRole, loopRange = null, onLoopRange, onDock, canVary = false,
     canEditControls = true, canEditNotes = true, clipboard = [], onCopy, onGhost, drumKeys, comparisonController = null, comparisonOriginal, comparisonPoints, onCreateClip,
   }: Props = $props();
@@ -104,6 +106,7 @@
   let switchPitch = $state(24);
   let destination = $state(74);
   let expressionOpen = $state(false);
+  let sequence = $state<'steps' | 'transform'>();
   function perform(style: Extract<StudioAction, {kind:'perform_notes'}>['style']) {
     if (!clip || !selectedNotes.length || !canEditNotes) return;
     onEdit({kind:'perform_notes', clip:clip.id, ids:selectedNotes.map(note => note.id), style});
@@ -1216,6 +1219,10 @@
             </select>
           {/if}
           <span class="tool-sep" aria-hidden="true"></span>
+          {#if revision != null && (drumMap || clip.stepGrid)}
+            <button type="button" disabled={!canVary || !canEditNotes} onclick={() => sequence = 'steps'}
+              use:hint={{title:'步进网格',detail:'按行编排鼓组或采样切片，调整每步重复、力度、概率和微移。已有候选时请先完成审查。'}}>步进</button>
+          {/if}
           <div class="view-anchor note-actions-anchor">
             <button type="button" class="roll-icon-btn" aria-label="音符" aria-expanded={noteMenuOpen}
               use:hint={{ title: '音符批处理', detail: '复制粘贴、量化对齐网格、人性化微偏移与直线力度渐强渐弱' }}
@@ -1225,6 +1232,11 @@
             </button>
             {#if noteMenuOpen}
               <div class="view-popover note-actions" role="group" aria-label="音符编辑操作">
+                {#if revision != null}
+                  <button type="button" disabled={!canVary || !canEditNotes} onclick={() => {sequence='steps';noteMenuOpen=false;}}>步进网格与变体</button>
+                  <button type="button" disabled={!canVary || !canEditNotes || !selectedNotes.length}
+                    onclick={() => {sequence='transform';noteMenuOpen=false;}}>高级 MIDI 变换</button>
+                {/if}
                 <button type="button" disabled={!selectedNotes.length || !onCopy} title="Ctrl+C" onclick={() => { onCopy?.(copyNotes()); noteMenuOpen = false; }}>复制音符</button>
                 <button type="button" disabled={!clipboard.length || !canEditNotes} title="Ctrl+V" onclick={() => { paste(clipboard, Math.round(tick) - clip!.start); noteMenuOpen = false; }}>粘贴到播放头</button>
                 <button type="button" disabled={!selectedNotes.length || !canEditNotes} title="Ctrl+D" onclick={() => { duplicate(); noteMenuOpen = false; }}>复制到选区后</button>
@@ -1422,6 +1434,12 @@
   <NoteExpression {clip} notes={selectedNotes} disabled={readOnly || !canEditNotes || !canEditControls || trackId == null}
     {onEdit} onClose={() => expressionOpen = false} />
 {/if}
+{#if sequence && clip && revision != null}
+  <SequenceEditor {clip} {revision} mode={sequence} notes={selectedNotes} {drumKeys} track={tracks.find(t => t.id === trackId)}
+    disabled={readOnly || !canVary || !canEditNotes} {onEdit}
+    onPreview={(pitch,velocity)=>{releasePreview(); previewPitch(pitch,velocity,300);}}
+    onClose={()=>{releasePreview();sequence=undefined;}} />
+{/if}
 
 <style>
   .piano-roll { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; min-height: 0; background: var(--paper); }
@@ -1460,6 +1478,7 @@
   .view-badge { position:absolute; top:-3px; right:-3px; pointer-events:none; width:13px; height:13px; border-radius: 999px; background: var(--brand); color: var(--on-brand); font-size: 10px; font-weight: 600; line-height: 13px; text-align: center; }
   .view-popover { position: absolute; top: calc(100% + 4px); right: 0; z-index: 25; display: grid; gap: 8px; min-width: 192px; padding: 10px; background: var(--glass); backdrop-filter: blur(14px); border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--shadow-popover); animation: studio-pop-down 140ms var(--ease-out) both; transform-origin: top right; }
   .view-popover label { justify-content: space-between; }
+  .note-actions { max-height:min(44vh,360px); overflow-y:auto; }
   .note-actions button { text-align: left; }
   .roll-status { display: flex; align-items: center; gap: 6px; margin: 0; padding: 3px 8px; color: var(--subtle); font-size: 12px; animation: studio-fade-up 140ms var(--ease-out) both; }
   .view-check { justify-content: flex-start !important; gap: 7px !important; cursor: pointer; }

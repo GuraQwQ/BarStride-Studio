@@ -16,7 +16,29 @@
   let name = $state('');
   let fps = $state(30);
   let preview: File | undefined;
-  let timestamps = $state.raw<number[]>([]);
+  type Cut={from_frame:number;to_frame:number};
+  let original=$state.raw<number[]>([]);
+  let endUs=$state(0);
+  let cuts=$state<Cut[]>([]);
+  let selected=$state(0);
+  let dest=$state(0);
+  const cut=$derived(cuts[selected]);
+  const count=$derived(cuts.reduce((sum,c)=>sum+c.to_frame-c.from_frame,0));
+  const edit=$derived.by(()=>{
+    const times:number[]=[],frames:number[]=[],offsets:number[]=[];
+    let us=0;
+    for(const {from_frame:a,to_frame:b} of cuts) {
+      offsets.push(times.length);
+      for(let i=a;i<b;i++) {
+        times.push(us+original[i]-original[a]);
+        frames.push(i);
+      }
+      us+=(original[b]??endUs)-original[a];
+    }
+    return {times,frames,offsets,us};
+  });
+  const timestamps=$derived(edit.times);
+  const edited=$derived(cuts.length>1 || cut && (cut.from_frame!==0 || cut.to_frame!==original.length));
   let source = $state<{path:string; fingerprint:string}>();
   let working = $state(false);
   let notice = $state('');
@@ -37,17 +59,18 @@
       const mid=(lo+hi)>>1;
       if (timestamps[mid]<time) lo=mid+1; else hi=mid;
     }
-    return lo>0 && (lo===timestamps.length || time-timestamps[lo-1]<timestamps[lo]-time) ? lo-1 : lo;
+    return lo>0 && (lo===timestamps.length || (playing ? time<timestamps[lo] : time-timestamps[lo-1]<timestamps[lo]-time)) ? lo-1 : lo;
   });
-  const frameTime=(i:number)=>timestamps.length ? (timestamps[i]??Infinity)/1e6 : i/fps;
-  const inRange = $derived(target>=0 && target<duration && frameTime(frame)<duration);
+  const sourceFrame=$derived(edit.frames[frame]??frame);
+  const inRange = $derived(target>=0 && target<(timestamps.length ? edit.us/1e6 : duration));
+  const canStep=(f:number)=>f>=0&&(timestamps.length?f<timestamps.length:f/fps<duration);
   const missing = $derived(anchor!=null && !clip);
   const valid = $derived(timestamps.length>0 || Number.isFinite(fps) && fps>=1 && fps<=240);
 
   export function choose() { picker.click(); }
   function close() {
     if (url) URL.revokeObjectURL(url);
-    url=''; warning=''; notice=''; anchor=undefined; preview=undefined; source=undefined; timestamps=[];
+    url=''; warning=''; notice=''; anchor=undefined; preview=undefined; source=undefined; original=[]; cuts=[]; selected=0; dest=0;
   }
   onDestroy(close);
   function load() {
@@ -62,9 +85,12 @@
   function follow(video:HTMLVideoElement) {
     if (Number.isNaN(video.duration)) return;
     if (missing || !valid) {video.pause(); return;}
-    const run = playing && target>=0 && target<video.duration;
+    const run = playing && inRange;
     if (!run && !video.paused) video.pause();
-    const time = Math.max(0, Math.min(video.duration, run ? target : frameTime(Math.max(0,frame))));
+    const local=timestamps.length
+      ? (original[sourceFrame]+(run?target*1e6-timestamps[frame]:0))/1e6
+      : run ? target : frame/fps;
+    const time = Math.max(0, Math.min(video.duration,local));
     if (Math.abs(time-video.currentTime) > (run ? .045 : .0005))
       video.currentTime=time;
     if (run && video.paused && !warning) void video.play().catch(e=>{
@@ -72,14 +98,36 @@
     });
   }
   $effect(()=>{if (player && url && ready>=2) follow(player)});
-  async function step(n:number) {
-    const f=Math.max(0,frame+n);
-    if (!valid || !player || frameTime(f)>=duration) return;
-    const source = url, initial=tick;
+  async function go(f:number) {
+    if (!valid || !player || !Number.isSafeInteger(f) || !canStep(f)) return;
+    const source = url, initial=tick, mapping=timestamps, origin=clip?.start??0;
     try {
-      const pos = await studio.videoTime(f,fps,clip?.start??0,timestamps[f]);
-      if (url===source && tick===initial && !busy && !playing) seek(pos.tick);
+      const pos = await studio.videoTime(f,fps,origin,timestamps[f]);
+      if (url===source && tick===initial && mapping===timestamps && origin===(clip?.start??0) && !busy && !playing) seek(pos.tick);
     } catch (e) { if (url===source) warning=String(e); }
+  }
+  function resetCuts() {
+    selected=0;
+    cuts=original.length ? [{from_frame:0,to_frame:original.length}] : [];
+  }
+  function trim(a:number,b:number) {
+    if (!Number.isSafeInteger(a)||!Number.isSafeInteger(b)||a<0||a>=b||b>original.length
+      ||count+b-a-(cut.to_frame-cut.from_frame)>200000) {
+      notice='入点须早于出点，成片最多 20 万帧';
+      return;
+    }
+    notice='';cuts[selected]={from_frame:a,to_frame:b};
+  }
+  function split() {
+    const i=edit.offsets.filter(at=>at<=frame).length-1, c=cuts[i];
+    if (!c||sourceFrame===c.from_frame||cuts.length===64) return;
+    cuts.splice(i,1,{from_frame:c.from_frame,to_frame:sourceFrame},{from_frame:sourceFrame,to_frame:c.to_frame});
+    selected=i+1;
+  }
+  function shift(delta:number) {
+    const index=selected+delta;
+    cuts.splice(index,0,...cuts.splice(selected,1));
+    selected=index;
   }
   async function fingerprint(file:File) {
     const size=4*1024*1024;
@@ -100,18 +148,17 @@
       if (!exporting) {
         const path=await studio.chooseVideo();
         if (!path || !preview || url!==opened) return;
-        source=undefined; timestamps=[];
         const data=await studio.videoIndex(path);
         if (url!==opened) return;
         if (data.bytes!==preview.size || data.fingerprint!==await fingerprint(preview))
           throw new Error('请选择当前参考视频的原文件');
         if (url!==opened) return;
-        timestamps=data.timestamps_us;
+        original=data.timestamps_us; endUs=data.duration_us; resetCuts();
         source={path,fingerprint:data.fingerprint};
       } else {
         const audio=await studio.chooseWav();
         if (!audio || !source || url!==opened || missing || (clip?.start??0)!==at) return;
-        const result=await studio.muxVideo(source.path,audio,at,source.fingerprint);
+        const result=await studio.muxVideo(source.path,audio,at,source.fingerprint,edited?$state.snapshot(cuts):undefined);
         if (url===opened) notice=result.path;
       }
     } catch(e) { if (url===opened) notice=String(e); }
@@ -125,7 +172,7 @@
     <header>
       <button use:hint={{title:'切换停靠侧'}} aria-label="切换停靠侧" onclick={()=>left=!left}>⇄</button>
       <button class="name" title={name} aria-expanded={!collapsed} onclick={()=>collapsed=!collapsed}>{name}</button>
-      <output>{missing||!valid||!inRange?'—':frame} f</output>
+      <output>{missing||!valid||!inRange?'—':frame} f{edited?' · 源 '+sourceFrame:''}</output>
       <button aria-label="关闭视频参考" use:hint={{title:'关闭视频参考'}} onclick={close}><Icon name="close"/></button>
     </header>
     {#key url}
@@ -134,29 +181,59 @@
     {/key}
     {#if !collapsed}
       <footer>
-        <button aria-label="上一帧" disabled={!valid||missing||playing||busy||frame<=0||frameTime(frame-1)>=duration} onclick={()=>step(-1)}>−1</button>
-        <button aria-label="下一帧" disabled={!valid||missing||playing||busy||frameTime(frame+1)>=duration} onclick={()=>step(1)}>+1</button>
+        <button aria-label="上一帧" disabled={!valid||missing||playing||busy||!canStep(frame-1)} onclick={()=>go(frame-1)}>−1</button>
+        <button aria-label="下一帧" disabled={!valid||missing||playing||busy||!canStep(frame+1)} onclick={()=>go(frame+1)}>+1</button>
         {#if timestamps.length}<span>VFR · {timestamps.length} 帧</span>{:else}<label>fps <input type="number" min="1" max="240" step="any" bind:value={fps}/></label>{/if}
         <button disabled={!anchor&&!active} onclick={()=>anchor=anchor?undefined:active} use:hint={{title:'视频首帧跟随音频片段起点'}}>
           {anchor?'解除关联':'关联选中音频'}
         </button>
-        <button disabled={busy||working||playing} onclick={()=>void videoAction(false)} use:hint={{title:'选择同一原文件并读取显示时间戳'}}>读取逐帧时码</button>
+        <button disabled={!!source||busy||working||playing} onclick={()=>void videoAction(false)} use:hint={{title:'选择同一原文件并读取显示时间戳'}}>读取逐帧时码</button>
         <button disabled={!source||busy||missing||working||playing} onclick={()=>void videoAction(true)}
-          use:hint={{title:'选择全曲 WAV，在同目录生成同名 MP4，保留原画面并替换音轨'}}>合成 MP4</button>
+          use:hint={{title:'选择全曲 WAV，在音频目录生成同名 MP4，按镜头顺序配上总混'}}>合成 MP4</button>
       </footer>
+      {#if cut}
+        <fieldset disabled={working||playing||busy||missing}>
+          <legend>镜头 · {(edit.us/1e6).toFixed(3)} 秒</legend>
+          <div class="strip">
+            {#each cuts as c,i}
+              <button class:chosen={selected===i} title={'源帧 '+c.from_frame+' – '+(c.to_frame-1)}
+                onclick={()=>{selected=i;void go(edit.offsets[i])}}>{i+1} · {c.to_frame-c.from_frame}f</button>
+            {/each}
+          </div>
+          <footer>
+            <label>源入点<input type="number" min="0" max={cut.to_frame-1} value={cut.from_frame}
+              onchange={e=>{trim(e.currentTarget.valueAsNumber,cut.to_frame);e.currentTarget.value=String(cut.from_frame)}}/></label>
+            <label>出点（不含）<input type="number" min={cut.from_frame+1} max={original.length} value={cut.to_frame}
+              onchange={e=>{trim(cut.from_frame,e.currentTarget.valueAsNumber);e.currentTarget.value=String(cut.to_frame)}}/></label>
+            <button disabled={!inRange||cuts.length>=64||edit.offsets.includes(frame)} onclick={split}>当前帧拆分</button>
+            <button disabled={!selected} onclick={()=>shift(-1)}>前移</button>
+            <button disabled={selected===cuts.length-1} onclick={()=>shift(1)}>后移</button>
+            <button disabled={cuts.length>=64||count+cut.to_frame-cut.from_frame>200000}
+              onclick={()=>{cuts.splice(selected+1,0,{...cut});selected++}}>复制</button>
+            <button disabled={cuts.length<2} onclick={()=>{cuts.splice(selected,1);selected=Math.max(0,selected-1)}}>移除</button>
+            <label>成片帧<input type="number" min="0" max={count-1} bind:value={dest}/></label>
+            <button disabled={!canStep(dest)} onclick={()=>go(dest)}>定位</button>
+            <button disabled={!edited} onclick={resetCuts}>还原整段</button>
+          </footer>
+        </fieldset>
+      {/if}
       {#if notice || working}<small role="status">{working?'正在处理视频…':notice}</small>{/if}
-      <small>{missing?'关联片段不存在':warning||(timestamps.length?'首帧对齐 · 使用原始时码':'仅本次会话 · 静音参考 · 请核对帧率')}</small>
+      <small>{missing?'关联片段不存在':warning||(timestamps.length?'镜头仅本次会话 · 跟随工程总混 · 关闭即清空':'仅本次会话 · 静音参考 · 请核对帧率')}</small>
     {/if}
   </aside>
 {/if}
 
 <style>
   aside {position:fixed;right:12px;bottom:38px;z-index:14;width:320px;padding:6px;background:var(--panel);
-    border:1px solid var(--line);border-radius:8px;box-shadow:0 5px 20px #0004;font-size:12px}
+    border:1px solid var(--line);border-radius:8px;box-shadow:0 5px 20px #0004;font-size:12px;max-height:calc(100vh - 90px);overflow:auto}
   aside.left {right:auto;left:12px}
   aside.collapsed {width:210px}
   header,footer,label {display:flex;align-items:center;gap:5px}
   footer {flex-wrap:wrap}
+  fieldset {min-width:0;border:1px solid var(--line);margin:6px 0;padding:6px}
+  .strip {display:flex;gap:4px;overflow-x:auto;margin-bottom:5px}
+  .strip button {flex:none}
+  .chosen {color:var(--brand-text);background:var(--selection)}
   .name {flex:1;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;text-align:left}
   button {padding-inline:7px}
   video {width:100%;max-height:215px;background:#000;margin-block:5px}

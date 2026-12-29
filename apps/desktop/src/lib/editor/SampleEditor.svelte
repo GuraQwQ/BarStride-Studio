@@ -87,6 +87,13 @@
 <form onsubmit={submit} aria-label="采样参数">
   <fieldset disabled={disabled}>
     <legend>采样参数 · MIDI {pitch}</legend>
+    <button type="button" title="按住触发，松手即止，组 1 互斥" onclick={()=>{
+      draft.mode='gate';draft.choke=1;draft.polyphony=1;draft.release_ms=8;
+    }}>短切互斥</button>
+    <button type="button" title="从当前根音映射上下一个八度" onclick={()=>{
+      const root = draft.root ?? pitch;
+      draft.root=root;draft.chromatic=true;draft.low_key=Math.max(0,root-12);draft.high_key=Math.min(127,root+12);
+    }}>跨键变调</button>
     <label>播放模式
       <select bind:value={draft.mode}>
         <option value="one_shot">单次触发</option><option value="gate">按键保持</option><option value="loop">区间循环</option>
@@ -140,9 +147,14 @@
           <input type="range" aria-label="拖动右切点" {min} {max} bind:value={cuts[segment+1]} />
         {/if}
       </div>
-      <label>切片<select bind:value={segment}>
-        {#each cuts.slice(1) as _, i}<option value={i}>MIDI {pitch+i}</option>{/each}
-      </select></label>
+      <div class="slices">
+        {#each cuts.slice(1) as to, i}
+          <button type="button" aria-pressed={segment===i} title={cuts[i]+'–'+to+' 帧'} onclick={()=>{
+            segment=i;void onAct({kind:'preview_slice',track,key:pitch,from:cuts[i],to});
+          }}>{pitch+i}</button>
+        {/each}
+      </div>
+      <span>切片 · MIDI {pitch+segment}</span>
       <button onclick={() => void onAct({kind:'preview_slice',track,key:pitch,from:cuts[segment],to:cuts[segment+1]})}>试听原声</button>
       {#if segment < cuts.length - 2}
         <label>右切点 · 帧<input type="number" {min} {max} value={cuts[segment+1]} onchange={e => {
@@ -169,6 +181,8 @@
   label { display: grid; gap: 3px; font-size: 12px; min-width: 0; color: var(--subtle); }
   input[type="number"], select { width: 100%; min-width: 0; box-sizing: border-box; font-variant-numeric: tabular-nums; }
   .wave { grid-column: 1/-1; color: var(--accent); }
+  .slices { grid-column:1/-1;grid-template-columns:repeat(4,minmax(0,1fr));gap:3px; }
+  .slices button[aria-pressed="true"] { background:var(--selection);border-color:var(--brand); }
   svg { width: 100%; height: 56px; }
   input[type="range"] { width: 100%; margin: 0; }
   div { display: grid; align-content: end; }

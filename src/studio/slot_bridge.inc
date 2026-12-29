@@ -5,6 +5,7 @@ static_assert(std::atomic<unsigned>::is_always_lock_free);
 // 128 帧的设备回调在 3072 帧管线内已有 24 块，还需容纳接收回包前的提交。
 constexpr unsigned capacity = 32, history = 32768;
 constexpr unsigned maxEvents = 256;
+constexpr unsigned maxLanes = 64;
 // 宿主每次设备回调只收一次回包，即使提交时拆成了多个 256 帧块。
 constexpr bool fitsDelay(unsigned delay, unsigned latency, unsigned callback)
 {
@@ -14,7 +15,8 @@ static_assert(fitsDelay(3072, 1024, 2048) && !fitsDelay(3072, 1025, 2048));
 static_assert(std::is_trivially_copyable_v<juce::AudioPlayHead::PositionInfo>);
 struct PlayHead final : juce::AudioPlayHead
 {
-    juce::Optional<PositionInfo> position;
+    // 每个隔离进程仅有一个槽，播放头只在 processBlock 所在线程可用。
+    inline static thread_local juce::Optional<PositionInfo> position;
     juce::Optional<PositionInfo> getPosition() const override { return position; }
 };
 
@@ -28,6 +30,7 @@ struct Block
     bool panic{};
     juce::AudioPlayHead::PositionInfo position;
     ShortEvent events[maxEvents]{};
+    float automation[maxLanes]{};
     float audio[2][testBlock]{};
 };
 
@@ -35,8 +38,10 @@ struct Shared
 {
     double sampleRate{};
     bool instrument{};
+    unsigned laneCount{}, laneIds[maxLanes]{};
+    std::atomic<unsigned> automated{0}, inputChannels{0}, outputChannels{0};
     std::atomic<unsigned> midiSent{0}, midiLost{0}, resets{0};
-    std::atomic<unsigned> ready{0}, delay{0}, latency{0}, changes{0}, processed{0}, maxProcessUs{0};
+    std::atomic<unsigned> mmcss{0}, ready{0}, delay{0}, latency{0}, changes{0}, processed{0}, maxProcessUs{0};
     std::atomic<unsigned> parameter{0}, value{0}, request{0}, applied{0}, rejected{0};
     Block blocks[capacity];
 };
@@ -88,11 +93,24 @@ class Insert final : public te::Plugin
     bool heardWet{};
     float lastL{}, lastR{};
     bool hadDry{};
+    std::vector<te::AutomatableParameter*> lanes;
     uint64_t clock{}, wetFrom{};
 public:
     std::shared_ptr<Link> link;
     static inline const juce::String xmlTypeName = "barstride_isolated_insert";
     explicit Insert(te::PluginCreationInfo info) : Plugin(info) {}
+    bool attach(std::shared_ptr<Link> worker)
+    {
+        link = std::move(worker);
+        const auto& pipe = *link->data;
+        if (pipe.laneCount > maxLanes) return false;
+        for (unsigned i = 0; i < pipe.laneCount; ++i)
+        {
+            const auto key = "vst3_" + juce::String(pipe.laneIds[i]);
+            lanes.push_back(addParam(key, key, {0.f, 1.f}));
+        }
+        return true;
+    }
     ~Insert() override {notifyListenersOfDeletion();}
     juce::String getName() const override {return "Isolated VST3";}
     juce::String getSelectableDescription() override {return getName();}
@@ -194,6 +212,9 @@ public:
                 block.length=static_cast<unsigned>(size);
                 block.eventCount=0;
                 block.panic=false;
+                // 宿主沿用 Tracktion 曲线与走带时钟。参数值随对应音频块入队，避免提前作用于积压块。
+                for (size_t i = 0; i < lanes.size(); ++i)
+                    block.automation[i] = lanes[i]->getCurrentValue();
             }
             for (;midi && messageIndex<midi->size();++messageIndex)
             {

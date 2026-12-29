@@ -19,6 +19,7 @@ pub(super) enum ReadEvidence {
     VoiceCues { range: Range<u32>, digest:String },
     TrackScore {track:u32,digest:String},
     Performance {track:u32,digest:String},
+    MappedCc {clip:u32,cc:u8,digest:String},
     Controller { clip:u32, at:u32, controller:super::song::MidiController, value:Option<u32> },
     Section {
         section: u32,
@@ -28,6 +29,14 @@ pub(super) enum ReadEvidence {
 }
 
 impl ReadEvidence {
+    pub(super) fn mapped_cc(song:&Song,clip:u32,cc:u8)->Result<Self> {
+        let (track,c)=song.clip(clip).ok_or("用于映射的 MIDI 片段已移除")?;
+        let pattern=song.pattern(c);
+        let events:Vec<_>=pattern.midi_controls.iter().filter(|e|e.controller==super::song::MidiController::Cc(cc)).collect();
+        let digest=super::analysis::content_id("mapped-cc",&serde_json::to_vec(&(track.id,c.start,pattern.length,events))?);
+        Ok(Self::MappedCc{clip,cc,digest})
+    }
+
     pub(super) fn track_score(song:&Song,track:&super::song::Track)->Result<Self>{
         let contents:Vec<_>=track.clips.iter().map(|clip|(clip,song.pattern(clip),song.clip_agent_locked(clip.id))).collect();
         let digest=super::analysis::content_id("score",&serde_json::to_vec(&(contents,track.builtin_instrument,track.builtin_preset,&track.instrument_macros,&track.mix_automation))?);
@@ -64,6 +73,8 @@ impl ReadEvidence {
                 let (track,_)=song.clip(*clip).ok_or("控制器目标已移除")?;
                 crate::project::ensure(song.controller_before(track,*controller,*at)==*value,"控制器继承状态变化，请重新复核")
             }
+            Self::MappedCc{clip,cc,..}=>crate::project::ensure(*self==Self::mapped_cc(song,*clip,*cc)?,
+                "用于映射的 CC 来源或时间位置已变化，请重新映射"),
             Self::Performance{track,..}=>{
                 let t=song.tracks.iter().find(|t|t.id==*track).ok_or("演奏轨道已移除")?;
                 crate::project::ensure(*self==Self::performance(song,t)?,"演奏音源、乐谱或控制器发生变化，请重新制作")

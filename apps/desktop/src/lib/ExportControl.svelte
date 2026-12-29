@@ -37,6 +37,7 @@
   const sourceEnd = $derived(preview ? content.end : projectEnd);
   function setSource(candidateFile: boolean) {
     if (candidateFile === preview || choosing || exportJob?.running) return;
+    trackList=[];
     preview = candidateFile;
     overwrite = selection = false;
     exactLoop = null;
@@ -103,6 +104,7 @@
   }
 
   export function show() {
+    trackList=[];
     openedReview=review;
     openedRevision=revision;
     preview = !!review && (candidateMix || !!exportJob?.running && exportJob.preview_review_id === review);
@@ -157,6 +159,34 @@
       tail_ms: tail === 'auto' ? 'auto' : tail === 'fixed' ? duration : 0,
       ...(selection && { start_tick: startTick, end_tick: endTick }),
     };
+  }
+  type Entry=Extract<StudioAction,{kind:'start_render_queue'}>['entries'][number];
+  let queue=$state<Entry[]>([]);
+  let queueSource=$state('');
+  let trackList=$state<number[]>([]);
+  let naming=$state('{n}-{name}-{range}');
+  const sourceKey=$derived(JSON.stringify([projectName,revision,preview?openedReview:null]));
+  function addJob(){
+    pickerError='';
+    const output=path.trim().replace(/^"(.*)"$/, '$1');
+    const base=output.slice(0,Math.max(output.lastIndexOf('/'),output.lastIndexOf(String.fromCharCode(92)))+1);
+    if(!base){pickerError='请先选择输出位置';return;}
+    const n=String(queue.length+1).padStart(2,'0');
+    const suffix=exportingStems?'':'.'+codec;
+    const name=naming.replaceAll('{name}',()=>projectName).replaceAll('{n}',n)
+      .replaceAll('{range}',selection?firstBar+'-'+lastBar:'全曲').replaceAll('{type}',exportingStems?'分轨':codec);
+    if(!name.trim()||/[<>:"/\\|?*]/.test(name)){pickerError='队列文件名无效';return;}
+    const dest=base+name+suffix;
+    if(queue.some(q=>q.path.toLowerCase()===dest.toLowerCase())){pickerError='队列已有同名目标，请修改命名模板';return;}
+    queueSource=sourceKey;
+    queue.push({path:dest,stems:exportingStems,spec:{...settings(),stems:exportingStems?[...taps]:[],
+      stem_tracks:exportingStems?[...trackList]:[]}});
+  }
+  async function launchQueue(){
+    if(!queue.length || queueSource!==sourceKey || (preview && expired))return;
+    if(await onAct({kind:'start_render_queue',revision,review_id:preview?openedReview??undefined:undefined,entries:$state.snapshot(queue)})){
+      queue=[];pickerError='';
+    }
   }
   const fingerprint = $derived(JSON.stringify([revision,format,settings(),taps]));
   let checked = $state('');
@@ -332,6 +362,37 @@
         </div>
       {/if}
     {/if}
+    {#if !exportingMidi && !exportJob?.running}
+      <details class="queue-panel">
+        <summary>批量交付 · 已排 {queue.length} / 32</summary>
+        <p>先选择输出位置、格式与范围，再逐项加入。命名可用 {'{name} {n} {range} {type}'}。</p>
+        <label>命名模板<input bind:value={naming} maxlength="110"/></label>
+        {#if exportingStems}
+          <p>按所选分轨类型筛选，未勾选时包含全部适用轨。</p>
+          <div class="queue-tracks">
+            {#each (preview?candidate?.previewTracks??[]:projectTracks) as tr (tr.id)}
+              <label><input type="checkbox" bind:group={trackList} value={tr.id}/>{tr.name||'#'+tr.id}</label>
+            {/each}
+          </div>
+        {/if}
+        {#if queue.length && queueSource!==sourceKey}<p role="alert">工程或试听版本已改变，请清空队列后重新选择。</p>{/if}
+        <div class="queue-actions">
+          <button type="button" disabled={busy||choosing||invalidRange||queue.length>=32||!path.trim()||!!queue.length&&queueSource!==sourceKey||(preview?expired:!canExport)||exportingStems&&!taps.length} onclick={addJob}>加入当前设置</button>
+          <button type="button" disabled={!queue.length||busy} onclick={()=>queue=[]}>清空队列</button>
+          <button type="button" class="primary" disabled={busy||choosing||!queue.length||queueSource!==sourceKey||(preview?expired:!canExport)} onclick={()=>void launchQueue()}>开始队列</button>
+        </div>
+        {#each queue as item,i}
+          <div class="queue-entry"><span>{item.path} · {item.spec.sample_rate} Hz · {item.spec.stem_tracks?.length||'全部'} 轨</span>
+            <button type="button" onclick={()=>queue.splice(i,1)}>移除</button></div>
+        {/each}
+      </details>
+    {/if}
+    {#if receipt && exportJob?.queue}
+      <p role="status">队列已完成 {exportJob.queue.completed.length} / {exportJob.queue.total}
+        {#if exportJob.queue.failed} · 停止于 {exportJob.queue.failed}{/if}</p>
+      {#if exportJob.queue.completed.length}<details><summary>已写入文件</summary>
+        {#each exportJob.queue.completed as output}<p>{output}</p>{/each}</details>{/if}
+    {/if}
     {#if exportJob?.running}
       <label>导出进度 <progress value={exportJob.progress} max="1"></progress></label>
       <button type="button" disabled={busy} onclick={() => void onAct({kind: 'cancel_export'})}>取消导出</button>
@@ -370,6 +431,13 @@
 </dialog>
 
 <style>
+  .queue-panel {border:1px solid var(--line);border-radius:6px;padding:8px 10px;min-width:0}
+  .queue-panel summary {cursor:pointer}
+  .queue-panel p {color:var(--subtle);font-size:12px;padding-block:5px}
+  .queue-actions,.queue-entry {display:flex;align-items:center;gap:6px;margin-top:6px}
+  .queue-entry span {flex:1;overflow-wrap:anywhere;font-size:12px}
+  .queue-tracks {display:grid;grid-template-columns:repeat(auto-fit,minmax(116px,1fr));max-height:124px;overflow:auto}
+
   .export-trigger { display: inline-flex; align-items: center; justify-content: center; gap: 5px; }
   .source-select button { flex:1; min-height:30px; }
   .source-info { display:grid; gap:4px; font-size:12px; background:var(--canvas); padding:9px 12px; border-radius:5px; color:var(--subtle); }

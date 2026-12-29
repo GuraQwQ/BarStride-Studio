@@ -189,6 +189,34 @@ impl AudioSource {
     }
 }
 
+pub(super) fn preview(path: &Path) -> Result<(Vec<f32>, u32, usize)> {
+    let (mut rate, mut channels) = (0, 0);
+    let mut pcm = Vec::new();
+    let mut block = Vec::<f32>::new();
+    AudioSource::new(path)?.read(|audio| {
+        let spec = (audio.spec().rate(), audio.spec().channels().count());
+        if rate == 0 {
+            (rate, channels) = spec;
+        }
+        ensure(
+            spec == (rate, channels)
+                && (8000..=192000).contains(&rate)
+                && (1..=2).contains(&channels),
+            "素材试听支持 8–192 kHz 单声道或双声道文件",
+        )?;
+        block.clear();
+        audio.copy_to_vec_interleaved(&mut block);
+        let limit = rate as usize * channels * 12;
+        pcm.extend_from_slice(&block[..block.len().min(limit - pcm.len())]);
+        Ok(pcm.len() < limit)
+    })?;
+    ensure(
+        !pcm.is_empty() && pcm.iter().all(|x| x.is_finite()),
+        "没有可试听的音频",
+    )?;
+    Ok((pcm, rate, channels))
+}
+
 // 先流式写入 PCM，再补齐 RIFF 长度。调用方负责发布或清理临时文件。
 pub(super) fn decode_to_wav(
     input: &Path,
@@ -319,7 +347,11 @@ pub(super) fn read_audio_frames(
             )?;
             interleaved.clear();
             audio.copy_to_vec_interleaved(&mut interleaved);
-            visit(&interleaved[first * channels..last * channels], rate, channels)?;
+            visit(
+                &interleaved[first * channels..last * channels],
+                rate,
+                channels,
+            )?;
         }
         Ok(at < end)
     })?;
@@ -338,7 +370,11 @@ pub(super) fn read_mono_frames(
             return visit(samples, rate);
         }
         mono.clear();
-        mono.extend(samples.chunks_exact(2).map(|frame| (frame[0] + frame[1]) * 0.5));
+        mono.extend(
+            samples
+                .chunks_exact(2)
+                .map(|frame| (frame[0] + frame[1]) * 0.5),
+        );
         visit(&mono, rate)
     })
 }

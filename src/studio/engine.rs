@@ -43,7 +43,14 @@ type StartInstrumentPreview = unsafe extern "C" fn(Handle, *const u16, *const Tr
 type InstrumentPreviewStatus = unsafe extern "C" fn(Handle) -> InstrumentPreviewState;
 type InstrumentFallback = unsafe extern "C" fn(Handle, u32) -> u32;
 type Play = unsafe extern "C" fn(Handle, u32, f64) -> u32;
-type InputRoutes = unsafe extern "C" fn(Handle, *const [u32; 8], usize, *const u16, u32, u32, u32) -> u32;
+#[repr(C)]
+struct InputRoute {
+    source: [u32; 5],
+    primary: super::devices::Cue,
+    cues: *const super::devices::Cue,
+    count: usize,
+}
+type InputRoutes = unsafe extern "C" fn(Handle, *const InputRoute, usize, *const u16, u32, u32, u32) -> u32;
 type RecordStart = unsafe extern "C" fn(Handle, u32, f64, u32, *const u16) -> u32;
 type MidiRecordStart = unsafe extern "C" fn(Handle, u32, u32, u32, *const u16, u32) -> u32;
 type SetMetronome = unsafe extern "C" fn(Handle, u32) -> u32;
@@ -668,7 +675,7 @@ impl Engine {
             let difference = *library.get(b"ma_set_difference")?;
             let play = *library.get(b"ma_play")?;
             let record_start = *library.get(b"ma_record_start")?;
-            let input_routes = *library.get(b"ma_input_routes_v3")?;
+            let input_routes = *library.get(b"ma_input_routes_v4")?;
             let slot_release = *library.get(b"ma_slot_release")?;
             let record_stop = *library.get(b"ma_finish_recording")?;
             let midi_inputs = *library.get(b"ma_midi_inputs")?;
@@ -1427,8 +1434,11 @@ impl Engine {
     }
 
     pub(super) fn route_inputs(&self, routes: &[super::devices::TrackInput], start: Option<u32>, count_in: bool, loop_end: u32) -> Result<()> {
-        let rows: Vec<_> = routes.iter().map(|r| [r.track, r.channel, r.stereo as u32, r.armed as u32,
-            r.monitor as u32, r.cue_output.unwrap_or(u32::MAX), r.cue_db as u32, r.cue_pan as u32]).collect();
+        let rows: Vec<_> = routes.iter().map(|r| InputRoute {
+            source: [r.track, r.channel, r.stereo.into(), r.armed.into(), r.monitor as u32],
+            primary: super::devices::Cue { output: r.cue_output.unwrap_or(u32::MAX), db: r.cue_db, pan: r.cue_pan },
+            cues: r.cues.as_ptr(), count: r.cues.len(),
+        }).collect();
         if start.is_some() { std::fs::create_dir_all(&self.asset_folder)?; }
         let folder = wide(&self.asset_folder);
         match unsafe { (self.input_routes)(self.handle.as_ptr(), rows.as_ptr(), rows.len(),
@@ -1955,9 +1965,10 @@ impl Engine {
         });
     }
 
-    pub(super) fn slot_create(&self,track:u32,slot:u32)->Result<String>{
-        let create=unsafe{self._dll.get::<unsafe extern "C" fn(Handle,u32,u32)->*const c_char>(b"ma_slot_create")?};
-        native_response(unsafe{create(self.handle.as_ptr(),track,slot)},"无法建立隔离槽，请停止走带并使用不超过 2048 帧的设备缓冲")
+    pub(super) fn slot_create(&self,track:u32,slot:u32,lanes:&[u32])->Result<String>{
+        ensure(lanes.len()<=64, "每个隔离槽最多支持 64 条参数自动化")?;
+        let create=unsafe{self._dll.get::<unsafe extern "C" fn(Handle,u32,u32,*const u32,usize)->*const c_char>(b"ma_slot_create_v2")?};
+        native_response(unsafe{create(self.handle.as_ptr(),track,slot,lanes.as_ptr(),lanes.len())},"无法建立隔离槽，请停止走带并使用不超过 2048 帧的设备缓冲")
     }
     pub(super) fn reset_slot_worker(&self,track:u32,slot:u32)->Result<()>{
         let reset=unsafe{self._dll.get::<unsafe extern "C" fn(Handle,u32,u32)->u32>(b"ma_slot_reset_worker_at")?};
@@ -1987,10 +1998,10 @@ impl Engine {
     pub fn test_block(&self)->f32 {self.hosted_block().0}
 
     #[cfg(barstride_local_verify)]
-    pub fn test_cue_block(&self) -> [f32; 4] {
-        let mut levels = [0.; 4];
+    pub fn test_cue_block(&self) -> [f32; 6] {
+        let mut levels = [0.; 6];
         unsafe {
-            let block = self._dll.get::<unsafe extern "C" fn(Handle, *mut f32)>(b"ma_test_cue_block").unwrap();
+            let block = self._dll.get::<unsafe extern "C" fn(Handle, *mut f32)>(b"ma_test_cue_block_v2").unwrap();
             block(self.handle.as_ptr(), levels.as_mut_ptr());
         }
         levels

@@ -55,6 +55,8 @@ pub struct RenderSpec {
     tail_ms: Tail,
     include_master: bool,
     stems: Vec<Stem>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    stem_tracks:Vec<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -85,6 +87,7 @@ impl Default for RenderSpec {
             tail_ms: Tail::Milliseconds(0),
             include_master: true,
             stems: vec![Stem::Isolated],
+            stem_tracks:Vec::new(),
         }
     }
 }
@@ -123,6 +126,17 @@ impl RenderSpec {
             include_master: self.include_master.into(),
             tail_ms,
         }
+    }
+
+    fn includes(&self,t:&super::song::Track,tap:Stem)->bool {
+        stem_track(t,tap) && (self.stem_tracks.is_empty() || self.stem_tracks.contains(&t.id))
+    }
+
+    fn check_tracks(&self,song:&Song,stems:bool)->Result<()> {
+        if self.stem_tracks.is_empty(){return Ok(());}
+        ensure(stems && self.stem_tracks.len()<=128 && self.stem_tracks.iter().enumerate().all(|(i,id)|
+            !self.stem_tracks[..i].contains(id) && song.tracks.iter().any(|t|t.id==*id &&
+                self.stems.iter().any(|tap|stem_track(t,*tap)))),"请指定不重复且有对应分轨类型的轨道")
     }
 
     fn options(&self, song: &Song) -> Result<RenderOptions> {
@@ -215,6 +229,7 @@ fn stem_song(source: &Song, id: u32, tap: Stem) -> Song {
 // 只查本机文件、已知的槽授权和工程引用，预检不枚举或实例化外部插件。
 pub(super) fn preflight(wb: &Workbench, song: &Song, spec: &RenderSpec, stems: bool) -> Result<(serde_json::Value, Vec<fs::File>)> {
     use super::{instrument, project_assets::AssetScan};
+    spec.check_tracks(song,stems)?;
     let options = spec.options(song)?;
     let mut source = song.clone();
     let mut scan = AssetScan::new(&wb.engine, &wb.path);
@@ -237,7 +252,7 @@ pub(super) fn preflight(wb: &Workbench, song: &Song, spec: &RenderSpec, stems: b
     let mut count = 0;
     if stems {
         for tap in spec.stems.iter().copied().collect::<HashSet<_>>() {
-            for t in source.tracks.iter().filter(|t| stem_track(t, tap)) {
+            for t in source.tracks.iter().filter(|t|spec.includes(t,tap)) {
                 let stem = stem_song(&source, t.id, tap);
                 include_tracks(&stem);
                 required.extend(stem.render_asset_paths().into_keys().cloned());
@@ -346,8 +361,63 @@ struct Pending {
     options: RenderOptions,
 }
 
+#[derive(Deserialize,JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RenderPlan {
+    windows:Vec<[u32;2]>,
+    #[serde(default)]
+    tracks:Vec<u32>,
+    #[serde(default)]
+    spec:RenderSpec,
+}
+
+impl RenderPlan {
+    pub(super) fn inspect(self,song:&Song)->Result<serde_json::Value> {
+        ensure((1..=32).contains(&self.windows.len()),"渲染计划需要 1–32 个小节范围")?;
+        let timing=song.timing();
+        let mut spec=self.spec;
+        let stems=!self.tracks.is_empty();
+        spec.stem_tracks=self.tracks;
+        spec.check_tracks(song,stems)?;
+        let mut entries=Vec::new();
+        for (index,[first,last]) in self.windows.into_iter().enumerate(){
+            ensure(first>0 && first<=last && last<=timing.bar_at(song.end().saturating_sub(1)), "渲染计划的小节超出工程")?;
+            let range=timing.bars(first,last);
+            spec.start_tick=range.start;
+            spec.end_tick=Some(range.end.min(song.end()));
+            spec.options(song)?;
+            let suffix=if stems {""}else if spec.format==Some(AudioFormat::Flac){".flac"}else{".wav"};
+            entries.push(json!({"path":format!("{:02}-{first}-{last}{suffix}",index+1),"spec":spec,"stems":stems}));
+        }
+        Ok(json!({"revision":song.revision,"entries":entries,"written":false}))
+    }
+}
+
+#[derive(Deserialize,JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QueueEntry {
+    path:PathBuf,
+    #[serde(default)]
+    stems:bool,
+    #[serde(default)]
+    spec:RenderSpec,
+}
+
+#[derive(Serialize)]
+struct Queue {
+    total:usize,
+    completed:Vec<PathBuf>,
+    failed:Option<PathBuf>,
+    #[serde(skip)]
+    remaining:std::collections::VecDeque<QueueEntry>,
+    revision:u32,
+    review_id:Option<String>,
+}
+
 #[derive(Serialize)]
 pub(crate) struct ExportJob {
+    #[serde(skip_serializing_if="Option::is_none")]
+    queue:Option<Queue>,
     pub(super) running: bool,
     progress: f32,
     rendered_files: usize,
@@ -607,7 +677,7 @@ impl Publication {
 impl ExportJob {
     pub(super) fn activity(&self)->serde_json::Value{
         serde_json::json!({"running":self.running,"progress":self.progress,"revision":self.revision,"error":self.error,
-            "rendered_files":self.rendered_files,"reused_files":self.reused_files,"input_files":self.input_files})
+            "rendered_files":self.rendered_files,"reused_files":self.reused_files,"input_files":self.input_files,"queue":self.queue})
     }
 
     pub(super) fn export_wav(wb: &Workbench, output: &Path) -> Result<()> {
@@ -650,6 +720,7 @@ impl ExportJob {
         });
         spec.format = Some(format);
         let extension = format.extension();
+        spec.check_tracks(source,stems)?;
         let options = spec.options(source)?;
         spec.end_tick = Some(options.end);
         let mut warnings = Vec::new();
@@ -698,7 +769,7 @@ impl ExportJob {
             };
             let count = files.len();
             for track in &source.tracks {
-                if !stem_track(track, tap) {
+                if !spec.includes(track,tap) {
                     continue;
                 }
                 let name = track
@@ -792,6 +863,7 @@ impl ExportJob {
             ));
         }
         Ok(Self {
+            queue:None,
             running: true,
             progress: 0.0,
             error: None,
@@ -1081,12 +1153,84 @@ impl StudioSession {
         }
         Ok(())
     }
+    pub(super) fn begin_queue(&mut self,revision:u32,review_id:Option<String>,mut entries:Vec<QueueEntry>)->Result<()> {
+        ensure((1..=32).contains(&entries.len()),"单队列支持 1–32 项")?;
+        ensure(!self.export_job.as_ref().is_some_and(|job|job.running) && !self.workbench.recording_pending()
+            && !self.separation.running() && !self.workbench.stretch_processing(),"请等待当前音频任务完成")?;
+        self.persist_windows()?;
+        let wb=&self.workbench;
+        ensure(revision==wb.project.revision,"工程修订已变化，请重新建立队列")?;
+        let preview=if let Some(id)=&review_id {
+            wb.check_review(Some(id))?;
+            let candidate=wb.candidate.as_ref().ok_or("没有待审候选")?;
+            wb.check_candidate_sources(candidate)?;
+            Some(wb.candidate_preview(candidate)?)
+        } else {None};
+        let source=preview.as_ref().unwrap_or(&wb.project);
+        let mut paths=HashSet::new();
+        for entry in &mut entries {
+            let path=&entry.path;
+            let parent=path.parent().ok_or("需要输出目录")?;
+            ensure(path.is_absolute() && parent.is_dir(),"请填写已有本地目录内的绝对路径")?;
+            let name=path.file_name().and_then(|n|n.to_str()).ok_or("无效输出名称")?;
+            ensure(!name.ends_with([' ','.']) && !name.contains([':', '*','?','"','<','>','|']),"文件名含无效字符")?;
+            let canonical=parent.canonicalize()?.join(name);
+            ensure(paths.insert(canonical.to_string_lossy().to_lowercase()) && !path.try_exists()?,"输出已存在或队列路径重复")?;
+            if entry.stems {
+                ensure(entry.spec.stems.iter().any(|tap|source.tracks.iter().any(|t|stem_track(t,*tap))),"缺少可导出的分轨")?;
+            } else {
+                let extension=path.extension().and_then(|v|v.to_str()).unwrap_or_default();
+                let format=entry.spec.format.unwrap_or_else(||if extension.eq_ignore_ascii_case("flac"){AudioFormat::Flac}else{AudioFormat::Wav});
+                ensure(extension.eq_ignore_ascii_case(format.extension()),"输出扩展名和格式不一致")?;
+                entry.spec.format=Some(format);
+                ensure(paths.insert(manifest_path(&canonical,false).to_string_lossy().to_lowercase()) &&
+                    !manifest_path(path,false).try_exists()?,"输出清单已存在或路径重复")?;
+            }
+            entry.spec.check_tracks(source,entry.stems)?;
+            entry.spec.options(source)?;
+        }
+        let mut queue=Queue{total:entries.len(),completed:vec![],failed:None,remaining:entries.into(),revision,review_id};
+        let first=queue.remaining.pop_front().expect("非空队列");
+        self.run_entry(&queue,first)?;
+        self.export_job.as_mut().expect("已开始导出").queue=Some(queue);
+        Ok(())
+    }
+
+    fn run_entry(&mut self,queue:&Queue,entry:QueueEntry)->Result<()> {
+        self.persist_windows()?;
+        ensure(queue.revision==self.workbench.project.revision,"工程变化，后续导出已停止")?;
+        if let Some(id)=&queue.review_id {
+            self.preview_candidate_file(entry.path,entry.spec,queue.revision,id.clone(),entry.stems)
+        }else{
+            self.begin_render(entry.path,entry.spec,entry.stems,false,false)
+        }
+    }
+
     pub(super) fn poll_render(&mut self) {
         if let Some(job) = self.export_job.as_mut().filter(|j| j.running)
             && let Err(error) = job.step(&self.workbench).and_then(|_| job.finish_bounce(&mut self.workbench))
         {
             job.abort(&self.workbench.engine, error.to_string());
         }
+        let Some(job)=self.export_job.as_mut().filter(|job|!job.running) else{return};
+        let Some(mut queue)=job.queue.take() else{return};
+        if queue.failed.is_some() || queue.completed.len()==queue.total {
+            job.queue=Some(queue);
+            return;
+        }
+        if job.error.is_some() {
+            queue.failed=Some(job.path.clone());
+        }else{
+            queue.completed.push(job.path.clone());
+            if let Some(next)=queue.remaining.pop_front() {
+                let path=next.path.clone();
+                if let Err(error)=self.run_entry(&queue,next) {
+                    queue.failed=Some(path);
+                    if let Some(job)=&mut self.export_job {job.error=Some(error.to_string());}
+                }
+            }
+        }
+        if let Some(job)=&mut self.export_job {job.queue=Some(queue);}
     }
     pub(super) fn cancel_render(&mut self) {
         if let Some(job) = self.export_job.as_mut().filter(|j| j.running) {

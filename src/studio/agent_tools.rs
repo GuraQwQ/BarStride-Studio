@@ -33,6 +33,9 @@ use super::{
 pub mod script;
 #[path = "batch.rs"]
 mod batch;
+use super::routing::MixerEdit;
+#[path = "sequencer.rs"]
+pub mod sequencer;
 pub(super) use batch::BatchScope;
 pub use batch::{BATCH_TOOLS, BatchError, BatchGroup, BatchRequest, batch_schema};
 
@@ -264,6 +267,13 @@ impl Sandbox {
         }
     }
 
+    pub(super) fn from_review(wb:&Workbench,candidate:&Candidate)->Result<Self>{
+        let mut sandbox=Self::new(&wb.project,None,None,vec![],None);
+        sandbox.song=wb.candidate_preview(candidate)?;
+        sandbox.groups=candidate.groups.clone();
+        Ok(sandbox)
+    }
+
     pub(super) fn revision(&self) -> u32 { self.base.revision }
 
     pub(super) fn record_user_text(&mut self, text: &str) {
@@ -467,6 +477,7 @@ impl Sandbox {
         };
         Ok(json!({"clip": clip.clip, "agent_locked": clip.agent_locked, "start": range.start,
             "end": range.end, "total": total, "notes": notes, "next_offset": (next < total).then_some(next),
+            "step_grid":self.song.clip(clip.clip).and_then(|(_,c)|self.song.pattern(c).step_grid.as_ref().map(|b|&b.grid)),
             "source": source, "revision": revision, "evidence_ref": reference}))
     }
 
@@ -496,9 +507,11 @@ impl Sandbox {
             check_windows: Vec<Window>,
             #[serde(default)]
             restore_backing: bool,
+            lead:Option<u32>,
+            max_boost_db:Option<u32>,
         }
         let reads = proposal_reads(wb, &mut args)?;
-        let Query { tracks, first_bar, last_bar, check_windows, restore_backing } = read(args)?;
+        let Query { tracks, first_bar, last_bar, check_windows, restore_backing, lead, max_boost_db } = read(args)?;
         ensure(self.base.revision == wb.project.revision && self.alternatives.is_empty(),
             "请刷新后在单一候选上校准")?;
         ensure(self.write_scope.is_none() && self.section.is_none(), "OUT_OF_SCOPE：整轨校准需在整个工程中操作")?;
@@ -523,7 +536,9 @@ impl Sandbox {
         let mut windows = vec![request];
         windows.extend(check_windows.into_iter().map(|Window { first_bar, last_bar }|
             MixAnalysisRequest { first_bar, last_bar, ..request }));
-        let plan = analysis::Calibration { tracks, restore_backing };
+        ensure(lead.is_none_or(|id|tracks.contains(&id)),"临时主奏须在本次校准轨道内")?;
+        ensure(max_boost_db.is_none_or(|db|db<=18),"单轨提升上限为 0–18 dB")?;
+        let plan = analysis::Calibration { tracks, restore_backing, lead, max_boost_db };
         let mut job = super::workbench::MixJob::start(wb, self.song.clone(), windows, None, None, plan)?;
         job.reads = reads;
         Ok(job)
@@ -546,7 +561,7 @@ impl Sandbox {
                 changes.push(Change::Mix { track, mix });
             }
             if let Some(points) = row.as_object_mut().and_then(|v| v.remove("volume_points")) {
-                ensure(job.plan.restore_backing && analysis::is_backing(target.role), "未授权伴奏音量自动化")?;
+                ensure(job.plan.restore_backing && analysis::is_backing(job.plan.role(target)), "未授权伴奏音量自动化")?;
                 let points: Vec<AutomationPoint> = read(points)?;
                 row["automation_points"] = json!(points.len());
                 changes.push(ParamRef { track, target: ParamTarget::Volume }.change(points));
@@ -632,6 +647,8 @@ impl Sandbox {
             };
             return super::arrangement_review::inspect(song, query);
         }
+        if name=="plan_render_queue" {return read::<super::render::RenderPlan>(args)?.inspect(&self.song);}
+        if name=="match_media_timing" {return read::<super::media_library::MatchTiming>(args)?.inspect(&self.song);}
         if name == "inspect_music_blocks" {
             return read::<super::resource::MusicBlocks>(args)?.read(&workbench.project);
         }
@@ -735,6 +752,17 @@ impl Sandbox {
                 let mut unique = std::collections::BTreeSet::new();
                 ensure(input.macros.iter().all(|value| unique.insert(value.id)), "同一个宏只能设置一次")?;
                 let key = input.instrument.trim();
+                if let Some(slice) = input.slice {
+                    ensure(key=="builtin:drums/custom" && input.sample.is_none() && !input.auto_map && input.macros.is_empty(),
+                        "请单独切分已有自定义采样轨的鼓垫")?;
+                    let mut target = track.clone();
+                    let (cuts,_) = sequencer::slice_pads(workbench,&mut target,slice.key,slice.count,slice.transient,slice.boundaries)?;
+                    let mut reply = self.note_group("切片到采样矩阵", input.rationale,
+                        vec![Change::LoadPads { track: input.track, pads: target.drum_pads.into_iter().collect() }],input.depends_on)?;
+                    reply["cuts"] = json!(cuts);
+                    reply["keys"] = json!((slice.key..slice.key+cuts.len() as u8-1).collect::<Vec<_>>());
+                    return Ok(reply);
+                }
                 if input.auto_map {
                     ensure(self.assist!="off" && key=="builtin:drums/custom" && input.sample.is_none() && input.macros.is_empty(),
                         "请开启听音辅助，单独为自定义采样轨按根音映射")?;
@@ -1084,6 +1112,27 @@ impl Sandbox {
             }
             "propose_mix_gain" => self.propose_mix_gain(workbench, read(args)?),
             "refine_mix_gain" => self.refine_mix_gain(workbench, read(args)?),
+            "propose_range_edit" => {
+                let input: RangeProposal = read(args)?;
+                ensure(self.clip.is_none() && self.section.is_none() && self.anchor.is_none()
+                    && self.selected_notes.is_empty() && self.write_scope.is_none(), "区间联动需要整曲编辑授权")?;
+                self.note_group(&input.title, input.rationale, vec![Change::EditRange { edit: input.edit }],input.depends_on)
+            }
+            "propose_step_grid" => {
+                let input: GridProposal = read(args)?;
+                let clip = self.context(Some(input.clip))?;
+                ensure(self.selected_notes.is_empty() && self.clip.is_none_or(|id| id==input.clip)
+                    && !clip.agent_locked, "请授权整个未锁定的步进片段")?;
+                self.check_span(clip.start, clip.length)?;
+                let mut reply = self.note_group(&input.title, input.rationale,
+                    vec![Change::SetStepGrid { clip:input.clip, grid:input.grid }],input.depends_on)?;
+                let pattern = self.song.pattern(self.song.clip(input.clip).ok_or("找不到步进片段")?.1);
+                let binding = pattern.step_grid.as_ref().ok_or("步进网格未写入")?;
+                reply["clip"] = json!(input.clip);
+                reply["generated"] = json!(binding.ids.iter().filter(|&&id| id!=0).count());
+                reply["preserved"] = json!(binding.ids.iter().filter(|&&id| id==0).count());
+                Ok(reply)
+            }
             "propose_note_batch" => {
                 let args: NoteBatch = read(args)?;
                 let clip = self.context(args.clip)?;
@@ -1190,7 +1239,28 @@ impl Sandbox {
                 let clip = self.context(args.range.clip)?;
                 let range = bars(&clip, args.range.first_bar, args.range.last_bar)?;
                 let selected_only = self.clip == Some(clip.clip) && !self.selected_notes.is_empty();
-                if args.kind == "transpose" && !selected_only {
+                let ids:std::collections::BTreeSet<_> = args.ids.iter().copied().collect();
+                let selected:Vec<_>=clip.notes.iter().copied().filter(|note|range.contains(&note.start)
+                    && (!selected_only || self.selected_notes.contains(&note.id))
+                    && (ids.is_empty() || ids.contains(&note.id))).collect();
+                ensure(!selected.is_empty() && (ids.is_empty() || selected.len()==ids.len() && args.ids.len()==ids.len()),
+                    "请选择范围内有效且不重复的音符 ID")?;
+                if matches!(args.kind.as_str(), "arpeggio"|"strum"|"chop"|"grace"|"groove"|"reverse"|"flam"|"crescendo") {
+                    ensure(self.alternatives.is_empty(), "替代方案已建立，请结束这一轮")?;
+                    let edits = sequencer::transform(selected.clone(), &args.kind, args.amount, &args.groove, range.clone())?;
+                    for edit in &edits {
+                        if let Some(before) = edit.before {self.check_note(&clip,before)?;}
+                        self.check_note(&clip,edit.after)?;
+                    }
+                    let count = edits.len();
+                    let mut group = clip.transform_group(range, edits, selected, args.kind, args.amount, args.groove);
+                    group.title=args.title;
+                    group.rationale=args.rationale;
+                    group.depends_on=args.depends_on;
+                    Workbench::append_built_group(&mut self.song, &mut self.groups, group)?;
+                    return Ok(json!({"group":self.groups.len(), "edits":count,"preview_only":true}));
+                }
+                if args.kind == "transpose" && !selected_only && ids.is_empty() {
                     ensure(self.alternatives.is_empty(), "替代方案已建立，请结束这一轮")?;
                     self.check_span(clip.start + range.start, range.end - range.start)?;
                     let mut group = Workbench::transpose_group(
@@ -1205,14 +1275,7 @@ impl Sandbox {
                     Workbench::append_built_group(&mut self.song, &mut self.groups, group)?;
                     return Ok(json!({"group": self.groups.len(), "preview_only": true}));
                 }
-                let changes = clip
-                    .notes
-                    .iter()
-                    .filter(|note| {
-                        range.contains(&note.start)
-                            && (!selected_only || self.selected_notes.contains(&note.id))
-                    })
-                    .map(|&before| {
+                let changes = selected.into_iter().map(|before| {
                         let mut after = before;
                         let delta = i64::from(args.amount);
                         match args.kind.as_str() {
@@ -1375,6 +1438,25 @@ impl Sandbox {
                     .map(|(index, op)| indexed(index, read::<EffectOperation>(op).and_then(&to_change)))
                     .collect::<Result<Vec<_>>>()?;
                 self.note_group("调整轨道效果链", args.rationale, changes, args.depends_on)
+            }
+            "propose_mixer_edit" => {
+                ensure(self.anchor.is_none() && self.clip.is_none() && self.section.is_none()
+                    && self.write_scope.is_none() && self.selected_notes.is_empty(),"请选择整个工程后调整调音台")?;
+                let edit=read::<MixerEdit>(args)?;
+                let evidence=match &edit {
+                    MixerEdit::MapCc{clip,cc,track,..}=>{
+                        self.check_mix_track(*track)?;
+                        Some(ReadEvidence::mapped_cc(&self.song,*clip,*cc)?)
+                    }
+                    MixerEdit::Trim{tracks,..}|MixerEdit::Parallel{tracks,..}=>{
+                        for &id in tracks {self.check_mix_track(id)?;}
+                        None
+                    }
+                };
+                let changes=self.song.mixer_changes(edit)?;
+                let result=self.note_group("调音台联动",String::new(),changes,Vec::new())?;
+                if let Some(evidence)=evidence {self.groups.last_mut().ok_or("未建立 CC 映射候选")?.read_evidence.push(evidence);}
+                Ok(result)
             }
             "propose_bus" => {
                 ensure(self.anchor.is_none() && self.clip.is_none() && self.section.is_none(), "请选择整个工程后新建 Bus")?;
@@ -2272,6 +2354,7 @@ struct Performance {
 struct InstrumentChoice {
     #[serde(rename = "tone_evidence")] _tone_evidence: Option<String>,
     sample:Option<SampleEdit>,
+    slice:Option<SampleSlice>,
     #[serde(default)] auto_map:bool,
     track: u32,
     instrument: String,
@@ -2297,6 +2380,31 @@ struct MidiCc {
 struct SidechainProposal {
     track: u32, effect_id: u32, source: u32, port: Option<u32>,
     #[serde(default)] depends_on: Vec<u32>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct SampleSlice {
+    key:u8,
+    count:u8,
+    #[serde(default)] transient:bool,
+    boundaries:Option<Vec<u64>>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct RangeProposal {
+    title:String,
+    edit:super::arrangement_edit::RangeEdit,
+    #[serde(default)] rationale:String,
+    #[serde(default)] depends_on:Vec<u32>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct GridProposal {
+    title:String,
+    clip:u32,
+    grid:sequencer::StepGrid,
+    #[serde(default)] rationale:String,
+    #[serde(default)] depends_on:Vec<u32>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -2341,7 +2449,9 @@ struct FixedSection {
 struct Transform {
     #[serde(flatten)]
     range: ReadNotes,
-    /// 支持 transpose、quantize、velocity、length、humanize。
+    #[serde(default)] ids:Vec<u32>,
+    #[serde(default)] groove:Vec<i32>,
+    /// 支持 transpose、quantize、velocity、length、humanize、arpeggio、strum、chop、grace、groove、reverse、flam、crescendo。
     kind: String,
     amount: i32,
     title: String,

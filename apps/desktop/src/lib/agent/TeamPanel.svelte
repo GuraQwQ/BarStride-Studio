@@ -26,6 +26,16 @@
   const options = $derived(tracks.filter(track => !track.frozen).flatMap(track => track.clips
     .filter(clip => !clip.audio && !clip.agentLocked).map(c => ({track:track.id, title:track.name, clip:c.id, midi:c}))));
   let appending=$state(false);
+  let mixTargets=$state<number[]>([]);
+  let mixWindows=$state('');
+  let backing=$state(false);
+  let focusLead=$state(0);
+  let maxBoost=$state(3);
+  const balanceSpans=$derived(mixWindows.trim()?mixWindows.trim().split(/[,，\s]+/).map(w=>{
+    const [a,b]=w.split(/[-–]/).map(Number);
+    return [a,b??a] as [number,number];
+  }):team?.meter?.windows.map(w=>[w.first_bar,w.last_bar] as [number,number])??[]);
+  const balanceBudget=$derived(1+balanceSpans.length*(mixTargets.length+1));
   const whole=(p:TeamPart)=>p.role==='instrument'||p.role==='mix';
   function beginPass(){
     if(!team) return;
@@ -130,7 +140,7 @@
   const resume = (id:string,redo?:number) => control({op:'team_resume',id,redo,title:versionTitle.trim()||undefined,window:redo!=null&&redo===localSlot?[lo,hi]:undefined,...limits,guidance:redo==null?undefined:guidance.trim()||undefined,
     selection:switchConnection ? selection : undefined, token_budget:budget, clear_cost_budget:clearLimit});
   let prior = $state('');
-  $effect(()=>{ if(team?.id && prior!==team.id) {prior=team.id; budget=team.token_budget; picks=[]; previewed=''; appending=false; reviewer=undefined; reviewAudio=false; autoRework=false; batch=team.batch_size??256; renders=team.render_budget??Math.max(12,team.renders+3); switchConnection=false; clearLimit=false; refreshSlots=[]; preserve=[]; manualPriority=[]; localSlot=undefined; guidance=''; versionTitle='';} });
+  $effect(()=>{ if(team?.id && prior!==team.id) {prior=team.id; mixTargets=[]; mixWindows=''; backing=false; focusLead=0; maxBoost=3; budget=team.token_budget; picks=[]; previewed=''; appending=false; reviewer=undefined; reviewAudio=false; autoRework=false; batch=team.batch_size??256; renders=team.render_budget??Math.max(12,team.renders+3); switchConnection=false; clearLimit=false; refreshSlots=[]; preserve=[]; manualPriority=[]; localSlot=undefined; guidance=''; versionTitle='';} });
 </script>
 
 {#if options.length || active || staged}
@@ -152,6 +162,10 @@
     {#if staged && team}
       <h3>{team.title || t('已暂存的协作')}</h3>
       <p>{team.prompt}</p>
+      {#if team.meter?.balance}
+        {@const balance=team.meter.balance}
+        <p>校准前后 {balance.before_lufs?.toFixed(1)??'—'} → {balance.after_lufs?.toFixed(1)??'—'} LUFS · 最高 {balance.max_true_peak_dbtp?.toFixed(1)??'—'} dBTP</p>
+      {/if}
       <p class="pass-info">{team.first_bar}–{team.last_bar} 小节 · {team.group_count} 组 · {team.pass_usage.length} 轮</p>
       {#if team.review}<p><strong>{t('独立复核')}</strong> · {team.review.summary}</p>{/if}
       <details>
@@ -427,6 +441,24 @@
           <button disabled={blocked} onclick={()=>resume(team.id)}>素材变化后重新复核</button>
           <button disabled={blocked} onclick={()=>control({op:'team_goal',id:team.id})}>生成整曲制作存档</button>
           <button disabled={blocked} onclick={()=>control({op:'team_stage',id:team.id})}>合并到待审候选</button>
+          <details class="balance">
+            <summary>多窗混音校准 · 保留复核版</summary>
+            <label>测量小节<input bind:value={mixWindows} placeholder="默认复用复核窗，如 17-18,33-34"/></label>
+            <small>第一窗应有全部所选声部发声。最多 3 窗，请明确勾选要校准的轨道。</small>
+            <div class="balance-tracks">
+              {#each tracks.filter(tr=>tr.kind!=='bus'&&!tr.frozen&&!tr.mix.muted) as tr (tr.id)}
+                <label><input type="checkbox" bind:group={mixTargets} value={tr.id} disabled={team.locked_tracks.includes(tr.id)}/>{tr.name||'#'+tr.id}</label>
+              {/each}
+            </div>
+            <label>单轨提升上限 dB<input type="number" bind:value={maxBoost} min="0" max="18" step="1"/></label>
+            <label>本次主奏<select bind:value={focusLead}><option value={0}>按工程声部</option>
+              {#each tracks.filter(tr=>mixTargets.includes(tr.id)) as tr}<option value={tr.id}>{tr.name||'#'+tr.id}</option>{/each}
+            </select></label>
+            {#if focusLead}<small>其他未标明角色的所选轨按伴奏计算。</small>{/if}
+            <label><input type="checkbox" bind:checked={backing}/>按主奏留白回升伴奏 · 写音量自动化</label>
+            <button disabled={blocked||!Number.isInteger(maxBoost)||maxBoost<0||maxBoost>18||!mixTargets.length||mixTargets.length>8||!balanceSpans.length||balanceSpans.length>3||balanceSpans.some(([a,b])=>!Number.isInteger(a)||!Number.isInteger(b)||a<team.first_bar||b<a||b>team.last_bar)}
+              onclick={()=>control({op:'team_stage',id:team.id,balance:{tracks:mixTargets,max_boost_db:maxBoost,lead:mixTargets.includes(focusLead)?focusLead:undefined,windows:balanceSpans,restore_backing:backing,render_budget:balanceBudget}})}>校准并暂存 · 另授权最多 {balanceBudget} 次渲染</button>
+          </details>
         {/if}
         {#if !outdated && team.status==='ready' && picks.length}
           <section>
@@ -474,6 +506,9 @@
 {/if}
 
 <style>
+  .balance {min-width:0;width:100%}
+  .balance-tracks {display:grid;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));gap:4px;max-height:136px;overflow:auto;margin-block:6px}
+  .balance label {overflow-wrap:anywhere}
   .team { scroll-margin-top:16px; margin-block:8px; min-width:0; overflow-wrap:anywhere; }
   summary { display:inline-flex; align-items:center; gap:7px; max-width:100%; list-style:none; cursor:pointer; }
   .team-trigger { min-height:32px; padding:4px 8px; border-radius:6px; color:var(--subtle); line-height:1.35; transition:background-color 130ms var(--ease),color 130ms var(--ease); }

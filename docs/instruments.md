@@ -1,5 +1,7 @@
 # Instruments and resource packs
 
+Use the global media pool to register a local folder. Search and audition the first 12 seconds of a supported file, verify the tempo and key, then import the original. Removing a folder from the list leaves the source files untouched. Use the pad matrix to audition slices, then open the step grid for independent row lengths, velocity, probability, repeats, microtiming and swing. The grid can create a following pattern variation without changing the source clip.
+
 Personal presets share verified samples by content across projects. Each destination project keeps its own portable copy. Repeated audio imports reuse an identical managed WAV in the same project after its bytes have been checked. In `list_personal_presets`, pass a MIDI clip as `phrase` and inspect `recommended_id`, missing pads and gaps before proposing an instrument. Drum coverage follows the mapped keys and velocity layers.
 
 A blank project has no preselected ensemble. Use an acoustic, synth-pop, band, cinematic or lo-fi template in an empty arrangement. To choose a default for new MIDI tracks on this computer, expand the instrument browser or select an approved personal preset. An unset preference uses the basic synth. Templates and existing tracks keep their own sounds.

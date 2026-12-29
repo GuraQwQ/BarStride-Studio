@@ -244,8 +244,21 @@ struct Member {
     initialized: bool,
 }
 
+#[derive(schemars::JsonSchema, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StageMix {
+    tracks: Vec<u32>,
+    max_boost_db:Option<u32>,
+    lead: Option<u32>,
+    windows: Vec<[u32;2]>,
+    #[serde(default)]
+    restore_backing: bool,
+    render_budget:u32,
+}
+
 #[derive(Default)]
 pub(super) struct Live {
+    balance: Option<(Sandbox,Vec<(String,Candidate)>)>,
     active: Vec<Member>,
     started: usize,
     overlaps: Vec<Value>,
@@ -955,7 +968,7 @@ impl TeamPlan {
         let assigned=notes.get(line.note_offset..line.note_offset+line.labels.len()).ok_or("人声引导音符不足")?;
         let phrase:Vec<_>=assigned.iter().zip(&line.labels).enumerate().map(|(j,(n,label))|
             crate::studio::audio_index::PhraseNote {label:label.clone(),pitch:Some(f64::from(n[2])),
-                start:at.saturating_add(n[0]),length:n[1],from_frame:j.checked_sub(1).and_then(|k|line.boundaries.get(k).copied())}).collect();
+                start:at.saturating_add(n[0]),length:n[1],from_frame:j.checked_sub(1).and_then(|k|line.boundaries.get(k).copied()),..Default::default()}).collect();
         let query:crate::studio::audio_index::Query=serde_json::from_value(json!({"clips":[line.source],"phrase":phrase,"fit_notes":true}))?;
         let mut analysis=query.search(wb,&wb.project,false)?;
         let data=&mut analysis["phrase"];
@@ -3005,7 +3018,7 @@ impl Conversation {
                 self.checkpoint_team(wb, team.candidate(wb)?)?;
                 return Ok(());
             }
-            Control::TeamStage { id } => {
+            Control::TeamStage { id, balance } => {
                 let team = current(&id)?;
                 ensure(
                     team.status == "ready" && team.review.is_some(),
@@ -3023,6 +3036,33 @@ impl Conversation {
                         let name=if let Some(title)=&v.title {format!("{label} · {title}")}else{label};
                         variants.push((name, previous));
                     }
+                }
+                if let Some(plan)=balance {
+                    ensure((1..=3).contains(&plan.windows.len()) && plan.windows.iter().all(|&[a,b]|
+                        a>=team.plan.first_bar && a<=b && b<=team.plan.last_bar),"请在协作范围内选择一至三个混音窗口")?;
+                    ensure(!plan.tracks.iter().any(|id|team.locked_tracks.contains(id)),"锁定声部不能重新校准")?;
+                    let windows=plan.windows.len() as u32;
+                    let reserve=1+windows+windows*plan.tracks.len() as u32;
+                    ensure(plan.tracks.len()<=8 && reserve<=plan.render_budget && plan.render_budget<=28,
+                        "请为本次校准明确分配足够的渲染次数，最多 28 次")?;
+                    let [first,last]=plan.windows[0];
+                    let checks:Vec<_>=plan.windows[1..].iter().map(|[a,b]|json!({"first_bar":a,"last_bar":b})).collect();
+                    let mut sandbox=Sandbox::from_review(wb,&variants[0].1)?;
+                    let job=sandbox.start_mix(wb,"propose_mix_calibration",json!({"tracks":plan.tracks,
+                        "first_bar":first,"last_bar":last,"max_boost_db":plan.max_boost_db.unwrap_or(3),"lead":plan.lead,"check_windows":checks,"restore_backing":plan.restore_backing}))?;
+                    let previous=team.clone();
+                    let t=self.transcript.team.as_mut().unwrap();
+                    t.renders=t.renders.checked_add(reserve).ok_or("渲染计数溢出")?;
+                    t.reserved_renders=reserve;
+                    t.render_in_progress=true;
+                    t.status="running".into();
+                    t.error=None;
+                    if let Err(error)=self.save(){
+                        self.transcript.team=Some(previous);
+                        return Err(error);
+                    }
+                    self.team_run=Some(Live{balance:Some((sandbox,variants)),render:Some(job), ..Default::default()});
+                    return Ok(());
                 }
                 if variants.len() > 1 {
                     wb.install_variants(variants, false)?;
@@ -3523,8 +3563,47 @@ impl Conversation {
         }
     }
 
-    pub(super) fn poll_team(&mut self, wb: &Workbench) {
+    pub(super) fn poll_team(&mut self, wb: &mut Workbench) {
         let mut live = self.team_run.take().unwrap();
+        if let Some((mut sandbox,mut variants))=live.balance.take() {
+            let job=live.render.as_mut().expect("校准任务");
+            let Some(data)=job.poll(wb) else {
+                live.balance=Some((sandbox,variants));
+                self.team_run=Some(live);
+                return;
+            };
+            let t=self.transcript.team.as_mut().unwrap();
+            let used=job.render_stats.0 as u32;
+            if used>0 || data.is_ok() {
+                t.renders=t.renders.saturating_sub(t.reserved_renders).saturating_add(used);
+                t.pending_renders+=used;
+            } else {t.interrupted_renders+=1;}
+            t.render_in_progress=false;
+            t.reserved_renders=0;
+            let outcome=(||->Result<()>{
+                let readings=data?;
+                ensure(wb.candidate.is_none() && t.source==source(&wb.project)? && t.stamp==Some(t.media_stamp(wb)?),
+                    "校准期间已有新候选或工程变更，原候选保留")?;
+                let before=sandbox.pending().0.len();
+                let report=sandbox.finish_mix(wb,job,readings)?;
+                if sandbox.pending().0.len()>before {
+                    variants.insert(0,("多窗校准".into(),Candidate{groups:sandbox.pending().0.to_vec()}));
+                }
+                wb.install_variants(variants,false)?;
+                if let Some(m)=&mut t.meter { m["balance"]=report; }
+                Ok(())
+            })();
+            if let Err(e)=outcome {
+                t.error=Some(e.to_string());
+                t.status="ready".into();
+                if let Err(e)=self.save(){self.transcript.team.as_mut().unwrap().error=Some(e.to_string());}
+            } else {
+                t.status="staged".into();
+                wb.candidate_thread=Some(self.id.clone());
+                if let Err(e)=self.save_draft(wb){self.transcript.team.as_mut().unwrap().error=Some(e.to_string());}
+            }
+            return;
+        }
         let result = self.advance_team(wb, &mut live);
         let t = self.transcript.team.as_mut().unwrap();
         if let Err(e) = result {

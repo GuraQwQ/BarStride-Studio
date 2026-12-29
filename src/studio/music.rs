@@ -23,7 +23,7 @@ const CHORDS: [(&str, &[u32]); 9] = [
     ("aug", &[0, 4, 8]),
 ];
 
-fn pitch_class(mut text: &str) -> Option<(u32, &str)> {
+pub(super) fn pitch_class(mut text: &str) -> Option<(u32, &str)> {
     let root: i32 = match text.chars().next()?.to_ascii_uppercase() {
         'C' => 0,
         'D' => 2,
@@ -302,7 +302,7 @@ pub(super) fn find_motif(song: &Song, query: MotifQuery) -> Result<MotifReport> 
     })
 }
 
-fn key_scale(key: &str) -> Option<Vec<i32>> {
+pub(super) fn key_scale(key: &str) -> Option<Vec<i32>> {
     let (root, quality) = pitch_class(key.trim())?;
     let intervals = match quality.trim().to_ascii_lowercase().as_str() {
         "" | "maj" | "major" | "大调" => MAJOR,

@@ -70,7 +70,7 @@ pub enum Control {
         selection:Option<ModelSelection>,token_budget:Option<u64>,cost_budget_usd:Option<f64>,#[serde(default)] clear_cost_budget:bool },
     TeamRebase { id:String, revision:u32, #[serde(default)] preview:bool, #[serde(default)] preserve:Vec<usize>, #[serde(default)] manual_priority:Vec<usize>, review_selection:Option<ModelSelection>, render_budget:Option<u32>, batch_size:Option<usize>, #[serde(default)] refresh:Vec<usize>, #[serde(default)] clear_cost_budget:bool, selection: Option<ModelSelection>, token_budget: Option<u64>, cost_budget_usd: Option<f64> },
     TeamResume { id: String, title:Option<String>, window:Option<[u32;2]>, #[serde(default)] append:Vec<super::agent::team::Part>, review_selection:Option<ModelSelection>,render_budget:Option<u32>,batch_size:Option<usize>, #[serde(default)] clear_cost_budget:bool, redo: Option<usize>, guidance:Option<String>, selection: Option<ModelSelection>, token_budget: Option<u64>, cost_budget_usd: Option<f64> },
-    TeamStage { id: String },
+    TeamStage { id: String, balance:Option<super::agent::team::StageMix> },
     TeamGoal {id:String},
     TeamCancel { id: String },
     ProjectQuota { tasks: Option<u64>, tokens: Option<u64>, #[serde(default)] reset: bool },

@@ -10,7 +10,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-fn local_disk(path: &Path) -> bool {
+pub(super) fn local_disk(path: &Path) -> bool {
     let Some(Component::Prefix(prefix)) = path.components().next() else {
         return false;
     };
@@ -88,7 +88,7 @@ fn input(cmd: &mut Command, video: &Path) -> Result<()> {
     Ok(())
 }
 
-fn probe(video: &Path, first_only: bool) -> Result<Vec<i64>> {
+fn probe(video: &Path, first_only: bool) -> Result<(Vec<i64>, i64)> {
     let mut cmd = tool("ffprobe.exe")?;
     if first_only {
         cmd.args(["-read_intervals", "%+#64"]);
@@ -97,7 +97,7 @@ fn probe(video: &Path, first_only: bool) -> Result<Vec<i64>> {
         "-select_streams",
         "v:0",
         "-show_entries",
-        "frame=best_effort_timestamp_time:format=start_time",
+        "frame=best_effort_timestamp_time,duration_time:format=start_time",
         "-of",
         "compact=p=1:nk=1",
     ]);
@@ -115,15 +115,22 @@ fn probe(video: &Path, first_only: bool) -> Result<Vec<i64>> {
     Ok(pts)
 }
 
-fn timestamps(reader: impl BufRead) -> Result<Vec<i64>> {
+fn timestamps(reader: impl BufRead) -> Result<(Vec<i64>, i64)> {
     let mut pts = Vec::new();
+    let mut tail = None;
     let mut zero_start = false;
     for row in reader.lines() {
         let row = row?;
         if let Some(value) = row.strip_prefix("format|") {
             zero_start = value.parse::<f64>() == Ok(0.);
         } else if let Some(value) = row.strip_prefix("frame|") {
-            let sec = value.split('|').next().unwrap_or_default().parse::<f64>()?;
+            let mut fields = value.split('|');
+            let sec = fields.next().unwrap_or_default().parse::<f64>()?;
+            tail = fields
+                .next()
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|&s| s > 0. && s <= 604800.)
+                .map(|s| (s * 1e6).round() as i64);
             let at = (sec * 1e6).round() as i64;
             ensure(
                 sec.is_finite()
@@ -140,18 +147,118 @@ fn timestamps(reader: impl BufRead) -> Result<Vec<i64>> {
         zero_start && pts[0] == 0,
         "仅支持容器与视频首帧都从 0 秒开始的素材，请先对齐视频起点",
     )?;
-    Ok(pts)
+    let last = pts[pts.len() - 1];
+    let duration = tail.unwrap_or_else(|| last - pts[pts.len().saturating_sub(2)]);
+    ensure(duration > 0, "缺少视频尾帧时长")?;
+    Ok((pts, last + duration))
 }
 
 pub fn index(video: &Path) -> Result<Value> {
     let source = open_input(video)?;
     let bytes = source.metadata()?.len();
-    let pts = probe(video, false)?;
+    let (pts, duration) = probe(video, false)?;
     let fingerprint = fingerprint(&source, bytes)?;
     Ok(
         json!({"file":video.file_name().and_then(|s|s.to_str()),"bytes":bytes,"frames":pts.len(),
-        "timestamps_us":pts,"fingerprint":fingerprint}),
+        "timestamps_us":pts,"fingerprint":fingerprint,"duration_us":duration}),
     )
+}
+
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Cut {
+    from_frame: usize,
+    to_frame: usize,
+}
+
+fn edit_times(cuts: &[Cut], pts: &[i64], duration: i64) -> Result<(Vec<i64>, Vec<i64>, i64)> {
+    ensure((1..=64).contains(&cuts.len()), "视频剪辑限 1–64 段")?;
+    let mut timeline = Vec::new();
+    let mut lengths = Vec::new();
+    let mut offset = 0;
+    for &Cut {
+        from_frame: a,
+        to_frame: b,
+    } in cuts
+    {
+        ensure(
+            a < b && b <= pts.len() && timeline.len() + (b - a) <= 200_000,
+            "剪辑使用源视频从零开始的帧号，结束帧不含，成片最多 20 万帧",
+        )?;
+        let length = pts.get(b).copied().unwrap_or(duration) - pts[a];
+        timeline.extend(pts[a..b].iter().map(|&t| offset + t - pts[a]));
+        lengths.push(length);
+        offset += length;
+    }
+    Ok((timeline, lengths, offset))
+}
+
+// 逐段解码避免重排长镜头时缓存全部原始画面。清单只引用临时目录中自行生成的数字文件名。
+fn edit_input(
+    cmd: &mut Command,
+    video: &Path,
+    dir: &Path,
+    cuts: &[Cut],
+) -> Result<(Vec<i64>, i64)> {
+    let (pts, duration) = probe(video, false)?;
+    let (timeline, lengths, end) = edit_times(cuts, &pts, duration)?;
+    let mut list = String::from("ffconcat version 1.0\n");
+    for (i, (cut, length)) in cuts.iter().zip(lengths).enumerate() {
+        let mut encoder = tool("ffmpeg.exe")?;
+        let start = (pts[cut.from_frame] - 1).max(0);
+        encoder.args([
+            "-nostdin",
+            "-n",
+            "-xerror",
+            "-abort_on",
+            "empty_output_stream",
+            "-ss",
+            &format!("{start}us"),
+        ]);
+        input(&mut encoder, video)?;
+        let status = encoder
+            .args([
+                "-map",
+                "0:v:0",
+                "-frames:v",
+                &(cut.to_frame - cut.from_frame).to_string(),
+                "-an",
+                "-vf",
+                "settb=AVTB,setpts=PTS-STARTPTS,pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                "-fps_mode",
+                "passthrough",
+                "-enc_time_base",
+                "1:1000000",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:v",
+                "libx264",
+                "-bf",
+                "0",
+                "-video_track_timescale",
+                "1000000",
+            ])
+            .arg(dir.join(format!("{i}.mp4")))
+            .status()?;
+        ensure(
+            status.success(),
+            "视频剪辑失败，请检查本地 FFmpeg 的 libx264 支持及磁盘空间",
+        )?;
+        list.push_str(&format!("file {i}.mp4\nduration {length}us\n"));
+    }
+    let manifest = dir.join("cuts.ffconcat");
+    std::fs::write(&manifest, list)?;
+    cmd.args([
+        "-protocol_whitelist",
+        "file",
+        "-f",
+        "concat",
+        "-safe",
+        "1",
+        "-i",
+    ])
+    .arg(manifest);
+    Ok((timeline, end))
 }
 
 pub fn mux(
@@ -160,6 +267,7 @@ pub fn mux(
     path: &Path,
     offset: f64,
     expected: Option<&str>,
+    cuts: Option<&[Cut]>,
 ) -> Result<Value> {
     let source = open_input(video)?;
     let _audio = open_input(audio)?;
@@ -178,11 +286,11 @@ pub fn mux(
             "视频内容已变化，请重新打开并读取逐帧时码",
         )?;
     }
-    probe(video, true)?;
+    let parent = path.parent().ok_or("输出缺少父目录")?;
     let staged = tempfile::Builder::new()
         .prefix(".video-")
-        .suffix(".part")
-        .tempfile_in(path.parent().ok_or("输出缺少父目录")?)?
+        .suffix(".part.mp4")
+        .tempfile_in(parent)?
         .into_temp_path();
     let mut cmd = tool("ffmpeg.exe")?;
     cmd.args([
@@ -192,50 +300,74 @@ pub fn mux(
         "-abort_on",
         "empty_output_stream",
     ]);
-    input(&mut cmd, video)?;
+    let scratch;
+    let timeline = if let Some(cuts) = cuts {
+        scratch = tempfile::Builder::new()
+            .prefix(".cuts-")
+            .tempdir_in(parent)?;
+        Some(edit_input(&mut cmd, video, scratch.path(), cuts)?)
+    } else {
+        probe(video, true)?;
+        input(&mut cmd, video)?;
+        None
+    };
+    cmd.args([
+        "-ss",
+        &format!("{offset:.9}"),
+        "-protocol_whitelist",
+        "file",
+        "-f",
+        "wav",
+        "-i",
+    ])
+    .arg(audio)
+    .args([
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:0",
+        "-map_metadata",
+        "-1",
+        "-map_chapters",
+        "-1",
+        "-c:v",
+        "copy",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "256k",
+    ]);
+    if let Some((_, end)) = &timeline {
+        // -shortest 会丢弃不足一包的 AAC 尾音，短镜头甚至只剩编码预卷。
+        cmd.args(["-af", &format!("apad,atrim=end={end}us")]);
+    } else {
+        cmd.args(["-af", "apad", "-shortest"]);
+    }
     let status = cmd
-        .args([
-            "-ss",
-            &format!("{offset:.9}"),
-            "-protocol_whitelist",
-            "file",
-            "-f",
-            "wav",
-            "-i",
-        ])
-        .arg(audio)
-        .args([
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
-            "-map_metadata",
-            "-1",
-            "-map_chapters",
-            "-1",
-            "-c:v",
-            "copy",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "256k",
-            "-af",
-            "apad",
-            "-shortest",
-            "-movflags",
-            "+faststart",
-            "-f",
-            "mp4",
-        ])
+        .args(["-movflags", "+faststart", "-f", "mp4"])
         .arg(&staged)
         .status()?;
     ensure(
         status.success() && staged.metadata()?.len() > 0,
         "封装失败，请确认视频编码兼容 MP4，音频为全曲 WAV",
     )?;
+    if let Some((expected, end)) = &timeline {
+        let (actual, duration) = probe(&staged, false)?;
+        ensure(
+            actual.len() == expected.len()
+                && duration.abs_diff(*end) <= 2
+                && actual
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| a.abs_diff(*b) <= 2),
+            "剪辑后复查发现帧数或时码漂移，已取消写出",
+        )?;
+    }
     staged.persist_noclobber(path)?;
     Ok(
-        json!({"path":path,"audio_offset_seconds":offset,"bytes":path.metadata()?.len(),"video_codec":"copy","audio_codec":"aac"}),
+        json!({"path":path,"audio_offset_seconds":offset,"bytes":path.metadata()?.len(),
+            "video_codec":if cuts.is_some() {"h264"} else {"copy"},"audio_codec":"aac",
+            "cuts":cuts,"edited_frames":timeline.as_ref().map(|(frames, _)| frames.len())}),
     )
 }
 
@@ -246,7 +378,10 @@ mod tests {
     #[test]
     fn timestamps_require_matching_zero_origins() -> Result<()> {
         let good = "frame|0.000000|side_data|SEI\nframe|0.033333\nframe|0.080000\nformat|0.000000";
-        assert_eq!(timestamps(good.as_bytes())?, [0, 33333, 80000]);
+        assert_eq!(
+            timestamps(good.as_bytes())?,
+            (vec![0, 33333, 80000], 126667)
+        );
         for bad in [
             "frame|0.500000\nformat|0.000000",
             "frame|0.000000\nformat|-0.500000",
@@ -254,6 +389,28 @@ mod tests {
             "frame|0.000000",
         ] {
             assert!(timestamps(bad.as_bytes()).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn frame_cuts_preserve_singles_and_reordered_vfr_intervals() -> Result<()> {
+        let index = "frame|0|0.04\nframe|0.04|0.02\nframe|0.06|0.05\nformat|0";
+        let (pts, end) = timestamps(index.as_bytes())?;
+        let cut = |from_frame, to_frame| Cut {
+            from_frame,
+            to_frame,
+        };
+        assert_eq!(
+            edit_times(&[cut(2, 3), cut(0, 2), cut(1, 2)], &pts, end)?,
+            (
+                vec![0, 50000, 90000, 110000],
+                vec![50000, 60000, 20000],
+                130000
+            )
+        );
+        for cuts in [vec![], vec![cut(1, 1)], vec![cut(0, 4)]] {
+            assert!(edit_times(&cuts, &pts, end).is_err());
         }
         Ok(())
     }

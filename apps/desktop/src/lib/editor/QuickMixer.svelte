@@ -9,7 +9,8 @@
   import InstrumentMacroControl from './InstrumentMacroControl.svelte';
   import { hint } from '../ui/hint.svelte';
 
-  let { source, originalGains, tracks, trackId, transport, masterDb, revision = 0, plugins = [], pluginInfo = [], parameters = null, peaks, busy, onSelect, onInspect, onAct, onMixPreview, onOpenMixer, onClose }: {
+  let { source, originalGains, tracks, trackId, transport, masterDb, revision = 0, plugins = [], pluginInfo = [], parameters = null, peaks, busy, onSelect, onInspect, onAct, onMixPreview, onOpenMixer, onClose, closeShortcut }: {
+    closeShortcut: string;
     source: import('svelte').Snippet;
     originalGains: Map<number,number> | null;
     tracks: Track[];
@@ -363,7 +364,7 @@
       {:else if activeTrack && onInspect}
         <button type="button" class="workspace-icon" aria-label="在检查器打开" use:hint={{title:'在检查器打开'}} onclick={() => onInspect(activeTrack)}><Icon name="sidebar" size={15}/></button>
       {/if}
-      <button type="button" class="workspace-icon" aria-label="收起底部面板" use:hint={{title:'收起底部面板',shortcut:'Alt+M'}} onclick={onClose}>
+      <button type="button" class="workspace-icon" aria-label="收起底部面板" use:hint={{title:'收起底部面板',shortcut:closeShortcut}} onclick={onClose}>
         <Icon name="close" size={12} />
       </button>
     </div>

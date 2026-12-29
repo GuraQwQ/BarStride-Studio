@@ -12,6 +12,45 @@
   let hit = $state<number>();
   let hitFrame = 0;
   let hitTimer: ReturnType<typeof setTimeout> | undefined;
+  const shortcuts = '1234QWERASDFZXCV';
+  let matrix: HTMLDialogElement;
+  let velocity = $state(100);
+  let roll = $state(0);
+  let pressed = $state<number[]>([]);
+  const held = new Map<number,{id:number;timer?:ReturnType<typeof setInterval>}>();
+  let events = Promise.resolve();
+  function send(id:number,key:number,value:number) {
+    events = events.then(()=>studio.computerMidiNote(id,key,value)).catch(error=>{problem=String(error);});
+  }
+  function stop(key:number) {
+    const note=held.get(key);
+    if (!note) return;
+    clearInterval(note.timer);
+    held.delete(key);
+    pressed=Array.from(held.keys());
+    send(note.id,key,0);
+  }
+  function stopAll() { for (const key of held.keys()) stop(key); }
+  function play(key:number) {
+    const sample=track.drumPads[key];
+    if (held.has(key) || !sample || track.frozen) return;
+    const id=track.id;
+    const strength=Math.max(sample.settings.low_velocity,Math.min(velocity,sample.settings.high_velocity));
+    send(id,key,strength);
+    const timer=roll>0 ? setInterval(()=>{send(id,key,0);send(id,key,strength);},roll) : undefined;
+    held.set(key,{id,timer});
+    pressed=Array.from(held.keys());
+  }
+  function trigger(event:KeyboardEvent) {
+    if (!matrix?.open || (event.type==='keydown' && (event.ctrlKey || event.metaKey || event.altKey || event.isComposing))) return;
+    const i=shortcuts.indexOf(event.code.replace(/^(Key|Digit)/,''));
+    if (i<0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.type==='keyup') stop(36+i);
+    else if (!event.repeat) play(36+i);
+  }
+  $effect(()=>{void track.id;return stopAll;});
 
   function pulsePad(key: number) {
     cancelAnimationFrame(hitFrame);
@@ -85,9 +124,11 @@
   }
 </script>
 
+<svelte:window onkeydown={trigger} onkeyup={trigger} onblur={stopAll}/>
 <fieldset class="pads">
   <legend>自定义鼓垫</legend>
   {#if Object.keys(track.drumPads).length}
+    <button type="button" disabled={choosing || !!track.frozen} onclick={()=>{problem='';matrix.showModal();}}>切片矩阵 · 演奏</button>
     <button type="button" disabled={busy || choosing || !!track.frozen}
       use:hint={{title:'按根音映射采样',detail:'检测未指定根音的采样，按力度层重排键区，同音轮替。可整体撤销。'}}
       onclick={()=>void onAct({kind:'arrange',edit:{op:'map_samples',track:track.id}})}>按根音映射采样</button>
@@ -122,6 +163,36 @@
   {/if}
   {#if problem}<p role="status">{problem}</p>{/if}
 </fieldset>
+
+<dialog class="studio-dialog" aria-label="切片矩阵" bind:this={matrix} onclose={stopAll}>
+  <header>
+    <strong>切片矩阵 · {track.name}</strong>
+    <label>力度 {velocity} <input type="range" min="1" max="127" bind:value={velocity}/></label>
+    <label>连打 <select bind:value={roll} onchange={stopAll}>
+      <option value={0}>关</option>
+      {#each [250,125,90,60] as ms}<option value={ms}>{ms} ms</option>{/each}
+    </select></label>
+  </header>
+  <div class="grid">
+    {#each Array(16) as _,i}
+      {@const key=36+i}
+      {@const sample=track.drumPads[key]}
+      <button type="button" class:loaded={!!sample} class:empty={!sample} aria-pressed={pressed.includes(key)}
+        disabled={!sample || !!track.frozen} aria-keyshortcuts={shortcuts[i]}
+        onpointerdown={e=>{if (e.button===0) {e.currentTarget.setPointerCapture(e.pointerId);play(key);}}}
+        onlostpointercapture={()=>stop(key)} onpointerup={()=>stop(key)} onpointercancel={()=>stop(key)}
+        onclick={e=>{if (e.detail===0) {play(key);stop(key);}}}>
+        <strong>{shortcuts[i]} · {key}</strong>
+        <span class="pad-name">{sample?.name ?? '空位'}</span>
+        {#if sample}<span class="pad-key">{sample.settings.start_frame}–{sample.settings.end_frame??sample.frames} 帧</span>
+          <span class="pad-key">{sample.settings.reverse?'反向 · ':''}{sample.settings.tune_cents} 音分 · 组 {sample.settings.choke}</span>{/if}
+      </button>
+    {/each}
+  </div>
+  <p>按住键盘对应键或触摸鼓垫。录入时先用电脑键盘作为 MIDI 输入并开始录音。</p>
+  {#if problem}<p role="alert">{problem}</p>{/if}
+  <button type="button" onclick={()=>matrix.close()}>关闭</button>
+</dialog>
 
 <style>
   .pads { display: grid; gap: 8px; min-width: 0; border: 1px solid var(--line); border-radius: 8px; padding: 8px; background: var(--canvas); }
@@ -176,5 +247,11 @@
     100% { transform: scale(1); box-shadow: 0 0 0 0 color-mix(in srgb, var(--track-accent, var(--focus)) 0%, transparent); }
   }
   .actions { display: flex; flex-wrap: wrap; gap: 6px; }
+  dialog header { display:flex; flex-wrap:wrap; align-items:center; gap:10px; }
+  dialog header strong { margin-right:auto; }
+  dialog .grid { margin:12px 0; }
+  dialog .grid button { aspect-ratio:1.6; min-height:78px; touch-action:none; user-select:none; }
+  dialog .grid button[aria-pressed="true"] { background:var(--selection); outline:2px solid var(--brand); }
+  dialog p { color:var(--subtle); font-size:12px; padding-bottom:10px; }
   p { margin: 0; }
 </style>

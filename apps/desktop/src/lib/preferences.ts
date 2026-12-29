@@ -1,4 +1,4 @@
-import { defaults, normalizeShortcuts, type Shortcuts } from './shortcuts';
+import { defaults, normalizeShortcuts, toolbarIds, type Shortcuts, type ToolbarId } from './shortcuts';
 
 export type DefaultView = 'agent' | 'editor' | 'mixer';
 export type ThemePreference = 'system' | 'light' | 'dark';
@@ -13,6 +13,8 @@ export interface AppPreferences {
   predictInput: boolean;
   showStarterPrompts: boolean;
   shortcuts: Shortcuts;
+  toolbar: ToolbarId[];
+  dockSide: 'left' | 'right';
   defaultView: DefaultView;
   keyboardOctave: number;
   keyboardVelocity: number;
@@ -39,6 +41,8 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
   predictInput: false,
   showStarterPrompts: false,
   shortcuts: defaults,
+  toolbar: [],
+  dockSide: 'right',
   defaultView: 'agent',
   keyboardOctave: 4,
   keyboardVelocity: 96,
@@ -78,6 +82,8 @@ export function normalizePreferences(raw: unknown): AppPreferences {
     predictInput: data.predictInput === true,
     showStarterPrompts: data.showStarterPrompts === true,
     shortcuts: normalizeShortcuts(data.shortcuts),
+    toolbar: Array.isArray(data.toolbar) ? [...new Set(data.toolbar.filter((id): id is ToolbarId => toolbarIds.includes(id)))] : [],
+    dockSide: data.dockSide === 'left' ? 'left' : 'right',
     mixerDensity: data.mixerDensity === 'compact' || data.mixerDensity === 'expanded' ? data.mixerDensity : DEFAULT_PREFERENCES.mixerDensity,
     phraseBars: data.phraseBars === 4 || data.phraseBars === 16 ? data.phraseBars : DEFAULT_PREFERENCES.phraseBars,
     previewEdits: data.previewEdits !== false,

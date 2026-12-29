@@ -1,5 +1,9 @@
 # Development roadmap
 
+## Production workflows in the source build
+
+Step patterns, selectable MIDI transforms, recorded vocal melismas, linked range edits, parallel returns, calibrated mix comparisons and a render queue are available for evaluation. Further checks include varied singers, very dense editing, physical multi-output monitoring, nonzero plugin latency, and multi-source video timelines. These are source-build changes after the Alpha 4 package.
+
 This is a developer preview. The following objectives are open work. There are no scheduled delivery dates.
 
 | Area | Next verification |

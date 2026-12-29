@@ -1895,8 +1895,12 @@ impl Workbench {
                 && t.kind == TrackKind::Audio && t.frozen.is_none()), "请选择不重复的未冻结音频轨")?;
             ensure(r.channel < 64 && (!r.stereo || r.channel % 2 == 0),
                 "输入索引范围 0–63，立体声从第 1、3、5 等输入开始")?;
-            ensure(r.cue_output.is_none_or(|out| (2..=62).contains(&out) && out%2==0)
-                && (-960..=60).contains(&r.cue_db) && (-100..=100).contains(&r.cue_pan), "独立返听请选主输出以外的立体声对，增益为 -96 至 +6 dB，声像为 -100 至 100")?;
+            let mut outputs = HashSet::new();
+            let mut valid_output = |out: u32| (2..=62).contains(&out) && out % 2 == 0 && outputs.insert(out);
+            let valid_level = |db: i32, pan: i32| (-960..=60).contains(&db) && (-100..=100).contains(&pan);
+            ensure(r.cue_output.is_none_or(&mut valid_output) && valid_level(r.cue_db, r.cue_pan)
+                && r.cues.iter().all(|c| valid_output(c.output) && valid_level(c.db, c.pan)),
+                "独立返听请选主输出以外且不重复的立体声对，增益为 -96 至 +6 dB，声像为 -100 至 100")?;
         }
         self.stop(None)?;
         if !routes.is_empty() && self.playback_revision != Some(self.project.revision) { self.sync_committed()?; }
@@ -2744,43 +2748,16 @@ impl Workbench {
     }
 
     pub(super) fn slice_sample(&mut self, track: u32, key: u8, count: u8, transient: bool, boundaries: Option<Vec<u64>>, midi_start: Option<u32>) -> Result<Option<u32>> {
-        use super::drum_pads::PAD_KEYS;
-        ensure(PAD_KEYS.contains(&key) && count >= 2 && count <= 52 - key, "从当前鼓垫起需有 2–16 个连续位置")?;
         let mut pending = self.project.clone();
         let target = pending.tracks.iter_mut().find(|t| t.id == track).ok_or("未找到轨道")?;
-        ensure(target.kind == TrackKind::Midi && target.builtin_instrument == super::song::BuiltinInstrument::CustomDrums
-            && target.instrument.is_none() && target.user_sfz.is_none() && target.frozen.is_none(), "请选择未冻结的自定义鼓垫轨")?;
-        let mut pad = target.drum_pads.get(&key).ok_or("请先载入采样")?.clone();
-        let path = self.path.with_extension("barstride-audio").join(&pad.file);
-        let (rate, frames) = self.sample_info(&pad)?;
-        pad.frames = frames;
-        pad.settings.validate(frames)?;
-        let cuts = if let Some(cuts) = boundaries {
-            ensure(!transient && cuts.len() == usize::from(count) + 1
-                && cuts[0] == pad.settings.start_frame && cuts.last() == Some(&pad.settings.end_frame.unwrap_or(frames))
-                && cuts.windows(2).all(|p| p[1].saturating_sub(p[0]) >= 2), "请按源帧递增填写完整切片边界，每片至少两帧")?;
-            cuts
-        } else {
-            super::drum_pads::cuts(&path, rate, &pad, count, transient)?
-        };
-        for (i, range) in cuts.windows(2).enumerate() {
-            let note = key + i as u8;
-            ensure(note == key || !target.drum_pads.contains_key(&note), "目标鼓垫已使用，请预留相邻空位")?;
-            let mut slice = pad.clone();
-            slice.settings.start_frame = range[0];
-            slice.settings.end_frame = Some(range[1]);
-            slice.settings.chromatic = false;
-            slice.settings.round_robin = 0;
-            slice.settings.loop_crossfade_frames = slice.settings.loop_crossfade_frames.min(((range[1]-range[0]-1)/2) as u32);
-            slice.settings.root = None;
-            target.drum_pads.insert(note, slice);
-        }
+        let (cuts,rate)=super::agent_tools::sequencer::slice_pads(self,target,key,count,transient,boundaries)?;
+        let pad=&target.drum_pads[&key];
+        let velocity = 100u32.clamp(pad.settings.low_velocity.into(), pad.settings.high_velocity.into());
         let mut created = None;
         if let Some(start) = midi_start {
             let timing = pending.timing();
             ensure(start < timing.end_tick(), "切片起点超出工程")?;
             let origin = timing.seconds(start);
-            let velocity = 100u32.clamp(pad.settings.low_velocity.into(), pad.settings.high_velocity.into());
             let mut notes = Vec::new();
             let mut elapsed = 0;
             for (i, &frame) in cuts.iter().skip(1).enumerate() {
@@ -3275,6 +3252,8 @@ fn navigate_history<T, L>(
 fn change_label(change: &Change) -> &'static str {
     match change {
         Change::AddTrack => "新增轨道",
+        Change::SetStepGrid{..}=>"步进网格",
+        Change::EditRange{..}=>"多轨区间编辑",
         Change::AddBus => "新增 Bus 总线",
         Change::AddAudioTrack => "新增音频轨",
         Change::AddAudioClip { .. } => "添加音频片段",

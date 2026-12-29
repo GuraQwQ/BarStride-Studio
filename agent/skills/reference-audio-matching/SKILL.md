@@ -7,7 +7,13 @@ description: 音 MAD 与鬼畜切字、原声调音、音分与共振峰、滑�
 
 ## 原声切片与调音
 
+逐音处理先确认源片段和引导 MIDI 的稳定 ID。search_audio 用 guide_clip、guide_offset，单字占多个相连引导音时给 note_count，手写用 melisma。检查实际发声区、字界及长度，避免在辅音起点拉高音高。素材节拍已知时先用 match_media_timing 核对速度比和关系调。只有用户提供的工程内素材才能进入音频提案。
+
+持续鼓型用 propose_step_grid，先用 read_clip_notes 查旧网格；局部处理用 propose_midi_transform 的 ids。并联和 CC 映射走 propose_mixer_edit。跨轨区间编辑先列出所有来源、选遍和锁定范围，获得全工程编辑授权后再用 propose_range_edit。校准既有平衡时从小幅提升开始并对照原稿。多段交付先调用 plan_render_queue，说明尚未写盘。
+
 连续录音先核对人声来源、授权范围、语言和实际字音数。按音节拆词，明确字头时传源文件绝对帧。在 search_audio 顶层把 fit_notes 设为 true 可缩短无法拉到谱长的字。逐个检查返回的 issue、review_boundary、shortened 与实际 length。过密、气声或咬字不清时先分句再查，按原顺序将可用 operations 送入候选，试听辅音、音尾和伴奏抢位。缺字不补造歌词，不把测量结果当成人耳听辨。
+
+已有单声部 MIDI 引导片段时，先核对工程位置和音符顺序。给 `search_audio` 传原声 `clips:[音频片段ID]`、`guide_clip`、从零起算的 `guide_offset` 及 `phrase`。每字填 `label`，可填 `phoneme`、字头 `from_frame`、元音起点 `vowel_frame`，均为原文件绝对帧。引导模式省略 start、length、pitch、melisma。每字默认占一音，拖腔用 `note_count` 取 2–16 个首尾相接的音。没有引导时给出工程绝对 start、length 和首音 pitch，后续音用 `melisma:[[240,64],[480,67]]` 指定字内转音 tick 与目标 MIDI，保持一个字头。检查辅音未升调、每个转音有稳定元音，发现 issue 时先修正，禁止重复整字充当拖腔。音素是原录音的人工标注，不会生成读音。
 
 需要保留原声时，先读工程中的音频轨与片段。用 `search_audio` 指定 clips、target_pitch、target_seconds，记录素材的 sha256 和绝对源帧边界。单段可以加 contour=true，最多 30 秒，读 region.root 和每 10 ms 的曲线。无稳定基频的擦音和气声保留为原声，不伪造音高。首尾检查是否误切辅音。整理短字、停顿和重复的关系，避免声音从头铺到尾。
 

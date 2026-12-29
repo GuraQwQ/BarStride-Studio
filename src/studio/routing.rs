@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::song::{BuiltinEffect, EffectSource, Song, Track, TrackEffect, TrackKind};
+use super::song::{AutomationCurve, AutomationPoint, BuiltinEffect, Change, EffectSource, MidiController,
+    PARAMETER_SCALE, ParamRef, ParamTarget, Song, Track, TrackEffect, TrackKind};
 use crate::project::{Result, ensure};
 
 #[repr(u32)]
@@ -20,6 +21,77 @@ pub enum SendTap {
 pub struct Sidechain {
     pub source: u32,
     pub port: u32,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MixerEdit {
+    Parallel { tracks: Vec<u32>, effects: Vec<BuiltinEffect>, name: String, db: i32, tap: SendTap },
+    Trim { tracks: Vec<u32>, db: i32 },
+    MapCc { clip: u32, cc: u8, track: u32, target: ParamTarget, min: u32, max: u32 },
+}
+
+impl Song {
+    pub(super) fn mixer_changes(&self, edit: MixerEdit) -> Result<Vec<Change>> {
+        let channel = |id| self.tracks.iter().find(|t| t.id == id).ok_or("调音台通道已删除");
+        if let MixerEdit::Parallel { tracks, .. } | MixerEdit::Trim { tracks, .. } = &edit {
+            ensure((1..=64).contains(&tracks.len()) && tracks.iter().collect::<HashSet<_>>().len() == tracks.len(),
+                "请选择 1 到 64 个不重复的通道")?;
+        }
+        let mut changes = Vec::new();
+        match edit {
+            MixerEdit::Parallel { tracks, effects, name, db, tap } => {
+                ensure((1..=8).contains(&effects.len()) && !name.trim().is_empty(), "并行总线需要名称和 1 到 8 个效果器")?;
+                ensure((-60..=6).contains(&db), "发送电平须在 -60 到 +6 dB 范围内")?;
+                let bus = self.next_id;
+                changes.push(Change::AddBus);
+                changes.push(Change::SetTrack { track:bus, name:name.trim().into(), color:0, role:None });
+                changes.extend(effects.into_iter().map(|effect| Change::AddEffect {
+                    track:bus, source:EffectSource::Builtin { effect },
+                }));
+                for track in tracks {
+                    channel(track)?;
+                    changes.push(Change::SetTrackSend { track, bus, db:Some(db), tap:Some(tap) });
+                }
+            }
+            MixerEdit::Trim { tracks, db } => {
+                ensure(db != 0 && (-66..=66).contains(&db), "请输入非零的音量调整值")?;
+                for track in tracks {
+                    let t = channel(track)?;
+                    ensure(!t.mix_automation.iter().any(|a| a.target == ParamTarget::Volume),
+                        "选中通道包含音量自动化，请先取消选择该通道")?;
+                    let mut mix = t.mix;
+                    mix.db += db;
+                    ensure((-60..=6).contains(&mix.db), "有通道超出 -60 到 +6 dB，请缩小调整幅度")?;
+                    changes.push(Change::Mix { track, mix });
+                }
+            }
+            MixerEdit::MapCc { clip, cc, track, target, min, max } => {
+                let (_, c) = self.clip(clip).ok_or("请选择 MIDI 片段")?;
+                let source = self.pattern(c);
+                let t = channel(track)?;
+                ensure(cc < 120 && min <= PARAMETER_SCALE && max <= PARAMETER_SCALE && min != max,
+                    "请设定 CC 0 到 119 和两个不同的归一化端点")?;
+                ensure(!t.mix_automation.iter().any(|a| a.target == target), "目标已有自动化，请选择空泳道")?;
+                let base = if target == ParamTarget::Mute { u32::from(t.mix.muted) * PARAMETER_SCALE }
+                    else { super::automation_write::mix_base(t, target)? };
+                let mut values = BTreeMap::new();
+                for event in source.midi_controls.iter().filter(|e| e.controller == MidiController::Cc(cc)) {
+                    let value = (min * (127 - event.value) + max * event.value + 63) / 127;
+                    values.insert(c.start + event.tick, value);
+                }
+                ensure(!values.is_empty(), "源片段没有该 CC 事件")?;
+                // 控制器保持到下一事件，首个事件前和片段结束后恢复原推子。
+                values.entry(0).or_insert(base);
+                values.insert(c.start + source.length, base);
+                let points = values.into_iter().map(|(tick, value)| AutomationPoint {
+                    tick, value, curve:AutomationCurve::Step, bend:50,
+                }).collect();
+                changes.push(ParamRef { track, target }.change(points));
+            }
+        }
+        Ok(changes)
+    }
 }
 
 impl TrackEffect {
@@ -232,7 +304,40 @@ impl super::workbench::Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::song::{Change, TrackSend};
+    use super::super::song::{MidiControlPoint, TrackSend};
+
+    #[test]
+    fn mixer_keeps_dry_paths_and_maps_cc_only_inside_source() -> Result<()> {
+        let mut song = Song::empty();
+        let a = song.apply(Change::AddTrack)?.unwrap();
+        let b = song.apply(Change::AddAudioTrack)?.unwrap();
+        let bus = song.next_id;
+        let changes = song.mixer_changes(MixerEdit::Parallel {
+            tracks:vec![a,b], effects:vec![BuiltinEffect::Compressor, BuiltinEffect::Equaliser],
+            name:"鼓组".into(), db:-10, tap:SendTap::PreFader,
+        })?;
+        song.apply(Change::Batch { changes })?;
+        assert_eq!(song.routing().sends, HashSet::from([(a,bus),(b,bus)]));
+        assert!(song.tracks.iter().all(|t| t.output_bus.is_none()));
+        assert_eq!(song.track_mut(bus)?.effects.len(), 2);
+        assert!(song.mixer_changes(MixerEdit::Trim { tracks:vec![a,b], db:7 }).is_err());
+        let changes = song.mixer_changes(MixerEdit::Trim { tracks:vec![a,b], db:-3 })?;
+        let initial = song.track_mut(a)?.mix.db;
+        song.apply(Change::Batch { changes })?;
+        assert_eq!(song.track_mut(a)?.mix.db, initial - 3);
+        assert_eq!(song.track_mut(b)?.mix.db, -3);
+        let clip = song.apply(Change::AddClip { track:a, start:480, length:960 })?.unwrap();
+        song.apply(Change::SetMidiControls { clip, controller:MidiController::Cc(1),
+            points:vec![MidiControlPoint { tick:0, value:0 }, MidiControlPoint { tick:120, value:127 }] })?;
+        let map = || MixerEdit::MapCc { clip, cc:1, track:b, target:ParamTarget::Pan, min:PARAMETER_SCALE, max:0 };
+        let changes = song.mixer_changes(map())?;
+        song.apply(Change::Batch { changes })?;
+        let points = &song.track_mut(b)?.mix_automation[0].points;
+        assert_eq!(points.iter().map(|p| (p.tick, p.value)).collect::<Vec<_>>(),
+            [(0,500000),(480,1000000),(600,0),(1440,500000)]);
+        assert!(song.mixer_changes(map()).is_err());
+        song.validate()
+    }
 
     fn compressor(song: &mut Song, track: u32) -> Result<u32> {
         Ok(song.apply(Change::AddEffect { track,

@@ -11,6 +11,7 @@
   import Icon from '../ui/Icon.svelte';
   import PeakMeter from './PeakMeter.svelte';
   import { hint } from '../ui/hint.svelte';
+  import type { SendTap } from '../studio';
 
   let { source, originalGains, bank = $bindable({density:'normal',first:null,offset:0,track:null}), tracks, trackId, transport, masterEffects, masterMixAutomation = [], masterDb, parameters, plugins, pluginInfo, peaks, busy, onAct, onMixPreview, onInspect, onSelect }: {
     bank?: {density:'compact'|'normal'|'expanded'; first:number|null; offset:number; track:number|null};
@@ -71,6 +72,27 @@
       ? viewportWidth / Math.floor(viewportWidth / 154) : 154 : 204);
   let expanded = $state<number[]>([]);
   const active = $derived(tracks.find(item => item.id === trackId) ?? tracks[0]);
+  let tools: HTMLDialogElement;
+  let linked = $state<number[]>([]);
+  let trim = $state(-1);
+  let busName = $state('并行效果');
+  let tap = $state<SendTap>('post_fader');
+  let sendDb = $state(-12);
+  let chain = $state<BuiltinEffect[]>(['compressor']);
+  let ccOpen = $state(false);
+  let ccSource = $state('');
+  let ccTarget = $state<'volume'|'pan'|'mute'|number>('pan');
+  let low = $state(0), high = $state(100);
+  const ccSources = $derived(!ccOpen ? [] : tracks.flatMap(t => t.clips.flatMap(c =>
+    [...new Set(c.midiControls?.map(e => e.controller))].filter(id => id.startsWith('cc')).map(id => ({
+      key:c.id + '-' + id, clip:c.id, cc:Number(id.slice(2)), name:(t.name || '#' + t.id) + ' · #' + c.id + ' · ' + id.toUpperCase(),
+    })))));
+  const selectedCc = $derived(ccSources.find(item => item.key === ccSource));
+  const trimBlocked = $derived(tracks.some(t => linked.includes(t.id) && (t.mix.db + trim < -60 || t.mix.db + trim > 6
+    || t.mixAutomation.some(l => l.target.kind === 'volume'))));
+  async function applyMixer(edit: Extract<StudioAction,{kind:'mixer_edit'}>['edit']) {
+    if (await onAct({kind:'mixer_edit',edit})) tools.close();
+  }
   const roomForDetails = $derived(viewportWidth - tracks.length * column >= 364);
   const buses = $derived(new Map(tracks.filter(t => t.kind === 'bus').map(t => [t.id, t.name || 'Bus ' + t.id])));
   const sendFill = (db: number) => `${Math.min(100, Math.max(0, ((db + 60) / 66) * 100)).toFixed(0)}%`;
@@ -245,6 +267,9 @@
     <h1 id="mixer-heading">调音台</h1>
     {@render source()}
     <div class="track-actions">
+      <button type="button" disabled={!active || busy} aria-haspopup="dialog"
+        use:hint={{title:'调音台联动',detail:'多轨增益、并行效果链与 MIDI 控制器映射'}}
+        onclick={() => {linked = active ? [active.id] : []; ccTarget = 'pan'; ccSource = ''; ccOpen = false; tools.showModal();}}>联动</button>
       <div class="seg-group" role="group" aria-label="通道宽度">
         <button type="button" aria-pressed={density === 'compact'} onclick={() => bank.density = 'compact'}>紧凑</button>
         <button type="button" aria-pressed={density === 'normal'} onclick={() => bank.density = 'normal'}>标准</button>
@@ -617,7 +642,83 @@
   </div>
 </main>
 
+<dialog class="studio-dialog link-tools" bind:this={tools} aria-label="调音台联动" onkeydown={e=>e.stopPropagation()} onclose={()=>ccOpen=false}>
+  <header class="section-heading"><h2>调音台联动</h2><button type="button" class="plain" onclick={()=>tools.close()}>关闭</button></header>
+  <fieldset disabled={busy}>
+    <legend>来源通道 · {linked.length} / 64</legend>
+    <div class="link-tracks">
+      {#each tracks as t (t.id)}
+        <label><input type="checkbox" value={t.id} bind:group={linked} disabled={linked.length>=64 && !linked.includes(t.id)}/>
+          {t.name || '#'+t.id} · {t.mix.db} dB{t.mixAutomation.some(l=>l.target.kind==='volume')?' · 自动化':''}</label>
+      {/each}
+    </div>
+    <div class="link-row">
+      <label>相对增益 <input type="number" min="-66" max="66" step="1" bind:value={trim}/> dB</label>
+      <button type="button" disabled={!linked.length || !Number.isInteger(trim) || !trim || trimBlocked}
+        onclick={()=>applyMixer({kind:'trim',tracks:linked,db:trim})}>联动推子</button>
+      {#if trimBlocked}<small>请排除音量自动化通道，调整后须在 −60 至 +6 dB 内。</small>{/if}
+    </div>
+  </fieldset>
+  <fieldset disabled={busy}>
+    <legend>并行效果链</legend>
+    <div class="link-row">
+      <label>总线名称 <input maxlength="64" bind:value={busName}/></label>
+      <select aria-label="并行发送位置" bind:value={tap}>
+        <option value="pre_fx">效果前</option><option value="pre_fader">效果后 · 推子前</option><option value="post_fader">推子后</option>
+      </select>
+      <label>发送 <input type="number" min="-60" max="6" step="1" bind:value={sendDb}/> dB</label>
+    </div>
+    <div class="link-row">
+      {#each chain as fx, i}
+        <label>{i+1}<select aria-label={'第 '+(i+1)+' 个效果器'} bind:value={chain[i]}>
+          {#each Object.entries(builtinEffects) as [key,label]}<option value={key}>{label}</option>{/each}
+        </select>
+        <button type="button" class="plain" aria-label={'移除 '+builtinEffects[fx]} disabled={chain.length===1} onclick={()=>chain.splice(i,1)}>×</button></label>
+      {/each}
+      <button type="button" disabled={chain.length>=8} onclick={()=>chain.push('equaliser')}>＋ 效果</button>
+    </div>
+    <div class="link-row">
+      <small>保留每轨原输出，按顺序处理发送信号。可在新总线上调整返回电平。</small>
+      <button type="button" disabled={!linked.length || !busName.trim() || !Number.isInteger(sendDb) || sendDb < -60 || sendDb > 6}
+        onclick={()=>applyMixer({kind:'parallel',tracks:linked,effects:chain,name:busName,db:sendDb,tap})}>创建并行总线</button>
+    </div>
+  </fieldset>
+  {#if active}
+    <details bind:open={ccOpen}>
+      <summary>映射 MIDI CC 到当前通道 · {active.name || '#'+active.id}</summary>
+      {#if ccSources.length}
+        <div class="link-row">
+          <select aria-label="控制器片段" bind:value={ccSource}><option value="">选择源片段与 CC</option>
+            {#each ccSources as c (c.key)}<option value={c.key}>{c.name}</option>{/each}
+          </select>
+          <select aria-label="目标泳道" bind:value={ccTarget}>
+            <option value="volume">音量</option><option value="pan">声像</option><option value="mute">静音</option>
+            {#each active.sends as s (s.bus)}<option value={s.bus}>发送 · {buses.get(s.bus)}</option>{/each}
+          </select>
+        </div>
+        <div class="link-row">
+          <label>CC 0 <input type="number" min="0" max="100" bind:value={low}/>%</label>
+          <label>CC 127 <input type="number" min="0" max="100" bind:value={high}/>%</label>
+          <button type="button" disabled={busy || !selectedCc || low===high || ![low,high].every(v=>Number.isInteger(v) && v>=0 && v<=100)}
+            onclick={()=>selectedCc && active && applyMixer({kind:'map_cc',clip:selectedCc.clip,cc:selectedCc.cc,track:active.id,
+              target:typeof ccTarget==='number'?{kind:'send',bus:ccTarget}:{kind:ccTarget},min:low*10000,max:high*10000})}>写入空泳道</button>
+        </div>
+        <small>复制控制器事件到对应时间，片段结束时恢复原值。交换端点可反向控制。</small>
+      {:else}<p>请先录制或导入带 CC 事件的 MIDI 片段。</p>{/if}
+    </details>
+  {/if}
+</dialog>
+
 <style>
+  .link-tools fieldset {min-width:0;margin:12px 0;padding:10px;border-radius:7px;border:1px solid var(--line)}
+  .link-tools legend,.link-tools summary {font-weight:600}
+  .link-tools summary {cursor:pointer}
+  .link-row,.link-tools label {display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;overflow-wrap:anywhere}
+  .link-row {margin:8px 0}
+  .link-tracks {display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));max-height:24vh;overflow:auto;gap:6px}
+  .link-tools input[type=number] {width:70px}
+  .link-tools select {max-width:100%}
+  .link-tools small {color:var(--subtle)}
   .mixer {
     --fader-length: clamp(120px, calc(100vh - 488px), 620px);
     display: grid;

@@ -16,13 +16,14 @@ export interface Note {
 export type MidiController = `cc${number}` | 'pitch_bend' | 'program';
 export type MidiControlPoint = { tick: number; value: number };
 export type MidiControlEvent = MidiControlPoint & { controller: MidiController };
+export type LibraryImport = { path:string; library:{bank:string;media_id:string} };
 
 export type AudioTuning = {
   cents: number; formant_cents: number; preserve_formants: boolean; reverse: boolean;
   curve: [number, number][];
 };
 
-type PhraseNote = {label:string;pitch?:number;start:number;length:number;from_frame?:number};
+type PhraseNote = {label:string;phoneme?:string;vowel_frame?:number;melisma?:[number,number][];note_count?:number;pitch?:number;start:number;length:number;from_frame?:number};
 type SlicePlacement = {
   kind:'place';clip:number;start:number;from_frame:number;to_frame:number;
   slices?:number;cuts?:number[];fade_in_ms:number;fade_out_ms:number;
@@ -31,7 +32,7 @@ type SlicePlacement = {
 };
 export type VoiceGuide = {
   phrase?: {
-    syllables: {label:string;from_frame:number;to_frame:number;root:number|null;review_boundary:boolean;issue:string|null}[];
+    syllables: {label:string;voiced_start:number|null;voiced_end:number|null;from_frame:number;to_frame:number;root:number|null;review_boundary:boolean;issue:string|null}[];
     operations:SlicePlacement[]|null;
   };
   from: number; to: number; sample_rate: number; points: [number, number | null, number][];
@@ -39,7 +40,11 @@ export type VoiceGuide = {
   zero_range: [number, number]; peaks: [number,number][];
 };
 
+export type RangeEdit = {tracks:number[]; start:number; end:number; mode:'split'|'erase'|'insert'|'ripple_delete'|'duplicate'};
+export interface StepCell { at:number; velocity:number; probability:number; repeat:number; shift:number; gate:number }
+export interface StepGrid { step:number; swing:number; seed:number; rows:{ pitch:number; cycle:number; cells:StepCell[] }[] }
 export interface Clip {
+  stepGrid?:StepGrid|null;
   patternKey?: string;
   id: number;
   start: number;
@@ -308,7 +313,7 @@ export interface Conversation {
     review: TeamReview | null;
     auto_rework:boolean;
     rework:{status:'running'|'revised'|'kept'|'skipped'; task?:number; first_bar?:number; last_bar?:number; reason?:string; first_review?:TeamReview} | null;
-    meter: {audio_delivered?:boolean; delivered_windows?:string[]; audio_reason?:string; controllers?:{task:number;track:number;controller:string;instrument:string|null;declared:boolean|null}[];overlaps?:{interval?:number;together?:boolean;in_review_window?:boolean;bar:number;overlap_ticks:number;first:{track:number;pitch:number};second:{track:number;pitch:number}}[];windows:{first_bar:number;last_bar:number;true_peak_dbtp:number|null;integrated_lufs:number|null}[]; first_bar:number; last_bar:number; track_gains:{track:number;before_db:number;after_db:number;delta_db:number;before_pan?:number;after_pan?:number;delta_pan?:number}[]; true_peak_dbtp:number|null; integrated_lufs:number|null} | null;
+    meter: {balance?:{before_lufs:number|null;after_lufs:number|null;max_true_peak_dbtp:number|null};audio_delivered?:boolean; delivered_windows?:string[]; audio_reason?:string; controllers?:{task:number;track:number;controller:string;instrument:string|null;declared:boolean|null}[];overlaps?:{interval?:number;together?:boolean;in_review_window?:boolean;bar:number;overlap_ticks:number;first:{track:number;pitch:number};second:{track:number;pitch:number}}[];windows:{first_bar:number;last_bar:number;true_peak_dbtp:number|null;integrated_lufs:number|null}[]; first_bar:number; last_bar:number; track_gains:{track:number;before_db:number;after_db:number;delta_db:number;before_pan?:number;after_pan?:number;delta_pan?:number}[]; true_peak_dbtp:number|null; integrated_lufs:number|null} | null;
   } | null;
   goal?: AgentGoal | null;
   past_goals?: AgentGoal[];
@@ -362,14 +367,15 @@ export type AssetRef = {
 
 export type NoteCorrection = { index?: number; delete?: boolean; pitch?: number; start_s?: number; end_s?: number; velocity?: number };
 export type RenderSpec = {
+  stem_tracks?:number[];
   format?: 'wav' | 'flac';
   sample_rate?: number; bits?: number; dither?: boolean; start_tick?: number; end_tick?: number;
   tail_ms?: number | 'auto'; include_master?: boolean;
   stems?: ('dry' | 'isolated' | 'pre_fader' | 'post_fader' | 'bus')[];
 };
 
-type PatternData = Pick<Clip, 'notes' | 'midiControls' | 'expression'> & {packed?:number[]};
-export type TrackInput = {track:number; channel:number; stereo:boolean; armed:boolean; monitor:'off'|'auto'|'in'; cue_output?:number|null; cue_db?:number; cue_pan?:number};
+type PatternData = Pick<Clip, 'notes' | 'midiControls' | 'expression' | 'stepGrid'> & {packed?:number[]};
+export type TrackInput = {track:number; channel:number; stereo:boolean; armed:boolean; monitor:'off'|'auto'|'in'; cue_output?:number|null; cue_db?:number; cue_pan?:number;cues?:{output:number;db:number;pan:number}[]};
 export type TakeSegment = {clip:number; start:number; end:number};
 export type Layout = {
   tags?:Record<string,string[]>;
@@ -413,7 +419,7 @@ export interface Snapshot {
     runtime_slots:{track:number;slot:number}[]} | null;
   packageCheck:{instruments?:{id:string;version:string|null;status:string;substitutes?:string[]}[]|null;rights_check_required?:boolean;requires_plugin_authorization?:boolean;factory_profiles_match?:boolean|null;preview?:boolean;planned?:string[];preview_review_id?:string|null;warnings?:string[];reopen?:{tracks:number;threads:number;undo:number;redo:number}|null;matched_by_content?:{id:string;file:string}[];directory?:string;kind?:string;complete:boolean;checked?:number;issues?:{path:string;status:string}[];restored?:string[];unresolved?:{id:string;asset:string;alternatives?:{folder:string;entries:string[]}[]|null;reason:string}[];plugins?:{name:string;track:number;slot:number;catalog_match?:boolean;catalog_version?:string|null}[];resource_packs?:string[]}|null;
   loopback:{tick:number;spread_frames:number|null;inputs:{track:number;clip:number;channel:number;delta_frames:number|null}[]}|null;
-  probe:{state:string;probe_id?:string;isolations?:{track:number;slot:number;status:string;parameter_sequence?:number;parameter_ack?:number;parameter_rejected?:number;parameter_error?:string;load_error?:string|null;invalid_frames?:number;dry_ratio?:number|null;fade_frames?:number;raw_return_step_ppm?:number;return_step_ppm?:number;wet_frames?:number;wet_returns?:number;longest_dry?:number;first_input?:number;first_output?:number;first_wet?:number;restarts?:number;restart_ack?:number;processed:number;dry_frames:number;midi_lost?:number;total_latency:number}[];bridge?:boolean;restarts?:number;isolated_slot?:[number,number]|null;prior_dry_frames?:number;last_failure?:{status:string};isolation?:{status:string;restart_ack?:number;max_process_us:number;pacing_misses:number;max_lag_us:number;processed:number;dry_frames:number;total_latency:number;queue_full:number;latency_changes:number}|null;audible?:boolean;seek_sequence?:number;seek_ack?:number;revision?:number;max_callback_us?:number;overruns?:number;changes?:unknown[];silent?:boolean;fallback?:unknown[];error?:string}|null;
+  probe:{state:string;probe_id?:string;isolations?:{automation_lanes?:number;automation_writes?:number;input_channels?:number;output_channels?:number;track:number;slot:number;status:string;parameter_sequence?:number;parameter_ack?:number;parameter_rejected?:number;parameter_error?:string;load_error?:string|null;invalid_frames?:number;dry_ratio?:number|null;fade_frames?:number;raw_return_step_ppm?:number;return_step_ppm?:number;wet_frames?:number;wet_returns?:number;longest_dry?:number;first_input?:number;first_output?:number;first_wet?:number;restarts?:number;restart_ack?:number;processed:number;dry_frames:number;midi_lost?:number;total_latency:number}[];bridge?:boolean;restarts?:number;isolated_slot?:[number,number]|null;prior_dry_frames?:number;last_failure?:{status:string};isolation?:{status:string;restart_ack?:number;max_process_us:number;pacing_misses:number;max_lag_us:number;processed:number;dry_frames:number;total_latency:number;queue_full:number;latency_changes:number}|null;audible?:boolean;seek_sequence?:number;seek_ack?:number;revision?:number;max_callback_us?:number;overruns?:number;changes?:unknown[];silent?:boolean;fallback?:unknown[];error?:string}|null;
   collection: { plugins?:{name:string;track:number;slot:number}[];resource_packs?:string[];complete: boolean; skipped: { path: string; status: 'missing' | 'mismatch' | 'unreadable' }[]; copied: number; session_included: boolean } | null;
   differenceJob: { mode: 'raw' | 'enhanced'; levels: { peak_dbfs: number; rms_dbfs: number; audition_gain_db: number } | null; running: boolean; autoplay: boolean; cached: boolean; renders: number; hits: number; error: string | null };
   stretchError?: string | null;
@@ -437,7 +443,7 @@ export interface Snapshot {
   conversation: Conversation;
   conversations?: Conversations;
   loop: { enabled: boolean; start: number; end: number } | null;
-  exportJob: { preview_review_id?:string; rendered_files:number; reused_files:number; input_files:number; bounce_track?: number; bounce_clip?: number; manifest?: string | null; warnings?: string[]; running: boolean; progress: number; error: string | null; path: string } | null;
+  exportJob: { queue?:{total:number;completed:string[];failed?:string|null};preview_review_id?:string; rendered_files:number; reused_files:number; input_files:number; bounce_track?: number; bounce_clip?: number; manifest?: string | null; warnings?: string[]; running: boolean; progress: number; error: string | null; path: string } | null;
   plugins: { path: string; name: string; instrument: boolean; class_uid: string; vendor: string; version: string }[];
   pluginInfo: PluginInfo[];
   scanFailures: string[];
@@ -519,7 +525,7 @@ export type NoteOperation =
   | { kind: 'edit'; before: Note; after: Note };
 
 export type StudioAction =
-  | { kind: 'propose_batch'; keep_first?:boolean; expected_revision: number; expected_candidate: string | null; groups: ({ tool: 'propose_track_instrument'; args: { track: number; instrument: string } } |
+  | { kind: 'propose_batch'; keep_first?:boolean; expected_revision: number; expected_candidate: string | null; groups: ({tool:'propose_range_edit';args:{title:string;edit:RangeEdit}} | {tool:'propose_track_and_clip';args:{operation:'duplicate_clip';title:string;clip:number}} | {tool:'propose_step_grid';args:{title:string;clip:number|{$ref:string};grid:StepGrid}} | {tool:'propose_midi_transform';args:{title:string;clip:number;kind:string;amount:number;ids:number[];groove?:number[]}} | { tool: 'propose_track_instrument'; args: { track: number; instrument: string } } |
     {tool:'propose_reconstruction';args:{clip:number;expected_source:string;region_frames:[number,number];parts:{role:string;performance?:{dynamics:boolean}}[]}} |
     {tool:'propose_audio_transcription';args:{clip:number;backend:'dsp_long';region_frames:[number,number];expected_source:string;min_confidence:number;role?:'drums';corrections:NoteCorrection[]}})[] }
   | {kind:'preflight_export';spec:RenderSpec;stems:boolean}
@@ -537,6 +543,7 @@ export type StudioAction =
   | {kind:'page_long_risks';clip:number;source_id:string;offset:number}
   | {kind:'switch_take';group:number;output:number;stamp:string;index:number;clip:number;fork?:boolean}
   | { kind: 'add_bus' }
+  | { kind:'mixer_edit'; edit:{kind:'parallel'; tracks:number[]; effects:BuiltinEffect[]; name:string; db:number; tap:SendTap} | {kind:'trim'; tracks:number[]; db:number} | {kind:'map_cc'; clip:number; cc:number; track:number; target:MixAutomationTarget; min:number; max:number} }
   | { kind: 'add_audio_track' | 'stop_recording' }
   | { kind:'set_track_inputs'; inputs:TrackInput[] }
   | { kind:'record_armed'; start:number; end?:number; looping?:boolean }
@@ -547,7 +554,8 @@ export type StudioAction =
   | { kind:'write_automation'; track:number; target:ParamTarget; mode:'touch'|'latch'; value:number; release:boolean }
   | { kind:'finish_automation'; cancel:boolean; track?:number; target?:ParamTarget }
   | { kind:'arrange'; edit:
-      {op:'folder'; tracks:number[]; name:string} | {op:'fold'; id:number; collapsed:boolean}
+      | ({op:'range'} & RangeEdit)
+      | {op:'folder'; tracks:number[]; name:string} | {op:'fold'; id:number; collapsed:boolean}
       | {op:'reorder'; tracks:number[]; before:number|null} | {op:'rename'; tracks:number[]; prefix:string}
       | {op:'tag_media'; clip:number; tags:string[]} | {op:'place_media';clip:number;track:number;start:number}
       | {op:'save_template';track:number;name:string} | {op:'load_template'|'delete_template';name:string;template?:unknown} | {op:'import_articulations';track:number;entries:Record<string,number[]>}
@@ -571,12 +579,13 @@ export type StudioAction =
   | { kind: 'import_midi'; path: string; start: number }
   | { kind: 'separate_audio'; clip: number }
   | { kind: 'cancel_separation' }
-  | { kind: 'import_audio'; path: string; track?: number; start: number }
+  | { kind: 'import_audio'; path: string; track?: number; start: number; library?: LibraryImport['library'] }
   | { kind: 'set_drum_pad'; track: number; key: number; path: string | null }
   | { kind: 'slice_sample'; track: number; key: number; count: number; transient: boolean; boundaries?: number[]; midi_start?: number }
   | { kind: 'preview_slice'; track: number; key: number; from: number; to: number }
   | { kind: 'configure_sample'; track: number; key: number; settings: SampleSettings }
   | { kind: 'drop_drum_pad'; track: number; key: number; file: File }
+  | {kind:'start_render_queue';revision:number;review_id?:string;entries:{path:string;spec:RenderSpec;stems:boolean}[]}
   | { kind: 'start_stems'; directory: string; spec?: RenderSpec }
   | { kind: 'relink_asset'; asset_id: string; path: string }
   | { kind: 'refresh_assets' | 'retry_projection' | 'cancel_humming' | 'cancel_stretch' | 'cancel_recording' }
@@ -730,10 +739,11 @@ function hydrate(view: Snapshot, previous?: Snapshot | null): Snapshot {
       if (clip.audio) continue;
       const data = clip.patternKey && table.items[clip.patternKey];
       if (!data) throw new Error('乐句数据缺失');
-      if (clip.notes === data.notes && clip.midiControls === data.midiControls && clip.expression === data.expression) continue;
+      if (clip.notes === data.notes && clip.midiControls === data.midiControls && clip.expression === data.expression && clip.stepGrid === data.stepGrid) continue;
       clip.notes = data.notes;
       clip.midiControls = data.midiControls;
       clip.expression = data.expression;
+      clip.stepGrid = data.stepGrid;
     }
   }
   return view;
@@ -762,10 +772,13 @@ export const studio = {
   sampleSlices: (track: number, key: number, count: number, transient: boolean) =>
     invoke<{wave: AudioWaveform; cuts: number[]} | null>('studio_sample_slices', {track, key, count, transient}),
   chooseVideo: () => invoke<string|null>('studio_choose_video'),
-  videoIndex: (video:string) => invoke<{file:string;bytes:number;timestamps_us:number[];fingerprint:string}>('studio_video_index',{video}),
-  muxVideo: (video:string,audio:string,start:number,fingerprint:string) => invoke<{path:string}>('studio_mux_video',{video,audio,start,fingerprint}),
+  mediaLibrary:(request:Record<string,unknown>)=>invoke<import('./editor/mediaLibrary').Library>('studio_media_library',{request}),
+  chooseLibrary:(remove?:string)=>invoke<string|null>('studio_choose_library',{remove}),
+  videoIndex: (video:string) => invoke<{file:string;bytes:number;timestamps_us:number[];duration_us:number;fingerprint:string}>('studio_video_index',{video}),
+  muxVideo: (video:string,audio:string,start:number,fingerprint:string,cuts?:{from_frame:number;to_frame:number}[]) => invoke<{path:string}>('studio_mux_video',{video,audio,start,fingerprint,cuts}),
   videoTime: (video_frame:number,fps:number,video_start_tick:number,video_time_us?:number) =>
     invoke<{tick:number}>('studio_time_map',{input:video_time_us==null?{video_frame,fps,video_start_tick}:{video_start_tick,video_time_us}}),
+  voiceGuides:(clip?:number,offset?:number)=>invoke<{clip:number;name:string;notes:{start:number;length:number;pitch:number}[]}[]>('studio_voice_guides',{clip,offset}),
   voiceGuide: (request: {clip?: number; pad?: [number, number]; from: number; to: number; rendered: boolean; phrase?:PhraseNote[]}) =>
     invoke<VoiceGuide>('studio_voice_guide', request),
   audioWaveform: (clip: number) => invoke<AudioWaveform | null>('studio_audio_waveform', { clip }),

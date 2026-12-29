@@ -1,6 +1,6 @@
 <script lang="ts">
   import Icon from '../ui/Icon.svelte';
-  import type {Snapshot, StudioAction} from '../studio';
+  import type {Snapshot, StudioAction, RangeEdit} from '../studio';
   import { hint } from '../ui/hint.svelte';
   let {project, loopback, tick, trackId, clipId, loop, busy, onAct, picked=$bindable([])}: {
     loopback:Snapshot['loopback'];picked?:number[];
@@ -8,6 +8,11 @@
     loop:{start:number;end:number}|null; busy:boolean; onAct:(action:StudioAction)=>void
   }=$props();
   let dialog:HTMLDialogElement;
+  let listing=$state(false);
+  let pages=$state<Record<number,number>>({});
+  function selectClip(id:number,checked:boolean){
+    clips=checked?[...new Set([...clips,id])]:clips.filter(current=>current!==id);
+  }
   let transferPanel:HTMLDetailsElement;
   let transferText:HTMLTextAreaElement;
   let tracks=$state<number[]>([]);
@@ -26,6 +31,8 @@
   }
   let name=$state('');
   let ticks=$state(960);
+  let startTick=$state(0), endTick=$state(3840);
+  let rangeMode=$state<RangeEdit['mode']>('split');
   let barAction=$state<'insert'|'delete'|'copy'|'move'|'replace'>('copy');
   let first=$state(1),last=$state(4),destination=$state(5);
   const needsTarget=$derived(!['insert','delete'].includes(barAction));
@@ -42,7 +49,11 @@
   function open() {
     tracks=trackId==null?[]:[trackId];
     clips=picked.length?[...picked]:clipId==null?[]:[clipId];
+    startTick=loop?.start??Math.max(0,Math.round(tick));
+    endTick=loop?.end??startTick+3840;
     before=null;
+    listing=true;
+    pages={};
     dialog.showModal();
   }
 </script>
@@ -57,7 +68,7 @@
   </button>
 {/each}
 
-<dialog bind:this={dialog} aria-label="工程整理" onkeydown={e=>e.stopPropagation()}>
+<dialog bind:this={dialog} onclose={()=>listing=false} aria-label="工程整理" onkeydown={e=>e.stopPropagation()}>
   <header><strong>工程整理</strong><button type="button" class="plain" onclick={()=>dialog.close()}>关闭</button></header>
   <fieldset disabled={busy}>
     <legend>全轨小节编辑</legend>
@@ -75,17 +86,38 @@
     <small>按编辑前的小节编号定位。跨界音符和片段会切开，移动和复制插在目标小节前。</small>
   </fieldset>
   <fieldset disabled={busy}>
+    <legend>跨轨区间 · {tracks.length} 轨</legend>
+    <div class="row">
+      <select aria-label="区间操作" bind:value={rangeMode}>
+        <option value="split">在两端切开</option><option value="erase">清空并留白</option>
+        <option value="ripple_delete">删除并合拢</option><option value="insert">插入等长空白</option>
+        <option value="duplicate">紧接着复制</option>
+      </select>
+      <label>起点 tick <input min="0" type="number" bind:value={startTick}/></label>
+      <label>终点 tick <input min={startTick+1} type="number" bind:value={endTick}/></label>
+      <button disabled={!tracks.length || !Number.isInteger(startTick)||!Number.isInteger(endTick)||startTick<0||endTick<=startTick}
+        onclick={()=>apply({op:'range',mode:rangeMode,tracks,start:startTick,end:endTick})}>应用到勾选轨</button>
+    </div>
+    <small>默认使用循环范围。仅处理勾选的轨道，终点不含在内。选遍请同时勾选所有录音来源及合成轨。</small>
+    {#if listing}
     <div class="choices">
       {#each project.tracks as t (t.id)}
         {@const folder=project.layout.folders.find(f=>f.tracks.includes(t.id))}
         <div class="row">
           <label><input type="checkbox" bind:group={tracks} value={t.id}/> {t.name || '#'+t.id} {folder?' · '+folder.name:''}</label>
-          {#each t.clips as c (c.id)}
-            <label><input type="checkbox" bind:group={clips} value={c.id}/> #{c.id} · {c.start}</label>
+          {#if t.clips.length>16}
+            <button type="button" disabled={!pages[t.id]} onclick={()=>pages[t.id]--}>上一页</button>
+            <span>{(pages[t.id]??0)+1} / {Math.ceil(t.clips.length/16)} · 已选 {t.clips.filter(c=>clips.includes(c.id)).length}</span>
+            <button type="button" disabled={((pages[t.id]??0)+1)*16>=t.clips.length}
+              onclick={()=>pages[t.id]=(pages[t.id]??0)+1}>下一页</button>
+          {/if}
+          {#each t.clips.slice((pages[t.id]??0)*16,((pages[t.id]??0)+1)*16) as c (c.id)}
+            <label><input type="checkbox" checked={clips.includes(c.id)} onchange={e=>selectClip(c.id,e.currentTarget.checked)}/> #{c.id} · {c.start}</label>
           {/each}
         </div>
       {/each}
     </div>
+    {/if}
     <div class="row">
       <strong>轨道 · {tracks.length}</strong>
       <input aria-label="名称或前缀" placeholder="名称或前缀" maxlength="64" bind:value={name}/>

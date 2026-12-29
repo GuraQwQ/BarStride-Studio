@@ -35,6 +35,8 @@ pub struct Query {
     contour: Option<bool>,
     curve_offset: Option<usize>,
     phrase: Option<Vec<PhraseNote>>,
+    guide_clip: Option<u32>,
+    guide_offset: Option<usize>,
     fit_notes: Option<bool>,
     label: Option<String>,
     voiced: Option<bool>,
@@ -45,14 +47,49 @@ pub struct Query {
 
 
 // 歌词由制作者提供。按短时能量谷分配字界，连续发音允许传入人工边界。
-#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PhraseNote {
     pub label: String,
+    pub phoneme: Option<String>,
     pub pitch: Option<f64>,
+    #[serde(default)]
     pub start: u32,
+    #[serde(default)]
     pub length: u32,
     pub from_frame: Option<u64>,
+    pub vowel_frame: Option<u64>,
+    pub note_count: Option<usize>,
+    pub melisma: Option<Vec<(u32,f64)>>,
+}
+
+fn guide_notes(song:&Song, id:u32, offset:usize) -> Result<Vec<super::song::Note>> {
+    let (_,clip) = song.clip(id).ok_or("请选择工程中的 MIDI 引导片段")?;
+    let mut notes = song.pattern(clip).notes.clone();
+    notes.sort_unstable_by_key(|n| (n.start,n.id));
+    ensure(offset < notes.len(), "引导起点超出 MIDI 音符范围")?;
+    Ok(notes.into_iter().skip(offset).take(64*16).map(|mut n|{
+        n.start+=clip.start;
+        n
+    }).collect())
+}
+
+fn follow_guide(phrase:&mut [PhraseNote], mut notes:&[super::song::Note]) -> Result<()> {
+    for word in phrase {
+        let count=word.note_count.take().unwrap_or(1);
+        ensure((1..=16).contains(&count) && count<=notes.len(), "每字需 1–16 个引导音，且引导音符须足够")?;
+        ensure(word.melisma.is_none() && word.pitch.is_none() && word.length==0 && word.start==0,
+            "引导模式只需传歌词、音素、字界和每字音符数，旋律由 MIDI 提供")?;
+        let (group,tail)=notes.split_at(count);
+        ensure(group.windows(2).all(|p|p[0].start+p[0].length==p[1].start),
+            "拖腔只支持首尾相接的单声部引导音")?;
+        word.pitch=Some(f64::from(group[0].pitch));
+        word.start=group[0].start;
+        word.length=group[count-1].start+group[count-1].length-word.start;
+        word.melisma=Some(group[1..].iter().map(|n|(n.start-word.start,f64::from(n.pitch))).collect());
+        notes=tail;
+    }
+    Ok(())
 }
 
 pub(super) fn valid_label(label: &str) -> bool {
@@ -143,19 +180,31 @@ fn phrase_plan(notes: &[PhraseNote], mono: &[f32], guide: &Value, clip: u32, sha
     let mut syllables = Vec::new();
     for (i,n) in notes.iter().enumerate() {
         let (mut lo,mut hi)=(edges[i],edges[i+1]);
+        let label=if let Some(phoneme)=&n.phoneme {
+            ensure(valid_label(phoneme),"请提供有效音素")?;
+            format!("{} [{}]",n.label,phoneme)
+        } else {n.label.clone()};
+        ensure(valid_label(&label),"歌词和音素合计限 48 字符（含空格和方括号）")?;
+        let turns=n.melisma.as_deref().unwrap_or_default();
+        ensure(n.note_count.is_none() && turns.len()<=15 && (turns.is_empty() || n.pitch.is_some())
+            && turns.iter().all(|&(at,p)| at>0 && at<n.length && (0.0..=127.).contains(&p))
+            && turns.windows(2).all(|w|w[0].0<w[1].0),
+            "拖腔请指定首音和最多 15 个递增的 [字内 tick, MIDI]，note_count 仅用于引导片段")?;
         // 不把句外静音和换气间隔拉成歌词。手动给出的边界保持精确。
         let a=bin(lo);
         let b=bin(hi);
-        if n.from_frame.is_none() && let Some(j)=energy[a..b].iter().position(|x|*x>peak*0.012) && j>6 {
+        if n.from_frame.is_none() && n.vowel_frame.is_none() && let Some(j)=energy[a..b].iter().position(|x|*x>peak*0.012) && j>6 {
             lo=(from+(a+j-3) as u64*hop).min(hi-minimum);
         }
-        if notes.get(i+1).is_none_or(|p|p.from_frame.is_none())
+        if n.vowel_frame.is_none() && notes.get(i+1).is_none_or(|p|p.from_frame.is_none())
             && let Some(j)=energy[a..b].iter().rposition(|x|*x>peak*0.012) && j+7<b-a {
             hi=(from+(a+j+4) as u64*hop).max(lo+minimum);
         }
+        let vowel=n.vowel_frame.unwrap_or(lo);
+        ensure((lo..hi).contains(&vowel),"元音起点须在当前字的源帧区间内")?;
         let points: Vec<_> = contour.iter().filter_map(|p| {
             let f=p[0].as_u64()?;
-            (lo<=f && f<hi && p[2].as_f64()?>=0.78).then_some((f,p[1].as_f64()?))
+            (vowel<=f && f<hi && p[2].as_f64()?>=0.78).then_some((f,p[1].as_f64()?))
         }).collect();
         let mut pitch: Vec<_> = points.iter().map(|p|p.1).collect();
         pitch.sort_unstable_by(f64::total_cmp);
@@ -191,27 +240,42 @@ fn phrase_plan(notes: &[PhraseNote], mono: &[f32], guide: &Value, clip: u32, sha
                 ticks=(lower+upper)/2;
             }
         }
-        let reason = if !playable { Some("局部时长超出拉伸范围") }
+        let mut reason = if !playable { Some("局部时长超出拉伸范围") }
             else if n.pitch.is_some() && root.is_none() { Some("发声不足，请核对元音或取消该字的目标音高") }
             else if shift.is_some_and(|s|s.abs()>2400) { Some("目标超出移调范围") } else { None };
         let mut curve: Vec<(u64,i32)> = Vec::new();
         if let (Some(base),Some(goal),Some(mid)) = (shift,n.pitch,root) {
-            // 保留无声辅音，避免把齿音和气声整体升调。偏离中值过大的帧不作跟踪。
-            if points[0].0>lo+3*hop { curve.push((lo,-base)); curve.push((points[0].0-hop,-base)); }
+            // 拖腔只改变同一个字的调音曲线，避免重复字头。未发声的间隔回到原调。
+            let mut heard=[false;16];
             for &(f,p) in &points {
                 if (p-mid).abs()<=3. {
-                    let cents = ((goal-p)*100.).round() as i32;
+                    let local=(f-lo)*u64::from(length)/(hi-lo);
+                    let k=turns.partition_point(|&(at,_)|u64::from(at)<=local);
+                    heard[k]=true;
+                    let target=if k==0 {goal} else {turns[k-1].1};
+                    let cents = ((target-p)*100.).round() as i32;
+                    if ((target-mid)*100.).round().abs()>2400. {reason=Some("目标超出移调范围");}
+                    if let Some(&(prev,_))=curve.last() {
+                        if f>prev+2*hop {
+                            curve.push((prev+hop,-base));
+                            curve.push((f-hop,-base));
+                        }
+                    } else if f>lo {
+                        curve.push((vowel.max(f.saturating_sub(hop)).min(f-1),-base));
+                    }
                     curve.push((f,cents.clamp(-2400,2400)-base));
                 }
             }
-            if let Some(&(f,_))=curve.last() && hi>f+3*hop { curve.push((f+hop,-base)); }
+            if let Some(&(f,_))=curve.last() && hi>f+hop { curve.push((f+hop,-base)); }
+            if heard[..=turns.len()].contains(&false) { reason=Some("拖腔部分缺少稳定元音，请调整字界或音长"); }
         }
-        syllables.push(json!({"label":n.label,"from_frame":lo,"to_frame":hi,
+        syllables.push(json!({"label":n.label,"phoneme":n.phoneme,"start":n.start,"pitch":n.pitch,"melisma":turns,
+            "from_frame":lo,"to_frame":hi,
             "voiced_start":points.first().map(|p|p.0),"voiced_end":points.last().map(|p|(p.0+hop).min(hi)),
             "root":root,"length":length,"shortened":length<n.length,"review_boundary":weak[i]||weak[i+1],"issue":reason}));
         if reason.is_none() {
             let cents = shift.unwrap_or_default();
-            operations.push(json!({"kind":"place","clip":clip,"sha256":sha,"label":n.label,
+            operations.push(json!({"kind":"place","clip":clip,"sha256":sha,"label":label,
                 "start":n.start,"length":length,"from_frame":lo,"to_frame":hi,
                 "semitones":cents/100,"tuning":{"cents":cents%100,"preserve_formants":shift.is_some(),"curve":curve},
                 "fade_in_ms":2,"fade_out_ms":3}));
@@ -222,10 +286,42 @@ fn phrase_plan(notes: &[PhraseNote], mono: &[f32], guide: &Value, clip: u32, sha
 }
 
 #[test]
+fn guided_melisma_keeps_one_onset_and_unshifted_consonant() -> Result<()> {
+    use super::song::Note;
+    let melody=[Note{id:1,pitch:62,start:800,length:480,velocity:96},
+        Note{id:2,pitch:65,start:1280,length:480,velocity:96}];
+    let mut words:Vec<PhraseNote>=serde_json::from_value(json!([
+        {"label":"说","phoneme":"shuo","vowel_frame":800,"note_count":2}
+    ]))?;
+    assert!(follow_guide(&mut words.clone(),&melody[..1]).is_err());
+    follow_guide(&mut words,&melody)?;
+    let points:Vec<_>=(0..50).map(|i|json!([i*80,60,0.95])).collect();
+    let guide=json!({"from":0,"sample_rate":8000,"points":points});
+    let plan=|notes:&[PhraseNote]|phrase_plan(notes,&[0.2;4000],&guide,7,"sha",&Default::default(),false);
+    let result=plan(&words)?;
+    let operations=result["operations"].as_array().ok_or("未生成拖腔")?;
+    assert_eq!(operations.len(),1);
+    let op=&operations[0];
+    assert_eq!(op["label"],"说 [shuo]");
+    assert_eq!(op["start"],800);
+    assert_eq!(op["length"],960);
+    assert_eq!(op["semitones"],2);
+    let curve=op["tuning"]["curve"].as_array().unwrap();
+    assert_eq!(curve[0],json!([799,-200]));
+    assert!(curve.contains(&json!([800,0])));
+    assert!(curve.contains(&json!([2000,300])));
+    words[0].vowel_frame=Some(2200);
+    assert!(plan(&words)?["operations"].is_null());
+    words[0].vowel_frame=Some(4000);
+    assert!(plan(&words).is_err());
+    Ok(())
+}
+
+#[test]
 fn phrase_respects_partial_and_off_grid_boundaries() -> Result<()> {
     let guide=json!({"from":100,"sample_rate":22050,"points":[]});
     let mut notes:Vec<_>=(0..8).map(|i| PhraseNote {
-        label:"啊".into(), pitch:None, start:i*480, length:480, from_frame:None,
+        label:"啊".into(), start:i*480, length:480, ..Default::default()
     }).collect();
     let anchor=100+3*22050+1;
     notes[1].from_frame=Some(anchor);
@@ -247,7 +343,7 @@ fn phrase_respects_partial_and_off_grid_boundaries() -> Result<()> {
 fn phrase_fit_respects_global_and_local_stretch_limits() -> Result<()> {
     use super::song::{TimeMap, TimingPoint};
     let guide=json!({"from":0,"sample_rate":48000,"points":[]});
-    let notes=[PhraseNote {label:"唱".into(), pitch:None, start:0, length:180, from_frame:None}];
+    let notes=[PhraseNote {label:"唱".into(),length:180,..Default::default()}];
     let slow=TimeMap {bpm_tenths:300,micros_per_quarter:2_000_000,..Default::default()};
     let mixed=TimeMap {points:[TimingPoint {tick:96,micros_per_quarter:2_000_000,
         time_sig_num:4,time_sig_den:4}].into(),..Default::default()};
@@ -479,6 +575,12 @@ impl Workbench {
 impl Query {
     pub(super) fn search(&self, wb: &Workbench, song: &Song, cached_only: bool) -> Result<Value> {
         let limit = self.limit.unwrap_or(20);
+        ensure(self.guide_offset.is_none() || self.guide_clip.is_some(), "请指定 MIDI 引导片段")?;
+        let mut phrase_notes=self.phrase.clone();
+        if let Some(id)=self.guide_clip {
+            let words=phrase_notes.as_mut().ok_or("使用 MIDI 引导时请传入歌词")?;
+            follow_guide(words,&guide_notes(song,id,self.guide_offset.unwrap_or_default())?)?;
+        }
         ensure(
             (1..=100).contains(&limit)
                 && self.target_pitch.is_none_or(|p| (0.0..=127.0).contains(&p))
@@ -556,7 +658,7 @@ impl Query {
                 ensure(!cached_only && single && seconds <= 30.001, "音高曲线限单个片段的 30 秒源区间，脚本缓存查询不生成曲线")?;
                 let (mono,peak) = read(&path, c.sample_rate,lo,hi)?;
                 let guide = pitch_track(&mono,c.sample_rate,lo,peak)?;
-                if let Some(notes) = &self.phrase {
+                if let Some(notes) = &phrase_notes {
                     ensure(c.warp.is_empty() && c.loop_ticks.is_none(), "请先渲染回轨再对齐歌词")?;
                     phrase = Some(phrase_plan(notes,&mono,&guide,id,sha,&song.timing(),self.fit_notes==Some(true))?);
                 }
@@ -669,6 +771,23 @@ impl VoiceSource {
 }
 
 impl super::session::StudioSession {
+    pub fn voice_guides(&self, clip:Option<u32>, offset:usize) -> Result<Value> {
+        let song=&self.workbench.project;
+        if let Some(id)=clip {
+            let notes=guide_notes(song,id,offset)?;
+            return Ok(json!([{"clip":id,"name":song.clip(id).unwrap().0.name,"notes":notes}]));
+        }
+        let mut guides=Vec::new();
+        for track in &song.tracks {
+            for c in &track.clips {
+                if !song.pattern(c).notes.is_empty() {
+                    guides.push(json!({"clip":c.id,"name":track.name,"notes":[]}));
+                }
+            }
+        }
+        Ok(Value::Array(guides))
+    }
+
     pub fn voice_source(&self, clip: Option<u32>, pad: Option<(u32,u8)>, from: u64, to: u64, rendered: bool) -> Result<VoiceSource> {
         let wb = &self.workbench;
         let source = match (clip,pad) {

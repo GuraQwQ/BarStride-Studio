@@ -113,6 +113,10 @@ impl Impact {
     fn change(&mut self, song: &Song, change: &Change) {
         use Change::*;
         match change {
+            EditRange { edit } => {
+                self.tracks.extend(&edit.tracks);
+                self.span(edit.start, if matches!(edit.mode, crate::studio::arrangement_edit::RangeMode::Split | crate::studio::arrangement_edit::RangeMode::Erase) { edit.end } else { song.timing().end_tick() });
+            }
             Batch { changes } => {
                 for change in changes {
                     self.change(song, change);
@@ -180,6 +184,7 @@ impl Impact {
             | ResizeClip { clip, .. }
             | DeleteClip { clip }
             | SetNoteExpression{clip,..}
+            | SetStepGrid { clip, .. }
             | SetMidiControls { clip, .. }
             | SetAudioStretch { clip, .. }
             | SetAudioWarp { clip, .. }
@@ -336,7 +341,7 @@ impl CandidateGroup {
         let impact = self.affected(song);
         let outside =
             "OUT_OF_SCOPE：改动超出所选对象或时间，请改为局部编辑，或由用户切换到整个工程后重试";
-        require_scope(!impact.project, outside)?;
+        require_scope(!impact.project && !self.changes.iter().any(|c|matches!(c,Change::EditRange{..})), outside)?;
         if let Some(allowed)=scope.controller {
             require_scope(self.edits.is_empty() && !self.changes.is_empty() && self.changes.iter().all(|op|matches!(op,
                 Change::ReplaceMidiControlRange{controller,..} if *controller==allowed)),outside)?;
@@ -358,13 +363,14 @@ impl CandidateGroup {
             )?;
         }
         if !scope.notes.is_empty() {
+            // 仅确定性变换可从授权音派生附加音，投影会从原音重算并逐项核对。
+            let derived = self.dependency.is_none() && self.section.is_none() && self.humming.is_none()
+                && self.variation.as_ref().is_some_and(|v|v.by_id && matches!(v.evidence,super::VariationEvidence::Transform{..}))
+                && !self.before.is_empty() && self.before.iter().all(|n|scope.notes.contains(&n.id));
             require_scope(
                 !self.edits.is_empty()
                     && self.changes.is_empty()
-                    && self
-                        .edits
-                        .iter()
-                        .all(|e| e.before.is_some_and(|n| scope.notes.contains(&n.id))),
+                    && self.edits.iter().all(|e| e.before.map_or(derived,|n|scope.notes.contains(&n.id))),
                 outside,
             )?;
         }

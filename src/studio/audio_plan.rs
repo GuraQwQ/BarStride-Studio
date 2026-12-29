@@ -106,9 +106,16 @@ impl Song {
     pub(super) fn comp_clips(
         &self,
         segments: &[super::session::TakeSegment],
-        mut push: impl FnMut(Change) -> Result<u32>,
+        push: impl FnMut(Change) -> Result<u32>,
         track: u32,
     ) -> Result<()> {
+        self.replay_comp(segments,push,track,false)
+    }
+
+    pub(super) fn replay_comp(
+        &self, segments:&[super::session::TakeSegment],mut push:impl FnMut(Change)->Result<u32>,
+        track:u32,allow_gap:bool,
+    )->Result<()> {
         ensure((2..=128).contains(&segments.len()), "合成录音需要 2–128 段")?;
         let mut prior = None;
         let timing = self.timing();
@@ -132,7 +139,7 @@ impl Song {
                 ensure(
                     section.start > prev.start
                         && section.end > prev.end
-                        && section.start <= prev.end
+                        && (allow_gap || section.start <= prev.end)
                         && (i < 2 || section.start >= segments[i - 2].end),
                     "选段须依序相连，最多两段交叠",
                 )?;

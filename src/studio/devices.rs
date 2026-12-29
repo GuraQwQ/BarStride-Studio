@@ -12,6 +12,15 @@ use crate::project::{Result, ensure};
 use libloading::Library;
 use serde::{Deserialize, Serialize};
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Cue {
+    pub output: u32,
+    pub db: i32,
+    pub pan: i32,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TrackInput {
     pub track: u32,
@@ -28,6 +37,8 @@ pub struct TrackInput {
     pub cue_db: i32,
     #[serde(default)]
     pub cue_pan: i32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cues: Vec<Cue>,
 }
 
 #[repr(u32)]
@@ -253,4 +264,48 @@ impl DeviceControl {
         self.cache.replace(Some(report.clone()));
         Ok(report)
     }
+}
+
+#[cfg(all(test, barstride_local_verify))]
+#[test]
+fn virtual_dual_cue_records_one_take_and_recovers_invalid_routes() -> Result<()> {
+    use super::{song::Change, workbench::{Command, Workbench, HOSTED_ENGINE_TEST}};
+    let _engine = HOSTED_ENGINE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let temp = tempfile::tempdir_in(std::path::absolute(".barstride")?)?;
+    let mut wb = Workbench::open(temp.path().join("双耳返.bar"), true)?;
+    wb.count_in = false;
+    let track = wb.dispatch(Command::Edit(Change::AddAudioTrack))?.unwrap();
+    let mic = TrackInput {
+        track, armed:true, monitor:Monitor::In, cue_output:Some(2), cue_pan:-70,
+        cues:vec![Cue { output:4, db:-60, pan:70 }], ..Default::default()
+    };
+    wb.set_inputs(vec![mic.clone()])?;
+    let cue = mic.cues[0];
+    for cues in [
+        vec![Cue { output: 0, ..cue }], vec![Cue { output: 2, ..cue }],
+        vec![Cue { output: 3, ..cue }], vec![Cue { output: 6, ..cue }],
+        vec![cue, cue], vec![Cue { db: 61, ..cue }], vec![Cue { pan: -101, ..cue }],
+    ] {
+        let mut invalid = mic.clone();
+        invalid.cues = cues;
+        assert!(wb.set_inputs(vec![invalid]).is_err());
+        assert_eq!(wb.inputs, [mic.clone()]);
+    }
+    wb.record_armed(0, None, false)?;
+    let mut levels = [0.0f32; 6];
+    let blocks = if std::env::var_os("BARSTRIDE_LONG_VIRTUAL").is_some() { 112500 } else { 1024 };
+    for n in 0..blocks {
+        if n % 64 == 0 { wb.engine.pump_messages(); }
+        for (peak, rms) in levels.iter_mut().zip(wb.engine.test_cue_block()) {
+            *peak = peak.max(rms);
+        }
+    }
+    wb.stop_recording()?;
+    assert!(levels[0] < 0.001 && levels[1] < 0.001 && levels[2] > levels[3] && levels[5] > levels[4]
+        && levels[2] > 1.7 * levels[5] && levels[5] > 0.001, "主输出和双耳返 RMS {levels:?}");
+    let clips = &wb.project.tracks[0].audio_clips;
+    assert_eq!(clips.len(), 1);
+    assert!(clips[0].frames >= blocks as u64 * 256 - 2048);
+    eprintln!("主输出和双耳返 RMS {levels:?}，单份录音 {} 帧", clips[0].frames);
+    wb.set_inputs(vec![])
 }

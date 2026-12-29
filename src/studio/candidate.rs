@@ -157,6 +157,7 @@ struct VariationTarget {
 enum VariationEvidence {
     Melody(Vec<i32>),
     Offbeat,
+    Transform { kind:String, amount:i32, groove:Vec<i32> },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -602,7 +603,9 @@ impl CandidateGroup {
                     value.parameter,
                     f64::from(value.value) / f64::from(super::song::PARAMETER_SCALE)
                 )),
-                Change::LoadPads {pads,..} => Some(format!("个人音色 · 替换 {} 个采样键区",pads.len())),
+                Change::LoadPads {pads,..} => Some(format!("替换 {} 个采样键区",pads.len())),
+                Change::SetStepGrid {clip,grid} => Some(format!("片段 #{clip} · {} 行步进 · 每步 {} tick · Swing {} tick · 种子 {}",grid.rows.len(),grid.step,grid.swing,grid.seed)),
+                Change::EditRange {edit} => Some(format!("{} 轨 · {}–{} tick",edit.tracks.len(),edit.start,edit.end)),
                 Change::ConfigureSample {key,settings:s,..} => {
                     use super::drum_pads::SampleMode;
                     let mode = match s.mode { SampleMode::OneShot=>"单次", SampleMode::Gate=>"门控", SampleMode::Loop=>"循环" };
@@ -912,6 +915,17 @@ impl ClipContext {
         }
     }
 
+    pub(super) fn transform_group(&self, window:Range<u32>, edits:Vec<CandidateEdit>,
+        mut selected:Vec<Note>, kind:String, amount:i32, groove:Vec<i32>) -> CandidateGroup {
+        selected.sort_unstable_by_key(|n|n.id);
+        let range=edits.iter().flat_map(|e|e.before.into_iter().chain([e.after]))
+            .fold(self.length..0, |r,n| r.start.min(n.start)..r.end.max(n.start+n.length));
+        let mut group=self.group(range,edits);
+        group.before=selected;
+        group.variation=Some(VariationTarget{window,by_id:true,evidence:VariationEvidence::Transform{kind,amount,groove}});
+        group
+    }
+
     pub(super) fn insertion(&self, mut notes: Vec<Note>) -> Result<CandidateGroup> {
         ensure(
             (1..=128).contains(&notes.len()),
@@ -957,7 +971,7 @@ fn project_base(song: &Song, changes: &[Change]) -> Arc<Song> {
     if changes.iter().all(track_only) {
         for pattern in &mut base.patterns {
             *pattern = std::sync::Arc::new(super::song::Pattern {
-                id: pattern.id, length: pattern.length, notes: Vec::new(), midi_controls: Vec::new(), expression:Default::default(),
+                id: pattern.id, length: pattern.length, notes: Vec::new(), step_grid: None, midi_controls: Vec::new(), expression:Default::default(),
             });
         }
     }
@@ -1035,6 +1049,11 @@ impl Workbench {
             let (mut track, mut clip, mut clip_start, mut clip_length) = (0, 0, 0, 0);
             let mut scope = None;
             match plan.changes.first() {
+                Some(Change::SetStepGrid { clip: id, .. }) => {
+                    let target = ClipContext::capture(song, *id)?;
+                    (track, clip, clip_start, clip_length) = (target.track, *id, target.start, target.length);
+                    scope = Some(0..target.length);
+                }
                 Some(Change::ReplaceMidiControlRange { clip: id, range, .. }) => {
                     let target = ClipContext::capture(song, *id)?;
                     (track, clip, clip_start, clip_length) = (target.track, *id, target.start, target.length);
@@ -1219,7 +1238,7 @@ impl Workbench {
                     return Err("候选依赖的段落、片段、音符或改动组已变化".into());
                 }
                 for evidence in &group.read_evidence {
-                    let basis=if matches!(evidence,ReadEvidence::Performance{..}){&song}else{&self.project};
+                    let basis=if matches!(evidence,ReadEvidence::Performance{..}|ReadEvidence::MappedCc{..}){&song}else{&self.project};
                     evidence.check(basis).map_err(|error| error.to_string())?;
                 }
                 let group = group.resolve_staged_references(&song).map_err(|error| error.to_string())?;
@@ -1242,15 +1261,18 @@ impl Workbench {
                                 if actual.as_deref()!=Ok(expected.as_str()) { return Err("个人采样内容已变化".into()); }
                             }
                         }
-                        for id in audio_sources(change).into_iter().flatten() {
-                            let Some((_, clip))=before.audio_clip(id) else {continue};
+                        let range_sources=before.tracks.iter().filter(|t|
+                            matches!(change,Change::EditRange{edit} if edit.tracks.contains(&t.id)))
+                            .flat_map(|t| t.audio_clips.iter());
+                        let single=audio_sources(change).into_iter().flatten().filter_map(|id|before.audio_clip(id).map(|(_,c)|c));
+                        for clip in single.chain(range_sources) {
                             let expected=super::audio_plan::hash(before,&clip.file).map_err(|e|e.to_string())?;
                             let actual=audio_hashes.entry(clip.file.clone()).or_insert_with(||
                                 super::project_assets::file_digest(&self.path.with_extension("barstride-audio").join(&clip.file))
                                     .map(|p|p.0).map_err(|e|e.to_string())
                             );
                             if actual.as_deref()!=Ok(expected) {
-                                return Err(format!("音频片段 #{id} 的源素材缺失或哈希已变化"));
+                                return Err(format!("音频片段 #{} 的源素材缺失或哈希已变化",clip.id));
                             }
                         }
                     }
@@ -1424,6 +1446,9 @@ impl Workbench {
                                                 &current,
                                             ) == group.edits
                                         }
+                                        VariationEvidence::Transform{kind,amount,groove} => track.frozen.is_none()
+                                            && super::agent_tools::sequencer::transform(current,kind,*amount,groove,target.window.clone())
+                                                .is_ok_and(|edits|edits==group.edits),
                                     }
                             } else {
                                 notes_in(&pattern.notes, &group.scope) == group.before
@@ -1739,6 +1764,16 @@ fn project_dependency(before: &Song, current: &Song, change: &Change, vocal:Opti
         }
     };
     match change {
+        Change::EditRange { edit } => before.timing()==current.timing()
+            && before.layout.takes==current.layout.takes && before.layout.comps==current.layout.comps
+            && before.automation_clips==current.automation_clips
+            && edit.tracks.iter().all(|id|before.tracks.iter().find(|t|t.id==*id).is_some_and(|track|
+                current.tracks.iter().find(|t|t.id==*id)==Some(track)
+                && track.clips.iter().all(|c|current.pattern(c)==before.pattern(c) && !current.clip_agent_locked(c.id))
+                && track.audio_clips.iter().all(|c|!current.clip_agent_locked(c.id)))) ,
+        Change::SetStepGrid { clip:id, .. } => clip(*id) && before.timing() == current.timing()
+            && current.clip(*id).is_some_and(|(t,_)| t.frozen.is_none() && same_instrument(t.id))
+            && !current.clip_agent_locked(*id),
         Change::LoadPads {track,..} | Change::ConfigureSample {track,..} | Change::SetTrackInstrument { track, .. } | Change::SetInstrumentMacro { track, .. }
         | Change::Plugin { track, instrument: true, .. } => same_instrument(*track),
         Change::ReplaceMidiControlRange { clip, controller, range, .. } => {
@@ -1844,11 +1879,18 @@ fn project_dependency(before: &Song, current: &Song, change: &Change, vocal:Opti
         | Change::DeleteNote { clip: id, .. }
         | Change::SetNoteExpression { clip:id,.. }
         | Change::SetMidiControls { clip: id, .. } => clip(*id),
-        Change::DuplicateClip {
-            clip: id,
-            track: destination,
-            ..
-        } => clip(*id) && destination.is_none_or(track) && before.next_id == current.next_id,
+        Change::DuplicateClip { clip:id, track:destination, start, .. } => {
+            let target = |song:&Song| {
+                let (owner,c) = song.clip(*id)?;
+                let length = song.pattern(c).length;
+                let at = start.unwrap_or(c.start+length);
+                let track = song.tracks.iter().find(|t|t.id==destination.unwrap_or(owner.id))?;
+                Some(track.clips.iter().filter(|item| item.start<at.saturating_add(length)
+                    && item.start+song.pattern(item).length>at).map(|item|item.id).collect::<Vec<_>>())
+            };
+            clip(*id) && destination.is_none_or(track) && before.next_id==current.next_id
+                && target(before)==target(current)
+        }
         Change::MoveClipToTrack {
             clip: id,
             track: destination,

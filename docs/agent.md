@@ -1,5 +1,7 @@
 # Making music with the Agent
 
+For an exact drum cycle, use a step grid with a stable seed. For linked time edits, first identify every affected source and comp track. A team can optionally measure the completed candidate and stage a second mix with a gain ceiling and backing automation. [See team comparison](cli.md#mixer-actions-and-team-comparison). Agents can plan an export queue. Directory access and writing files remain local operations.
+
 A team can reuse a reviewed phrase in a later section, then align existing recordings to its guide notes. The [CLI workflow](cli.md#lead-sheets-continuous-vocals-and-local-review) describes syllable labels, target protection and local rework. Reviewers receive timing flags and score summaries. Direct model listening still requires an enabled audio provider. A request to rework a phrase is a proposal. Compare both versions at matched loudness before accepting.
 
 ## Production team

@@ -1,5 +1,7 @@
 # Project data and privacy
 
+Global media folders are registered locally. The desktop reads file metadata and local previews. Removing a registered folder keeps the files. A standalone CLI may browse a local folder explicitly. Restricted clients can plan timing from supplied metadata and propose edits. They cannot scan arbitrary directories or launch an export queue.
+
 Optional frame indexing and MP4 export run locally using the FFmpeg directory selected through `BARSTRIDE_VIDEO_TOOLS`. Indexing reads the chosen video and computes a content fingerprint. Export reads the reference and the selected full-mix WAV. No video is included in a model request. Lyrics supplied to a production team are part of its text context.
 
 Project sessions can retain prior team scores, instructions, connection and model names, and reported usage. Review these before sharing a collection with its session. Automatic save files are staged beside the project and cleaned on the next exclusive open after an interruption.
