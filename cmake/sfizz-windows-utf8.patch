@@ -1,0 +1,29 @@
+--- a/external/filesystem/include/ghc/fs_std.hpp
++++ b/external/filesystem/include/ghc/fs_std.hpp
+@@ -37,3 +37,3 @@
+ #if ((defined(_MSVC_LANG) && _MSVC_LANG >= 201703L) || (defined(__cplusplus) && __cplusplus >= 201703L)) && defined(__has_include)
+-#if __has_include(<filesystem>) && (!defined(__MAC_OS_X_VERSION_MIN_REQUIRED) || __MAC_OS_X_VERSION_MIN_REQUIRED >= 101500)
++#if !defined(_WIN32) && __has_include(<filesystem>) && (!defined(__MAC_OS_X_VERSION_MIN_REQUIRED) || __MAC_OS_X_VERSION_MIN_REQUIRED >= 101500)
+ #define GHC_USE_STD_FS
+--- a/external/filesystem/include/ghc/fs_std_fwd.hpp
++++ b/external/filesystem/include/ghc/fs_std_fwd.hpp
+@@ -39,3 +39,3 @@
+ #if ((defined(_MSVC_LANG) && _MSVC_LANG >= 201703L) || (defined(__cplusplus) && __cplusplus >= 201703L)) && defined(__has_include)
+-#if __has_include(<filesystem>) && (!defined(__MAC_OS_X_VERSION_MIN_REQUIRED) || __MAC_OS_X_VERSION_MIN_REQUIRED >= 101500)
++#if !defined(_WIN32) && __has_include(<filesystem>) && (!defined(__MAC_OS_X_VERSION_MIN_REQUIRED) || __MAC_OS_X_VERSION_MIN_REQUIRED >= 101500)
+ #define GHC_USE_STD_FS
+--- a/external/filesystem/include/ghc/fs_std_impl.hpp
++++ b/external/filesystem/include/ghc/fs_std_impl.hpp
+@@ -37,3 +37,3 @@
+ #if ((defined(_MSVC_LANG) && _MSVC_LANG >= 201703L) || (defined(__cplusplus) && __cplusplus >= 201703L)) && defined(__has_include)
+-#if __has_include(<filesystem>) && (!defined(__MAC_OS_X_VERSION_MIN_REQUIRED) || __MAC_OS_X_VERSION_MIN_REQUIRED >= 101500)
++#if !defined(_WIN32) && __has_include(<filesystem>) && (!defined(__MAC_OS_X_VERSION_MIN_REQUIRED) || __MAC_OS_X_VERSION_MIN_REQUIRED >= 101500)
+ #define GHC_USE_STD_FS
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -16,4 +16,4 @@
+ configure_file("${PROJECT_SOURCE_DIR}/src/Config.h.in"
+-    "${PROJECT_SOURCE_DIR}/src/sfizz/Config.h" @ONLY)
++    "${PROJECT_SOURCE_DIR}/src/sfizz/Config.h" @ONLY NEWLINE_STYLE LF)
+
+ set(SFIZZ_HEADERS

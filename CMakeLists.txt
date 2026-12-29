@@ -42,6 +42,8 @@ endif()
 # 工程鼓垫按命中的力度层轮替，循环交叉淡化以显式源帧为准。
 apply_audio_patch("${SFIZZ_SOURCE_DIR}" sfizz-pads)
 apply_audio_patch("${SFIZZ_SOURCE_DIR}" sfizz-cycle)
+# Windows 采用随附的 UTF-8 文件系统，生成头沿用归档的 LF，避免重装覆盖已配置文件。
+apply_audio_patch("${SFIZZ_SOURCE_DIR}" sfizz-windows-utf8)
 set(SFIZZ_JACK OFF CACHE BOOL "构建 sfizz JACK 客户端")
 set(SFIZZ_RENDER OFF CACHE BOOL "构建 sfizz 独立渲染程序")
 set(SFIZZ_SHARED OFF CACHE BOOL "构建 sfizz 共享库")

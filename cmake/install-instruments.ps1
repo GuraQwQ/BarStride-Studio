@@ -48,11 +48,12 @@ try {
         [IO.File]::Move($part, $Destination, $true)
     }
 
-    function Install-Archive($Item, $Destination, $FileName, $Folder, $Entry) {
+    function Install-Archive($Item, $Destination, $FileName, $Folder, $Entry, [string[]]$Patches = @()) {
+        $patchKey = ($Patches | ForEach-Object { (Get-FileHash -LiteralPath $_).Hash }) -join '-'
         $receipt = Join-Path $Destination '.barstride-archive.json'
         if (Test-Path -LiteralPath $receipt -PathType Leaf) {
             try { $installed = Get-Content -LiteralPath $receipt -Raw -Encoding utf8 | ConvertFrom-Json } catch { $installed = $null }
-            if ($installed.archive -eq $Item.sha256 -and (Test-Path -LiteralPath (Join-Path $Destination $Entry) -PathType Leaf)) {
+            if ($installed.archive -eq $Item.sha256 -and (!$Patches -or $installed.patches -eq $patchKey) -and (Test-Path -LiteralPath (Join-Path $Destination $Entry) -PathType Leaf)) {
                 $ready = $true
                 foreach ($file in $installed.files) {
                     if (!(Test-Hash (Join-Path $Destination $file.path) $file.sha256)) { $ready = $false; break }
@@ -71,6 +72,11 @@ try {
         } finally { Pop-Location }
         $content = Join-Path $staging $Folder
         if (!(Test-Path -LiteralPath (Join-Path $content $Entry) -PathType Leaf)) { throw "未找到音色入口：$Entry" }
+        # 清单记录应用补丁后的文件，后续安装和打包才能复用同一份输入。
+        foreach ($patch in $Patches) {
+            git -C $content apply --ignore-space-change $patch
+            if ($LASTEXITCODE) { throw "无法准备采样器补丁：$patch" }
+        }
         $files = @(Get-ChildItem -LiteralPath $content -File -Recurse | Sort-Object FullName | ForEach-Object {
             $relative = [IO.Path]::GetRelativePath($content, $_.FullName)
             $target = Join-Path $Destination $relative
@@ -79,7 +85,7 @@ try {
             if (!(Test-Hash $target $hash)) { [IO.File]::Move($_.FullName, $target, $true) }
             @{path = $relative; sha256 = $hash}
         })
-        @{archive = $Item.sha256; files = $files} | ConvertTo-Json -Depth 4 -Compress | Set-Content -LiteralPath "$receipt.part" -Encoding utf8NoBOM
+        @{archive = $Item.sha256; patches = $patchKey; files = $files} | ConvertTo-Json -Depth 4 -Compress | Set-Content -LiteralPath "$receipt.part" -Encoding utf8NoBOM
         [IO.File]::Move("$receipt.part", $receipt, $true)
         $resolved = (Resolve-Path -LiteralPath $staging).ProviderPath
         if ((Split-Path -Parent $resolved) -ieq $Cache -and (Split-Path -Leaf $resolved) -eq 'instrument-staging') {
@@ -87,7 +93,8 @@ try {
         }
     }
 
-    Install-Archive $manifest.engine $engineRoot "sfizz-$($manifest.engine.version).tar.gz" "sfizz-$($manifest.engine.version)" 'src/sfizz.h'
+    $sfizzPatches = 'sfizz-pads','sfizz-cycle','sfizz-windows-utf8' | ForEach-Object { Join-Path $PSScriptRoot "$_.patch" }
+    Install-Archive $manifest.engine $engineRoot "sfizz-$($manifest.engine.version).tar.gz" "sfizz-$($manifest.engine.version)" 'src/sfizz.h' $sfizzPatches
     foreach ($item in $manifest.archives) {
         Install-Archive $item (Join-Path $instrumentRoot $item.id) "$($item.id).7z" $item.folder $item.entry
     }
