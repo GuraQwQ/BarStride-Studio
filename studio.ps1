@@ -98,15 +98,19 @@ try {
     if ($VerifyCore) {
         $dll = Join-Path $build 'Release/music_agent_engine.dll'
         if (!(Test-Path -LiteralPath $dll)) { $dll = Join-Path $build 'music_agent_engine.dll' }
-        $deps = Join-Path $env:CARGO_TARGET_DIR 'release/deps'
-        $null = New-Item -ItemType Directory -Path $deps -Force
-        Copy-Item -LiteralPath $dll -Destination $deps -Force
         $priorCore, $priorAudio, $priorPresets = $env:BARSTRIDE_CORE_ONLY, $env:BARSTRIDE_AUDIO_CONFIG, $env:BARSTRIDE_PRESET_DIR
         try {
             $env:BARSTRIDE_CORE_ONLY = '1'
             $env:BARSTRIDE_AUDIO_CONFIG = Join-Path $cache 'core-audio.json'
             $env:BARSTRIDE_PRESET_DIR = Join-Path $cache 'core-presets'
-            cargo test --locked --release --lib 'reliability::bs_' -- --ignored --test-threads=1 --color never | Tee-Object -Variable report
+            # Cargo 的测试程序目录随工具链变化，音频引擎只从进程所在目录加载。
+            $tests = @(cargo test --locked --release --lib --no-run --message-format=json-render-diagnostics |
+                ForEach-Object { $_ | ConvertFrom-Json } |
+                Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable })
+            if ($LASTEXITCODE -or $tests.Count -ne 1) { throw '无法确定核心测试程序' }
+            $testExe = (Get-Item -LiteralPath $tests[0].executable -ErrorAction Stop).FullName
+            Copy-Item -LiteralPath $dll -Destination (Split-Path -Parent $testExe) -Force
+            & $testExe 'reliability::bs_' --ignored --test-threads=1 --color never | Tee-Object -Variable report
             if ($LASTEXITCODE) { throw '核心回归失败' }
         } finally {
             $env:BARSTRIDE_CORE_ONLY = $priorCore

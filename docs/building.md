@@ -41,7 +41,7 @@ npm --prefix apps/desktop run check
 node examples/demo-project/create.mjs
 ~~~
 
-Use a Visual Studio x64 developer shell for standalone Cargo commands. For engine-backed tests copy `music_agent_engine.dll` from `.barstride/cli` beside the test executables in `.barstride/rust-build/release/deps`. Some tests use local hardware or separately obtained fixtures. The private verification switches require additional local assets and are outside the public quick start.
+Use a Visual Studio x64 developer shell for standalone Cargo commands. Run `.\studio.ps1 -VerifyCore` for engine regressions. It reads the test executable path from Cargo and copies `music_agent_engine.dll` next to it. For standalone tests, use the executable reported by Cargo for that build. Some tests use local hardware or separately obtained fixtures. The private verification switches require additional local assets and are outside the public quick start.
 
 ## Windows package
 
