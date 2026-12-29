@@ -1,0 +1,41 @@
+--- a/src/sfizz/Region.h
++++ b/src/sfizz/Region.h
+@@ -303,5 +303,6 @@
+     UncheckedRange<float> polyAftertouchRange { Default::loPolyAftertouch, Default::hiPolyAftertouch }; // hipolyaft and lopolyaft
+     UncheckedRange<float> bpmRange { Default::loBPM, Default::hiBPM }; // hibpm and lobpm
+     UncheckedRange<float> randRange { Default::loNormalized, Default::hiNormalized }; // hirand and lorand
++    bool barstridePad { false };
+     uint8_t sequenceLength { Default::sequence }; // seq_length
+     uint8_t sequencePosition { Default::sequence }; // seq_position
+--- a/src/sfizz/Region.cpp
++++ b/src/sfizz/Region.cpp
+@@ -372,6 +372,9 @@
+         break;
+     case hash("hirand"):
+         randRange.setEnd(opcode.read(Default::hiNormalized));
++        break;
++    case hash("barstride_pad"):
++        barstridePad = opcode.value == "1";
+         break;
+     case hash("seq_length"):
+         sequenceLength = opcode.read(Default::sequence);
+--- a/src/sfizz/Layer.cpp
++++ b/src/sfizz/Layer.cpp
+@@ -57,5 +57,5 @@
+     const bool keyOk = region.keyRange.containsWithEnd(noteNumber);
+-    if (keyOk) {
++    if (keyOk && (!region.barstridePad || region.velocityRange.containsWithEnd(velocity))) {
+         // Sequence activation
+         sequenceSwitched_ =
+             ((sequenceCounter_++ % region.sequenceLength) == region.sequencePosition - 1);
+--- a/src/sfizz/Voice.cpp
++++ b/src/sfizz/Voice.cpp
+@@ -1754,6 +1754,8 @@
+     loop_.size = loop_.end + 1 - loop_.start;
+     loop_.xfSize = static_cast<int>(lroundPositive(region.loopCrossfade * rate));
+     // Clamp the crossfade to the part available before the loop starts
++    if (region.barstridePad)
++        loop_.xfSize = static_cast<int>(min(int64_t(loop_.xfSize), max(int64_t(0), loop_.start - region.offset)));
+     loop_.xfSize = min(loop_.start, loop_.xfSize);
+     loop_.xfOutStart = loop_.end + 1 - loop_.xfSize;
+     loop_.xfInStart = loop_.start - loop_.xfSize;

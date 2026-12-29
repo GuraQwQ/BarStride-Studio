@@ -162,7 +162,7 @@ enum class BuiltinInstrument : std::uint32_t { synth, drumKit, brightLead, elect
     grainVeil, airPad, filterRise, chordStab, liquidKeys, downSweep,
     grand, fmKeys, ensemble, spiccato, celli, harp, flute, horn, marimba, circuitKit, driveKit, pulseKit,
     cleanGuitar, driveGuitar, latelyBass, wurlitzer, foundKit, shakerKit };
-enum class BuiltinEffect : std::uint32_t { none, lowPass, compressor, equaliser, reverb, highPass, delay, chorus, limiter, saturation };
+enum class BuiltinEffect : std::uint32_t { none, lowPass, compressor, equaliser, reverb, highPass, delay, chorus, limiter, saturation, dynamicEq };
 
 struct EffectView
 {
@@ -481,6 +481,115 @@ std::uint32_t nativeId(const juce::AudioProcessorParameter& parameter)
     return static_cast<std::uint32_t>(hosted.getParameterID().getLargeIntValue());
 }
 
+class StudioDynamicEQ : public te::Plugin
+{
+public:
+    inline static constexpr const char* ids[] = { "center", "Q", "threshold", "reduction", "attack", "release", "transient", "width" };
+    inline static constexpr float defaults[] = { 6500, 1.2f, -24, 6, 2, 80, 0, 100 };
+    inline static constexpr const char* units[] = { "Hz", "", "dBFS", "dB", "ms", "ms", "dB", "%" };
+
+    explicit StudioDynamicEQ(te::PluginCreationInfo info) : Plugin(info)
+    {
+        const auto param = [&](int i, const char* name, float lo, float hi) {
+            values[i] = addParam(ids[i], name, {lo, hi},
+                [i](float v) { return juce::String(v, 2) + " " + units[i]; },
+                [](const juce::String& s) { return s.getFloatValue(); });
+            values[i]->setParameter(defaults[i], juce::dontSendNotification);
+        };
+        param(0, "Center", 40, 18000);
+        param(1, "Q", 0.25f, 8);
+        param(2, "Threshold", -60, 0);
+        param(3, "Reduction", 0, 18);
+        param(4, "Attack", 0.2f, 50);
+        param(5, "Release", 10, 500);
+        param(6, "Transient", -12, 12);
+        param(7, "Width", 0, 200);
+    }
+
+    ~StudioDynamicEQ() override { notifyListenersOfDeletion(); }
+    juce::String getName() const override { return "Dynamic EQ"; }
+    juce::String getSelectableDescription() override { return getName(); }
+    void initialise(const te::PluginInitialisationInfo& info) override
+    {
+        rate = static_cast<float>(info.sampleRate);
+        for (auto& v : smooth) v.reset(rate, 0.005);
+        wet.reset(rate, 0.005);
+        reset();
+    }
+    void deinitialise() override {}
+    void reset() override
+    {
+        for (size_t i = 0; i < std::size(values); ++i)
+            smooth[i].setCurrentAndTargetValue(values[i]->getCurrentValue());
+        filters[0] = filters[1] = {};
+        envelope = fast = slow = 0;
+        firstBlock = true;
+    }
+    void applyToBuffer(const te::PluginRenderContext& context) override
+    {
+        auto* buffer = context.destBuffer;
+        if (!buffer || !buffer->getNumChannels()) return;
+        const juce::ScopedNoDenormals guard;
+        if (firstBlock) wet.setCurrentAndTargetValue(bypassed ? 0.0f : 1.0f);
+        firstBlock = false;
+        wet.setTargetValue(bypassed ? 0.0f : 1.0f);
+        auto* const* out = buffer->getArrayOfWritePointers();
+        const int channels = std::min(2, buffer->getNumChannels());
+        for (size_t i = 0; i < std::size(values); ++i)
+            smooth[i].setTargetValue(values[i]->getCurrentValue());
+        const auto coeff = [&](float ms) { return 1 - std::exp(-1000.0f/(rate*ms)); };
+        const auto quick = coeff(1.5f), sustain = coeff(40);
+        for (int i = context.bufferStartSample; i < context.bufferStartSample + context.bufferNumSamples; ++i)
+        {
+            // 状态变量滤波器取单位峰值带通，双声道共用包络，避免齿音牵动左右声像。
+            const auto g = std::tan(juce::MathConstants<float>::pi * std::min(0.45f, smooth[0].getNextValue()/rate));
+            const auto k = 1.0f/smooth[1].getNextValue();
+            const auto norm = 1.0f/(1.0f + g*(g+k));
+            float band[2], peak = 0, level = 0;
+            for (int c = 0; c < channels; ++c)
+            {
+                const float x = out[c][i];
+                auto& f = filters[c];
+                const float v1 = norm * (f.a + g*(x - f.b));
+                const float v2 = f.b + g*v1;
+                f.a = 2*v1 - f.a;
+                f.b = 2*v2 - f.b;
+                band[c] = k*v1;
+                peak = std::max(peak, std::abs(band[c]));
+                level = std::max(level, std::abs(x));
+            }
+            const auto attack = smooth[4].getNextValue(), release = smooth[5].getNextValue();
+            envelope += (peak - envelope)*coeff(peak > envelope ? attack : release);
+            const auto over = juce::Decibels::gainToDecibels(envelope) - smooth[2].getNextValue();
+            const float cut = juce::Decibels::decibelsToGain(-std::clamp(over, 0.0f, smooth[3].getNextValue())) - 1;
+            fast += (level - fast)*quick;
+            slow += (level - slow)*sustain;
+            const float gain = juce::Decibels::decibelsToGain(smooth[6].getNextValue()*std::max(0.0f, (fast-slow)/(fast+0.0001f)));
+            const auto mix = wet.getNextValue();
+            for (int c = 0; c < channels; ++c)
+            {
+                const auto x = out[c][i];
+                out[c][i] += mix*((x+cut*band[c])*gain-x);
+            }
+            const float width = smooth[7].getNextValue()*0.01f;
+            if (channels == 2 && width != 1)
+            {
+                const float diff = (out[0][i]-out[1][i])*0.5f*(width-1)*mix;
+                out[0][i] += diff;
+                out[1][i] -= diff;
+            }
+        }
+    }
+    bool bypassed = false;
+private:
+    bool firstBlock = true;
+    juce::SmoothedValue<float> wet;
+    te::AutomatableParameter::Ptr values[8];
+    juce::SmoothedValue<float> smooth[8];
+    struct State { float a = 0, b = 0; } filters[2];
+    float rate = 48000, envelope = 0, fast = 0, slow = 0;
+};
+
 struct PluginSlot
 {
     te::Plugin::Ptr plugin;
@@ -523,6 +632,8 @@ struct PluginSlot
         constexpr const char* reverbIds[] = { "room size", "damping", "wet level", "dry level", "width" };
         constexpr const char* delayIds[] = { "time", "feedback", "mix proportion" };
         constexpr const char* chorusIds[] = { "rate", "depth", "width", "mix" };
+        if (builtinEffect == BuiltinEffect::dynamicEq && index < std::size(StudioDynamicEQ::ids))
+            return plugin->getAutomatableParameterByID(StudioDynamicEQ::ids[index]);
         if (builtinEffect == BuiltinEffect::saturation && index < 2)
             return plugin->getAutomatableParameterByID(index == 0 ? "drive" : "mix");
         constexpr const char* limiterIds[] = { "ceiling", "release" };
@@ -1288,7 +1399,12 @@ public:
     juce::String getPluginType() override { return xmlTypeName; }
     void applyToBuffer(const te::PluginRenderContext& context) override
     {
-        if (bypass->getCurrentValue() < 0.5f)
+        if constexpr (type == BuiltinEffect::dynamicEq)
+        {
+            this->bypassed = bypass->getCurrentValue() >= 0.5f;
+            Effect::applyToBuffer(context);
+        }
+        else if (bypass->getCurrentValue() < 0.5f)
             Effect::applyToBuffer(context);
     }
 private:
@@ -1464,6 +1580,8 @@ te::Plugin::Ptr createPlugin(te::Edit& edit, const juce::File& factory, const ju
                 return edit.getPluginCache().createNewPlugin(Bypassable<StudioChorus, BuiltinEffect::chorus>::xmlTypeName, {});
             if (effect == BuiltinEffect::saturation)
                 return edit.getPluginCache().createNewPlugin(Bypassable<StudioSaturation, BuiltinEffect::saturation>::xmlTypeName, {});
+            if (effect == BuiltinEffect::dynamicEq)
+                return edit.getPluginCache().createNewPlugin(Bypassable<StudioDynamicEQ, BuiltinEffect::dynamicEq>::xmlTypeName, {});
             if (effect == BuiltinEffect::limiter)
                 return edit.getPluginCache().createNewPlugin(Bypassable<StudioLimiter, BuiltinEffect::limiter>::xmlTypeName, {});
             return {};
@@ -2765,6 +2883,7 @@ struct Session
         engine.getPluginManager().createBuiltInType<Bypassable<StudioDelay, BuiltinEffect::delay>>();
         engine.getPluginManager().createBuiltInType<Bypassable<StudioChorus, BuiltinEffect::chorus>>();
         engine.getPluginManager().createBuiltInType<Bypassable<StudioSaturation, BuiltinEffect::saturation>>();
+        engine.getPluginManager().createBuiltInType<Bypassable<StudioDynamicEQ, BuiltinEffect::dynamicEq>>();
         engine.getPluginManager().createBuiltInType<Bypassable<StudioLimiter, BuiltinEffect::limiter>>();
         engine.getPluginManager().createBuiltInType<StudioMasterOutput>();
         engine.getPluginManager().createBuiltInType<slot_bridge::Insert>();
@@ -4496,12 +4615,12 @@ extern "C" __declspec(dllexport) const char* ma_choose_audio(Session* session) n
 extern "C" __declspec(dllexport) const char* ma_choose_stems_directory(Session* session) noexcept { return chooseMedia(session, 3); }
 extern "C" __declspec(dllexport) const char* ma_choose_sfz(Session* session) noexcept { return chooseMedia(session, 4); }
 
-extern "C" __declspec(dllexport) std::uint32_t ma_stretch_wav_cancelable(
+extern "C" __declspec(dllexport) std::uint32_t ma_render_warped_audio(
     const wchar_t* source, std::uint64_t offset, std::uint64_t frames,
-    std::uint64_t cycle, std::uint64_t phase, const StretchPoint* points, std::size_t count, double semitones, const wchar_t* output,
+    std::uint64_t cycle, std::uint64_t phase, const StretchPoint* points, std::size_t count, const VoiceMap* voice, const wchar_t* output,
     StretchCancelled cancelled, const void* token) noexcept
 {
-    try { return stretchWav(source, offset, frames, cycle, phase, points, count, semitones, output, cancelled, token) ? 1 : 0; }
+    try { return stretchWav(source, offset, frames, cycle, phase, points, count, voice, output, cancelled, token) ? 1 : 0; }
     catch (...) { return 0; }
 }
 
@@ -4814,6 +4933,11 @@ static juce::Array<juce::var> pluginParameterValues(const PluginSlot& slot)
         }
         if (slot.builtinEffect == BuiltinEffect::equaliser && index % 3 == 1)
             item->setProperty("unit", "dB");
+        if (slot.builtinEffect == BuiltinEffect::dynamicEq && index < std::size(StudioDynamicEQ::units))
+        {
+            item->setProperty("unit", StudioDynamicEQ::units[index]);
+            item->setProperty("default_value", static_cast<double>(parameter->valueRange.convertTo0to1(StudioDynamicEQ::defaults[index])));
+        }
         if (slot.builtinEffect == BuiltinEffect::saturation)
             item->setProperty("unit", index == 0 ? "dB" : "%");
         if (slot.builtinEffect == BuiltinEffect::limiter)

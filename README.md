@@ -61,6 +61,12 @@ Select the Hook and ask, “Add a pickup at the end of bar eight. Leave the othe
 - External tools can query `capabilities` over the [JSONL CLI](docs/cli.md) and stage edits. One workbench owns each open project.
 - [Audio assistance](docs/audio-perception.md) uses local measurements. Direct listening requires explicit permission and a compatible [model provider](docs/model-providers.md). Remote requests can still send text and musical context when listening is off. Check [privacy settings](docs/privacy.md) first.
 
+## Vocal editing in the source build
+
+Select an audio clip and open **Pitch and source**. Edit pitch in cents, draw a curve, adjust formants or sequence slices on a new track. For a spoken phrase, enter space-separated syllables and their MIDI targets. Check the estimated boundaries before placing the result. The project menu also opens a muted video reference.
+
+The Agent can stage the same edits. Team members use labeled vocal clips for cues. Each turn allows 24 workbench calls. The defaults are 24 groups per batch and 128 per proposal. See the [CLI guide](docs/cli.md) for the limits and examples.
+
 ## Instruments, Device Chain and Mixer
 
 Start with upright piano, finger bass, classical guitar and acoustic drums. Use **Downloads** for optional sound packs, including additional SFZ instruments and Surge XT. In the source build, adjust device controls directly in the lower panel and drag effects to change their order. Keep the media folder with your project and check plug-ins on the destination computer.
@@ -81,7 +87,7 @@ Start with upright piano, finger bass, classical guitar and acoustic drums. Use 
 
 **Before upgrading or sharing**
 
-- Saving writes format 12. Back up the project, conversation and media folder before upgrading if you need to return to an older build.
+- The current source saves format 13. Alpha 4 saves format 12. Back up the project, conversation and media folder before upgrading if you need to return to an older build.
 - Voice assignments and transcribed pitches are estimates. Check overlaps and octaves against the source.
 - Scanning runs separately. Playback still hosts plug-ins in process. Hardware coverage remains limited.
 - The preview is unsigned. Automatic updates are unavailable.

@@ -723,7 +723,7 @@ fn compare_window(wb: &Workbench, q: Compare, draft: Option<&Song>) -> Result<Va
     let mut known = 0;
     let mut matched = 0;
     let unchanged =
-        item.stretch_ticks.is_none() && item.loop_ticks.is_none() && item.semitones == 0;
+        item.stretch_ticks.is_none() && item.loop_ticks.is_none() && item.unprocessed();
     let clip_time = |tick| clip_time(&e, item, tick);
     // 从实际底鼓起音取样，涵盖切分。八度低音和整拍的持续音不作为触发器。
     let routing = mix.routing();

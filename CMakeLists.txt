@@ -39,6 +39,9 @@ set(SFIZZ_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/.barstride/sfizz-1.2.3" CACHE 
 if(NOT EXISTS "${SFIZZ_SOURCE_DIR}/src/sfizz.h")
     message(FATAL_ERROR "请先运行 install.ps1 -AudioOnly 准备 sfizz")
 endif()
+# 工程鼓垫按命中的力度层轮替，循环交叉淡化以显式源帧为准。
+apply_audio_patch("${SFIZZ_SOURCE_DIR}" sfizz-pads)
+apply_audio_patch("${SFIZZ_SOURCE_DIR}" sfizz-cycle)
 set(SFIZZ_JACK OFF CACHE BOOL "构建 sfizz JACK 客户端")
 set(SFIZZ_RENDER OFF CACHE BOOL "构建 sfizz 独立渲染程序")
 set(SFIZZ_SHARED OFF CACHE BOOL "构建 sfizz 共享库")

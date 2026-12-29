@@ -89,11 +89,13 @@ fn overview_track(
         .clone()
         .skip(offset.saturating_sub(midi_total))
         .take(limit - clips.len())
-        .map(|(clip, length)| json!({"id":clip.id, "start":clip.start, "length":length, "duration_s":clip.frames as f64/clip.sample_rate as f64, "raw":clip.stretch_ticks.is_none() && clip.semitones==0 && clip.loop_ticks.is_none(),
+        .map(|(clip, length)| json!({"id":clip.id, "start":clip.start, "length":length, "label":clip.label, "duration_s":clip.frames as f64/clip.sample_rate as f64, "raw":clip.stretch_ticks.is_none() && clip.unprocessed() && clip.loop_ticks.is_none(),
             "take":song.layout.takes.iter().find(|l|l.clip==clip.id),
             "tags":song.layout.tags.get(&clip.file),
             "warp":clip.warp,"source_start_frame":clip.offset,"source_end_frame":clip.offset+clip.frames,"sample_rate":clip.sample_rate,
-            "agent_locked":song.clip_agent_locked(clip.id),"semitones":clip.semitones,"gain_db":clip.gain_centidb as f64/100.}))
+            "agent_locked":song.clip_agent_locked(clip.id),"semitones":clip.semitones,"tuning":{
+                "cents":clip.tuning.cents,"preserve_formants":clip.tuning.preserve_formants,"formant_cents":clip.tuning.formant_cents,
+                "reverse":clip.tuning.reverse,"curve_count":clip.tuning.curve.len()},"gain_db":clip.gain_centidb as f64/100.}))
         .collect::<Vec<_>>();
     let mut result = json!({"id": track.id, "name": track.name, "role":track.role, "kind": track.kind,
         "comp":song.layout.comps.iter().find(|c|c.track==track.id).map(|c|json!({"group":c.group,"segments":c.segments})),
@@ -106,6 +108,7 @@ fn overview_track(
         "effects": track.effects.iter().map(|effect| json!({ "id": effect.id, "source": effect.source, "sidechain":effect.sidechain })).collect::<Vec<_>>(),
         "clips": clips, "audio_clips": audio_clips,
     });
+    if !track.drum_pads.is_empty() { result["drum_pads"]=json!(track.drum_pads); }
     if let Some(preset) = track.builtin_preset {
         result["builtin_preset"] = json!(preset);
     }
@@ -478,7 +481,6 @@ impl Sandbox {
     }
 
     pub(super) fn start_mix(&mut self, wb: &Workbench, name: &str, mut args: Value) -> Result<super::workbench::MixJob> {
-        self.count_call()?;
         if name == "analyze_mix" {
             let (song, request) = self.mix_query(wb, args)?;
             return super::workbench::MixJob::start(wb, song.clone(), vec![request], None, None, Default::default());
@@ -574,13 +576,17 @@ impl Sandbox {
         Ok(data)
     }
 
-    fn count_call(&mut self) -> Result<()> {
-        self.calls += 1;
-        ensure(self.calls <= 12, "本轮已达到 12 次工具调用")
+    pub(super) fn count_call(&mut self) -> Result<()> {
+        self.calls = self.calls.saturating_add(1);
+        ensure(self.calls <= super::tool_contract::TOOL_CALLS, "本轮已达到 24 次工具调用")
     }
 
     pub(super) fn call(&mut self, workbench: &Workbench, name: &str, args: Value) -> Result<Value> {
         self.count_call()?;
+        self.dispatch(workbench, name, args)
+    }
+
+    pub(super) fn dispatch(&mut self, workbench: &Workbench, name: &str, args: Value) -> Result<Value> {
         if name=="propose_music_script" {return self.propose_script(workbench,args);}
         if self.section.is_some()
             && (name.starts_with("propose_")
@@ -607,6 +613,9 @@ impl Sandbox {
         }
         let before = (self.groups.len(), self.alternatives.len());
         let mut reply = self.execute(workbench, name, args)?;
+        if let Some(object) = reply.as_object_mut() {
+            object.insert("tool_calls_left".into(), json!(super::tool_contract::TOOL_CALLS.saturating_sub(self.calls)));
+        }
         if before != (self.groups.len(), self.alternatives.len()) {
             reply["lint"] = self.lint(workbench, false, None, None, None)
                 .unwrap_or_else(|error| json!({"unavailable":error.to_string()}));
@@ -726,6 +735,11 @@ impl Sandbox {
                 let mut unique = std::collections::BTreeSet::new();
                 ensure(input.macros.iter().all(|value| unique.insert(value.id)), "同一个宏只能设置一次")?;
                 let key = input.instrument.trim();
+                if input.auto_map {
+                    ensure(self.assist!="off" && key=="builtin:drums/custom" && input.sample.is_none() && input.macros.is_empty(),
+                        "请开启听音辅助，单独为自定义采样轨按根音映射")?;
+                    return self.note_group("按根音映射采样",input.rationale,workbench.map_samples(track)?,input.depends_on);
+                }
                 if key.starts_with("personal:"){
                     ensure(track.frozen.is_none() && input.sample.is_none() && input.macros.is_empty(),"请在未冻结轨单独载入个人音色，再调整参数")?;
                     let (name,changes)=super::personal::load(workbench,input.track,key)?;
@@ -740,6 +754,22 @@ impl Sandbox {
                         sustain:edit.sustain.unwrap_or(pad.settings.sustain),
                         release_ms:edit.release_ms.unwrap_or(pad.settings.release_ms),
                         tune_cents:edit.tune_cents.unwrap_or(pad.settings.tune_cents),
+                        round_robin:edit.round_robin.unwrap_or(pad.settings.round_robin),
+                        random_cents:edit.random_cents.unwrap_or(pad.settings.random_cents),
+                        random_centidb:edit.random_centidb.unwrap_or(pad.settings.random_centidb),
+                        loop_crossfade_frames:edit.loop_crossfade_frames.unwrap_or(pad.settings.loop_crossfade_frames),
+                        chromatic:edit.chromatic.unwrap_or(pad.settings.chromatic),
+                        low_key:edit.low_key.unwrap_or(pad.settings.low_key),
+                        high_key:edit.high_key.unwrap_or(pad.settings.high_key),
+                        low_velocity:edit.low_velocity.unwrap_or(pad.settings.low_velocity),
+                        high_velocity:edit.high_velocity.unwrap_or(pad.settings.high_velocity),
+                        mode:edit.mode.unwrap_or(pad.settings.mode),
+                        reverse:edit.reverse.unwrap_or(pad.settings.reverse),
+                        root:edit.root.or(pad.settings.root),
+                        gain_centidb:edit.gain_centidb.unwrap_or(pad.settings.gain_centidb),
+                        pan:edit.pan.unwrap_or(pad.settings.pan),
+                        polyphony:edit.polyphony.unwrap_or(pad.settings.polyphony),
+                        choke:edit.choke.unwrap_or(pad.settings.choke),
                         ..pad.settings
                     };
                     ensure(settings!=pad.settings,"采样参数没有变化")?;
@@ -809,7 +839,7 @@ impl Sandbox {
                 let Batch { ranges } = read(args)?;
                 ensure((2..=4).contains(&ranges.len()), "请提供 2–4 个音符读取范围")?;
                 let additional = ranges.len() as u32 - 1;
-                ensure(self.calls + additional <= 12, "本轮已达到 12 次工具调用")?;
+                ensure(self.calls + additional <= super::tool_contract::TOOL_CALLS, "本轮已达到 24 次工具调用")?;
                 self.calls += additional;
                 self.refresh_read_view(workbench);
                 let page_limit = 128 / ranges.len();
@@ -853,6 +883,7 @@ impl Sandbox {
                 Ok(serde_json::to_value(report)?)
             }
             "search_audio" => {
+                ensure(self.assist != "off", "请先开启听音辅助")?;
                 self.refresh_read_view(workbench);
                 read::<super::audio_index::Query>(args)?.search(workbench,&self.song,false)
             }
@@ -888,13 +919,14 @@ impl Sandbox {
                     Workbench::append_group(&mut self.song,&mut self.groups,group)?;
                     parts.push(json!({"group":self.groups.len(),"commands":n,"created_ids":(start..self.song.next_id).collect::<Vec<_>>()}));
                 }
+                self.base.check_pitch_budget(&self.song)?;
                 let tracks:Vec<_>=self.song.tracks.iter().filter(|t|t.id>=first).map(|t|t.id).collect();
                 let clips:Vec<_>=self.song.tracks.iter().flat_map(|t|t.audio_clips.iter()).filter(|c|c.id>=first).map(|c|c.id).collect();
                 Ok(json!({"preview_only":true,"group":self.groups.len(),"review_groups":parts,"tracks":tracks,"clips":clips}))
             }
             "propose_audio_stretch" => {
                 #[derive(Deserialize)]
-                struct Request { clip: u32, beats: Option<f64>, source_bpm: Option<f64>, semitones: Option<i32>, rationale: String }
+                struct Request { clip: u32, beats: Option<f64>, source_bpm: Option<f64>, semitones: Option<i32>, tuning: Option<super::song::AudioTuning>, rationale: String }
                 let args: Request = read(args)?;
                 let (_, clip) = self.song.audio_clip(args.clip).ok_or("未找到音频片段")?;
                 let timing = self.song.timing();
@@ -910,8 +942,8 @@ impl Sandbox {
                 ensure((1.0..=f64::from(timing.end_tick() - clip.start)).contains(&ticks), "拉伸超出时间轴")?;
                 self.check_span(clip.start, ticks as u32)?;
                 self.group(PlannedGroup { title: "音频片段跟速".into(), rationale: args.rationale,
-                    depends_on: Vec::new(), changes: vec![Change::SetAudioStretch { clip: args.clip, ticks: ticks as u32,
-                        semitones: args.semitones.unwrap_or(clip.semitones) }] })
+                    depends_on: Vec::new(), changes: vec![Change::SetAudioStretch { clip: args.clip, ticks: Some(ticks as u32),
+                        semitones: args.semitones, tuning: args.tuning }] })
             }
             "check_audio_hypotheses" => {
                 let check:super::transcription::Check=read(args)?;
@@ -2195,6 +2227,22 @@ struct SampleEdit {
     sustain:Option<u8>,
     release_ms:Option<u32>,
     tune_cents:Option<i32>,
+    round_robin:Option<u8>,
+    random_cents:Option<u8>,
+    random_centidb:Option<u16>,
+    loop_crossfade_frames:Option<u32>,
+    chromatic:Option<bool>,
+    low_key:Option<u8>,
+    high_key:Option<u8>,
+    low_velocity:Option<u8>,
+    high_velocity:Option<u8>,
+    mode:Option<super::drum_pads::SampleMode>,
+    reverse:Option<bool>,
+    root:Option<u8>,
+    gain_centidb:Option<i32>,
+    pan:Option<i32>,
+    polyphony:Option<u8>,
+    choke:Option<u8>,
 }
 #[derive(serde::Serialize,Deserialize,schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -2224,6 +2272,7 @@ struct Performance {
 struct InstrumentChoice {
     #[serde(rename = "tone_evidence")] _tone_evidence: Option<String>,
     sample:Option<SampleEdit>,
+    #[serde(default)] auto_map:bool,
     track: u32,
     instrument: String,
     #[serde(default)] macros: Vec<MacroValue>,

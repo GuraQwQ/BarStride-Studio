@@ -125,7 +125,7 @@ impl AnalysisJob {
         ensure(
             source.stretch_ticks.is_none()
                 && source.loop_ticks.is_none()
-                && source.semitones == 0
+                && source.unprocessed()
                 && source.frames <= 1800 * u64::from(source.sample_rate),
             "请选择最长 30 分钟的原始片段",
         )?;

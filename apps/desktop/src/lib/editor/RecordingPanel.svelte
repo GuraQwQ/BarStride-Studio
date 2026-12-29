@@ -33,7 +33,7 @@
   const loop = $derived(snapshot.loop);
   const blocked = $derived(busy || snapshot.recordingPending || snapshot.recording != null || !!snapshot.exportJob?.running);
   const clips = $derived(snapshot.project.tracks.filter(t=>t.kind==='audio' && !t.frozen).flatMap(t=>
-    t.clips.filter(c=>c.audio && !c.audio.stretchBeats && !c.audio.loopEnd && !c.audio.semitones)
+    t.clips.filter(c=>c.audio && !c.audio.stretchBeats && !c.audio.loopEnd && !c.audio.processed)
       .map(c=>({id:c.id,start:c.start,end:c.start+c.length,label:(t.name || '音频轨')+' · #'+c.id}))));
   let sections = $state<TakeSegment[]>([]);
   let source = $state<number>();

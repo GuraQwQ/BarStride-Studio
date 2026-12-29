@@ -31,3 +31,7 @@ Compare a common window and verify its alignment and stability. Raw difference k
 ## Transcription
 
 `analyze_transcription` returns hypotheses. Use `render_source` for the reference window and `verify_transcription` to examine a reconstruction. Check weak percussion, overlapping instruments, octaves and phrase boundaries by ear. A stem exported from a multitrack project is different from an estimated voice in a stereo mixture. Use a reference MIDI file when evaluating note accuracy.
+
+## Vocal analysis
+
+Use a single dry voice and supply the words. The source editor detects pitch at roughly 10 ms intervals, suggests energy-based boundaries and reports missing or uncertain pitches. A voiced span is an estimate. Check consonants, breaths and connected syllables against the recording. Pitch targets use absolute source frames and the pitch editor measures the processed output separately. Direct model listening still requires permission and compatible transport.

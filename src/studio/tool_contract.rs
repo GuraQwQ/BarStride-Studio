@@ -4,8 +4,12 @@ use serde_json::{Value, json};
 use super::candidate::CandidateGroup;
 use crate::project::{Result, ensure};
 
-pub const MAX_BATCH: usize = 24;
-pub const MAX_GROUPS: usize = 100;
+pub const BATCH_LEVELS: [usize;4] = [24,32,40,48];
+pub const CANDIDATE_LEVELS: [usize;4] = [128,152,176,200];
+pub const MAX_BATCH: usize = BATCH_LEVELS[3];
+pub const MAX_GROUPS: usize = CANDIDATE_LEVELS[3];
+pub const TOOL_CALLS: u32 = 24;
+pub const AUDIO_EXCERPTS: usize = 4;
 #[derive(Clone, Copy, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GroupLimits {
@@ -16,8 +20,8 @@ pub struct GroupLimits {
 impl Default for GroupLimits {
     fn default() -> Self {
         Self {
-            batch: 12,
-            candidate: 64,
+            batch: BATCH_LEVELS[0],
+            candidate: CANDIDATE_LEVELS[0],
         }
     }
 }
@@ -27,9 +31,9 @@ impl GroupLimits {
     }
     fn validate(self) -> Result<()> {
         ensure(
-            matches!(self.batch, 12 | 16 | 20 | MAX_BATCH)
-                && matches!(self.candidate, 64 | 76 | 88 | MAX_GROUPS),
-            "单批可选 12、16、20、24 组，单候选可选 64、76、88、100 组",
+            BATCH_LEVELS.contains(&self.batch)
+                && CANDIDATE_LEVELS.contains(&self.candidate),
+            "单批可选 24、32、40、48 组，单候选可选 128、152、176、200 组",
         )
     }
     pub(super) fn load() -> Self {
@@ -40,6 +44,15 @@ impl GroupLimits {
         match std::fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
+            .map(|v| {
+                // 旧档与新档的候选上限不重叠，按整对偏好一次性迁移，重试不会再次翻倍。
+                if matches!(v.batch, 12|16|20|24) && matches!(v.candidate, 64|76|88|100) {
+                    let next = Self { batch:v.batch*2, candidate:v.candidate*2 };
+                    if let Err(e) = next.save() { eprintln!("操作组上限迁移未落盘，下次重试：{e}"); }
+                    return next;
+                }
+                v
+            })
             .filter(|v| v.validate().is_ok())
         {
             Some(v) => v,
@@ -92,7 +105,7 @@ pub(super) fn cost(name: &str, args: &Value, deps: usize) -> [usize; 2] {
 }
 pub const MAX_LINE: usize = 4 * 1024 * 1024;
 pub const MAX_BATCH_BYTES: usize = 1024 * 1024;
-pub const MAX_BATCH_ITEMS: usize = 16384;
+pub const MAX_BATCH_ITEMS: usize = 32768;
 
 #[derive(Debug)]
 pub struct Fault {

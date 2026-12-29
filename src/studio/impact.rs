@@ -194,7 +194,7 @@ impl Impact {
                         MoveClip { start, .. } | MoveClipToTrack { start, .. } => {
                             self.span(*start, start + len)
                         }
-                        ResizeClip { length, .. } | SetAudioStretch { ticks: length, .. } => {
+                        ResizeClip { length, .. } | SetAudioStretch { ticks: Some(length), .. } => {
                             self.span(start, start + length)
                         }
                         SetAudioClipLoop { end, .. } => self.span(start, *end),

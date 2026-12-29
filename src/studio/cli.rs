@@ -52,12 +52,19 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
       dispatch.automation_clip(edit) 支持 save/place/update/unlink/remove。place 用 start、low、high、linked。
       set_plugin_parameter 的 value 默认 0..1。指定档案 unit 时使用对应物理值。
       goal_start / goal_resume 还可设累计 time_budget_ms、cost_budget_usd。未获费用时有费用上限的任务暂停。
-      search_audio(clips?,from_frame?,to_frame?,target_pitch?,target_seconds?,max_semitones?,nominal_pitch?,voiced?,feature?,offset?,limit?)
+      search_audio(clips?,from_frame?,to_frame?,target_pitch?,target_seconds?,max_semitones?,nominal_pitch?,label?,phrase?,curve_offset?,voiced?,feature?,contour?,offset?,limit?)
       检索工程素材的起音区间。音高为 MIDI 值，帧区间仅限单片段，最多 180 秒，返回绝对源帧和 sha256。
+      工程概览给出 tuning.curve_count，读取单片段已写入的调音曲线传 curve_offset，从 0 起每页 256 点，见 curve_page。
+      label 按字词检索。phrase 列表按字传 label、start、length，可选 pitch 和绝对 from_frame，单声部限 64 字。
+      检查返回的 phrase.syllables，边界有疑问时修正。phrase.operations 非空时交给 propose_audio_plan 新轨。
+      contour:true 限单片段 30 秒，返回 [源帧,MIDI小数音高或null,置信度]。按目标音高选材时同时取 semitones 和 tuning.cents。
       propose_batch 的 propose_audio_plan 参数为 lanes，每组 title、可选 track 或 new_track 及 operations。
       comp 以 segments:[{clip,start,end}] 在独立分组暂存 2–63 个连续原音选段，重叠自动淡化。curve 为已有音频轨设置 target 与 points。
-      place 从 clip 按源帧 [from_frame,to_frame) 放到 start，可用 cuts 或 slices 切片，interval、length 单位 tick。
-      edit 编辑位置、时长、semitones、gain_db 与淡化，split 的 at 为递增 tick 数组，crossfade 用 left、right。
+      dynamic_eq 提供中心频率、Q、阈值、最大衰减、启动、释放、瞬态和宽度。旁路自动化用 0 或 1000000。
+      place 可指定字词或音素 label。从 clip 按源帧 [from_frame,to_frame) 放到 start，可用 cuts 或 slices 切片，interval、length 单位 tick。
+      place 可传 steps:[{slice,at,length?,reverse?,semitones?,gain_db?}] 自由重排。倒放前需清空 warp 或渲染回轨。slice 从0起，at 为递增相对 tick，不与 repeat 或 interval 混用。
+      dispatch.arrange(edit:{op:"remix",plan:{lanes:[...]}}) 用一组 place 手动重排，Agent 使用 propose_audio_plan。
+      place 与 edit 可传 tuning（同 set_audio_stretch）。edit 编辑位置、时长、semitones、gain_db 与淡化，split 的 at 为递增 tick 数组，crossfade 用 left、right。
       对已建索引的片段，用 read 权限执行 {"op":"audio_select","query":{"clips":[2],"target_pitch":64}}。
       音乐脚本 audio 权限支持首个写步骤 {"op":"audio_plan","plan":{"lanes":[...]}}，同样先 dry_run。
       音乐脚本 v1：authorize_music_script(context_id,scope,actions) → run_music_script(token,mode,script)
@@ -68,7 +75,8 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
       重开时先读取 compact.recoverable_candidate，dispatch.restore_candidate 复查后恢复待审候选，也可恢复本次打开后放弃的候选。另可用 music_script_history 读取本会话最近 4 份脚本。dispatch.replay_music_script(change_set_id)
       以原范围和种子重新预演，snapshot 的 compact 回执中查看 script_replay。已有候选只核对。
       可用 dispatch.cancel_script_replay(change_set_id) 取消，或 dispatch.stage_script_replay(preview_id) 重新暂存。
-      dispatch.set_group_limits 的 limits.batch 可选 12/16/20/24，limits.candidate 可选 64/76/88/100，默认 12/64。
+      dispatch.set_group_limits 的 limits.batch 可选 24/32/40/48，limits.candidate 可选 128/152/176/200，默认 24/128。
+      每轮最多 24 次工程工具调用，listen_excerpt 授权试听最多 4 段，独立候选盲审最多 3 对。候选累计载荷 32768 项，字节和费用上限独立校验。
       propose_batch.read_set 随候选复核。错误含 error_info.code 和 recovery。每行最多 4 MiB。
       inspect_candidate 的新增音符可用 preview_clip_id、preview_note_id 定位当次投影，切换方案或改动后请重读。
       inspect_candidate.review_windows 最多三窗，prepare_blind_review(audio_listening:true,window_index:0,level_mode:raw|loudness_matched) 仅导出本地匿名 A/B。playback 标记有效起止帧和文件相对秒数。submit_blind_review(review_id,judgment,status?)
@@ -112,7 +120,7 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
 查询：snapshot、transport、history、inspect_song（page 可含 track、section、offset、limit、clip_offset、clip_limit）
       inspect_clip（clip、start、end，可选 source:original|candidate、offset、limit，最多 128 音符/页）
       inspect_plugin_parameters（track、instrument，可选 effect_id、parameter_id、name、offset、limit，最多 32 项/页）
-      time_map（tick、bar、seconds、frame 四选一，bar 可带 beat 和 tick_in_beat，可选 sample_rate，默认 48000）
+      time_map（tick、bar、seconds、frame、video_frame 五选一，视频传 fps 1–240 和可选 video_start_tick，bar 可带 beat 和 tick_in_beat，可选 sample_rate，默认 48000）
       inspect_routing（source 为 original 或 candidate，查询主链、Bus、发送与侧链）
       inspect_plugin_parameters 可附 source:"candidate" 查询待审音色参数。改预设会重设原乐器参数与自动化。
       list_surge_patches(query:{search?,offset?,limit?}) 查询已安装的 Surge XT，选 patches 中的 ID 传 preview_instrument.profile_id 或 propose_track_instrument.instrument。
@@ -157,13 +165,18 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
   set_metronome（enabled、可选 count_in），snapshot.midiInputs 查询 MIDI 输入
   import_audio（path、start、可选 track）、import_midi（path、start）、clone_track、apply_template
   set_drum_pad（track、key 36–51、path 指向本地 WAV，null 清空）
+  dispatch.arrange 的 map_samples 传 track，按根音重排采样。Agent 用 propose_track_instrument 的 auto_map:true。
   configure_sample（track、key、settings 完整替换，原始帧区间左闭右开、根音、ADSR、循环、反向、复音与互斥组）
+      相同跨键和力度层用 round_robin 1–16 轮替，0 关闭。仅循环支持 loop_crossfade_frames，须小于区间一半。
+      random_cents 0–100、random_centidb 0–600。Agent 用 propose_track_instrument.sample 局部修改已有键。
   键区 chromatic=true 时 low_key/high_key 0–127，力度层 low_velocity/high_velocity 1–127。
   slice_sample（track、key、count 2–16、transient 默认 false 等分，true 按瞬态至多 count 片；从原键占用相邻空垫）
     可传 boundaries 完整绝对帧边界且 transient=false，midi_start 同步生成原节奏 MIDI。preview_slice（track、key、from、to）试听源帧。
   set_audio_warp（clip、markers 为 [源绝对帧,片段内 tick] 对的数组，[] 清空）。在单周期设置最多 128 点，可随后循环、拆分和裁剪。音频计划 edit.warp 同义。
   bounce_track（track、spec）推子后 WAV 选区与尾音到静音新轨，跳过主链及发送。轮询 exportJob.bounce_clip 或 error，可 cancel_export。
-  set_audio_stretch（clip、beats、semitones）、clean_stretch_cache、start_stems（directory）
+  set_audio_stretch（clip、beats、semitones、可选 tuning）、clean_stretch_cache、start_stems（directory）
+  tuning 整组替换，省略保留。cents 为 ±99 音分，preserve_formants 保持共振峰，formant_cents 为 ±2400，reverse 倒放。
+  curve 为至多 4096 个 [绝对源帧,附加音分] 严格递增点，线性插值，总移调限 ±24 半音。
   retry_plugin_startup 允许下次重开再尝试全部插件，本次会话仍逐槽授权。
   arrange（edit.op=folder / fold / reorder / rename / shift / marker / remove_marker / bars），快照 project.layout
   arrange 支持 crossfade_selection(clips) 每轨选两个重叠片段，map_articulation(clips,at,name) 按全局 tick 插入各轨已保存的同名演奏法。

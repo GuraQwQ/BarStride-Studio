@@ -1,0 +1,37 @@
+--- a/src/sfizz/Layer.h
++++ b/src/sfizz/Layer.h
+@@ -38,6 +38,7 @@
+      * @brief Get the region that this layer operates on.
+      */
+     const Region& getRegion() const noexcept { return region_; }
++    void resetPadSequence() noexcept { if (region_.barstridePad) sequenceCounter_ = 0; }
+     /**
+      * @brief Get the region that this layer operates on.
+      */
+--- a/src/sfizz/Synth.cpp
++++ b/src/sfizz/Synth.cpp
+@@ -2180,6 +2180,8 @@
+ void Synth::allSoundOff() noexcept
+ {
+     Impl& impl = *impl_;
++    for (auto& layer : impl.layers_)
++        layer->resetPadSequence();
+     for (auto& voice : impl.voiceManager_)
+         voice.reset();
+     for (int i = 0; i < impl.numOutputs_; ++i) {
+--- a/src/sfizz/Voice.cpp
++++ b/src/sfizz/Voice.cpp
+@@ -1189,9 +1189,10 @@
+         while (i < numSamples) {
+             int wrappedIndex = (*indices)[i] - loop.size * blockRestarts;
+             if (wrappedIndex > loop.end) {
+-                wrappedIndex -= loop.size;
+-                blockRestarts += 1;
+-                loop_.restarts += 1;
++                const int cycles = region_->barstridePad ? (wrappedIndex - loop.start) / loop.size : 1;
++                wrappedIndex -= loop.size * cycles;
++                blockRestarts += cycles;
++                loop_.restarts += cycles;
+             }
+             (*indices)[i] = wrappedIndex;
+             const bool wrapped = wrappedIndex < oldIndex;

@@ -79,3 +79,9 @@ Keep the first proposal available. Check missing attacks against the separated s
 For an identified solo instrument, keep its low notes and harmonies together. For an ensemble, check the proposed parts against the recording. Use `compare_transcription` for aligned bars. The standalone [CLI workflow](cli.md#check-the-rendered-file) can measure a complete stereo preview, including peak overshoot between samples. Inspect timing, expression and sustained notes separately. A closer level envelope does not guarantee the correct pitches.
 
 An approved whole-project plan can contain `audio_plan` steps. The studio checks each step against the preceding preview. Use existing clip and track IDs. Local timing edits use source frames and clip-relative ticks. A stopped measurement still consumes its reserved render. On resume, review the last valid checkpoint and any source conflicts. Final edits remain pending until you approve them.
+
+## Vocal cues and tool limits
+
+Label phrases by word or phoneme in a staged audio plan. The team reads cues for each assignment, including relative onsets, durations, base transposition, reverse, mute and lock flags. A base transposition is relative to the recording. Recheck pitch before using it as a melody. Longer lists are sampled and disclose their stride. Moving a cue between sections updates the input fingerprints for both ranges.
+
+Each turn allows 24 workbench tool calls including preflight. Count each batched score range separately. The four authorized excerpt slots and the three pairs in a separately authorized blind review have distinct limits. Token, cost and render budgets remain in force.

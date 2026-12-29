@@ -77,7 +77,7 @@ pub enum Action {
     ConfigureSample { track: u32, key: u8, settings: super::drum_pads::SampleSettings },
     CloneTrack { track: u32 },
     SetAudioWarp { clip: u32, markers: Vec<(u64, u32)> },
-    SetAudioStretch { clip: u32, beats: Option<f64>, semitones: i32 },
+    SetAudioStretch { clip: u32, beats: Option<f64>, semitones: i32, tuning: Option<super::song::AudioTuning> },
     ApplyTemplate { template: String },
     ImportWav {
         track: u32,
@@ -861,7 +861,7 @@ impl StudioSession {
     pub fn sample_slices(&self, track: u32, key: u8, count: u8, transient: bool) -> Result<Value> {
         let wb = &self.workbench;
         let audio = wb.pad_audio(track, key)?;
-        let wave = wb.engine.audio_waveform(&audio, &wb.project.timing())?;
+        let wave = wb.engine.audio_waveform(&audio, None)?;
         if wave.is_null() { return Ok(wave); }
         let mut pad = wb.project.tracks.iter().find(|t| t.id == track).and_then(|t| t.drum_pads.get(&key)).ok_or("鼓垫不存在")?.clone();
         pad.frames = audio.source_frames;
@@ -876,7 +876,7 @@ impl StudioSession {
             .project
             .audio_clip(clip)
             .ok_or("未找到音频片段")?;
-        self.workbench.engine.audio_waveform(clip, &self.workbench.project.timing())
+        self.workbench.engine.audio_waveform(clip, Some(&self.workbench.project))
     }
 
     pub fn analyze_harmony(&self, clip: u32, start: u32, end: Option<u32>) -> Result<Value> {
@@ -1572,9 +1572,9 @@ impl StudioSession {
                 return Ok(None);
             }
             Action::SetAudioWarp { clip, markers } => Command::Edit(Change::SetAudioWarp { clip, markers }),
-            Action::SetAudioStretch { clip, beats, semitones } => {
+            Action::SetAudioStretch { clip, beats, semitones, tuning } => {
                 let mut pending = workbench.project.clone();
-                pending.set_audio_stretch(clip, beats, semitones)?;
+                pending.set_audio_stretch(clip, beats, semitones, tuning)?;
                 if pending != workbench.project {
                     workbench.commit_stretch_edit(pending, History::New("设置音频拉伸与移调".into()))?;
                 }

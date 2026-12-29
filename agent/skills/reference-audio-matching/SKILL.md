@@ -1,11 +1,21 @@
 ---
 name: reference-audio-matching
-description: 分析工程内参考音频或录音片段的速度、起音与频段，进行混音对标、音频跟速移调、多声部扒谱、音色匹配和 MIDI 复核。
+description: 音 MAD 与鬼畜切字、原声调音、音分与共振峰、滑音、倒放、节奏重组。也用于录音分析、混音对标、音频跟速、多声部扒谱、音色匹配和 MIDI 复核。
 ---
 
 # 参考音频分析与协同制作
 
-辅助开启时，先按声音段落调用 `analyze_transcription` 的 `focus=guide`，一次不超过 16 秒。用 `columns` 读原始序号、工程 tick 和疑点。原曲拍点以 `rhythm` 和原声为准。需要时追加 `crosscheck`，先查 `mix`，再查有分歧的分轨。不可跨来源套用检测序号。用 `compare_transcription` 对照首稿，局部修订后在同窗复测 `first_pass`、重音、末段能量和音色。末段较响不能单独证明音长过长。无收益时建议切回首稿。关闭辅助后不请求停用的分析工具。
+## 原声切片与调音
+
+需要保留原声时，先读工程中的音频轨与片段。用 `search_audio` 指定 clips、target_pitch、target_seconds，记录素材的 sha256 和绝对源帧边界。单段可以加 contour=true，最多 30 秒，读 region.root 和每 10 ms 的曲线。无稳定基频的擦音和气声保留为原声，不伪造音高。首尾检查是否误切辅音。整理短字、停顿和重复的关系，避免声音从头铺到尾。
+
+用 `propose_audio_plan` 的 place 复用原素材，按 source 的 clip、sha256、from_frame、to_frame，指定目标 start 和 length（工程 tick）。按次序安放，interval 和 repeat 可实现等距连打。要留下静音间隔时使 length 小于 interval。需要改原片段用 edit，保持节拍或时长。保留人声时带上 `tuning.preserve_formants=true`。校音须同时用检索的 semitones 与 tuning.cents。没有检索建议才按（目标 MIDI − 实测 MIDI）×100 得到总音分，再拆成整数半音和余下的音分。tuning 整组替换，保留用户未要求修改的曲线及倒放设置。滑音和颤音用 tuning.curve 的 [绝对源帧,相对音分] 转折点，合计 ±2400 音分以内。优先用少量转折点，避免逐帧复制。需要倒放用 tuning.reverse。短切加小于切片长度的数毫秒首尾淡化。
+
+同一素材移到不同目标音，只需测一次 pitch。同轨切字用一个 lane 内的多个 place，也可用 steps 排节奏。先核查候选范围、主输出峰值与空拍，再具体说明改动和未定音区间。不得直接采纳，不得把原声转成 MIDI 后声称已给原音调音。
+
+## 乐谱分析
+
+仅在转谱任务且辅助开启时，先按声音段落调用 `analyze_transcription` 的 `focus=guide`，一次不超过 16 秒。用 `columns` 读原始序号、工程 tick 和疑点。原曲拍点以 `rhythm` 和原声为准。需要时追加 `crosscheck`，先查 `mix`，再查有分歧的分轨。不可跨来源套用检测序号。用 `compare_transcription` 对照首稿，局部修订后在同窗复测 `first_pass`、重音、末段能量和音色。末段较响不能单独证明音长过长。无收益时建议切回首稿。关闭辅助后不请求停用的分析工具。
 
 工作台返回的长曲疑点只用于选择回听位置。片段或源文件变化后先更新证据。声部歧义、鼓声重叠和低置信需分别核对，不把疑点数量当成错音总数。使用实际可用的分析工具，修改只进候选。
 
@@ -23,6 +33,8 @@ description: 分析工程内参考音频或录音片段的速度、起音与频�
 
 8. 按用户指定的乐器优先选音。转录新轨用 `instrument` 指定已安装音色。手写 MIDI 要显式选音。疑似击弦键盘以单层钢琴为起点，用 `match_timbre` 指定 `clip,track,first_bar,last_bar,family=piano` 在 12 秒内比较相同乐句，或用 `profiles` 比较不同音源。区分固定触键标定与 `phrase` 实奏。排名接近时保留原声部，先自行复核音头、延续、断奏及声像。用已知素材和测量排除重复、答案确定和两版均不合适的对照，默认自行完成听评。仅当关键选音取舍需要用户定方向时提供最短对照。检查 `coverage.comparison`、`near_tie` 和实际试奏范围。对照不足时不推断乐器身份。按剩余预算设置 `render_budget`，核实 `optimization.status` 和复测结果。检查 `voices[].unison_layers` 与 `octave_layers`，只有原音支持时才保留同音和八度叠层。过门和段落首尾检查 `bars[].accent_gaps` 与 `impact_gaps`。整拍响度接近时也要听前 40 毫秒、鼓身和低频延续。有 MIDI 起音时先分轨复听底鼓瞬态、低音延续和高频滚奏，再调力度、演奏法和电平。对 `check_notes` 逐个用 `check_audio_hypotheses` 核对局部音高与八度，避免整段重写。对重复动机用 `octave_base` 与 `repeat_of` 比较同一对音高的强弱和三次谐波，必要时听估计分轨，强峰不能独立证明高八度。短音核对触键和尾音，弦乐听弓段衔接，吹管听气息和滑入。仅在有依据时用力度、时值、CC11 和局部弯音调整。先按 voices 的起止和音域选线，按同窗 voice_id 与 expected_source 暂存。检查高音是否泛音，勿将 lead 当作确定主旋律。交叉或叠奏先独听可用分轨，分开发声层、起音包络和 MIDI 标注。慢起音与八度疑点只作局部复核，不能据此整轨移调。match_timbre 用同一乐句比较原声、整套采样和 Surge 预设。指定 sample_key 时只改目标键的包络，保留其他键。复听音头和持续段，实际交集至少 400 毫秒。采用建议时按顺序完整暂存 `optimization.groups`，原样保留各组 `tone_evidence`。试奏依据失效后重新测量。转录提案沿用窗口、stem、backend 和来源。手工 MIDI 也用 `compare_transcription` 对照，关注单轨响度、模板化鼓点、声部缺失和过密短音。复听 repair_windows 对应的原音和候选，局部修改后复测，若无听音权限只陈述测量。无对齐 MIDI 真值时不报音符准确率。等待用户试听确认。
 
+已有自定义采样轨可用 `propose_track_instrument` 的 `sample` 指定 `key` 局部修改。多次同音选不同录音时设 `chromatic:true`，匹配 `low_key/high_key`、`low_velocity/high_velocity`，共用 `round_robin` 组号 1–16。单键无需轮替。循环交叉淡化少于区间一半。还原和等响比较保持 `random_cents` 与 `random_centidb` 为零。反向片段先核对时间锚点，有锚点时请用户确认先渲染回轨。
+
 ## 局部校时与续做
 
 非循环片段只需校正局部拍位时，读取现有 warp、源帧范围和时间图，再用 `propose_audio_plan` 的 `edit.warp` 提交全部内部锚点。每点按 [绝对源帧, 片段内相对 tick] 排列，两列严格递增。保留无需改动的锚点。带锚点的片段可按时间轴拆分，按源帧截取部分素材的 place 仍需先回轨。未经授权不得清空锚点。
@@ -30,3 +42,10 @@ description: 分析工程内参考音频或录音片段的速度、起音与频�
 完整片段长曲取证可用 `analyze_transcription` 的 backend=dsp_long、focus=notes，最长 30 分钟。每次新算至多 6 块，complete 为 false 时按相同参数续做。完成后用返回的 source.source_id 传 expected_source，按原时间核对跨窗延音和同音重奏。修改长曲局部时传入 region_frames，按相对片段的整数采样帧指定左闭右开选区，只取其中起音。corrections 的秒数仍相对整个片段，index 始终取原检测编号。先核实疑点与漏音，再补删改并提交候选。保留人工 MIDI。
 
 全工程和限定小节的 `audio_plan` 里程碑沿用相同 lanes。comp 显式列出已有素材、选段和重叠区。curve 需用户授权，核对边界与联动，脚本还要 ramp 权限。仅引用正式工程已有 ID。对拍和增益分步给出验收标准。出现手改或材料过期时保留人工结果，重新读受影响范围。已暂停的目标由用户明确续做，测量与试听分别说明来源。
+
+
+## 逐字调音与回听
+
+对明确给出歌词和旋律的单声部素材，优先在一次 `search_audio` 中给出单个 clip 和 `phrase`。每字用 `label`（字、音节或音素）、绝对 `start`、`length`（tick）和目标 `pitch`（MIDI）。原声气口不填 pitch。读回 `phrase.syllables`，核对声带起止与歌词顺序。遇到 `review_boundary` 或 `issue`，先缩小区间、查原音或按源绝对帧给对应字指定 `from_frame` 后重算。此工具按能量谷分字，歌词由制作者提供。不要声称识别了未知歌词。核对后把 `phrase.operations` 交给 `propose_audio_plan` 的新音频轨。用户要求独立试听时在候选里处理原轨，保留锁定与无关手改。
+
+短字使用短淡入淡出。听到齿音突出时先查电平、音区与发声边界，再考虑 `dynamic_eq`。读取实际槽位的参数，中心频率、衰减上限和阈值一起核对。过大的瞬态增益和立体声宽度会产生新的峰值，需等响复听并检查真峰值。输入素材与候选的试听回执分别核对。未启用直接听音时仅报告测量。

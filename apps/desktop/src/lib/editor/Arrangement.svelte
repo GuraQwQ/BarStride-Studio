@@ -689,6 +689,20 @@
 
 
 
+  // 只需标出发生重叠的片段，按起点扫描时保留结束最晚的一段即可。
+  function conflicts(clips: Clip[]) {
+    const result = new Set<number>();
+    let longest: Clip | undefined;
+    for (const clip of [...clips].sort((a,b)=>a.start-b.start)) {
+      if (longest && clip.start < longest.start + longest.length) {
+        result.add(longest.id);
+        result.add(clip.id);
+      }
+      if (!longest || clip.start+clip.length > longest.start+longest.length) longest=clip;
+    }
+    return result;
+  }
+
   function overlaps(track: Track, clip: Clip, start: number, length: number) {
     return track.clips.some(other => other.id !== clip.id && start < other.start + other.length && start + length > other.start);
   }
@@ -1153,6 +1167,7 @@
             {#if show}
             <button type="button" class="lane-target" aria-label={trackName(track, index) + ' 编排空白'}
               title={track.kind === 'midi' ? '双击新建四小节片段' : undefined} onclick={() => onSelect(track.id, null)} ondblclick={event => addAt(event, track)}></button>
+            {@const colliding = conflicts(track.clips)}
             {#each track.clips as clip (clip.id)}
               {@const projected = previewClips?.get(clip.id)}
               {@const contour = projected && projected.start === clip.start && projected.length === clip.length ? projected.notes : null}
@@ -1161,10 +1176,11 @@
               {@const length = moving?.length ?? clip.length}
               {@const trimming = moving && moving.kind !== 'move'}
               {@const width = length * tickWidth}
-              {@const fades = clip.audio && fadeGeometry(clip.audio, trimming ? clip.start : start, start, length, moving?.fade)}
+              {@const detailed = width>=14}
+              {@const fades = clip.audio && (detailed || clip.id===clipId) && fadeGeometry(clip.audio, trimming ? clip.start : start, start, length, moving?.fade)}
               <button type="button" class="clip" class:chosen={clip.id === clipId || picked.includes(clip.id)}
                 class:drag-out={!!moving && moving.target !== track.id}
-                class:conflict={overlaps(track, clip, start, length)}
+                class:narrow={!detailed} class:conflict={moving ? overlaps(track, clip, start, length) : colliding.has(clip.id)}
                 aria-label={trackName(track, index) + ' · ' + beatPosition(start, timeline) + (clip.agentLocked ? ' · 已锁定 Agent 编辑' : '')}
                 aria-pressed={clip.id === clipId || picked.includes(clip.id)} data-audio={clip.audio ? '' : undefined}
                 class:looping={clip.audio?.loopEnd != null || moving?.kind === 'loop'}
@@ -1174,29 +1190,33 @@
                 onkeydown={event => clipKey(event, track, clip)} oncontextmenu={event => openMenu(event, track, clip)}
                 onpointerdown={event => startDrag(event, track, clip)} onpointermove={moveDrag}
                 onpointerup={finishDrag} onpointercancel={cancelDrag} onlostpointercapture={cancelDrag}>
-                <span>{clip.audio ? '音频' : 'MIDI'}{clip.sharedPattern ? ' · 共享' : ''}{clip.agentLocked ? ' · 已锁定' : ''}{clip.audio?.gainDb ? ` · ${clip.audio.gainDb > 0 ? '+' : ''}${clip.audio.gainDb} dB` : ''}</span>
-                {#if clip.audio}
-                  {#key `${clip.audio.file}:${clip.audio.offset}:${clip.audio.frames}:${clip.audio.stretchBeats}:${clip.audio.semitones}:${clip.audio.loopEnd}:${clip.audio.warpPhase}:${JSON.stringify(clip.audio.warp)}:${clip.audio.stretchBeats == null ? '' : clip.start+':'+tempoKey+':'+clip.audio.sourceOffset+':'+clip.audio.sourceLength}`}
-                    <ClipWaveform clipId={clip.id} audio={clip.audio} {timeline} width={width - 2}
-                      sourceStart={trimming ? clip.start : start} {start} {length} />
-                  {/key}
-                  {#if (clip.audio.loopEnd != null || moving?.kind === 'loop') && length > clip.audio.loopTicks}
-                    <i class="loop-marks" aria-hidden="true" style:--period={clip.audio.loopTicks * tickWidth + 'px'}></i>
-                  {/if}
-                  {#if fades && fades.in > fades.start}
-                    <i class="fade-range" aria-hidden="true" style:left={fades.start + '%'} style:width={fades.in - fades.start + '%'}></i>
-                  {/if}
-                  {#if fades && fades.out < fades.end}
-                    <i class="fade-range fade-out" aria-hidden="true" style:left={fades.out + '%'} style:width={fades.end - fades.out + '%'}></i>
-                  {/if}
-                {:else}
-                  <svg class="mini-notes" aria-hidden="true" viewBox={`0 0 ${length} 18`} preserveAspectRatio="none">
-                    {#if contour && !moving}
-                      <path class="candidate-contour" d={notePath(contour)} vector-effect="non-scaling-stroke" />
-                    {:else}
-                      <path d={notePath(clip.notes)} vector-effect="non-scaling-stroke" />
+                {#if detailed}
+                  <span>{clip.audio ? clip.audio.label || '音频' : 'MIDI'}{clip.sharedPattern ? ' · 共享' : ''}{clip.agentLocked ? ' · 已锁定' : ''}{clip.audio?.gainDb ? ` · ${clip.audio.gainDb > 0 ? '+' : ''}${clip.audio.gainDb} dB` : ''}</span>
+                  {#if clip.audio}
+                    {#if moving || clip.id===clipId || ((start+length)*tickWidth>=scrollLeft-128 && start*tickWidth<scrollLeft+viewportTicksWidth+128)}
+                      {#key `${clip.audio.file}:${clip.audio.offset}:${clip.audio.frames}:${clip.audio.stretchBeats}:${clip.audio.semitones}:${JSON.stringify(clip.audio.tuning)}:${clip.audio.loopEnd}:${clip.audio.warpPhase}:${JSON.stringify(clip.audio.warp)}:${clip.audio.stretchBeats == null ? '' : clip.start+':'+tempoKey+':'+clip.audio.sourceOffset+':'+clip.audio.sourceLength}`}
+                        <ClipWaveform clipId={clip.id} audio={clip.audio} {timeline} width={width - 2}
+                          sourceStart={trimming ? clip.start : start} {start} {length} />
+                      {/key}
                     {/if}
-                  </svg>
+                    {#if (clip.audio.loopEnd != null || moving?.kind === 'loop') && length > clip.audio.loopTicks}
+                      <i class="loop-marks" aria-hidden="true" style:--period={clip.audio.loopTicks * tickWidth + 'px'}></i>
+                    {/if}
+                    {#if fades && fades.in > fades.start}
+                      <i class="fade-range" aria-hidden="true" style:left={fades.start + '%'} style:width={fades.in - fades.start + '%'}></i>
+                    {/if}
+                    {#if fades && fades.out < fades.end}
+                      <i class="fade-range fade-out" aria-hidden="true" style:left={fades.out + '%'} style:width={fades.end - fades.out + '%'}></i>
+                    {/if}
+                  {:else}
+                    <svg class="mini-notes" aria-hidden="true" viewBox={`0 0 ${length} 18`} preserveAspectRatio="none">
+                      {#if contour && !moving}
+                        <path class="candidate-contour" d={notePath(contour)} vector-effect="non-scaling-stroke" />
+                      {:else}
+                        <path d={notePath(clip.notes)} vector-effect="non-scaling-stroke" />
+                      {/if}
+                    </svg>
+                  {/if}
                 {/if}
               </button>
               {#if clip.id === clipId && clip.audio && fades && (!moving || moving.fade)}
@@ -1320,7 +1340,7 @@
         <button type="button" onclick={() => { if (menu?.clip) clipCommand('duplicate_clip', menu.clip); }}>复制片段 <span>Ctrl+D</span></button>
         <button type="button" onclick={() => { if (menu?.clip) clipCommand('duplicate_clip', menu.clip, true); }}>复制为共享乐句</button>
         {:else}
-          <button type="button" disabled={!canTranscribe || menu.clip.audio.stretchBeats != null || Boolean(menu.clip.audio.semitones)}
+          <button type="button" disabled={!canTranscribe || menu.clip.audio.stretchBeats != null || menu.clip.audio.processed}
             title="从原始单声部哼唱生成可编辑的旋律候选" onclick={() => {
               if (menu?.clip) onAct({ kind: 'transcribe_humming', clip: menu.clip.id });
               menu = null;
@@ -1488,6 +1508,7 @@
     transition: background-color 120ms var(--ease), border-color 120ms var(--ease), box-shadow 120ms var(--ease), opacity 130ms var(--ease), filter 150ms var(--ease); }
   .clip span { position: absolute; left: 5px; top: 2px; z-index: 1; white-space: nowrap; color: color-mix(in srgb, var(--accent), var(--ink) 28%); }
   :global(:root[data-theme="dark"]) .clip span { color: color-mix(in srgb, var(--accent) 32%, var(--ink)); }
+  .clip.narrow { padding:0; border-inline:0; border-radius:1px; }
   .clip.chosen { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); background: color-mix(in srgb, var(--accent), var(--paper) 74%); }
   .clip:hover:enabled { border-color: var(--accent); background: color-mix(in srgb, var(--accent), var(--paper) 72%); }
   .lane.dim .clip { filter: saturate(.2); opacity: .7; }

@@ -139,7 +139,7 @@ impl Workbench {
                 seen.insert(*id)
                     && c.stretch_ticks.is_none()
                     && c.loop_ticks.is_none()
-                    && c.semitones == 0
+                    && c.unprocessed()
                     && *rate.get_or_insert(c.sample_rate) == c.sample_rate,
                 "请选择同采样率且未跟速、循环或移调的独立原音",
             )?;

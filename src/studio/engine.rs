@@ -17,11 +17,24 @@ use libloading::Library;
 use super::song::{AudioClip, AutomationLane, AutomationPoint, MixAutomationLane, ParamTarget, MidiControlEvent, Note, Song, TrackKind, SendTap};
 
 type Handle = *mut c_void;
-type StretchWav = unsafe extern "C" fn(*const u16, u64, u64, u64, u64, *const StretchPoint, usize, f64, *const u16, extern "C" fn(*const AtomicBool) -> bool, *const AtomicBool) -> u32;
+type StretchWav = unsafe extern "C" fn(*const u16, u64, u64, u64, u64, *const StretchPoint, usize, *const VoiceMap, *const u16, extern "C" fn(*const AtomicBool) -> bool, *const AtomicBool) -> u32;
 
 #[repr(C)]
 #[derive(Hash)]
 struct StretchPoint { source_end: u64, output_end: u64 }
+
+#[repr(C)]
+struct PitchPoint { frame: u64, cents: i32 }
+
+#[repr(C)]
+struct VoiceMap {
+    semitones: f64,
+    formant: f64,
+    pitch: *const PitchPoint,
+    count: usize,
+    preserve: u32,
+    reverse: u32,
+}
 
 type Destroy = unsafe extern "C" fn(Handle);
 type ReleaseAudioFiles = unsafe extern "C" fn(Handle, *const *const u16, usize) -> u32;
@@ -471,6 +484,8 @@ pub struct Engine {
     audio_waveform: AudioWaveform,
     release_audio_files: ReleaseAudioFiles,
     pub(super) asset_folder: PathBuf,
+    verified_audio: RefCell<HashMap<PathBuf,(std::time::SystemTime,u64)>>,
+    wave_spans: RefCell<(u32,HashMap<u32,Arc<AudioClip>>)>,
     pub(super) interrupted_load: bool,
     pub(super) guarded_session: bool,
     scratch: Option<PathBuf>,
@@ -532,6 +547,7 @@ struct StretchPlan {
     offset: u64,
     frames: u64,
     semitones: i32,
+    tuning: super::song::AudioTuning,
     cycle: u64,
     phase: u64,
     points: Vec<StretchPoint>,
@@ -545,16 +561,30 @@ impl StretchPlan {
         }
         let token = cancelled.map_or(std::ptr::null(), std::ptr::from_ref);
         let cancelled = || stopped(token);
-        if cancelled() || self.path.is_file() { return Ok(()); }
+        if cancelled() { return Ok(()); }
         let cache = self.path.parent().ok_or("缓存路径无效")?;
         std::fs::create_dir_all(cache)?;
         let staged = tempfile::Builder::new().prefix(".render-").suffix(".part").tempfile_in(cache)?.into_temp_path();
         let src = wide(&self.source);
         let dst = wide(&staged);
-        ensure(unsafe { stretch(src.as_ptr(), self.offset, self.frames, self.cycle, self.phase, self.points.as_ptr(), self.points.len(), f64::from(self.semitones), dst.as_ptr(), stopped, token) } == 1,
+        let pitch: Vec<_> = self.tuning.curve.iter().map(|&(frame,cents)| PitchPoint { frame, cents }).collect();
+        let voice = VoiceMap {
+            semitones: f64::from(self.semitones * 100 + self.tuning.cents) / 100.,
+            formant: f64::from(self.tuning.formant_cents) / 100.,
+            pitch: pitch.as_ptr(),
+            count: pitch.len(),
+            preserve: self.tuning.preserve_formants.into(),
+            reverse: self.tuning.reverse.into(),
+        };
+        ensure(unsafe { stretch(src.as_ptr(), self.offset, self.frames, self.cycle, self.phase, self.points.as_ptr(), self.points.len(), &voice, dst.as_ptr(), stopped, token) } == 1,
             "无法生成音频拉伸素材")?;
-        if !cancelled() && let Err(error) = staged.persist_noclobber(&self.path)
-            && error.error.kind() != std::io::ErrorKind::AlreadyExists { return Err(error.into()); }
+        if cancelled() { return Ok(()); }
+        let digest = super::project_assets::file_digest(&staged)?.0;
+        staged.persist(&self.path)?;
+        crate::project::write_file(&self.path.with_extension("sha256"), |f| {
+            std::io::Write::write_all(f,digest.as_bytes())?;
+            Ok(())
+        })?;
         Ok(())
     }
 }
@@ -668,7 +698,7 @@ impl Engine {
             let choose_audio = *library.get(b"ma_choose_audio")?;
             let choose_stems_directory = *library.get(b"ma_choose_stems_directory")?;
             let choose_sfz = *library.get(b"ma_choose_sfz")?;
-            let stretch_wav = *library.get(b"ma_stretch_wav_cancelable")?;
+            let stretch_wav = *library.get(b"ma_render_warped_audio")?;
             let open_plugin_ui = *library.get(b"ma_open_plugin_ui")?;
             let close_plugin_ui = *library.get(b"ma_close_plugin_ui")?;
             let plugin_ui_is_open = *library.get(b"ma_plugin_ui_is_open")?;
@@ -730,6 +760,8 @@ impl Engine {
                 audio_waveform,
                 release_audio_files,
                 asset_folder,
+                verified_audio: RefCell::default(),
+                wave_spans: RefCell::default(),
                 scratch,
                 factory_folder,
                 interrupted_load: false, guarded_session:false,
@@ -912,14 +944,26 @@ impl Engine {
         }
     }
 
+    fn cached_audio(&self, path:&Path) -> bool {
+        let Ok(meta) = path.metadata() else {return false};
+        let Ok(time) = meta.modified() else {return false};
+        let stamp = (time,meta.len());
+        if self.verified_audio.borrow().get(path)==Some(&stamp) { return true; }
+        let Ok(expected) = std::fs::read_to_string(path.with_extension("sha256")) else {return false};
+        if !super::project_assets::file_digest(path).is_ok_and(|p|p.0==expected) { return false; }
+        self.verified_audio.borrow_mut().insert(path.to_owned(),stamp);
+        true
+    }
+
     pub(super) fn begin_prepare_stretch(&self, song: &Song) -> Result<Option<StretchPreparation>> {
         let timing = song.timing();
         let available = song.available_assets(&self.asset_folder);
         let song = available.as_ref();
         let mut plans = Vec::new();
-        for clip in song.tracks.iter().flat_map(|track| continuous_audio(&track.audio_clips, &timing)) {
+        let mut scheduled = std::collections::HashSet::new();
+        for clip in song.tracks.iter().flat_map(|track| continuous_audio(&track.audio_clips, &timing, None)) {
             if let Some(plan) = self.stretch_plan(&clip, &timing)?
-                && !plan.path.is_file() && !plans.iter().any(|old: &StretchPlan| old.path == plan.path)
+                && scheduled.insert(plan.path.clone()) && !self.cached_audio(&plan.path)
             { plans.push(plan); }
         }
         if plans.is_empty() { return Ok(None); }
@@ -938,17 +982,17 @@ impl Engine {
 
     fn stretch_plan(&self, clip: &AudioClip, timing: &super::song::TimeMap) -> Result<Option<StretchPlan>> {
         use std::hash::{Hash, Hasher};
-        if clip.stretch_ticks.is_none() && clip.semitones == 0 && clip.loop_ticks.is_none() { return Ok(None); }
+        if clip.stretch_ticks.is_none() && clip.unprocessed() && clip.loop_ticks.is_none() { return Ok(None); }
         let (frames,cycle,points)=Self::stretch_map(clip,timing)?;
         let source_path = self.asset_folder.join(&clip.file);
         let source_metadata = std::fs::metadata(&source_path)?;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        ("signalsmith-1.4.0-v2", &clip.file, source_metadata.len(), source_metadata.modified()?, clip.offset,
-            frames, cycle, clip.loop_phase_frames, clip.semitones, &points).hash(&mut hasher);
+        ("signalsmith-1.4.0-v5", &clip.file, source_metadata.len(), source_metadata.modified()?, clip.offset,
+            frames, cycle, clip.loop_phase_frames, clip.semitones, &clip.tuning, &points).hash(&mut hasher);
         let cache = self.scratch.clone().unwrap_or_else(||self.asset_folder.with_extension("barstride-stretch-cache"));
         let path = cache.join(format!("{:016x}.wav", hasher.finish()));
         Ok(Some(StretchPlan { path, source: source_path, offset: clip.offset,
-            frames, semitones: clip.semitones, cycle, phase: clip.loop_phase_frames, points }))
+            frames, semitones: clip.semitones, tuning: clip.tuning.clone(), cycle, phase: clip.loop_phase_frames, points }))
     }
 
     pub(super) fn validate_stretch(clip:&AudioClip,timing:&super::song::TimeMap)->Result<()> {
@@ -959,6 +1003,7 @@ impl Engine {
         let mut points = Vec::new();
         let output_frames = clip.output_frames(timing);
         let cycle = clip.loop_ticks.map_or(0, |_| clip.frames);
+        clip.tuning.validate(clip.semitones, clip.source_frames)?;
         clip.validate_warp()?;
         let phase = clip.warp_phase.unwrap_or_default();
         let map_source = |elapsed: u32, length: u32| -> u64 {
@@ -1013,9 +1058,35 @@ impl Engine {
         Ok((frames,cycle,points))
     }
 
+    pub(super) fn prepared_audio(&self, song: &Song, clip: &AudioClip) -> Result<Option<(u64,u64,PathBuf,u64)>> {
+        let timing = song.timing();
+        // 同一工程修订按轨首次请求时构建，缩放和轮询复用播放段。
+        let mut cache = self.wave_spans.borrow_mut();
+        if cache.0 != song.revision {
+            cache.0 = song.revision;
+            cache.1.clear();
+        }
+        if !cache.1.contains_key(&clip.id) {
+            let track = song.audio_clip(clip.id).ok_or("未找到音频片段")?.0;
+            let mut positions = HashMap::new();
+            let spans: Vec<_> = continuous_audio(&track.audio_clips,&timing,Some(&mut positions))
+                .into_iter().map(Arc::new).collect();
+            cache.1.extend(positions.into_iter().map(|(id,i)| (id,spans[i].clone())));
+        }
+        let span = cache.1.get(&clip.id).ok_or("未找到连续播放段")?;
+        let Some(plan) = self.stretch_plan(span, &timing)? else { return Ok(None); };
+        ensure(self.cached_audio(&plan.path), "调音缓存尚未就绪，请等待播放同步")?;
+        let offset = if span.stretch_ticks.is_some() && span.loop_ticks.is_none() {
+            timing.frame(clip.start,clip.sample_rate)-timing.frame(span.start,span.sample_rate)
+        } else {
+            ((clip.clock_start(&timing) - span.clock_start(&timing) + timing.frame_units()/2) / timing.frame_units()) as u64
+        };
+        Ok(Some((clip.output_frames(&timing).min(span.output_frames(&timing).saturating_sub(offset)),offset,plan.path,span.output_frames(&timing))))
+    }
+
     fn stretched_audio(&self, clip: &AudioClip, timing: &super::song::TimeMap) -> Result<Option<(AudioClip, PathBuf)>> {
         let Some(plan) = self.stretch_plan(clip, timing)? else { return Ok(None); };
-        if !plan.path.is_file() { plan.render(self.stretch_wav, None)?; }
+        if !self.cached_audio(&plan.path) { plan.render(self.stretch_wav, None)?; }
         let output_frames = clip.output_frames(timing);
         let mut rendered = clip.clone();
         rendered.source_frames = output_frames;
@@ -1037,7 +1108,7 @@ impl Engine {
             let file = file?;
             let name = file.file_name();
             let Some(name) = name.to_str() else { continue; };
-            if file.file_type()?.is_file() && (name.strip_suffix(".wav").is_some_and(|stem| stem.len() == 16 && stem.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            if file.file_type()?.is_file() && (name.strip_suffix(".wav").or_else(||name.strip_suffix(".sha256")).is_some_and(|stem| stem.len() == 16 && stem.bytes().all(|byte| byte.is_ascii_hexdigit()))
                 || name.strip_suffix(".notes").or_else(||name.strip_suffix(".sections")).is_some_and(|stem| stem.len()==64 && stem.bytes().all(|byte|byte.is_ascii_hexdigit()))) {
                 paths.push(file.path());
             }
@@ -1046,6 +1117,7 @@ impl Engine {
             return Ok(());
         }
         self.release_audio_file_paths(&paths)?;
+        self.verified_audio.borrow_mut().clear();
         for path in paths {
             if let Err(error) = std::fs::remove_file(&path)
                 && error.kind() != std::io::ErrorKind::NotFound
@@ -1130,7 +1202,7 @@ impl Engine {
                 let timing = song.timing();
                 let mut audio_paths = Vec::new();
                 let mut audio_clips = Vec::new();
-                for clip in continuous_audio(&track.audio_clips, &timing) {
+                for clip in continuous_audio(&track.audio_clips, &timing, None) {
                     let (clip, path) = match self.stretched_audio(&clip, &timing)? {
                         Some(rendered) => rendered,
                         None => { let path = self.asset_folder.join(&clip.file); (clip, path) },
@@ -1216,7 +1288,7 @@ impl Engine {
                                 if !dest.exists(){std::fs::copy(self.asset_folder.join(&pad.file),dest)?;}
                             }
                         }
-                        wide(&super::drum_pads::mapping(folder, &track.drum_pads)?)
+                        wide(&super::drum_pads::mapping(self, folder, &track.drum_pads)?)
                     } else {
                         let path = Path::new(track.instrument.as_deref().unwrap_or_default());
                         if track.instrument_uid.as_deref().is_some_and(super::surge::is_surge)
@@ -1461,21 +1533,16 @@ impl Engine {
         Ok((sample_rate, frames))
     }
 
-    pub(super) fn audio_waveform(&self, clip: &AudioClip, timing: &super::song::TimeMap) -> Result<serde_json::Value> {
-        let stretched = self.stretched_audio(clip, timing)?;
-        let original = self.asset_folder.join(&clip.file);
-        let (clip, path) = stretched.as_ref().map_or((clip, &original), |(clip, path)| (clip, path));
-        let path = wide(path);
-        let response = unsafe {
-            (self.audio_waveform)(
-                self.handle.as_ptr(),
-                path.as_ptr(),
-                clip.sample_rate,
-                clip.source_frames,
-            )
-        };
-        let response = native_response(response, "无法读取音频素材波形")?;
-        Ok(serde_json::from_str(&response)?)
+    pub(super) fn audio_waveform(&self, clip: &AudioClip, song: Option<&Song>) -> Result<serde_json::Value> {
+        let prepared = if let Some(song)=song && (clip.stretch_ticks.is_some() || !clip.unprocessed() || clip.loop_ticks.is_some()) {
+            self.prepared_audio(song,clip)?
+        } else { None };
+        let (_,offset,path,frames)=prepared.unwrap_or_else(||(clip.frames,0,self.asset_folder.join(&clip.file),clip.source_frames));
+        let path = wide(&path);
+        let response = unsafe { (self.audio_waveform)(self.handle.as_ptr(),path.as_ptr(),clip.sample_rate,frames) };
+        let mut result: serde_json::Value = serde_json::from_str(&native_response(response, "无法读取音频素材波形")?)?;
+        if offset!=0 && result.is_object() { result["spanOffset"]=serde_json::json!(offset); }
+        Ok(result)
     }
 
     pub fn status(&self) -> Transport {
@@ -1938,12 +2005,13 @@ impl Engine {
     }
 }
 
-fn continuous_audio(clips: &[AudioClip], timing: &super::song::TimeMap) -> Vec<AudioClip> {
+fn continuous_audio(clips: &[AudioClip], timing: &super::song::TimeMap, mut positions: Option<&mut HashMap<u32,usize>>) -> Vec<AudioClip> {
     let mut clips: Vec<_> = clips.iter().collect();
     clips.sort_by_key(|clip| (clip.start, clip.start_remainder, clip.id));
     let mut spans: Vec<AudioClip> = Vec::with_capacity(clips.len());
     let mut ends: HashMap<_, usize> = HashMap::new();
     for clip in clips {
+        if let Some(map)=&mut positions { map.insert(clip.id,spans.len()); }
         // 连续片段共用播放节点，拆分点不会重置重采样器。
         if clip.loop_ticks.is_some() {
             let prior = spans.last_mut().filter(|prior| {
@@ -1952,7 +2020,7 @@ fn continuous_audio(clips: &[AudioClip], timing: &super::song::TimeMap) -> Vec<A
                     && prior.file == clip.file && prior.offset == clip.offset
                     && prior.frames == clip.frames && prior.sample_rate == clip.sample_rate
                     && prior.warp.is_empty() && clip.warp.is_empty()
-                    && prior.stretch_ticks == clip.stretch_ticks && prior.semitones == clip.semitones
+                    && prior.stretch_ticks == clip.stretch_ticks && prior.semitones == clip.semitones && prior.tuning == clip.tuning
                     && prior.gain_centidb == clip.gain_centidb
                     && prior.fade_out_ms.0 == 0 && clip.fade_in_ms.0 == 0
             });
@@ -1964,30 +2032,48 @@ fn continuous_audio(clips: &[AudioClip], timing: &super::song::TimeMap) -> Vec<A
                 if phase == clip.loop_phase_frames {
                     prior.loop_ticks = Some(clip.start - prior.start + clip.length(timing) as u32);
                     prior.fade_out_ms = clip.fade_out_ms;
+                    if let Some(map)=&mut positions { map.insert(clip.id,spans.len()-1); }
                     continue;
                 }
             }
             spans.push(clip.clone());
             continue;
         }
+        // 原地倒放的相邻两段按高帧到低帧拼回，不能在接缝重新启动重采样器。
+        let (from, to) = if clip.tuning.reverse { (clip.offset + clip.frames, clip.offset) }
+            else { (clip.offset, clip.offset + clip.frames) };
         let start = (
             clip.file.as_str(),
             clip.sample_rate,
-            clip.offset,
+            from,
+            clip.semitones, &clip.tuning,
             clip.gain_centidb,
-            clip.clock_start(timing),
+            clip.stretch_ticks.is_some(),
+            clip.stretch_ticks.map_or_else(||clip.clock_start(timing), |_|i128::from(clip.start)),
         );
         let end = (
             clip.file.as_str(),
             clip.sample_rate,
-            clip.offset + clip.frames,
+            to,
+            clip.semitones, &clip.tuning,
             clip.gain_centidb,
-            clip.clock_end(timing),
+            clip.stretch_ticks.is_some(),
+            clip.stretch_ticks.map_or_else(||clip.clock_end(timing), |ticks|i128::from(clip.start+ticks)),
         );
-        if clip.stretch_ticks.is_some() || clip.semitones != 0 { spans.push(clip.clone()); continue; }
+        if !clip.warp.is_empty() { spans.push(clip.clone()); continue; }
         let index = if clip.fade_in_ms.0 == 0
             && let Some(index) = ends.remove(&start)
+            && clip.stretch_ticks.is_none_or(|ticks| {
+                let prior = &spans[index];
+                let elapsed = prior.stretch_ticks.unwrap();
+                super::song::frames_for_ticks(elapsed,prior.frames+clip.frames,elapsed+ticks)==prior.frames
+            })
         {
+            if let Some(ticks) = clip.stretch_ticks {
+                *spans[index].stretch_ticks.as_mut().unwrap() += ticks;
+            }
+            if let Some(map)=&mut positions { map.insert(clip.id,index); }
+            if clip.tuning.reverse { spans[index].offset = clip.offset; }
             spans[index].frames += clip.frames;
             spans[index].fade_out_ms = clip.fade_out_ms;
             index

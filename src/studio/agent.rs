@@ -764,7 +764,7 @@ impl Conversation {
                     .map(|budget| budget.saturating_sub(goal.tokens_used))
             });
         let precision = super::transcription::precision(prompt);
-        let request = json!({ "precision":precision, "rpc":"start", "task_id": task, "prompt": prompt,
+        let request = json!({ "precision":precision, "max_rounds":super::tool_contract::TOOL_CALLS, "rpc":"start", "task_id": task, "prompt": prompt,
             "clip": clip.as_ref().map(|clip| json!({"clip": clip.clip,"track": clip.track,"length": clip.length,"bar_ticks":clip.bar_ticks,"bar_count":clip.bar_count(),"note_count": clip.notes.len(),"agent_locked": clip.agent_locked})),
             "history": history, "summary": if isolated { &[][..] } else { &self.transcript.summary[..] }, "companions": nearby, "anchor": anchor, "anchor_ticks": anchor_ticks.filter(|_| project.is_some_and(|song| !song.timing_points.is_empty())).map(|range| [range.start, range.end]), "note_ids": note_ids, "section": selected_section,
             "context": if replay { &self.transcript.context } else { &Value::Null },
@@ -805,6 +805,7 @@ impl Conversation {
             scratch: None,
             excerpts: Vec::new(),
             listening: Vec::new(),
+            review_calls: 0,
             review_evidence: (0..options.review_windows.len().max(1)).map(|_|candidate_review::ReviewEvidence::new(&options.review_groups)).collect(),
             sandbox,
             anchor,
@@ -1296,12 +1297,16 @@ impl Conversation {
                     let result = if let Some((_,result))=completed {
                         result
                     } else if let Some(target) = &run.options.review {
+                        run.review_calls = run.review_calls.saturating_add(1);
                         let index=args["window_index"].as_u64().unwrap_or_default() as usize;
                         match run.review_evidence.get_mut(index) {
+                            _ if run.review_calls > super::tool_contract::TOOL_CALLS => Err("本轮已达到 24 次工具调用".into()),
                             Some(evidence)=>evidence.call(workbench, target, run.options.review_windows.get(index).copied(),
                                 run.audio_listening, &call_id, &name, args),
                             None=>Err("超出已授权审查窗口".into()),
                         }
+                    } else if let Some(sandbox) = &mut run.sandbox && let Err(error) = sandbox.count_call() {
+                        Err(error)
                     } else if self.question.is_some() && name != "inspect_music_script" && !read_only_tool(&name) {
                         Err("用户尚未回复，只可继续与问题无关的只读工作".into())
                     } else if budget_exhausted {
@@ -1366,7 +1371,7 @@ impl Conversation {
                         run.sandbox
                             .as_mut()
                             .expect("已载入工作副本")
-                            .call(workbench, &name, args)
+                            .dispatch(workbench, &name, args)
                             .map(|value| if name == "inspect_song_overview" {
                                 memory_view(value, run.memory_enabled)
                             } else { value })
@@ -1880,6 +1885,7 @@ struct Run {
     scratch: Option<tempfile::TempDir>,
     excerpts: Vec<(String, Value)>,
     listening: Vec<ListeningLevel>,
+    review_calls: u32,
     review_evidence: Vec<candidate_review::ReviewEvidence>,
     sandbox: Option<Sandbox>,
     anchor: Option<(u32, u32)>,
@@ -1915,7 +1921,7 @@ impl Run {
 
     fn listen_reference(&mut self, wb: &Workbench, id: &str, mut args:Value)->Result<Value>{
         ensure(self.audio_listening && self.clip.is_none(),"请在音频范围内开启听音")?;
-        ensure(self.excerpts.len()<2,"每轮最多渲染两段音频")?;
+        ensure(self.excerpts.len() < super::tool_contract::AUDIO_EXCERPTS,"每轮最多渲染四段音频")?;
         ensure(self.sandbox.as_ref().is_some_and(|s|s.revision()==wb.project.revision),"工程已修改，请重新选择音频")?;
         ensure(args["source"]!="candidate","原素材试听请指定 original")?;
         args["clip"]=args["audio_clip"].take();
@@ -1945,7 +1951,7 @@ impl Run {
             workbench.project.revision == clip.revision,
             "工程已修改，请基于最新修订重新发送",
         )?;
-        ensure(self.excerpts.len() < 2, "每轮最多渲染两段音频")?;
+        ensure(self.excerpts.len() < super::tool_contract::AUDIO_EXCERPTS, "每轮最多渲染四段音频")?;
         if self.scratch.is_none() {
             let folder = workbench.path.parent().ok_or("工程缺少目录")?;
             self.scratch = Some(

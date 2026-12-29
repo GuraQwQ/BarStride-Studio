@@ -10,7 +10,7 @@ Use the unrestricted workbench for these user-initiated actions. Replace the rev
 {"op":"dispatch","action":{"kind":"agent_control","operation":{"op":"team_stage","id":"CURRENT_TEAM_ID"}}}
 ```
 
-Read `poll_activity.team` or `snapshot.conversation.team`. Refresh the ID after every transition. A plan covers 1–128 bars, up to 16 tracks and 256 tasks. Beyond 64 tasks, adjacent note assignments can share a candidate group if they have the same clip, role and replacement permission, stay within 32 bars and preserve dependency order. A 128-bar plan with 16 writing tracks can fit the default 64 groups. Check `group_count` and the one-based `parts[].group`. Use zero-based task indices for dependencies and revisions.
+Read `poll_activity.team` or `snapshot.conversation.team`. Refresh the ID after every transition. A plan covers 1–128 bars, up to 16 tracks and 256 tasks. Beyond 64 tasks, adjacent note assignments can share a candidate group if they have the same clip, role and replacement permission, stay within 32 bars and preserve dependency order. A 128-bar plan with 16 writing tracks can fit the default 128 groups. Check `group_count` and the one-based `parts[].group`. Use zero-based task indices for dependencies and revisions.
 
 - With no explicit boundaries, the planner divides the score by part, density and note or controller boundaries. Use explicit windows if you need to control the task indices.
 - Each part accepts `clip`, `role`, `first_bar`, `last_bar`, `instruction`, `depends_on`, `replace` and `notes`. Roles are `melody`, `chords`, `drums`, `bass`, `expression`, `instrument` and `mix`. An `expression` task names one `controller` such as `cc64` or `pitch_bend`. Optional `points` contain `{tick,value}` relative to the task start. Restore the outgoing state within the window when it would otherwise affect later music. Explicit writing windows cover at most 16 bars. Dependencies are zero-based indexes of earlier tasks. `replace:true` authorizes a rewrite inside that range. An `instrument` job chooses one of 1–8 allowed built-in IDs in `choices`. Assign at most one instrument and one static mix change per track, with mix last. Whole-track jobs depend on the preceding work for their track.
@@ -223,7 +223,7 @@ Run these `dispatch` actions from the user workbench. All tracks share a device 
 - The `propose_performance` Agent tool accepts clip and optional pedal, breath and bend switches. It targets a full built-in instrument clip with up to 128 changes. Existing controller lanes take precedence. The note and controller groups are separately visible, with controller changes depending on the note group.
 - `dispatch.set_note_expression` takes clip, note ID and expression. Supply lift and an array of points with tick, bend_cents, pressure and slide. Begin at tick 0 and increase within the note. Bend spans ±4800 cents. Pressure, slide and release use 0–127. The expression field is mandatory. Pass null to clear. In an edit_notes insert, optionally include expression alongside note to copy the curve onto the newly allocated note ID. Read back expression by note ID using `inspect_clip`. To capture MPE use automatic track channel selection and pass mpe set to true with midi_device to `start_recording`.
 
-## Multitrack production in format 12
+## Multitrack production
 
 ### Edit clips and control tracks
 
@@ -269,7 +269,7 @@ In Arrange, open **Organize** to select multiple tracks and clips. Manage audio 
 
 - `folder` creates or joins a named folder. An empty name removes membership without changing routing. Use `fold` with folder `id` and `collapsed`. `reorder` preserves relative order and appends when `before` is empty. `rename` takes `tracks` and `prefix` and numbers tracks in project order. `shift` moves clips together. For stretch jobs poll `stretchProcessing` and `stretchError`.
 - `marker` accepts optional `end`. Use `remove_marker` with `id`. The full `project.layout` and compact `layout` include `folders`, `markers`, `takes` and `comps`. Newly created folder and marker IDs appear in `created`. Folders control visibility. Configure buses separately.
-- Saves write format 12 for the project and history. Format 10 retains arrangement and recording assignments. Formats 8 and 9 start with empty layout metadata while retaining clips and history. Read-only projects embedded in older proposals keep their original version. Back up project, session and media before upgrading.
+- Saves write format 13 for the project and history. Format 12 projects retain their earlier edits. Format 10 retains arrangement and recording assignments. Formats 8 and 9 start with empty layout metadata while retaining clips and history. Read-only projects embedded in older proposals keep their original version. Back up project, session and media before upgrading.
 
 ### Recover recordings and revise comps
 
@@ -289,10 +289,12 @@ In Arrange, open **Organize** to select multiple tracks and clips. Manage audio 
 
 ## Audio production and plug-in recovery
 
-Format 9 introduced local warp markers. Current saves use format 12.
+Format 9 introduced local warp markers. Current saves use format 13.
 
 These `dispatch` actions require a user workbench. Restricted Agents can stage changes through authorized tools. Poll snapshots for asynchronous work. A successful start only confirms that the job was accepted.
 
+- With `chromatic:true`, pads in the same `round_robin` group (1–16, 0 disables it) rotate in pad order when their key and velocity ranges match. For loops only, set `loop_crossfade_frames` below half the slice length. Set `random_cents` (0–100) and `random_centidb` (0–600) to zero for repeatable playback. Use `configure_sample` to replace settings or `propose_track_instrument` with `instrument:"builtin:drums/custom"` and `sample.key` to stage individual fields.
+- Reverse playback requires a clip without warp markers. Split and repeat plans check the expanded curve count against 32,768 points.
 - `slice_sample` accepts optional `boundaries` as `count + 1` absolute WAV frames including the applied region’s exact endpoints. Each slice requires at least two frames. Omit `transient:true` when supplying boundaries. Optional `midi_start` maps slices through the time map from the specified project tick. Pads and generated MIDI share one undo. `preview_slice` uses `track`, `key`, `from` and `to` to audition a half-open range without pad processing.
 - `set_audio_warp` accepts `clip` and up to 128 `markers` for non-looping audio. Each pair holds an absolute source frame and a clip-relative destination tick. Both columns must increase strictly. Endpoints are implicit. The first edit retains the existing beat length. An empty list clears local anchors while retaining overall length. Trims and splits retain internal anchors. Loops repeat one cycle. `warpPhase` describes its starting tick. Poll `stretchProcessing` and `stretchError`. See `audio.sourceOffset`, `sourceLength` and `warp`. Agents propose `edit.warp` through `propose_audio_plan`.
 - `bounce_track` takes `track` and optional WAV `spec`. It captures the post-fader signal with upstream sources and sidechains while bypassing the destination bus, sends and master chain. The original remains and the new audio track starts muted. Poll `exportJob.running`, `error`, `bounce_track` and `bounce_clip`. Use `cancel_export` to cancel. A revision change during rendering prevents the commit.
@@ -361,7 +363,33 @@ with open_project("barstride.exe", "Session.bar") as studio:
         print(hit["note"], hit["confidence"], hit["duration_s"], hit["from_frame"])
 ~~~
 
+### Source pitch and slice sequencing
+
+For one clip, pass `contour:true` to `search_audio` on at most 30 seconds. Each point gives an absolute source frame, fractional MIDI pitch or null, and clarity. Check `region.root`, `region.confidence` and `region.zero_range`. A missing pitch can mean silence, a consonant or an uncertain estimate. When matching a target, use both the integer `semitones` and the residual `tuning.cents`.
+
+An optional `tuning` object works with `dispatch.set_audio_stretch`, `propose_audio_stretch` and the audio plan operations `place` and `edit`. Omitting the object retains the settings. Supplying it replaces them. An empty object clears them. Use integer `cents` (±99), `preserve_formants`, `formant_cents` (±2400), `reverse` and a `curve` of up to 4096 increasing [absolute source frame, additional cents] pairs. Interpolation is linear with held endpoints. The total shift must stay within ±24 semitones.
+
+For repeated slices with different timing, use `steps` in place of `repeat` and `interval`. Select each zero-based `slice` and supply `at` in increasing ticks relative to the start. Each step can override `length`, `gain_db` and `semitones`, or flip its direction with `reverse:true`. Use the proposal path for Agents. The user workbench can apply one placement lane in a single undoable `dispatch.arrange` edit with `op:"remix"` and `plan`.
+
+A turn allows 24 workbench tool calls and up to four authorized `listen_excerpt` clips. A separately authorized blind review can receive up to three A/B pairs. Common tool results include `tool_calls_left`. The built-in Agent has up to 24 model exchanges, subject to its token and cost budgets. Batch limits are 24, 32, 40 or 48 groups. Proposal limits are 128, 152, 176 or 200. The first value in each list is the default. Existing paired preferences migrate to the corresponding levels. The proposal budget is 32,768 items and 1 MiB. Inspect `capabilities.limits` before planning a batch.
+
 `search_audio` analyzes source audio on first use. It reuses the index by SHA-256, source frames, sample rate and algorithm version. Project asset cleanup removes these derived files. Supply up to 512 clips, 180 seconds and 17.28 million frames per query. For one clip, restrict the source window with `from_frame` and `to_frame`. Use `offset` and `limit` to page through matches. Filter with `voiced`, `feature` or `max_semitones`. Pitch is a single-tone estimate. With `nominal_pitch`, the reported `nominal_delta` measures the difference from that MIDI key in semitones. Audition uncertain notes, onsets and speech boundaries.
+
+For a single clip, read existing tuning points with `curve_offset:0`. Follow `curve_page.next_offset` in pages of 256. This reads saved edits separately from raw pitch analysis. The track overview reports `tuning.curve_count`.
+
+Use `dispatch.arrange` with `edit:{"op":"map_samples","track":1}` to remap the custom pads on track 1. An Agent stages this through `propose_track_instrument` with `instrument:"builtin:drums/custom"` and `auto_map:true`. This replaces key zones and round-robin groups for the entire rack.
+
+Use `label` to find a word or phoneme in labeled clips. For a monophonic recording with known words, send up to 64 syllables in a single 30-second source window. Supply absolute project ticks for `start`, ticks for `length`, and an optional MIDI target for `pitch`. Leave pitch out for breaths.
+
+```json
+{"op":"search_audio","clips":[2],"phrase":[{"label":"three","start":0,"length":960,"pitch":51},{"label":"two","start":960,"length":960,"pitch":55}]}
+```
+
+Check `phrase.syllables` for uncertain energy boundaries (`review_boundary`), the voiced range, and any `issue`. Override a boundary with an absolute `from_frame` on the corresponding syllable. The first syllable starts at the source selection. A valid result returns `phrase.operations` ready for a new lane in `propose_audio_plan`. Labels remain searchable after save and reopen. This workflow takes a supplied transcript. It does not recognize speech.
+
+Use `{"op":"time_map","video_frame":90,"fps":30,"video_start_tick":3840}` to map a zero-based video frame to the nearest project tick. Set `fps` from 1 to 240. Reverse lookup accepts `tick` with the same frame rate and anchor. Video frames before the anchor return null. The `frame` field always denotes audio samples.
+
+The built-in `dynamic_eq` exposes center, Q, threshold, reduction, attack, release, transient and width. Inspect the actual slot before changing parameters. Set effect bypass automation to 0 or 1000000. Use the compressor for external sidechains.
 
 To arrange audio, send one `propose_batch` group with `tool: "propose_audio_plan"` and `args.lanes`. The following call inside the same Python session makes 260 placements in three review groups. Choose a source long enough to divide and leave room on the timeline.
 

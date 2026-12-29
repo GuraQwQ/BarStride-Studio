@@ -1,4 +1,5 @@
 <script lang="ts">
+  import {effectBypass, switchEffect} from '../studio';
   import { onDestroy } from 'svelte';
   import { trackAccent, builtinEffects, createThrottledPreview, pluginValue, studio, type BuiltinEffect, type EffectSource, type Mix, type PluginParameter, type Snapshot, type StudioAction, type Track, type TrackEffect, type Transport } from '../studio';
   import { t } from '../i18n.svelte';
@@ -46,10 +47,11 @@
     chorus: ['rate', 'depth', 'mix'],
     limiter: ['ceiling', 'release'],
     saturation: ['drive', 'mix'],
+    dynamic_eq: ['center', 'threshold', 'reduction', 'transient', 'width'],
   };
 
   const SHORT_PARAM_LABELS: Record<string, string> = {
-    frequency: '截止频', threshold: '阈值', ratio: '压缩比', attack: '启动', release: '释放',
+    center: '中心频率', reduction: '衰减量', transient: '瞬态', frequency: '截止频', threshold: '阈值', ratio: '压缩比', attack: '启动', release: '释放',
     'output gain': '输出', 'input gain': '输入', ceiling: '上限', time: '延迟', feedback: '回授',
     'mix proportion': '干湿', 'room size': '空间', damping: '阻尼', 'wet level': '湿声',
     'dry level': '干声', width: '宽度', rate: '速率', depth: '深度', mix: '干湿', drive: '驱动',
@@ -206,21 +208,6 @@
   function effectLabel(track: Track, effect: TrackEffect): string {
     if (effect.type === 'builtin') return builtinEffects[effect.effect];
     return pluginInfo.find(item => item.track === track.id && item.slot === effect.id)?.name ?? basename(effect.path);
-  }
-
-  function isEffectBypassed(track: Track, effectId: number): boolean {
-    const lane = track.mixAutomation.find(item => item.target.kind === 'bypass' && item.target.effect_id === effectId);
-    return Boolean(lane?.points.length && lane.points[0].value >= 0.5);
-  }
-
-  function toggleBypass(track: Track, effectId: number) {
-    const bypassed = isEffectBypassed(track, effectId);
-    void onAct({
-      kind: 'set_mix_automation',
-      track: track.id,
-      target: { kind: 'bypass', effect_id: effectId },
-      points: bypassed ? [] : [{ tick: 0, value: 1, curve: 'step' }],
-    });
   }
 
   async function addDeviceEffect(track: Track) {
@@ -511,7 +498,7 @@
             {@const info = pluginInfo.find(item => item.track === activeTrack.id && item.slot === effect.id)}
             {@const label = effectLabel(activeTrack, effect)}
             {@const missing = effect.type === 'vst3' && !!info?.missing}
-            {@const bypassed = isEffectBypassed(activeTrack, effect.id)}
+            {@const {bypassed, automated} = effectBypass(activeTrack.mixAutomation, effect.id, transport.tick)}
             {@const knobs = missing ? [] : coreParams(effect)}
             <article class="device-card device-fx" class:bypassed
               class:dragging={dragDevice?.effectId === effect.id}
@@ -549,9 +536,9 @@
                 dropDeviceEffect(activeTrack, index, event.clientX >= rect.left + rect.width / 2);
               }}>
               <header class="device-head">
-                <button type="button" class="dev-power" disabled={busy || missing} aria-label={bypassed ? '启用效果' : '旁路效果'} aria-pressed={!bypassed}
-                  use:hint={{ title: bypassed ? '已旁路（点击启用）' : '点击旁路效果', detail: '就地开关当前效果器处理' }}
-                  onclick={() => toggleBypass(activeTrack, effect.id)}>
+                <button type="button" class="dev-power" disabled={automated || busy || missing} aria-label={automated ? '旁路由自动化控制' : bypassed ? '启用效果' : '旁路效果'} aria-pressed={!bypassed}
+                  use:hint={{ title: automated ? '旁路由自动化控制' : bypassed ? '已旁路（点击启用）' : '点击旁路效果', detail: '就地开关当前效果器处理' }}
+                  onclick={() => void onAct(switchEffect(activeTrack.id, effect.id, bypassed))}>
                   <i class="dev-led" class:warn={missing} class:off={bypassed} aria-hidden="true"></i>
                 </button>
                 <strong title={`${label}（拖拽标题可调整顺序）`}>{label}</strong>
@@ -596,7 +583,7 @@
                           min={minVal}
                           max={maxVal}
                           step={stepVal}
-                          defaultValue={bipolar ? 0 : 0.5}
+                          defaultValue={item.default_value==null ? (bipolar ? 0 : 0.5) : minVal+item.default_value*(maxVal-minVal)}
                           {bipolar}
                           size={34}
                           disabled={busy || activeTrack.frozen}

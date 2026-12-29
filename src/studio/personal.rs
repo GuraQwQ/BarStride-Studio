@@ -304,6 +304,7 @@ impl Sound {
                         )?;
                         let wav = pad_bytes(&folder()?.join(format!("{hash}.wav")))?;
                         pad.file = format!("pad-{}.wav", &hash[..12]);
+                        pad.source_digest=Some(hash.clone());
                         put(&dest.join(&pad.file), &wav, hash)?;
                     }
                 }

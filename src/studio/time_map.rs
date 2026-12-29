@@ -22,6 +22,9 @@ pub struct TimeQuery {
     seconds: Option<f64>,
     frame: Option<u64>,
     sample_rate: Option<u32>,
+    video_frame: Option<u64>,
+    fps: Option<f64>,
+    video_start_tick: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,7 +69,15 @@ impl TimeMap {
         ensure((8_000..=384_000).contains(&rate), "采样率须为 8000–384000 Hz")?;
         let end = self.end_tick();
         ensure(input.bar.is_some() || (input.beat.is_none() && input.tick_in_beat.is_none()), "请同时指定小节")?;
-        let tick = match (input.tick, input.bar, input.seconds, input.frame) {
+        let anchor = input.video_start_tick.unwrap_or(0);
+        ensure(anchor <= end && input.fps.is_none_or(|v|(1.0..=240.).contains(&v))
+            && (input.fps.is_some() || input.video_frame.is_none() && input.video_start_tick.is_none()),
+            "视频帧率须为 1–240，视频起点须在时间轴内")?;
+        let seconds = if let Some(frame) = input.video_frame {
+            ensure(input.seconds.is_none(), "秒数和视频帧只能传一项")?;
+            Some(self.seconds(anchor) + frame as f64/input.fps.unwrap())
+        } else { input.seconds };
+        let tick = match (input.tick, input.bar, seconds, input.frame) {
             (Some(tick), None, None, None) => tick,
             (None, Some(bar), None, None) => {
                 let start = self.before_bar(bar);
@@ -86,7 +97,7 @@ impl TimeMap {
                 ensure(frame <= self.frame(end, rate), "采样帧超出时间轴")?;
                 self.nearest_tick(i128::from(frame) * self.frame_units(), rate)
             }
-            _ => return Err("请指定 tick、bar、seconds、frame 之一".into()),
+            _ => return Err("请指定 tick、bar、seconds、frame、video_frame 之一".into()),
         };
         ensure(tick <= end, "位置超出时间轴")?;
         let bar = self.bar_at(tick);
@@ -94,14 +105,21 @@ impl TimeMap {
         let beat_ticks = self.beat_ticks_at(tick);
         let active = self.points.iter().rev().find(|p| p.tick <= tick);
         let micros = active.map_or(self.micros_per_quarter, |p| p.micros_per_quarter);
-        Ok(json!({
+        let mut result = json!({
             "tick": tick, "bar": bar, "beat": offset / beat_ticks + 1, "tick_in_beat": offset % beat_ticks,
             "seconds": self.seconds(tick), "frame": self.frame(tick, rate), "sample_rate": rate,
             "micros_per_quarter": micros, "bpm_tenths": bpm_at(micros),
             "time_sig_num": active.map_or(self.numerator, |p| p.time_sig_num),
             "time_sig_den": active.map_or(self.denominator, |p| p.time_sig_den),
             "ticks_per_quarter": TICKS_PER_BEAT, "timeline_end": end,
-        }))
+        });
+        if let Some(fps) = input.fps {
+            result["fps"] = json!(fps);
+            result["video_start_tick"] = json!(anchor);
+            let elapsed = self.clock_units(i128::from(tick)*600,1)-self.clock_units(i128::from(anchor)*600,1);
+            result["video_frame"] = json!((tick>=anchor).then(|| (elapsed as f64*fps/self.frame_units() as f64).round() as u64));
+        }
+        Ok(result)
     }
 
     pub(super) fn validate(&self) -> Result<()> {

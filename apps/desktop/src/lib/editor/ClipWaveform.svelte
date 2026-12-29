@@ -65,7 +65,7 @@
     if (!context) return;
 
     const sourceMs = millisecondsAt(Math.max(0, sourceStart + audio.startShiftTicks), timeline);
-    const frameAt = (tick: number) => audio.offset + Math.max(0, Math.min(audio.frames,
+    const frameAt = (tick: number) => (waveform?.spanOffset??0) + audio.offset + Math.max(0, Math.min(audio.frames,
       (millisecondsAt(tick, timeline) - sourceMs) * audio.sampleRate / 1000));
     const { framesPerPeak, peaks } = waveform;
     const bins = peaks.length / 2;

@@ -100,7 +100,7 @@
     panel.scrollTop = 0;
   }
   const isDefault = $derived(
-    (!limits || limits.batch === 12 && limits.candidate === 64)
+    (!limits || limits.batch === 24 && limits.candidate === 128)
     && commandIds.every(id => preferences.shortcuts[id] === defaults[id])
     && (Object.keys(DEFAULT_PREFERENCES) as (keyof AppPreferences)[])
       .every(key => key === 'shortcuts' || preferences[key] === DEFAULT_PREFERENCES[key])
@@ -206,7 +206,7 @@
                   </span>
                   <select id={single ? 'batch-limit-select' : 'candidate-limit-select'} disabled={busy} value={single ? limits.batch : limits.candidate}
                     onchange={e => limits && setLimits({ ...limits, [key]: Number(e.currentTarget.value) })}>
-                    {#each single ? [12,16,20,24] : [64,76,88,100] as n}
+                    {#each single ? [24,32,40,48] : [128,152,176,200] as n}
                       <option value={n}>{n} 组</option>
                     {/each}
                   </select>
@@ -255,7 +255,7 @@
           </div>
 
           <div class="panel-footer">
-            <button type="button" class="plain" disabled={isDefault || busy} onclick={() => { onChange({ ...DEFAULT_PREFERENCES }); if (limits) void setLimits({ batch:12, candidate:64 }); }}>恢复默认设置</button>
+            <button type="button" class="plain" disabled={isDefault || busy} onclick={() => { onChange({ ...DEFAULT_PREFERENCES }); if (limits) void setLimits({ batch:24, candidate:128 }); }}>恢复默认设置</button>
           </div>
         </div>
       {:else if tab === 'workspace'}

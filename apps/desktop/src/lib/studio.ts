@@ -17,6 +17,28 @@ export type MidiController = `cc${number}` | 'pitch_bend' | 'program';
 export type MidiControlPoint = { tick: number; value: number };
 export type MidiControlEvent = MidiControlPoint & { controller: MidiController };
 
+export type AudioTuning = {
+  cents: number; formant_cents: number; preserve_formants: boolean; reverse: boolean;
+  curve: [number, number][];
+};
+
+type PhraseNote = {label:string;pitch?:number;start:number;length:number;from_frame?:number};
+type SlicePlacement = {
+  kind:'place';clip:number;start:number;from_frame:number;to_frame:number;
+  slices?:number;cuts?:number[];fade_in_ms:number;fade_out_ms:number;
+  steps?:{slice:number;at:number;length:number;reverse:boolean}[];
+  label?:string;length?:number;semitones?:number;tuning?:Partial<AudioTuning>;sha256?:string;
+};
+export type VoiceGuide = {
+  phrase?: {
+    syllables: {label:string;from_frame:number;to_frame:number;root:number|null;review_boundary:boolean;issue:string|null}[];
+    operations:SlicePlacement[]|null;
+  };
+  from: number; to: number; sample_rate: number; points: [number, number | null, number][];
+  root: number | null; confidence: number; normalization_db: number | null;
+  zero_range: [number, number]; peaks: [number,number][];
+};
+
 export interface Clip {
   patternKey?: string;
   id: number;
@@ -27,10 +49,11 @@ export interface Clip {
   expression?: Record<number,{lift:number;points:{tick:number;bend_cents:number;pressure:number;slide:number}[]}>;
   sharedPattern: boolean;
   agentLocked: boolean;
-  audio?: { sourceOffset: number; sourceLength: number; warpPhase:number; warp: [number,number][]; file: string; sampleRate: number; offset: number; frames: number; startShiftTicks: number; clockStart: string; clockEnd: string; clockHz: string; fadeInMs: number; fadeOutMs: number; gainDb: number; loopEnd: number | null; loopTicks: number; stretchBeats?: number | null; semitones?: number; sourceBpm?: number | null };
+  audio?: { label?: string; tuning: AudioTuning; processed: boolean; sourceOffset: number; sourceLength: number; warpPhase:number; warp: [number,number][]; file: string; sampleRate: number; offset: number; frames: number; startShiftTicks: number; clockStart: string; clockEnd: string; clockHz: string; fadeInMs: number; fadeOutMs: number; gainDb: number; loopEnd: number | null; loopTicks: number; stretchBeats?: number | null; semitones?: number; sourceBpm?: number | null };
 }
 
 export interface AudioWaveform {
+  spanOffset?: number;
   framesPerPeak: number;
   peaks: number[];
 }
@@ -44,7 +67,7 @@ export interface Mix {
 
 export const builtinEffects = {
   low_pass: '内置低通', high_pass: '内置高通', compressor: '内置压缩器', equaliser: '内置四段均衡器',
-  reverb: '内置混响', delay: '内置延迟', chorus: '内置合唱', limiter: '内置限制器', saturation: '内置饱和',
+  reverb: '内置混响', delay: '内置延迟', chorus: '内置合唱', limiter: '内置限制器', saturation: '内置饱和', dynamic_eq: '动态均衡与去齿音',
 } as const;
 export type BuiltinEffect = keyof typeof builtinEffects;
 export type EffectSource = { type: 'builtin'; effect: BuiltinEffect } | { type: 'vst3'; path: string; class_uid?: string };
@@ -217,6 +240,7 @@ export interface Entry {
 export interface SampleSettings {
   start_frame: number; end_frame: number | null; root: number | null;
   low_key: number; high_key: number; low_velocity: number; high_velocity: number;
+  round_robin?: number; random_cents?: number; random_centidb?: number; loop_crossfade_frames?: number;
   chromatic: boolean; reverse: boolean; gain_centidb: number; pan: number; tune_cents: number;
   attack_ms: number; decay_ms: number; sustain: number; release_ms: number;
   mode: 'one_shot' | 'gate' | 'loop'; polyphony: number; choke: number;
@@ -422,7 +446,7 @@ export interface Snapshot {
     items: {
     role?: string; curve?: 'linear' | 'log' | 'gain_db' | 'reciprocal'; choices?: string[];
     index: number; name: string; value: number; writable: boolean; display?: string; parameter_id?: string; unit?: string;
-    start_display: string; end_display: string; automatable: boolean; steps?: number; physical_min?: number; physical_max?: number;
+    start_display: string; end_display: string; automatable: boolean; default_value?: number; steps?: number; physical_min?: number; physical_max?: number;
   }[] } | null;
 }
 
@@ -462,6 +486,18 @@ export interface SectionHarmony {
   chords: string | null;
   bars: { bar: number; pitchClasses: string[]; matches: string[]; suggestion: string | null }[];
 }
+export function effectBypass(lanes:Track['mixAutomation'], id:number, tick:number) {
+  const points = lanes.find(l=>l.target.kind==='bypass' && l.target.effect_id===id)?.points ?? [];
+  const automated = points.length>1 || !!points[0]?.tick;
+  const current = lastAt(points,tick,p=>p.tick) ?? points[0];
+  return {automated, bypassed:(current?.value ?? 0)>=500_000};
+}
+
+export function switchEffect(track:number, id:number, bypassed:boolean):StudioAction {
+  return {kind:'set_mix_automation',track,target:{kind:'bypass',effect_id:id},
+    points:bypassed ? [] : [{tick:0,value:1_000_000,curve:'step'}]};
+}
+
 export interface AutomationPoint { tick: number; value: number; curve?: 'linear' | 'step' | 'bezier'; bend?: number }
 export type MixAutomationTarget = { kind: 'volume' } | { kind: 'pan' } | { kind: 'mute' } | { kind: 'send'; bus: number }
   | { kind: 'bypass'; effect_id: number } | { kind: 'macro'; id: string };
@@ -522,6 +558,8 @@ export type StudioAction =
       | {op:'warp_selection';clips:number[];crossfade_with?:number[];markers:[number,number][]}
       | {op:'crossfade_selection'; clips:number[]}
       | {op:'map_articulation'; clips:number[]; at:number; name:string}
+      | {op:'map_samples';track:number}
+      | {op:'remix';plan:{lanes:{title:string;new_track:string;operations:SlicePlacement[]}[]}}
       | {op:'region_gain'; clip:number; linked_clips?:number[]; start:number; end:number; gain_db:number}
       | {op:'bars'; action:'insert'|'delete'|'move'|'copy'|'replace'; first_bar:number;last_bar:number;before_bar?:number}
       | {op:'shift'; clips:number[]; ticks:number} | {op:'marker'; name:string; start:number; end:number|null}
@@ -554,7 +592,7 @@ export type StudioAction =
   | { kind:'skip_isolated_plugin';track:number;slot:number }
   | { kind: 'restore_plugin'; track:number; slot:number; isolate?:boolean }
   | { kind: 'bounce_track'; track: number; spec: RenderSpec }
-  | { kind: 'set_audio_stretch'; clip: number; beats?: number; semitones: number }
+  | { kind: 'set_audio_stretch'; clip: number; beats?: number; semitones: number; tuning?: AudioTuning }
   | { kind: 'clean_stretch_cache' | 'clean_project_assets' }
   | { kind: 'set_group_limits'; limits: Snapshot['groupLimits'] }
   | { kind: 'set_memory_enabled'; enabled: boolean }
@@ -723,6 +761,10 @@ export const studio = {
     invoke<Snapshot>('studio_switch_project', { path, create, saveChanges: saveChanges ?? null }),
   sampleSlices: (track: number, key: number, count: number, transient: boolean) =>
     invoke<{wave: AudioWaveform; cuts: number[]} | null>('studio_sample_slices', {track, key, count, transient}),
+  videoTime: (video_frame:number,fps:number,video_start_tick:number) =>
+    invoke<{tick:number}>('studio_time_map',{input:{video_frame,fps,video_start_tick}}),
+  voiceGuide: (request: {clip?: number; pad?: [number, number]; from: number; to: number; rendered: boolean; phrase?:PhraseNote[]}) =>
+    invoke<VoiceGuide>('studio_voice_guide', request),
   audioWaveform: (clip: number) => invoke<AudioWaveform | null>('studio_audio_waveform', { clip }),
   effectParameters: (track: number) => invoke<Record<string, NonNullable<Snapshot['pluginParameters']>>>('studio_effect_parameters', { track }),
   analyzeSectionHarmony: (section: number) => invoke<SectionHarmony>('studio_analyze_section_harmony', { section }),

@@ -61,7 +61,7 @@ impl Separation {
         )?;
         let (_, clip) = wb.project.audio_clip(id).ok_or("请选择音频片段")?;
         ensure(
-            clip.stretch_ticks.is_none() && clip.loop_ticks.is_none() && clip.semitones == 0,
+            clip.stretch_ticks.is_none() && clip.loop_ticks.is_none() && clip.unprocessed(),
             "请选择未拉伸、未移调、未循环的音频片段",
         )?;
         let folder = wb.path.with_extension("barstride-audio");

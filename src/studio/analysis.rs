@@ -554,6 +554,7 @@ struct AudioClipScope {
     gain_centidb: i32,
     stretch_ticks: Option<u32>,
     semitones: i32,
+    tuning: super::song::AudioTuning,
     loop_ticks: Option<u32>,
     loop_phase_frames: u64,
 }
@@ -574,6 +575,7 @@ fn audio_clip_scope(song: &Song, clip: &AudioClip) -> AudioClipScope {
         gain_centidb: clip.gain_centidb,
         stretch_ticks: clip.stretch_ticks,
         semitones: clip.semitones,
+        tuning: clip.tuning.clone(),
         loop_ticks: clip.loop_ticks,
         loop_phase_frames: clip.loop_phase_frames,
     }
@@ -1515,7 +1517,7 @@ pub(super) fn measure_render(
     let reference = if let Some(id) = reference_clip {
         let clip = wb.project.audio_clip(id).ok_or("未找到参考音频片段")?.1;
         ensure(
-            clip.stretch_ticks.is_none() && clip.loop_ticks.is_none() && clip.semitones == 0,
+            clip.stretch_ticks.is_none() && clip.loop_ticks.is_none() && clip.unprocessed(),
             "全曲对照需要原速、未移调的非循环片段",
         )?;
         let timing = wb.project.timing();

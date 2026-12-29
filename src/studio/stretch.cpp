@@ -10,12 +10,20 @@
 
 bool stretchWav(const wchar_t* source, std::uint64_t offset, std::uint64_t frames,
                 std::uint64_t cycle, std::uint64_t phase, const StretchPoint* points,
-                std::size_t count, double semitones, const wchar_t* output,
+                std::size_t count, const VoiceMap* voice, const wchar_t* output,
                 StretchCancelled cancelled, const void* token)
 {
-    if (count == 0 || points == nullptr || !std::isfinite(semitones) || std::abs(semitones) > 24
+    if (!voice || !std::isfinite(voice->semitones) || std::abs(voice->semitones) > 24
+        || !std::isfinite(voice->formant) || std::abs(voice->formant) > 24
+        || voice->count > 4096 || (voice->count && !voice->pitch)
+        || count == 0 || points == nullptr
         || points[count - 1].sourceEnd != frames)
         return false;
+
+    for (std::size_t i = 0; i < voice->count; ++i)
+        if ((i && voice->pitch[i - 1].frame >= voice->pitch[i].frame)
+            || std::abs(std::llround(voice->semitones * 100) + voice->pitch[i].cents) > 2400)
+            return false;
 
     juce::WavAudioFormat format;
     auto input = juce::File(juce::String(source)).createInputStream();
@@ -56,8 +64,32 @@ bool stretchWav(const wchar_t* source, std::uint64_t offset, std::uint64_t frame
     stream.release();
 
     signalsmith::stretch::SignalsmithStretch<float> stretch(0);
-    stretch.presetDefault(channels, static_cast<float>(reader->sampleRate));
-    stretch.setTransposeSemitones(static_cast<float>(semitones));
+    if (voice->count || voice->semitones != 0)
+    {
+        // 长稳音用更细的频率分辨率，短切片收窄窗口保留起音。
+        const auto duration = std::min(frames, points[count - 1].outputEnd) / reader->sampleRate;
+        const auto window = std::clamp(duration * 0.75, 0.12, 0.32);
+        stretch.configure(channels, static_cast<int>(reader->sampleRate * window),
+            static_cast<int>(reader->sampleRate * std::min(0.065, window * 0.25)));
+    }
+    else
+        stretch.presetDefault(channels, static_cast<float>(reader->sampleRate));
+    const auto spanFrames = cycle ? cycle : frames;
+    const auto pitchAt = [&](std::uint64_t position) {
+        if (!voice->count) return voice->semitones;
+        const auto local = cycle ? (position + phase) % cycle : std::min(position, frames - 1);
+        const auto frame = offset + (voice->reverse ? spanFrames - 1 - local : local);
+        const auto begin = voice->pitch, end = begin + voice->count;
+        const auto next = std::lower_bound(begin, end, frame,
+            [](const PitchPoint& point, std::uint64_t at) { return point.frame < at; });
+        if (next == begin) return voice->semitones + begin->cents / 100.;
+        if (next == end) return voice->semitones + (end - 1)->cents / 100.;
+        const auto& left = *(next - 1);
+        const auto ratio = double(frame - left.frame) / double(next->frame - left.frame);
+        return voice->semitones + (left.cents + ratio * (next->cents - left.cents)) / 100.;
+    };
+    stretch.setTransposeSemitones(static_cast<float>(pitchAt(0)));
+    stretch.setFormantSemitones(static_cast<float>(voice->formant), voice->preserve != 0);
     const auto inputLatency = stretch.inputLatency();
     const auto outputLatency = stretch.outputLatency();
     auto discard = outputLatency;
@@ -69,19 +101,20 @@ bool stretchWav(const wchar_t* source, std::uint64_t offset, std::uint64_t frame
         if (cancelled(token)) return false;
         const auto available = at < frames ? static_cast<int>(std::min<std::uint64_t>(frames - at, size)) : 0;
         samples.clear(available, size - available);
-        if (cycle == 0)
-            return available == 0 || reader->read(&samples, 0, available, static_cast<juce::int64>(offset + at), true, true);
+
         for (int written = 0; written < available;)
         {
-            const auto from = ((at + written) % cycle + phase) % cycle;
-            const auto span = static_cast<int>(std::min<std::uint64_t>(cycle - from, available - written));
-            if (!reader->read(&samples, written, span, static_cast<juce::int64>(offset + from), true, true))
+            const auto from = (at + written + phase) % spanFrames;
+            const auto span = static_cast<int>(std::min<std::uint64_t>(spanFrames - from, available - written));
+            const auto sourceFrame = voice->reverse ? spanFrames - from - span : from;
+            if (!reader->read(&samples, written, span, static_cast<juce::int64>(offset + sourceFrame), true, true))
                 return false;
+            if (voice->reverse) samples.reverse(written, span);
             written += span;
         }
         return true;
     };
-    if (cycle != 0 && semitones == 0 && std::all_of(points, points + count, [](const StretchPoint& point) {
+    if (voice->semitones == 0 && voice->formant == 0 && !voice->count && std::all_of(points, points + count, [](const StretchPoint& point) {
         return point.sourceEnd == point.outputEnd;
     }))
     {
@@ -98,6 +131,9 @@ bool stretchWav(const wchar_t* source, std::uint64_t offset, std::uint64_t frame
     {
         if (!load(at, inputCount))
             return false;
+        // 输入预卷已由 seek 吞入，曲线时间以正在合成的源位置为准。
+        if (voice->count)
+            stretch.setTransposeSemitones(static_cast<float>(pitchAt((at >= static_cast<std::uint64_t>(inputLatency) ? at - inputLatency : 0) + inputCount / 2)));
         stretch.process(samples.getArrayOfReadPointers(), inputCount, processed.getArrayOfWritePointers(), outputCount);
         const auto skip = std::min(outputCount, discard);
         discard -= skip;
@@ -110,6 +146,7 @@ bool stretchWav(const wchar_t* source, std::uint64_t offset, std::uint64_t frame
     stretch.seek(samples.getArrayOfReadPointers(), inputLatency, firstRate);
     // 输入和输出分别补偿分析／合成延迟，速度变点连续经过同一个 DSP 状态。
     previous = {};
+    const int step = voice->count ? static_cast<int>(reader->sampleRate / 200) : block;
     for (std::size_t i = 0; i < count; ++i)
     {
         const auto point = points[i];
@@ -118,7 +155,7 @@ bool stretchWav(const wchar_t* source, std::uint64_t offset, std::uint64_t frame
         std::uint64_t inputAt = 0;
         for (std::uint64_t outputAt = 0; outputAt < outputSize;)
         {
-            const auto next = std::min(outputSize, outputAt + block);
+            const auto next = std::min(outputSize, outputAt + step);
             const auto inputNext = (next * inputSize + outputSize / 2) / outputSize;
             if (!process(previous.sourceEnd + inputAt + inputLatency, static_cast<int>(inputNext - inputAt),
                          static_cast<int>(next - outputAt)))
@@ -132,8 +169,8 @@ bool stretchWav(const wchar_t* source, std::uint64_t offset, std::uint64_t frame
     const auto tailRate = double(previous.sourceEnd - beforeEnd.sourceEnd) / double(previous.outputEnd - beforeEnd.outputEnd);
     for (int remaining = outputLatency; remaining > 0;)
     {
-        const auto advance = std::min(block, remaining);
-        if (!process(frames, static_cast<int>(std::round(tailRate * advance)), advance))
+        const auto advance = std::min(step, remaining);
+        if (!process(frames + inputLatency, static_cast<int>(std::round(tailRate * advance)), advance))
             return false;
         remaining -= advance;
     }

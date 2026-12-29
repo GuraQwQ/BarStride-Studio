@@ -24,6 +24,18 @@ pub struct Lane {
 }
 
 #[derive(Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SliceStep {
+    slice: u16,
+    at: u32,
+    length: Option<u32>,
+    semitones: Option<i32>,
+    gain_db: Option<f64>,
+    #[serde(default)]
+    reverse: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Operation {
     Comp {
@@ -34,16 +46,19 @@ enum Operation {
         points: Vec<super::song::AutomationPoint>,
     },
     Place {
+        label: Option<String>,
         clip: u32,
         start: u32,
         from_frame: Option<u64>,
         to_frame: Option<u64>,
         cuts: Option<Vec<u64>>,
         slices: Option<u16>,
+        steps: Option<Vec<SliceStep>>,
         repeat: Option<u16>,
         interval: Option<u32>,
         length: Option<u32>,
         semitones: Option<i32>,
+        tuning: Option<super::song::AudioTuning>,
         gain_db: Option<f64>,
         fade_in_ms: Option<FadeDuration>,
         fade_out_ms: Option<FadeDuration>,
@@ -61,6 +76,7 @@ enum Operation {
         start: Option<u32>,
         length: Option<u32>,
         semitones: Option<i32>,
+        tuning: Option<super::song::AudioTuning>,
         gain_db: Option<f64>,
         fade_in_ms: Option<FadeDuration>,
         fade_out_ms: Option<FadeDuration>,
@@ -102,7 +118,7 @@ impl Song {
                 owner.frozen.is_none()
                     && source.loop_ticks.is_none()
                     && source.stretch_ticks.is_none()
-                    && source.semitones == 0,
+                    && source.unprocessed(),
                 "请选择未冻结、未变速移调或循环的原始录音",
             )?;
             ensure(
@@ -199,17 +215,44 @@ impl AudioPlan {
     }
 
     pub(super) fn compile(&self, song: &Song, max_groups: usize) -> Result<Vec<PlannedGroup>> {
+        self.expand(song, max_groups, true)
+    }
+
+    pub(super) fn insert_slices(&self, draft: &mut Song, folder:&std::path::Path) -> Result<Option<u32>> {
+        ensure(self.lanes.len() == 1 && self.lanes[0].operations.iter().all(|op| matches!(op, Operation::Place{..})),
+            "请使用一个切片分组")?;
+        let mut verified = std::collections::BTreeSet::new();
+        for op in &self.lanes[0].operations {
+            let Operation::Place{clip,..}=op else {unreachable!()};
+            let file = &draft.audio_clip(*clip).ok_or("未找到原音频片段")?.1.file;
+            if verified.insert(file) {
+                ensure(super::project_assets::file_digest(&folder.join(file))?.0 == hash(draft,file)?,
+                    "音频素材已变化，请重新校验")?;
+            }
+        }
+        let mut first = None;
+        for group in self.expand(draft, 8, false)? {
+            for change in group.changes {
+                let is_audio = matches!(change, Change::AddAudioClip{..});
+                let id = draft.apply(change)?;
+                if is_audio && first.is_none() { first = id; }
+            }
+        }
+        Ok(first)
+    }
+
+    fn expand(&self, song: &Song, max_groups: usize, agent: bool) -> Result<Vec<PlannedGroup>> {
         ensure(!self.lanes.is_empty(), "请提供音频编排分组")?;
         budget("batch_groups", 0, self.lanes.len(), max_groups)?;
         let mut draft = song.clone();
+        let pitch_points = std::cell::Cell::new(0usize);
         let timing = song.timing();
         let mut groups = Vec::new();
         let mut written = Vec::new();
         for lane in &self.lanes {
-            ensure(
-                !lane.operations.is_empty() && !(lane.track.is_some() && lane.new_track.is_some()),
-                "分组不能为空，已有轨道和新轨名称只能指定一个",
-            )?;
+            ensure(!lane.operations.is_empty(), "音频分组 operations 不能为空")?;
+            ensure(lane.track.is_none() || lane.new_track.is_none(),
+                "新建轨道请只传 new_track 并完全省略 track，放到已有轨道请只传 track")?;
             ensure(
                 lane.new_track.is_none()
                     || lane.operations.iter().any(|op| {
@@ -232,6 +275,13 @@ impl AudioPlan {
                     1,
                     128 * (max_groups - groups.len()),
                 )?;
+                let extra = match &change {
+                    Change::SplitAudioClip {clip,..} => draft.audio_clip(*clip).ok_or("未找到音频片段")?.1.tuning.curve.len(),
+                    Change::SetAudioStretch { tuning: Some(t),.. } => t.curve.len(),
+                    _ => 0,
+                };
+                budget("audio_pitch_points",pitch_points.get(),extra,super::tool_contract::MAX_BATCH_ITEMS)?;
+                pitch_points.set(pitch_points.get() + extra);
                 let id = draft.apply(change.clone())?;
                 commands.push(change);
                 Ok(id)
@@ -261,7 +311,7 @@ impl AudioPlan {
                 let source = |id| -> Result<_> {
                     let (owner, c) = song.audio_clip(id).ok_or("未找到源音频片段")?;
                     ensure(
-                        !song.clip_agent_locked(id) && owner.frozen.is_none(),
+                        (!agent || !song.clip_agent_locked(id)) && owner.frozen.is_none(),
                         "音频片段已锁定或轨道已冻结",
                     )?;
                     hash(song, &c.file)?;
@@ -329,16 +379,19 @@ impl AudioPlan {
                         written.push(reference);
                     }
                     Operation::Place {
+                        label,
                         clip,
                         start,
                         from_frame,
                         to_frame,
                         cuts,
                         slices,
+                        steps,
                         repeat,
                         interval,
                         length,
                         semitones,
+                        tuning,
                         gain_db,
                         fade_in_ms,
                         fade_out_ms,
@@ -346,6 +399,7 @@ impl AudioPlan {
                         sha256,
                     } => {
                         let (owner, src) = source(*clip)?;
+                        ensure(label.as_deref().is_none_or(super::audio_index::valid_label), "字词标注限 1–48 个字符")?;
                         if let Some(expected) = sha256 {
                             ensure(
                                 expected == hash(song, &src.file)?,
@@ -365,18 +419,28 @@ impl AudioPlan {
                         let n = usize::from(slices.unwrap_or(1));
                         let times = usize::from(repeat.unwrap_or(1));
                         let pieces = cuts.as_ref().map_or(n, |v| v.len() + 1);
+                        let total = steps.as_ref().map_or(pieces.saturating_mul(times), Vec::len);
+                        if let Some(seq) = steps {
+                            ensure(!seq.is_empty() && repeat.is_none() && interval.is_none() && pieces <= max_groups * 128
+                                && seq.iter().all(|item| usize::from(item.slice) < pieces)
+                                && seq.windows(2).all(|pair| pair[0].at < pair[1].at),
+                                "切片序列按相对 tick 递增，切片编号从零开始，不同时使用 repeat 或 interval")?;
+                        }
                         budget(
                             "audio_placements",
                             0,
-                            pieces.saturating_mul(times),
+                            total,
                             max_groups * 128,
                         )?;
                         ensure(
                             n > 0
                                 && times > 0
-                                && (pieces * times == 1 || interval.is_some_and(|t| t > 0)),
+                                && (steps.is_some() || pieces * times == 1 || interval.is_some_and(|t| t > 0)),
                             "多次放置需提供正数 interval，切片数与重复次数须为正",
                         )?;
+                        let points = tuning.as_ref().unwrap_or(&src.tuning).curve.len().saturating_mul(total);
+                        budget("audio_pitch_points",pitch_points.get(),points,super::tool_contract::MAX_BATCH_ITEMS)?;
+                        pitch_points.set(pitch_points.get() + points);
                         let mut edges = vec![lo];
                         if let Some(points) = cuts {
                             edges.extend(points);
@@ -390,16 +454,20 @@ impl AudioPlan {
                             edges.windows(2).all(|e| e[0] < e[1]),
                             "切点须在区间内严格递增",
                         )?;
-                        for (i, pair) in edges.windows(2).cycle().take(pieces * times).enumerate() {
+                        for i in 0..total {
+                            let step = steps.as_ref().map(|seq| &seq[i]);
+                            let index = step.map_or(i % pieces, |step| usize::from(step.slice));
+                            let pair = &edges[index..index+2];
+                            let length = step.and_then(|v| v.length).or(*length);
+                            let semitones = step.and_then(|v| v.semitones).or(*semitones);
+                            let gain_db = step.and_then(|v| v.gain_db).or(*gain_db);
                             let mut c = src.clone();
-                            c.start = start
-                                .checked_add(
-                                    interval
-                                        .unwrap_or(0)
-                                        .checked_mul(i as u32)
-                                        .ok_or("放置位置溢出")?,
-                                )
-                                .ok_or("放置位置溢出")?;
+                            if let Some(token)=label { c.label.clone_from(token); }
+                            let delta = match step {
+                                Some(step) => step.at,
+                                None => interval.unwrap_or(0).checked_mul(i as u32).ok_or("放置位置溢出")?,
+                            };
+                            c.start = start.checked_add(delta).ok_or("放置位置溢出")?;
                             ensure(c.start < timing.end_tick(), "放置超出时间轴")?;
                             c.start_remainder = 0;
                             if pair != [src.offset, src.offset + src.frames] {
@@ -414,18 +482,21 @@ impl AudioPlan {
                             }
                             if let Some(ticks) = length {
                                 ensure(
-                                    *ticks > 0
-                                        && *ticks <= timing.end_tick() - c.start
+                                    ticks > 0
+                                        && ticks <= timing.end_tick() - c.start
                                         && c.loop_ticks.is_none(),
                                     "目标音长越界或源片段已循环",
                                 )?;
-                                c.stretch_ticks = Some(*ticks);
+                                c.stretch_ticks = Some(ticks);
                             }
                             if let Some(p) = semitones {
-                                c.semitones = *p;
+                                c.semitones = p;
                             }
+                            if let Some(value) = tuning { c.tuning = value.clone(); }
+                            if step.is_some_and(|v|v.reverse) { c.tuning.reverse = !c.tuning.reverse; }
+                            c.tuning.validate(c.semitones, c.source_frames)?;
                             if let Some(db) = gain_db {
-                                c.gain_centidb = gain(*db)?;
+                                c.gain_centidb = gain(db)?;
                             }
                             if let Some(v) = fade_in_ms {
                                 c.fade_in_ms = *v;
@@ -467,6 +538,7 @@ impl AudioPlan {
                         start,
                         length,
                         semitones,
+                        tuning,
                         gain_db,
                         fade_in_ms,
                         fade_out_ms,
@@ -479,7 +551,7 @@ impl AudioPlan {
                                 || warp.is_some()
                                 || to != owner
                                 || length.is_some()
-                                || semitones.is_some()
+                                || semitones.is_some() || tuning.is_some()
                                 || gain_db.is_some()
                                 || fade_in_ms.is_some()
                                 || fade_out_ms.is_some(),
@@ -498,12 +570,13 @@ impl AudioPlan {
                                 }
                             })?;
                         }
-                        if length.is_some() || semitones.is_some() {
+                        if length.is_some() || semitones.is_some() || tuning.is_some() {
                             ensure(src.loop_ticks.is_none(), "请先解除音频循环")?;
                             push(Change::SetAudioStretch {
                                 clip: id,
-                                ticks: length.unwrap_or(src.length(&timing) as u32),
-                                semitones: semitones.unwrap_or(src.semitones),
+                                ticks: *length,
+                                semitones: *semitones,
+                                tuning: tuning.clone(),
                             })?;
                         }
                         if let Some(markers) = warp {

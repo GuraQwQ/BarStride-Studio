@@ -1,4 +1,5 @@
 <script lang="ts">
+  import {effectBypass, switchEffect} from '../studio';
   import { onDestroy, tick, untrack } from 'svelte';
   import { slide } from 'svelte/transition';
   import { motionDuration } from '../preferences';
@@ -36,21 +37,6 @@
   let dropTrackId = $state<number | null>(null);
   let dropSlot = $state<{ trackId: number; index: number; after: boolean } | null>(null);
   const trackPeak = (track: Track) => peaks ? (peaks[track.id] ?? 0) : track.peak;
-
-  function isEffectBypassed(automation: Track['mixAutomation'], effectId: number): boolean {
-    const lane = automation.find(item => item.target.kind === 'bypass' && item.target.effect_id === effectId);
-    return Boolean(lane?.points.length && lane.points[0].value >= 0.5);
-  }
-
-  function toggleBypass(trackIdValue: number, automation: Track['mixAutomation'], effectId: number) {
-    const bypassed = isEffectBypassed(automation, effectId);
-    void onAct({
-      kind: 'set_mix_automation',
-      track: trackIdValue,
-      target: { kind: 'bypass', effect_id: effectId },
-      points: bypassed ? [] : [{ tick: 0, value: 1, curve: 'step' }],
-    });
-  }
 
   function dropFxOnTrack(targetTrackId: number, slotIndex?: number, after = false) {
     const source = dragFx;
@@ -331,7 +317,7 @@
                 {#each track.effects as effect, slotIndex (effect.id)}
                   {@const info = pluginInfo.find(item => item.track === track.id && item.slot === effect.id)}
                   {@const missing = effect.type === 'vst3' && !!info?.missing}
-                  {@const bypassed = isEffectBypassed(track.mixAutomation, effect.id)}
+                  {@const {bypassed, automated} = effectBypass(track.mixAutomation, effect.id, transport.tick)}
                   <div class="slot-wrap" role="group" class:bypassed
                     class:drop-before={dropSlot?.trackId === track.id && dropSlot.index === slotIndex && !dropSlot.after && dragFx?.trackId === track.id && dragFx.effect.id !== effect.id}
                     class:drop-after={dropSlot?.trackId === track.id && dropSlot.index === slotIndex && dropSlot.after && dragFx?.trackId === track.id && dragFx.effect.id !== effect.id}
@@ -359,10 +345,10 @@
                       const rect = event.currentTarget.getBoundingClientRect();
                       dropFxOnTrack(track.id, slotIndex, event.clientY >= rect.top + rect.height / 2);
                     }}>
-                    <button type="button" class="slot-power" disabled={busy || missing} aria-label={bypassed ? '启用效果' : '旁路效果'}
+                    <button type="button" class="slot-power" disabled={automated || busy || missing} aria-label={automated ? '旁路由自动化控制' : bypassed ? '启用效果' : '旁路效果'}
                       aria-pressed={!bypassed}
-                      use:hint={{ title: bypassed ? '已旁路（点击启用）' : '点击旁路效果', detail: '就地开关效果器处理，支持拖拽排序或拖到其他轨道复制' }}
-                      onclick={() => toggleBypass(track.id, track.mixAutomation, effect.id)}>
+                      use:hint={{ title: automated ? '旁路由自动化控制' : bypassed ? '已旁路（点击启用）' : '点击旁路效果', detail: '就地开关效果器处理，支持拖拽排序或拖到其他轨道复制' }}
+                      onclick={() => void onAct(switchEffect(track.id, effect.id, bypassed))}>
                       <i class="slot-led" class:warn={missing} class:off={bypassed} aria-hidden="true"></i>
                     </button>
                     <button class="slot" type="button" title={`${effectLabel(track, effect)}（可拖拽排序或跨轨复制）`} onclick={() => onInspect(track, 'effects')}>
@@ -443,10 +429,10 @@
                 <span class="mono">{active.effects.length}</span>
               </div>
               {#each active.effects as fx, slotIndex (fx.id)}
-                {@const bypassed = isEffectBypassed(active.mixAutomation, fx.id)}
+                {@const {bypassed, automated} = effectBypass(active.mixAutomation, fx.id, transport.tick)}
                 <div class="slot-wrap" role="group" class:bypassed>
-                  <button type="button" class="slot-power" disabled={busy} aria-label={bypassed ? '启用效果' : '旁路效果'}
-                    aria-pressed={!bypassed} onclick={() => toggleBypass(active.id, active.mixAutomation, fx.id)}>
+                  <button type="button" class="slot-power" disabled={automated || busy} aria-label={automated ? '旁路由自动化控制' : bypassed ? '启用效果' : '旁路效果'}
+                    aria-pressed={!bypassed} onclick={() => void onAct(switchEffect(active.id, fx.id, bypassed))}>
                     <i class="slot-led" class:off={bypassed} aria-hidden="true"></i>
                   </button>
                   <button class="slot" type="button" onclick={() => onInspect(active, 'effects')}>
@@ -572,11 +558,11 @@
               {#each masterEffects.slice(0, 3) as fx (fx.id)}
                 {@const info = pluginInfo.find(item => item.track === 0 && item.slot === fx.id)}
                 {@const fxName = fx.type === 'builtin' ? builtinEffects[fx.effect] : info?.name ?? fx.path.split(/[\\/]/).at(-1)}
-                {@const bypassed = isEffectBypassed(masterMixAutomation, fx.id)}
+                {@const {bypassed, automated} = effectBypass(masterMixAutomation, fx.id, transport.tick)}
                 <div class="slot-wrap" class:bypassed>
-                  <button type="button" class="slot-power" disabled={busy || (fx.type === 'vst3' && !!info?.missing)}
-                    aria-label={bypassed ? '启用主输出效果' : '旁路主输出效果'} aria-pressed={!bypassed}
-                    onclick={() => toggleBypass(0, masterMixAutomation, fx.id)}>
+                  <button type="button" class="slot-power" disabled={automated || busy || (fx.type === 'vst3' && !!info?.missing)}
+                    aria-label={automated ? '旁路由自动化控制' : bypassed ? '启用主输出效果' : '旁路主输出效果'} aria-pressed={!bypassed}
+                    onclick={() => void onAct(switchEffect(0, fx.id, bypassed))}>
                     <i class="slot-led" class:warn={fx.type === 'vst3' && !!info?.missing} class:off={bypassed} aria-hidden="true"></i>
                   </button>
                   <button type="button" class="slot" title={fxName} onclick={() => showMasterChain = true}>

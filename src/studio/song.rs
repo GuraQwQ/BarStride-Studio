@@ -18,7 +18,7 @@ pub use super::time_map::TIMELINE_END;
 pub const PARAMETER_SCALE: u32 = 1_000_000;
 // 乐谱内容版本参与既有协作、候选和素材证据。磁盘封装升级不应使同一首作品失效。
 const SCHEMA: u32 = 11;
-const FILE_SCHEMA:u32=12;
+const FILE_SCHEMA:u32=13;
 
 #[repr(C)]
 #[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,6 +183,7 @@ pub enum BuiltinEffect {
     Chorus = 7,
     Limiter = 8,
     Saturation = 9,
+    DynamicEq = 10,
 }
 
 impl BuiltinEffect {
@@ -197,6 +198,7 @@ impl BuiltinEffect {
             Self::Chorus => "合唱",
             Self::Limiter => "限制器",
             Self::Saturation => "饱和",
+            Self::DynamicEq => "动态均衡",
         }
     }
 }
@@ -231,6 +233,7 @@ fn supports_effect_parameter(effects: &[TrackEffect], effect_id: Option<u32>, in
                 BuiltinEffect::Delay => 3,
                 BuiltinEffect::Chorus => 4,
                 BuiltinEffect::Limiter | BuiltinEffect::Saturation => 2,
+                BuiltinEffect::DynamicEq => 8,
             },
         }
     })
@@ -435,6 +438,42 @@ pub struct Clip {
     pub pattern: u32,
 }
 
+#[derive(schemars::JsonSchema, Clone, Debug, Default, Hash, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AudioTuning {
+    pub cents: i32,
+    pub preserve_formants: bool,
+    pub formant_cents: i32,
+    pub reverse: bool,
+    // 横坐标为原文件绝对帧。剪裁和拆分后保留两侧的点，边界处仍按原曲线插值。
+    pub curve: Arc<Vec<(u64, i32)>>,
+}
+
+impl AudioTuning {
+    pub(super) fn bypassed(&self) -> bool { self == &Self::default() }
+
+    pub(super) fn validate(&self, semitones: i32, source_frames: u64) -> Result<()> {
+        ensure((-24..=24).contains(&semitones) && (-99..=99).contains(&self.cents)
+            && (-2400..=2400).contains(&self.formant_cents), "移调和共振峰各限 ±24 半音，微调限 ±99 音分")?;
+        let total = semitones * 100 + self.cents;
+        ensure((-2400..=2400).contains(&total)
+            && self.curve.len() <= 4096
+            && self.curve.windows(2).all(|p| p[0].0 < p[1].0)
+            && self.curve.iter().all(|&(frame, delta)| frame <= source_frames
+                && (-2400-total..=2400-total).contains(&delta)),
+            "调音曲线最多 4096 个递增的源帧点，叠加后须在 ±24 半音内")
+    }
+
+    pub(super) fn describe(&self, semitones: i32) -> String {
+        let mut text = format!("{:+.2} 半音", semitones as f64 + self.cents as f64 / 100.);
+        if self.preserve_formants { text.push_str(" · 保留共振峰"); }
+        if self.formant_cents != 0 { text.push_str(&format!(" · 共振峰 {:+} 音分", self.formant_cents)); }
+        if self.reverse { text.push_str(" · 倒放"); }
+        if !self.curve.is_empty() { text.push_str(&format!(" · 调音 {} 点", self.curve.len())); }
+        text
+    }
+}
+
 #[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioClip {
     pub id: u32,
@@ -455,6 +494,10 @@ pub struct AudioClip {
     pub warp: Vec<(u64, u32)>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub semitones: i32,
+    #[serde(default, skip_serializing_if = "AudioTuning::bypassed")]
+    pub tuning: AudioTuning,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub gain_centidb: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -504,10 +547,23 @@ pub(super) fn frames_for_ticks(ticks: u32, frames: u64, length: u32) -> u64 {
 }
 
 impl AudioClip {
+    pub(super) fn unprocessed(&self) -> bool {
+        self.semitones == 0 && self.tuning.bypassed()
+    }
+
+    fn retain_frames(&mut self, length: u64) {
+        if self.tuning.reverse {
+            let delta = self.frames - length;
+            self.offset += delta;
+            for (frame, _) in &mut self.warp { *frame += delta; }
+        }
+        self.frames = length;
+    }
+
     pub(super) fn aligned_with(&self, other:&Self)->bool {
         let key=|c:&Self| (c.start,c.start_remainder,c.offset,c.frames,c.sample_rate,c.stretch_ticks,
             c.loop_phase_frames,c.warp_phase,c.semitones);
-        key(self)==key(other) && self.warp==other.warp
+        key(self)==key(other) && self.warp==other.warp && self.tuning==other.tuning
     }
 
     pub(super) fn validate_warp(&self) -> Result<()> {
@@ -647,7 +703,7 @@ impl AudioClip {
         if start != self.start {
             self.advance_start(start, first, timing);
         }
-        self.frames = last - first;
+        self.retain_frames(last - first);
         if self.stretch_ticks.is_some() { self.stretch_ticks = Some(end - start); }
         self.fit_fades(self.max_output_fade_ns(timing));
         Ok(())
@@ -676,17 +732,20 @@ impl AudioClip {
     }
 
     fn advance_start(&mut self, start: u32, frames: u64, timing: &TimeMap) {
+        if self.tuning.reverse {
+            for (frame, _) in &mut self.warp { *frame -= frames; }
+        }
         if let Some(length) = self.stretch_ticks {
             self.stretch_ticks = Some(length - (start - self.start));
             self.start_remainder = 0;
             self.start = start;
-            self.offset += frames;
+            if !self.tuning.reverse { self.offset += frames; }
             self.frames -= frames;
             return;
         }
         self.align_start_to_frame(start, frames, timing);
         self.start = start;
-        self.offset += frames;
+        if !self.tuning.reverse { self.offset += frames; }
         self.frames -= frames;
     }
 
@@ -700,7 +759,7 @@ impl AudioClip {
 
     pub(super) fn fit_timeline(&mut self, timing: &TimeMap) {
         let capacity = (self.units_until(timing.end_tick(), timing) / timing.frame_units()) as u64;
-        self.frames = self.frames.min(capacity);
+        self.retain_frames(self.frames.min(capacity));
         self.fit_output_fades();
     }
 }
@@ -1138,7 +1197,8 @@ pub enum Change {
         at: u32,
     },
     SetAudioClipGain { clip: u32, gain_centidb: i32 },
-    SetAudioStretch { clip: u32, ticks: u32, semitones: i32 },
+    SetAudioStretch { clip: u32, ticks: Option<u32>, semitones: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] tuning: Option<AudioTuning> },
     SetAudioWarp { clip: u32, markers: Vec<(u64, u32)> },
     SetAudioClipLoop { clip: u32, end: u32 },
     SetAudioClipFades {
@@ -1527,6 +1587,16 @@ impl Song {
         })
     }
 
+    pub(super) fn check_pitch_budget(&self, draft:&Self) -> Result<()> {
+        let mut points = 0usize;
+        for c in draft.tracks.iter().flat_map(|t| &t.audio_clips).filter(|c|!c.tuning.curve.is_empty()) {
+            if c.id < self.next_id && self.audio_clip(c.id).is_some_and(|(_,base)|
+                Arc::ptr_eq(&base.tuning.curve,&c.tuning.curve) || base.tuning.curve==c.tuning.curve) { continue; }
+            points = points.saturating_add(c.tuning.curve.len());
+        }
+        super::tool_contract::budget("audio_pitch_points",0,points,super::tool_contract::MAX_BATCH_ITEMS)
+    }
+
     pub(super) fn check_candidate_protection(&self, draft: &Self) -> Result<()> {
         // 所有候选共用同一条边界。锁定片段也保护其所在轨道的整轨发声设置。
         for a in &self.tracks{
@@ -1754,16 +1824,17 @@ impl Song {
         Ok(Arc::make_mut(&mut self.patterns[index]))
     }
 
-    pub(super) fn set_audio_stretch(&mut self, id: u32, beats: Option<f64>, semitones: i32) -> Result<()> {
-        ensure((-24..=24).contains(&semitones), "移调须在 ±24 半音内")?;
+    pub(super) fn set_audio_stretch(&mut self, id: u32, beats: Option<f64>, semitones: i32, tuning: Option<AudioTuning>) -> Result<()> {
         let end = self.timing().end_tick();
         let target = self.audio_clip_mut(id).ok_or("未找到音频片段")?;
+        tuning.as_ref().unwrap_or(&target.tuning).validate(semitones, target.source_frames)?;
         target.stretch_ticks = beats.map(|beats| {
             let ticks = (beats * f64::from(TICKS_PER_BEAT)).round();
             ensure(ticks.is_finite() && (1.0..=f64::from(end.saturating_sub(target.start))).contains(&ticks), "原始拍数超出工程范围")?;
             Ok::<_, Box<dyn std::error::Error>>(ticks as u32)
         }).transpose()?;
         target.semitones = semitones;
+        if let Some(tuning) = tuning { target.tuning = tuning; }
         if target.stretch_ticks.is_some() { target.start_remainder = 0; }
         Ok(())
     }
@@ -1959,7 +2030,7 @@ impl Song {
                 right.fit_fades(right.max_output_fade_ns(&timing));
                 let left = self.audio_clip_mut(clip).expect("音频片段已存在");
                 left.crop_warp(0, at - left.start);
-                left.frames = left_frames;
+                left.retain_frames(left_frames);
                 if left.stretch_ticks.is_some() { left.stretch_ticks = Some(at - left.start); }
                 left.fade_out_ms = FadeDuration::default();
                 left.fit_fades(left.max_output_fade_ns(&timing));
@@ -2011,8 +2082,10 @@ impl Song {
                 super::engine::Engine::validate_stretch(target, &timing)?;
                 Ok(Some(clip))
             }
-            Change::SetAudioStretch { clip, ticks, semitones } => {
-                self.set_audio_stretch(clip, Some(f64::from(ticks) / f64::from(TICKS_PER_BEAT)), semitones)?;
+            Change::SetAudioStretch { clip, ticks, semitones, tuning } => {
+                let current = self.audio_clip(clip).ok_or("未找到音频片段")?.1;
+                let beats = ticks.or(current.stretch_ticks).map(|n| f64::from(n) / f64::from(TICKS_PER_BEAT));
+                self.set_audio_stretch(clip, beats, semitones.unwrap_or(current.semitones), tuning)?;
                 Ok(Some(clip))
             }
             Change::SetAudioClipGain { clip, gain_centidb } => {
@@ -2824,7 +2897,8 @@ impl Song {
                         && clip.loop_phase_frames < clip.frames
                         && (clip.loop_ticks.is_some() || clip.loop_phase_frames == 0)
                         && (-10_000..=2_400).contains(&clip.gain_centidb)
-                        && (-24..=24).contains(&clip.semitones)
+                        && (clip.label.is_empty() || super::audio_index::valid_label(&clip.label))
+                        && clip.tuning.validate(clip.semitones, clip.source_frames).is_ok()
                         && clip.stretch_ticks.is_none_or(|ticks| ticks > 0)
                         && (clip.loop_ticks.is_some() || clip.stretch_ticks.is_some()
                             || u128::from(clip.fade_in_ms.0) + u128::from(clip.fade_out_ms.0)
@@ -2838,6 +2912,7 @@ impl Song {
                     "无效的音频素材引用或片段范围",
                 )?;
                 if !clip.warp.is_empty() {
+                    ensure(!clip.tuning.reverse, "请清空时间锚点或先渲染回轨再倒放")?;
                     clip.validate_warp()?;
                     super::engine::Engine::validate_stretch(clip, &self.timing())?;
                 }
@@ -2931,7 +3006,7 @@ impl TimingChange {
 
 pub(super) fn migrate_song(data: &mut serde_json::Value) -> Result<()> {
     migrate_snapshot_fields(data)?;
-    if matches!(data["schema"].as_u64(), Some(8..=10)) || data["schema"]==FILE_SCHEMA {
+    if matches!(data["schema"].as_u64(), Some(8..=10 | 12)) || data["schema"]==FILE_SCHEMA {
         // 新字段默认空，不根据旧轨名推断录音归属。
         data["schema"] = serde_json::json!(SCHEMA);
     }

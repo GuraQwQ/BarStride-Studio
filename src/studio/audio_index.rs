@@ -14,13 +14,13 @@ use super::{
     workbench::Workbench,
 };
 use crate::project::{Result, ensure, write_file};
-use pitch_estimate::{PitchDetector, YinDetector};
+use pitch_estimate::{McLeodDetector, PitchDetector, YinDetector};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, fs, path::Path};
 
-const VERSION: &str = "yin-onset-1";
+const VERSION: &str = "yin-onset-2";
 
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -32,10 +32,115 @@ pub struct Query {
     target_seconds: Option<f64>,
     max_semitones: Option<f64>,
     nominal_pitch: Option<u8>,
+    contour: Option<bool>,
+    curve_offset: Option<usize>,
+    phrase: Option<Vec<PhraseNote>>,
+    label: Option<String>,
     voiced: Option<bool>,
     feature: Option<String>,
     offset: Option<usize>,
     limit: Option<usize>,
+}
+
+
+// 歌词由制作者提供。按短时能量谷分配字界，连续发音允许传入人工边界。
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PhraseNote {
+    pub label: String,
+    pub pitch: Option<f64>,
+    pub start: u32,
+    pub length: u32,
+    pub from_frame: Option<u64>,
+}
+
+pub(super) fn valid_label(label: &str) -> bool {
+    !label.trim().is_empty() && label.chars().count() <= 48 && !label.chars().any(char::is_control)
+}
+
+fn phrase_plan(notes: &[PhraseNote], mono: &[f32], guide: &Value, clip: u32, sha: &str,
+    timing: &super::song::TimeMap) -> Result<Value> {
+    let from = guide["from"].as_u64().unwrap();
+    let rate = guide["sample_rate"].as_u64().unwrap() as u32;
+    let total = mono.len() as u64;
+    let hop = u64::from(rate)/100;
+    ensure((1..=64).contains(&notes.len()) && total >= notes.len() as u64*hop*4
+        && notes.iter().all(|n| valid_label(&n.label) && n.length>0
+            && n.start.checked_add(n.length).is_some_and(|t| t<=timing.end_tick())
+            && n.pitch.is_none_or(|x|(0.0..=127.).contains(&x)))
+        && notes.windows(2).all(|pair|pair[0].start+pair[0].length<=pair[1].start)
+        && notes[0].from_frame.is_none_or(|f|f==from),
+        "请按演唱顺序提供 1–64 个字或音素，每项至少 40 ms，目标音符不可重叠，首字从选区起点开始")?;
+    let energy: Vec<f32> = mono.chunks(hop as usize).map(|w|
+        (w.iter().map(|x|x*x).sum::<f32>()/w.len() as f32).sqrt()).collect();
+    let peak = energy.iter().copied().fold(0.0_f32,f32::max).max(0.001);
+    let mut edges = vec![from];
+    let mut weak = vec![false;notes.len()+1];
+    for (i,n) in notes.iter().enumerate().skip(1) {
+        let lo = *edges.last().unwrap()+4*hop;
+        let hi = from+total-4*hop*(notes.len()-i) as u64;
+        let frame = if let Some(f) = n.from_frame { f } else {
+            let center = from+total*i as u64/notes.len() as u64;
+            let width = total/notes.len() as u64/2;
+            let candidates = energy.iter().enumerate().filter_map(|(j,&amp)| {
+                let f = from+j as u64*hop;
+                let d = f.abs_diff(center);
+                if f<lo || f>hi || d>width { return None; }
+                let next = energy.get(j+1).copied().unwrap_or(amp);
+                let score = amp.max(next)/peak + 0.12*d as f32/width as f32;
+                Some((f,score))
+            });
+            let (f,score) = candidates.min_by(|a,b|a.1.total_cmp(&b.1)).ok_or("字界间距不够，请手动指定 from_frame")?;
+            weak[i] = score>0.16;
+            f
+        };
+        ensure(frame>=lo && frame<=hi,"字界须在源区间内递增，相邻间隔至少 40 ms")?;
+        edges.push(frame);
+    }
+    edges.push(from+total);
+    let contour = guide["points"].as_array().unwrap();
+    let mut operations = Vec::new();
+    let mut syllables = Vec::new();
+    for (i,n) in notes.iter().enumerate() {
+        let (lo,hi)=(edges[i],edges[i+1]);
+        let points: Vec<_> = contour.iter().filter_map(|p| {
+            let f=p[0].as_u64()?;
+            (lo<=f && f<hi && p[2].as_f64()?>=0.78).then_some((f,p[1].as_f64()?))
+        }).collect();
+        let mut pitch: Vec<_> = points.iter().map(|p|p.1).collect();
+        pitch.sort_unstable_by(f64::total_cmp);
+        let root = if pitch.len()>=3 { Some(pitch[pitch.len()/2]) } else { None };
+        let shift = n.pitch.zip(root).map(|(goal,mid)| ((goal-mid)*100.).round() as i32);
+        let slice = super::song::AudioClip { start:n.start, sample_rate:rate, offset:lo, frames:hi-lo,
+            source_frames:from+total, stretch_ticks:Some(n.length), ..Default::default() };
+        let reason = if super::engine::Engine::validate_stretch(&slice,timing).is_err() { Some("局部时长超出拉伸范围") }
+            else if n.pitch.is_some() && root.is_none() { Some("发声不足，请核对元音或取消该字的目标音高") }
+            else if shift.is_some_and(|s|s.abs()>2400) { Some("目标超出移调范围") } else { None };
+        let mut curve: Vec<(u64,i32)> = Vec::new();
+        if let (Some(base),Some(goal),Some(mid)) = (shift,n.pitch,root) {
+            // 保留无声辅音，避免把齿音和气声整体升调。偏离中值过大的帧不作跟踪。
+            if points[0].0>lo+3*hop { curve.push((lo,-base)); curve.push((points[0].0-hop,-base)); }
+            for &(f,p) in &points {
+                if (p-mid).abs()<=3. {
+                    let cents = ((goal-p)*100.).round() as i32;
+                    curve.push((f,cents.clamp(-2400,2400)-base));
+                }
+            }
+            if let Some(&(f,_))=curve.last() && hi>f+3*hop { curve.push((f+hop,-base)); }
+        }
+        syllables.push(json!({"label":n.label,"from_frame":lo,"to_frame":hi,
+            "voiced_start":points.first().map(|p|p.0),"voiced_end":points.last().map(|p|(p.0+hop).min(hi)),
+            "root":root,"review_boundary":weak[i]||weak[i+1],"issue":reason}));
+        if reason.is_none() {
+            let cents = shift.unwrap_or_default();
+            operations.push(json!({"kind":"place","clip":clip,"sha256":sha,"label":n.label,
+                "start":n.start,"length":n.length,"from_frame":lo,"to_frame":hi,
+                "semitones":cents/100,"tuning":{"cents":cents%100,"preserve_formants":shift.is_some(),"curve":curve},
+                "fade_in_ms":2,"fade_out_ms":3}));
+        }
+    }
+    Ok(json!({"method":"energy_valleys","syllables":syllables,
+        "operations":(operations.len()==notes.len()).then_some(operations)}))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -48,18 +153,82 @@ struct Segment {
     onset_strength: f64,
 }
 
-fn analyze(path: &Path, rate: u32, start: u64, end: u64) -> Result<Vec<Segment>> {
-    let hop = (rate / 100) as usize;
+fn read(path: &Path, rate: u32, start: u64, end: u64) -> Result<(Vec<f32>,f32)> {
     let mut mono = Vec::new();
-    reference_audio::read_mono_frames(path, start, end - start, |block, sr| {
+    let mut peak = 0_f32;
+    reference_audio::read_audio_frames(path, start, end - start, |block, sr, channels| {
         ensure(
             sr == rate && block.iter().all(|s| s.is_finite()),
             "采样率已变化或采样值无效",
         )?;
-        mono.extend_from_slice(block);
+        for frame in block.chunks_exact(channels) {
+            peak = frame.iter().fold(peak, |p, v| p.max(v.abs()));
+            mono.push(frame.iter().sum::<f32>() / channels as f32);
+        }
         Ok(())
     })?;
     ensure(mono.len() as u64 == end - start, "音频帧数已变化")?;
+    Ok((mono,peak))
+}
+
+// 以源帧为坐标，静音与低可信帧保留空音高，避免把气声强行量化到音阶。
+fn pitch_track(mono: &[f32], rate: u32, start: u64, peak: f32) -> Result<Value> {
+    let step = (rate / 12000).max(1) as usize;
+    let sr = (rate as f64 / step as f64).round() as usize;
+    let window = sr * 48 / 1000;
+    let input: Vec<_> = mono.chunks_exact(step)
+        .map(|block| block.iter().sum::<f32>() / step as f32).collect();
+    let mut detector = YinDetector::<f32>::new(window, window / 2)?.with_absolute_threshold(0.16);
+    // 短元音在 48 ms 窗内可能混入辅音，中心短窗的归一化相关作为第二证据。
+    let width = sr * 32 / 1000;
+    let mut short = McLeodDetector::<f32>::new(width, width / 2)?.with_clarity_threshold(0.72);
+    let mut points = Vec::new();
+    let mut voiced = Vec::new();
+    let mut audible = 0;
+    for offset in (0..=input.len().saturating_sub(window)).step_by(sr/100) {
+        let Some(samples) = input.get(offset..offset + window) else { break };
+        let rms = (samples.iter().map(|v| v*v).sum::<f32>()/window as f32).sqrt();
+        let pitch = if rms < 0.001 { None } else {
+            audible += 1;
+            let center = (window - width) / 2;
+            let fallback = short.detect(&samples[center..center+width], sr as u32)
+                .filter(|p| (65.0..=1250.0).contains(&p.frequency) && p.clarity >= 0.72);
+            let base = detector.detect(samples, sr as u32)
+                .filter(|p| (55.0..=1600.0).contains(&p.frequency) && p.clarity >= 0.75);
+            match (base, fallback) {
+                (Some(a), Some(b)) if b.clarity > a.clarity + 0.04 => Some(b),
+                (base, fallback) => base.or(fallback),
+            }
+        };
+        let frame = start + ((offset + window / 2) * step) as u64;
+        let midi = pitch.as_ref().map(|p| (6900. + 1200. * (p.frequency / 440.).log2()).round() / 100.);
+        let clarity = pitch.map_or(0., |p| (p.clarity * 100.).round() / 100.);
+        if let Some(p) = midi { voiced.push(p); }
+        points.push(json!([frame,midi,clarity]));
+    }
+    voiced.sort_unstable_by(f32::total_cmp);
+    let median = voiced.get(voiced.len()/2).copied();
+    let consistent = median.map_or(0, |root| voiced.iter().filter(|p| (**p-root).abs()<1.).count());
+    let confidence = consistent as f64 / audible.max(1) as f64;
+    let root = median.filter(|_| consistent >= 3 && confidence >= 0.35);
+    let end = start + mono.len() as u64;
+    let zeros = mono.windows(2).enumerate().filter(|(_,w)| (w[0]<0.) != (w[1]<0.))
+        .map(|(i,_)| start + i as u64 + 1).collect::<Vec<_>>();
+    let range = u64::from(rate) / 200;
+    let left = zeros.first().copied().filter(|f| f-start<=range).unwrap_or(start);
+    let right = zeros.last().copied().filter(|f| end-f<=range && *f>left).unwrap_or(end);
+    let peaks: Vec<_> = mono.chunks(mono.len().div_ceil(1200).max(1)).map(|x| {
+        let (lo,hi) = x.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo,hi),&v| (lo.min(v),hi.max(v)));
+        [(lo*32767.).round() as i32, (hi*32767.).round() as i32]
+    }).collect();
+    Ok(json!({"points":points, "peaks":peaks, "from":start, "to":end, "sample_rate":rate,
+        "root":root,"confidence":confidence,"zero_range":[left,right],
+        "normalization_db": (peak>0.).then(|| (-1.0-20.0*peak.log10()).clamp(-100.,24.))}))
+}
+
+fn analyze(path: &Path, rate: u32, start: u64, end: u64) -> Result<Vec<Segment>> {
+    let hop = (rate / 100) as usize;
+    let (mono,_) = read(path, rate, start, end)?;
     let env: Vec<_> = mono
         .chunks(hop)
         .map(|frame| {
@@ -67,6 +236,9 @@ fn analyze(path: &Path, rate: u32, start: u64, end: u64) -> Result<Vec<Segment>>
         })
         .collect();
     let mut hits = super::analysis::source_onsets(&env);
+    // 低音的短窗能量随相位周期波动，要求起音相对前窗至少上升 1 dB。
+    hits.retain(|&(i, _)| i == 0 || env[i] > env[i-1] * 10f64.powf(1./20.));
+    if let Some(first) = hits.first_mut().filter(|h| h.0 < 3) { first.0 = 0; }
     if hits.first().is_none_or(|h| h.0 > 0) {
         hits.insert(0, (0, 0.));
     }
@@ -133,6 +305,55 @@ fn analyze(path: &Path, rate: u32, start: u64, end: u64) -> Result<Vec<Segment>>
     Ok(segments)
 }
 
+impl Workbench {
+    pub(super) fn map_samples(&self, track:&super::song::Track) -> Result<Vec<super::song::Change>> {
+        ensure(!track.drum_pads.is_empty() && track.frozen.is_none(),"请先载入采样或解除冻结")?;
+        let mut pads = Vec::new();
+        for (&key,pad) in &track.drum_pads {
+            let (rate,frames) = self.sample_info(pad)?;
+            let mut settings = pad.settings.clone();
+            settings.validate(frames)?;
+            let root = if let Some(root) = settings.root { root } else {
+                let from = settings.start_frame;
+                let to = settings.end_frame.unwrap_or(frames).min(from+2*u64::from(rate));
+                let path = self.path.with_extension("barstride-audio").join(&pad.file);
+                let (mono,peak) = read(&path,rate,from,to)?;
+                let guide = pitch_track(&mono,rate,from,peak)?;
+                let mid = guide["root"].as_f64().filter(|p|(0.0..=127.).contains(p))
+                    .ok_or_else(||format!("采样键 {key} 起音不稳定，请先手动指定根音"))?;
+                let root = mid.round() as u8;
+                settings.root = Some(root);
+                settings.tune_cents += ((f64::from(root)-mid)*100.).round() as i32;
+                root
+            };
+            pads.push((key,root,frames,settings));
+        }
+        let mut changes = Vec::new();
+        for (key,root,frames,mut settings) in pads.iter().cloned() {
+            let mut low_key = 0;
+            let mut high_key = 127;
+            let mut alternate = false;
+            for (other,pitch,_,s) in &pads {
+                if *other==key || (s.low_velocity,s.high_velocity)!=(settings.low_velocity,settings.high_velocity) { continue; }
+                let mid = (root+pitch)/2;
+                if *pitch<root { low_key=low_key.max(mid+1); }
+                else if *pitch>root { high_key=high_key.min(mid); }
+                else { alternate=true; }
+            }
+            settings.chromatic=true;
+            settings.low_key=low_key;
+            settings.high_key=high_key;
+            settings.round_robin=u8::from(alternate);
+            settings.validate(frames)?;
+            if track.drum_pads[&key].settings!=settings {
+                changes.push(super::song::Change::ConfigureSample{track:track.id,key,frames,settings});
+            }
+        }
+        ensure(!changes.is_empty(),"当前采样已按根音映射")?;
+        Ok(changes)
+    }
+}
+
 impl Query {
     pub(super) fn search(&self, wb: &Workbench, song: &Song, cached_only: bool) -> Result<Value> {
         let limit = self.limit.unwrap_or(20);
@@ -150,14 +371,15 @@ impl Query {
                     .is_none_or(|f| matches!(f, "pitched" | "sustained" | "unpitched" | "silence")),
             "检索参数无效",
         )?;
+        ensure(self.label.as_deref().is_none_or(valid_label), "检索字词限 1–48 个字符")?;
         let ids = self.clips.clone().unwrap_or_else(|| {
             song.tracks
                 .iter()
-                .flat_map(|t| t.audio_clips.iter().map(|c| c.id))
+                .flat_map(|t| t.audio_clips.iter().filter(|c|self.label.as_ref().is_none_or(|q|c.label.contains(q))).map(|c| c.id))
                 .collect()
         });
         ensure(
-            (1..=512).contains(&ids.len())
+            (ids.len()<=512 && (!ids.is_empty() || self.label.is_some()))
                 && ids.iter().collect::<BTreeSet<_>>().len() == ids.len(),
             "请选择 1–512 个不同音频片段",
         )?;
@@ -174,10 +396,23 @@ impl Query {
         let mut cache_hits = 0;
         let mut cuts = Vec::new();
         let single = ids.len() == 1;
+        ensure(self.curve_offset.is_none() || single, "调音曲线分页限一个片段")?;
+        let mut curve_page = None;
+        let mut contour = None;
+        let mut phrase = None;
         let mut seconds = 0.;
         let mut frames = 0;
         for id in ids {
             let (track, c) = song.audio_clip(id).ok_or("未找到音频片段")?;
+            if self.label.as_ref().is_some_and(|q|!c.label.contains(q)) { continue; }
+            if let Some(offset)=self.curve_offset {
+                let curve = &c.tuning.curve;
+                ensure(offset<=curve.len(), "曲线分页起点超过点数")?;
+                let end = curve.len().min(offset+256);
+                curve_page = Some(json!({"offset":offset,"total":curve.len(),"points":&curve[offset..end],
+                    "next_offset":(end<curve.len()).then_some(end)}));
+                if self.contour!=Some(true) && self.phrase.is_none() { continue; }
+            }
             let sha = hash(song, &c.file)?;
             let lo = self.from_frame.unwrap_or(c.offset);
             let hi = self.to_frame.unwrap_or(c.offset + c.frames);
@@ -194,6 +429,16 @@ impl Query {
             let path = dir.join(&c.file);
             if verified.insert(&c.file) {
                 ensure(file_digest(&path)?.0 == sha, "音频素材已变化，请重新校验")?;
+            }
+            if self.contour == Some(true) || self.phrase.is_some() {
+                ensure(!cached_only && single && seconds <= 30.001, "音高曲线限单个片段的 30 秒源区间，脚本缓存查询不生成曲线")?;
+                let (mono,peak) = read(&path, c.sample_rate,lo,hi)?;
+                let guide = pitch_track(&mono,c.sample_rate,lo,peak)?;
+                if let Some(notes) = &self.phrase {
+                    ensure(c.warp.is_empty() && c.loop_ticks.is_none(), "请先渲染回轨再对齐歌词")?;
+                    phrase = Some(phrase_plan(notes,&mono,&guide,id,sha,&song.timing())?);
+                }
+                if self.contour == Some(true) { contour = Some(guide); }
             }
             let digest = Sha256::digest(format!("{VERSION}-{sha}-{lo}-{hi}-{}", c.sample_rate));
             let key = format!("index-{}.json", super::project_assets::hex(&digest));
@@ -247,9 +492,10 @@ impl Query {
                     note_name(m)
                 });
                 let mut row = serde_json::to_value(&part)?;
-                row.as_object_mut().unwrap().extend(json!({"clip":id,"track":track.id,"sha256":sha,"sample_rate":c.sample_rate,"duration_s":duration,
+                row.as_object_mut().unwrap().extend(json!({"clip":id,"label":c.label,"track":track.id,"sha256":sha,"sample_rate":c.sample_rate,"duration_s":duration,
                     "start_s":(part.from_frame-c.offset) as f64/c.sample_rate as f64,"end_s":(part.to_frame-c.offset) as f64/c.sample_rate as f64,
-                    "voiced":pitch.is_some(),"note":note,"pitch":pitch,"semitones":shift.map(|s|s.round() as i32),"stretch_ratio":ratio,
+                    "voiced":pitch.is_some(),"note":note,"pitch":pitch,"semitones":shift.map(|s|s.round() as i32),
+                    "tuning":shift.map(|s| json!({"cents":((s-s.round())*100.).round() as i32})),"stretch_ratio":ratio,
                     "nominal_delta":pitch.zip(self.nominal_pitch).map(|(p,key)|p-f64::from(key)),"locked":song.clip_agent_locked(id) || track.frozen.is_some()}).as_object().unwrap().clone());
                 matches.push((score, row));
             }
@@ -264,12 +510,60 @@ impl Query {
             .map(|m| m.1)
             .collect();
         let next = offset.saturating_add(rows.len());
-        Ok(
-            json!({"algorithm":VERSION,"cuts":cuts,"cache_hits":cache_hits,"total":total,"next_offset":(next<total).then_some(next),"matches":rows}),
-        )
+        let summary = contour.as_mut().map(|data| {
+            let points = data["points"].take();
+            let summary = json!({"root":data["root"],"confidence":data["confidence"],"zero_range":data["zero_range"]});
+            (points,summary)
+        });
+        Ok(json!({"algorithm":VERSION,"curve_page":curve_page,"phrase":phrase,"contour":summary.as_ref().map(|pair|&pair.0),
+            "region":summary.as_ref().map(|pair|&pair.1), "cuts":cuts,"cache_hits":cache_hits,
+            "total":total,"next_offset":(next<total).then_some(next),"matches":rows}))
     }
 }
+pub struct VoiceSource {
+    clip: Option<u32>,
+    timing: super::song::TimeMap,
+    verify: Option<(std::path::PathBuf,String)>,
+    skip: u64,
+    path: std::path::PathBuf,
+    rate: u32,
+    start: u64,
+    end: u64,
+}
+
+impl VoiceSource {
+    pub fn analyze(self, phrase: Option<Vec<PhraseNote>>) -> Result<Value> {
+        if let Some((path,sha)) = &self.verify {
+            ensure(file_digest(path)?.0 == *sha, "音频素材已变化，请重新校验")?;
+        }
+        let (mono,peak) = read(&self.path, self.rate, self.skip+self.start, self.skip+self.end)?;
+        let mut guide = pitch_track(&mono, self.rate, self.start,peak)?;
+        if let Some(notes)=phrase {
+            let (_,sha)=self.verify.ok_or("请选择原声片段")?;
+            guide["phrase"]=phrase_plan(&notes,&mono,&guide,self.clip.ok_or("请选择原声片段")?,&sha,&self.timing)?;
+        }
+        Ok(guide)
+    }
+}
+
 impl super::session::StudioSession {
+    pub fn voice_source(&self, clip: Option<u32>, pad: Option<(u32,u8)>, from: u64, to: u64, rendered: bool) -> Result<VoiceSource> {
+        let wb = &self.workbench;
+        let source = match (clip,pad) {
+            (Some(id),None) => wb.project.audio_clip(id).ok_or("未找到音频片段")?.1.clone(),
+            (None,Some((track,key))) if !rendered => wb.pad_audio(track,key)?,
+            _ => return Err("请选择单个音频片段或已载入的采样".into()),
+        };
+        let path = wb.path.with_extension("barstride-audio").join(&source.file);
+        let verify = if clip.is_some() { Some((path.clone(),hash(&wb.project,&source.file)?.to_owned())) } else { None };
+        let cached = if rendered { wb.engine.prepared_audio(&wb.project,&source)? } else { None };
+        let (start,limit,skip,path) = if let Some((frames,skip,path,_)) = cached { (0,frames,skip,path) }
+            else if pad.is_some() { (0,source.source_frames,0,path) }
+            else { (source.offset,source.offset+source.frames,0,path) };
+        ensure(from >= start && from < to && to <= limit && to-from <= u64::from(source.sample_rate)*30, "请在素材内选择不超过 30 秒的区间")?;
+        Ok(VoiceSource { clip:clip.filter(|_|!rendered && source.warp.is_empty() && source.loop_ticks.is_none()), timing:wb.project.timing(), path, verify, skip, rate:source.sample_rate, start:from, end:to })
+    }
+
     pub fn search_audio(&self, query: Query) -> Result<Value> {
         query.search(&self.workbench, &self.workbench.project, false)
     }

@@ -4,9 +4,10 @@
   import ProjectMark from './ui/ProjectMark.svelte';
 
   type Target = { path: string; create: boolean };
-  let { project, busy, onSwitch, onOpenSettings }: {
+  let { project, busy, onSwitch, onOpenSettings, onVideo }: {
     project?: Snapshot['project']; busy: boolean;
     onSwitch: (path: string, create: boolean, saveChanges?: boolean) => Promise<void>;
+    onVideo?: () => void;
     onOpenSettings?: () => void;
   } = $props();
   let dialog: HTMLDialogElement;
@@ -100,6 +101,9 @@
     <div class="project-actions">
       <button disabled={working} onclick={() => void choose(true)}>新建工程</button>
       <button disabled={working} onclick={() => void choose(false)}>打开工程</button>
+      {#if onVideo}
+        <button type="button" disabled={working} onclick={() => { dialog.close(); onVideo(); }}>打开参考视频</button>
+      {/if}
       {#if onOpenSettings}
         <button type="button" class="settings-entry" disabled={working} onclick={() => { dialog.close(); onOpenSettings(); }}>
           工程设置…

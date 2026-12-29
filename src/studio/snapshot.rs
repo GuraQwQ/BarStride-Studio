@@ -459,10 +459,10 @@ fn track_views(song: &Song, peaks: &[TrackPeak], mut table: Option<&mut DesktopP
         clips.extend(track.audio_clips.iter().map(|clip| json!({
             "id": clip.id, "start": clip.start, "length": clip.length(&timing), "notes": [], "midiControls": [],
             "sharedPattern": false, "agentLocked": song.clip_agent_locked(clip.id),
-            "audio": { "file": clip.file, "sampleRate": clip.sample_rate, "offset": if clip.stretch_ticks.is_some() || clip.semitones != 0 || clip.loop_ticks.is_some() { 0 } else { clip.offset },
+            "audio": { "file": clip.file, "label":clip.label, "sampleRate": clip.sample_rate, "offset": if clip.stretch_ticks.is_some() || !clip.unprocessed() || clip.loop_ticks.is_some() { 0 } else { clip.offset },
                 "sourceOffset":clip.offset, "sourceLength":clip.frames, "warp":clip.warp,"warpPhase":clip.warp_phase.unwrap_or_default(),
                 "frames": clip.output_frames(&timing), "stretchBeats": clip.stretch_ticks.map(|ticks| f64::from(ticks) / 960.0),
-                "semitones": clip.semitones, "sourceBpm": clip.source_bpm_milli.map(|bpm| f64::from(bpm) / 1000.0),
+                "semitones": clip.semitones, "tuning": clip.tuning, "processed": !clip.unprocessed(), "sourceBpm": clip.source_bpm_milli.map(|bpm| f64::from(bpm) / 1000.0),
                 "clockStart": clip.clock_start(&timing).to_string(), "clockEnd": clip.clock_end(&timing).to_string(),
                 "clockHz": (timing.frame_units() * i128::from(clip.sample_rate)).to_string(),
                 "startShiftTicks": clip.start_tick() - f64::from(clip.start),

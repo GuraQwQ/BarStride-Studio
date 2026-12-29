@@ -523,7 +523,7 @@ impl CandidateGroup {
             .filter_map(|change| match change {
                 Change::AddTrack => Some("新增 MIDI 轨道".into()),
                 Change::AddAudioTrack => Some("新增音频轨道".into()),
-                Change::AddAudioClip {track,clip} => Some(format!("源 #{} · 帧 {}–{} → 轨道 #{} · {} tick · {:+} 半音 · {:+.2} dB",clip.id,clip.offset,clip.offset+clip.frames,track,clip.start,clip.semitones,clip.gain_centidb as f64/100.)),
+                Change::AddAudioClip {track,clip} => Some(format!("{}源 #{} · 帧 {}–{} → 轨道 #{} · {} tick · {} · {:+.2} dB",if clip.label.is_empty(){String::new()}else{format!("{} · ",clip.label)},clip.id,clip.offset,clip.offset+clip.frames,track,clip.start,clip.tuning.describe(clip.semitones),clip.gain_centidb as f64/100.)),
                 Change::SplitAudioClip {clip,at} => Some(format!("音频 #{clip} · 在 {at} tick 拆分")),
                 Change::SetAudioClipGain {clip,gain_centidb} => Some(format!("音频 #{clip} · 增益 {:+.2} dB",*gain_centidb as f64/100.)),
                 Change::SetAudioClipFades {clip,fade_in_ms,fade_out_ms} => Some(format!("音频 #{clip} · 淡入 {:.2} ms · 淡出 {:.2} ms", f64::from(*fade_in_ms),f64::from(*fade_out_ms))),
@@ -537,7 +537,17 @@ impl CandidateGroup {
                 Change::RemoveEffect { track, effect_id } => Some(format!("轨道 #{track} 移除效果器 #{effect_id}")),
                 Change::SetTrack { name, .. } => Some(format!("设置轨道名称 {name}")),
                 Change::SetAudioWarp { clip, markers } => Some(format!("音频 #{clip} · 局部对拍 · {} 个锚点", markers.len())),
-                Change::SetAudioStretch { clip, ticks, semitones } => Some(format!("音频片段 #{clip} · 跟速至 {ticks} tick · 移调 {semitones} 半音")),
+                Change::SetAudioStretch { clip, ticks, semitones, tuning } => {
+                    let mut desc = format!("音频片段 #{clip}");
+                    if let Some(n) = ticks { desc.push_str(&format!(" · 跟速至 {n} tick")); }
+                    match (semitones, tuning) {
+                        (Some(s), Some(t)) => desc.push_str(&format!(" · 移调 {}", t.describe(*s))),
+                        (Some(s), None) => desc.push_str(&format!(" · 粗调 {s:+} 半音 · 保留原调音")),
+                        (None, Some(t)) => desc.push_str(&format!(" · 保留粗调 · 微调 {}", t.describe(0))),
+                        _ => desc.push_str(" · 保留原调音"),
+                    }
+                    Some(desc)
+                },
                 Change::SetMemory { memory, .. } => memory.last().map(|text| format!("工程偏好 · {text}")),
                 Change::DeleteTrack { track } => {
                     let mut detail = format!("移除轨道 #{track}");
@@ -591,7 +601,15 @@ impl CandidateGroup {
                     f64::from(value.value) / f64::from(super::song::PARAMETER_SCALE)
                 )),
                 Change::LoadPads {pads,..} => Some(format!("个人音色 · 替换 {} 个采样键区",pads.len())),
-                Change::ConfigureSample {key,settings,..} => Some(format!("采样键 {key} · 起音 {} ms · 衰减 {} ms · 保持 {}% · 释放 {} ms · {} 音分",settings.attack_ms,settings.decay_ms,settings.sustain,settings.release_ms,settings.tune_cents)),
+                Change::ConfigureSample {key,settings:s,..} => {
+                    use super::drum_pads::SampleMode;
+                    let mode = match s.mode { SampleMode::OneShot=>"单次", SampleMode::Gate=>"门控", SampleMode::Loop=>"循环" };
+                    let keys = if s.chromatic { format!("{}–{}",s.low_key,s.high_key) } else { key.to_string() };
+                    Some(format!("采样键 {key} · {mode}{} · 键区 {keys} · 根音 {} · 力度 {}–{} · 轮替 {} · 淡化 {} 帧 · {:+.2} dB · 声像 {} · {} 音分 · 随机 {} 音分 / {:.2} dB · 复音 {} · 互斥 {} · 起音 {} ms · 衰减 {} ms · 保持 {}% · 释放 {} ms",
+                        if s.reverse {"倒放"} else {""},s.root.unwrap_or(*key),s.low_velocity,s.high_velocity,s.round_robin,s.loop_crossfade_frames,
+                        f64::from(s.gain_centidb)/100.,s.pan,s.tune_cents,s.random_cents,f64::from(s.random_centidb)/100.,s.polyphony,s.choke,
+                        s.attack_ms,s.decay_ms,s.sustain,s.release_ms))
+                }
                 Change::SetTrackInstrument { builtin, preset, .. } => Some(format!("音色 → {}", super::instrument::name(*builtin, *preset))),
                 Change::Plugin { patch: Some((name,_)), .. } => Some(format!("音色 → {name}")),
                 Change::Plugin { instrument: true, path: Some(path), .. } => Some(format!("音色 → {}", std::path::Path::new(path).file_stem().unwrap_or_default().to_string_lossy())),
@@ -1211,6 +1229,17 @@ impl Workbench {
                 }
                 if let Some(GroupDependency::Project(before)) = &group.dependency {
                     for change in &group.changes {
+                        if let Change::LoadPads {pads,..}=change {
+                            for (_,pad) in pads {
+                                let Some(expected)=&pad.source_digest else { continue };
+                                if !pad.is_valid() { return Err("个人采样映射无效".into()); }
+                                let actual=audio_hashes.entry(pad.file.clone()).or_insert_with(||
+                                    super::project_assets::file_digest(&self.path.with_extension("barstride-audio").join(&pad.file))
+                                        .map(|p|p.0).map_err(|e|e.to_string())
+                                );
+                                if actual.as_deref()!=Ok(expected.as_str()) { return Err("个人采样内容已变化".into()); }
+                            }
+                        }
                         for id in audio_sources(change).into_iter().flatten() {
                             let Some((_, clip))=before.audio_clip(id) else {continue};
                             let expected=super::audio_plan::hash(before,&clip.file).map_err(|e|e.to_string())?;
@@ -1254,7 +1283,7 @@ impl Workbench {
         song.invalidate_freezes(&self.project);
         let preview = match error {
             Some(error) => Err(error.clone().into()),
-            None => song.validate().and_then(|_|self.project.check_candidate_protection(&song)).map(|_| song),
+            None => song.validate().and_then(|_|self.project.check_pitch_budget(&song)).and_then(|_|self.project.check_candidate_protection(&song)).map(|_| song),
         };
         (statuses, preview)
     }

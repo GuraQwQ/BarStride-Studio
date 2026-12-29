@@ -48,3 +48,9 @@ Use the personal sound library to audition, search and favorite saved sounds. Fo
 On an unfrozen custom drum track, assign an original WAV of at most 10 seconds and 16 MiB to MIDI 36–51. Set its playback range in source frames, with the end excluded. Configure root, key and velocity ranges, envelope, choke or loop. Overlapping ranges can layer voices. Use `slice_sample` to map equal or transient-based slices onto consecutive empty pads. The source WAV stays intact.
 
 Inspect `list_instruments` and `list_surge_patches` to discover usable IDs on this machine. Never assume a preset exists solely because another system had it installed. Read the [asset and license notices](../packaging/windows/THIRD-PARTY-NOTICES.md).
+
+## Mapping recorded samples
+
+In the source build, use **Map samples by root** in the custom pad rack. Set a root manually for noisy or unpitched samples. For other pads the mapper checks the first two seconds of the trimmed source and corrects the tuning in cents. One edit assigns key ranges within each matching velocity layer and rotates pads with the same root. Undo restores the previous mapping. Manual sample settings specify the loop crossfade in source frames. Leave random pitch and level at zero for repeatable comparisons. Confirm a personal preset separately before reusing a sample bank in another project.
+
+Projects saved with these controls use format 13. Back up a format 12 project before opening it in a newer build.

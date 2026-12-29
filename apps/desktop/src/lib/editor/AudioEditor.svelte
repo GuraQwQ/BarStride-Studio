@@ -4,6 +4,7 @@
   import { beatPosition, millisecondsAt, tickAtMilliseconds, type AudioWaveform, type NoteCorrection, type Snapshot, type Clip, type StudioAction, type Timeline } from '../studio';
   import { untrack } from 'svelte';
   import ClipWaveform from './ClipWaveform.svelte';
+  import VoiceEditor from './VoiceEditor.svelte';
 
   let { picked, clip, analysis, revision, reviewing, timeline, tick, busy, fadeInMs = $bindable(), fadeOutMs = $bindable(), onAct }: {
     analysis:Snapshot['longAnalysis'];
@@ -103,13 +104,14 @@
   }
   const reasons = {voice:'声部歧义', drum_overlap:'鼓声重叠', confidence:'低置信度'};
   let markAttacks = $state(true);
+  let pitchOpen = $state(false);
   const audio = $derived(clip.audio!);
-  const raw=$derived(audio.stretchBeats==null && !audio.loopEnd && !audio.semitones);
+  const raw=$derived(audio.stretchBeats==null && !audio.loopEnd && !audio.processed);
   const duration = $derived(audio.frames * 1000 / audio.sampleRate);
   const limit = $derived(Math.floor(duration));
   const origin = $derived(millisecondsAt(Math.max(0, clip.start + audio.startShiftTicks), timeline));
   const key = $derived([clip.id, clip.start, clip.length, audio.file, audio.offset, audio.frames,
-    audio.stretchBeats, audio.semitones, audio.loopEnd, audio.warpPhase, JSON.stringify(audio.warp), audio.sourceOffset, audio.sourceLength,
+    audio.stretchBeats, audio.semitones, JSON.stringify(audio.tuning), audio.loopEnd, audio.warpPhase, JSON.stringify(audio.warp), audio.sourceOffset, audio.sourceLength,
     audio.stretchBeats == null ? '' : JSON.stringify([timeline.microsPerQuarter ?? timeline.bpmTenths, timeline.timingPoints])].join(':'));
   const leftFade = $derived(Math.min(duration, Math.max(0, fadeInMs ?? 0)));
   const rightFade = $derived(Math.min(duration, Math.max(0, fadeOutMs ?? 0)));
@@ -137,14 +139,15 @@
   // 使用已缓存的峰值概览标注可能的起音，仅作目视定位，不自动切片。
   const attacks = $derived.by(() => {
     if (!wave || !markAttacks) return [];
+    const offset = audio.offset + (wave.spanOffset??0);
     const { peaks, framesPerPeak: step } = wave;
     const positions: number[] = [];
     let envelope = 0;
     let previous = -100;
     const decay = Math.exp(-step / (audio.sampleRate * 0.045));
-    for (let bin = Math.floor(audio.offset / step); bin < Math.min(peaks.length / 2, (audio.offset + audio.frames) / step); bin++) {
+    for (let bin = Math.floor(offset / step); bin < Math.min(peaks.length / 2, (offset + audio.frames) / step); bin++) {
       const level = Math.max(Math.abs(peaks[bin * 2]), Math.abs(peaks[bin * 2 + 1]));
-      const frame = bin * step - audio.offset;
+      const frame = bin * step - offset;
       const ms = frame * 1000 / audio.sampleRate;
       if (ms > 0 && ms - previous > Math.max(65, duration / 90) && level > 0.055 && level > envelope * 1.8) {
         positions.push(at(ms));
@@ -209,6 +212,8 @@
   <button type="button" disabled={!changed || busy || dirty} onclick={() => onAct({kind:'trim_audio_clip', clip:clip.id, start, end})}>保留选区</button>
   <label>选区 dB<input type="number" min="-100" max="24" step="0.1" bind:value={gain}/></label>
   <button disabled={busy || dirty || !Number.isFinite(gain)} onclick={() => onAct({kind:'arrange',edit:{op:'region_gain',clip:clip.id,start,end,gain_db:gain}})}>应用增益</button>
+  <button disabled={busy || dirty} onclick={() => onAct({kind:'arrange',edit:{op:'region_gain', clip:clip.id,start,end,gain_db:-100}})}>选区静音</button>
+  <button disabled={busy || dirty || Math.max(3,audio.fadeInMs)+Math.max(3,audio.fadeOutMs)>duration} onclick={()=>onAct({kind:'set_audio_clip_fades',clip:clip.id,fade_in_ms:Math.max(3,audio.fadeInMs),fade_out_ms:Math.max(3,audio.fadeOutMs)})}>边缘去爆音</button>
   <button disabled={busy || dirty || !attacks.length} onclick={() => {
     const offsets = attacks.map(x => Math.round(x * clip.length / 100)).filter(x => x > 0 && x < clip.length);
     const cut = offsets.reduce((a,b) => Math.abs(b-cursor)<Math.abs(a-cursor) ? b : a, offsets[0]);
@@ -241,6 +246,9 @@
   <input class="handle trim" type="range" aria-label="裁切终点" min="0" max={clip.length} disabled={busy} value={last}
     oninput={e => { selectedSegment = undefined; last = Math.max(first + 1, e.currentTarget.valueAsNumber); e.currentTarget.valueAsNumber = last; }} />
 </div>
+{#key key}
+  <VoiceEditor bind:open={pitchOpen} {clip} {audio} {busy} {onAct} {start} {end} {timeline}/>
+{/key}
 {#if raw}
   <details>
     <summary>长曲分析与音符核对</summary>

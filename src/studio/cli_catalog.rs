@@ -201,7 +201,7 @@ fn blocked(command: &str, state: &Value) -> Option<&'static str> {
         "dispatch.redo" if state["can_redo"] == false => Some("no_redo"),
         "propose_batch" | "dispatch.propose_batch" => {
             if state["batch_used"]["groups"].as_u64().unwrap_or(0)
-                >= state["group_limits"]["candidate"].as_u64().unwrap_or(64)
+                >= state["group_limits"]["candidate"].as_u64().unwrap_or(128)
             {
                 Some("candidate_full")
             } else if state["busy"] == true {
@@ -275,7 +275,7 @@ fn contract(name: &str, access: &str) -> Value {
         "inspect_clip" => vec!["clip","source", "start", "end", "context_id"],
         "inspect_candidate" => vec!["target", "variant", "projectable", "groups", "context_id"],
         "dispatch.separate_audio" | "dispatch.cancel_separation" => vec!["separation","revision"],
-        "search_audio" => vec!["matches","cuts","cache_hits","total","next_offset","algorithm","context_id"],
+        "search_audio" => vec!["matches","phrase","curve_page","contour","region","cuts","cache_hits","total","next_offset","algorithm","context_id"],
         "match_timbre" => vec!["phrase","render_budget","coverage","matches","personal","optimization","cache_hits","skipped","context_id"],
         "compare_transcription" => vec!["summary","voices","bars","repair_windows","local_recheck","reference_reused","render_budget","retest","context_id"],
         "analyze_transcription" => vec!["source","algorithm","context_id"],
@@ -359,7 +359,7 @@ pub fn describe(mut state: Value, command: Option<&str>) -> Result<Value> {
     state["limits"] = json!({"music_script":crate::studio::session::script::limits(),"audio_format":"wav", "seconds_including_preroll":30,
         "measure_render":{"sample_rate":48000,"channels":2,"standalone":true,"lead_path_max_seconds":30},
         "transcription":{"seconds":180,"stem":"HTDemucs 6s","backend":["dsp","basic_pitch","dsp_long"],"long_seconds":1800,"blocks_per_call":6,"models_query":"analyze_transcription","page_limit":256,"timbre_seconds":12,"verify_any_midi":"compare_transcription"},
-        "audio_attachments_per_turn":2, "compare_render":{"ab":2,"with_repeats":4},
+        "tool_calls_per_turn":crate::studio::tool_contract::TOOL_CALLS, "audio_attachments_per_turn":crate::studio::tool_contract::AUDIO_EXCERPTS, "review_pairs_per_turn":3, "compare_render":{"ab":2,"with_repeats":4},
         "batch_groups":limits.batch, "candidate_groups":limits.candidate,"jsonl_bytes":MAX_LINE,"batch_bytes":MAX_BATCH_BYTES,"batch_items":MAX_BATCH_ITEMS,
         "inspect_assets":{"limit":128},"inspect_song":{"track_limit":16,"clip_limit_per_track":32},
         "inspect_plugin_parameters":{"limit":32}, "inspect_clip":{"window":"[start,end)","unit":"clip_ticks","limit":128}});
@@ -385,8 +385,8 @@ pub fn describe(mut state: Value, command: Option<&str>) -> Result<Value> {
             }
         }
         if let Some(props) = schema.pointer_mut("/definitions/GroupLimits/properties") {
-            props["batch"]["enum"] = json!([12, 16, 20, 24]);
-            props["candidate"]["enum"] = json!([64, 76, 88, 100]);
+            props["batch"]["enum"] = json!(crate::studio::tool_contract::BATCH_LEVELS);
+            props["candidate"]["enum"] = json!(crate::studio::tool_contract::CANDIDATE_LEVELS);
         }
         state["command"] = json!(name);
         state["access"] = json!(access(name));

@@ -4,7 +4,7 @@
   import { hint } from '../ui/hint.svelte';
   import SampleEditor from './SampleEditor.svelte';
 
-  let { track, busy, onAct }: { track: Track; busy: boolean; onAct: (action: StudioAction) => Promise<boolean> } = $props();
+  let { track, busy, playing, onAct }: { track: Track; busy: boolean; playing:boolean; onAct: (action: StudioAction) => Promise<boolean> } = $props();
   let problem = $state('');
   let choosing = $state(false);
   let over = $state<number>();
@@ -66,9 +66,17 @@
   async function select(key: number, loaded: boolean) {
     selected = key;
     if (!loaded) return choose(key);
-    pulsePad(key);
+    const pad = track.drumPads[key];
     const id = track.id;
-    if (await onAct({ kind: 'preview_note', track: id, pitch: key, velocity: 100 })) {
+    if (pad.settings.chromatic) {
+      if (playing) return;
+      pulsePad(key);
+      await onAct({kind:'preview_slice',track:id,key,from:pad.settings.start_frame,to:pad.settings.end_frame??pad.frames});
+      return;
+    }
+    pulsePad(key);
+    const velocity = Math.max(pad.settings.low_velocity, Math.min(100,pad.settings.high_velocity));
+    if (await onAct({ kind: 'preview_note', track: id, pitch: key, velocity })) {
       if (track.drumPads[key]?.settings.mode !== 'one_shot') {
         await new Promise(resolve => setTimeout(resolve, 550));
       }
@@ -79,16 +87,21 @@
 
 <fieldset class="pads">
   <legend>自定义鼓垫</legend>
+  {#if Object.keys(track.drumPads).length}
+    <button type="button" disabled={busy || choosing || !!track.frozen}
+      use:hint={{title:'按根音映射采样',detail:'检测未指定根音的采样，按力度层重排键区，同音轮替。可整体撤销。'}}
+      onclick={()=>void onAct({kind:'arrange',edit:{op:'map_samples',track:track.id}})}>按根音映射采样</button>
+  {/if}
   <div class="grid">
     {#each (track.instrumentProfile?.drumMap ?? []) as [key, label] (key)}
       {@const sample = track.drumPads?.[key]}
       <button type="button" aria-pressed={selected === key} class:empty={!sample} class:loaded={Boolean(sample)} class:over={over === key} class:hit={hit === key} disabled={busy || choosing || track.frozen}
         ondragover={(event) => drag(event, key)} ondragleave={() => { if (over === key) over = undefined; }}
         ondrop={(event) => drop(event, key)} onclick={() => void select(key, !!sample)}
-        aria-label={sample ? `${label} MIDI ${key} 试听 ${sample.name}` : `${label} MIDI ${key} 选择 WAV`}
+        aria-label={sample?.settings.chromatic ? `采样槽 ${key} · ${playing ? "选择" : "试听原声"} ${sample.name}` : sample ? `${label} MIDI ${key} 试听 ${sample.name}` : `${label} MIDI ${key} 选择 WAV`}
         use:hint={{
           title: sample ? `${label} · ${sample.name}` : `${label} · 空鼓垫`,
-          detail: sample ? `MIDI 键号 ${key} · 点击试听采样，拖入新 WAV 可替换` : `MIDI 键号 ${key} · 点击选择或直接拖入 WAV 音频加载鼓垫`,
+          detail: sample?.settings.chromatic ? `键区 ${sample.settings.low_key}–${sample.settings.high_key} · ${playing ? "播放中只选择鼓垫" : "点击独听这份原声"}` : sample ? `MIDI 键号 ${key} · 点击试听采样，拖入新 WAV 可替换` : `MIDI 键号 ${key} · 点击选择或直接拖入 WAV 音频加载鼓垫`,
           badge: `K${key}`,
         }}>
         <span class="pad-key mono">{key}</span>

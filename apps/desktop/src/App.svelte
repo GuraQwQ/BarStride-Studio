@@ -19,6 +19,7 @@
   import type { SettingsTab } from './lib/AppSettings.svelte';
   import ExportControl from './lib/ExportControl.svelte';
   import ProjectPicker from './lib/ProjectPicker.svelte';
+  import VideoReference from './lib/editor/VideoReference.svelte';
   import ProjectSettings from './lib/ProjectSettings.svelte';
   import SplitHandle from './lib/SplitHandle.svelte';
   import Icon from './lib/ui/Icon.svelte';
@@ -115,6 +116,7 @@
   let channelBank = $state<{density:'compact'|'normal'|'expanded'; first:number|null; offset:number; track:number|null}>({density:initialPreferences.mixerDensity,first:null,offset:0,track:null});
   let arrangementCamera = $state({width:66, fit:false, left:0, top:0});
   let arrangement = $state<Arrangement>();
+  let videoReference = $state<VideoReference>();
   let rollEditor = $state<PianoRoll>();
   let exportControl = $state<ExportControl>();
   let snapshot = $state.raw<Snapshot | null>(null);
@@ -1351,6 +1353,7 @@
       { id: 'play-toggle', group: '工作区与走带', label: transport.playing || playingAudition ? '停止播放' : '开始播放', shortcut: keys.play, keywords: 'play stop 播放 停止', disabled: busy || (!transport.playing && !playingAudition && !canPlay()), run: () => { void act({ kind: transport.playing || playingAudition ? 'stop' : 'play' }); } },
       { id: 'loop-toggle', group: '工作区与走带', label: activeLoop ? '关闭循环' : '开启循环', shortcut: keys.loop, keywords: 'loop 循环', disabled: busy || (!current.project.end && !candidate), run: () => { toggleLoop(); } },
       { id: 'save', group: '工作区与走带', label: '保存工程', shortcut: keys.save, keywords: 'save 保存', disabled: busy || !!snapshot?.saving, run: () => { void act({ kind: 'start_save' }); } },
+      { id:'reference-video', group:'工作区与走带', label:'打开参考视频', keywords:'video 视频 帧 对齐', run:()=>videoReference?.choose() },
       { id: 'project-settings', group: '工作区与走带', label: '打开工程设置（速度 / 拍号 / 段落 / 素材）', keywords: 'project settings bpm tempo 速度 拍号 工程设置 历史 素材', run: () => { projectSettings?.show(); } },
       { id: 'presets', group: '应用', label: '个人音色库', keywords: '音色 预设 收藏 presets', run: () => personalPresets?.show() },
       { id: 'resources', group: '应用', label: '资源下载', keywords: '音色库 扩展包 Surge XT 采样 下载 安装', run: () => openAppSettings('resources') },
@@ -1406,13 +1409,20 @@
 {/snippet}
 {#snippet pendingReview()}{@render review(true)}{/snippet}
 
+{#if snapshot}
+  {#key snapshot.project.path}
+    <VideoReference bind:this={videoReference} {timeline} tracks={candidateMix ? candidate?.previewTracks ?? [] : projectTracks} active={activeClip?.audio?activeClip.id:undefined}
+      tick={transport.tick} playing={transport.playing} busy={busy||recording}
+      seek={tick=>{if(snapshot && tick<=snapshot.project.timelineEnd)void act({kind:'seek',tick})}}/>
+  {/key}
+{/if}
 <div class="desktop-shell" class:previewing={candidateMix}>
   <header class="topbar">
     <div class="wordmark">
       <BrandMark size={20} />
       <span>BarStride Studio</span>
     </div>
-    <ProjectPicker project={snapshot?.project} busy={busy || projectSwitching || !!snapshot?.saving} onSwitch={switchProject}
+    <ProjectPicker onVideo={snapshot ? ()=>videoReference?.choose() : undefined} project={snapshot?.project} busy={busy || projectSwitching || !!snapshot?.saving} onSwitch={switchProject}
       onOpenSettings={snapshot ? () => projectSettings?.show() : undefined} />
     <nav class="switcher" aria-label="工作区">
       <button aria-pressed={mode.view === 'agent'} onclick={() => { mode.view = 'agent'; }}>
@@ -1757,7 +1767,7 @@
                   <p>正在录音</p>
                 {:else if activeClip?.audio}
                   {@const clipId = activeClip.id}
-                  {@const transformed = activeClip.audio.loopEnd != null || !!currentStretchBeats || !!currentStretchSemitones}
+                  {@const transformed = activeClip.audio.loopEnd != null || !!currentStretchBeats || activeClip.audio.processed}
                   <div class="stem-actions">
                     {#if !snapshot.stemSeparationAvailable}
                       <button onclick={() => openAppSettings('resources')}>下载音源分离模型</button>

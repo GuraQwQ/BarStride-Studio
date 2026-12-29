@@ -133,6 +133,8 @@ pub enum Edit {
     MapArticulation {clips:Vec<u32>, at:u32, name:String},
     FinishExpression { clip: u32, tick: u32 },
     BendRange { clip:u32, tick:u32, semitones:u8, #[serde(default)] cents:u8 },
+    MapSamples { track:u32 },
+    Remix { plan: super::audio_plan::AudioPlan },
     RegionGain {
         clip: u32,
         #[serde(default)]
@@ -277,7 +279,7 @@ impl Workbench {
                 "请先选择有效且不重复的轨道",
             )?;
         }
-        let moving = matches!(edit, Bars {..} | Shift { .. } | WarpSelection { .. } | LoopSelection { .. } | RegionGain { .. } | PlaceMedia { .. });
+        let moving = matches!(edit, Bars {..} | Shift { .. } | WarpSelection { .. } | LoopSelection { .. } | RegionGain { .. } | Remix { .. } | PlaceMedia { .. });
         let action = match edit {
             Bars {action,first_bar,last_bar,before_bar} => {
                 let copies = bar_edit::edit(&mut draft, action, first_bar, last_bar, before_bar)?;
@@ -636,6 +638,15 @@ impl Workbench {
                 events.extend(resets);
                 events.sort_by_key(|e|e.tick);
                 "收束踏板与弯音"
+            }
+            MapSamples { track } => {
+                let target = draft.tracks.iter().find(|t|t.id==track).ok_or("未找到采样轨")?;
+                for change in self.map_samples(target)? { draft.apply(change)?; }
+                "按根音映射采样"
+            }
+            Remix { plan } => {
+                created = plan.insert_slices(&mut draft,&self.path.with_extension("barstride-audio"))?;
+                "切片重排"
             }
             RegionGain { clip, linked_clips, start, end, gain_db } => {
                 let mut selected = HashSet::new();

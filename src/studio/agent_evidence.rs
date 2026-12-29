@@ -16,6 +16,7 @@ pub(super) enum ReadEvidence {
     Resource(super::resource::EvidenceRef),
     Clip(ClipRead),
     TeamTrack { track:u32, mix:bool },
+    VoiceCues { range: Range<u32>, digest:String },
     TrackScore {track:u32,digest:String},
     Performance {track:u32,digest:String},
     Controller { clip:u32, at:u32, controller:super::song::MidiController, value:Option<u32> },
@@ -55,6 +56,9 @@ impl ReadEvidence {
     pub(super) fn check(&self, song: &Song) -> Result<()> {
         match self {
             Self::Resource(reference) => reference.check(song),
+            Self::VoiceCues {range,digest} => crate::project::ensure(
+                super::analysis::content_id("voice",super::agent::team::voice_cues(song,range).unwrap_or_default().as_bytes())==*digest,
+                "协作参考的人声时间表已变化，请重做受影响声部"),
             Self::Clip(read) => read.check(song),
             Self::Controller{clip,at,controller,value}=>{
                 let (track,_)=song.clip(*clip).ok_or("控制器目标已移除")?;

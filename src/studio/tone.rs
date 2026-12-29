@@ -459,7 +459,7 @@ fn trial(wb: &Workbench, q: &mut Query, draft: Option<&Song>) -> Result<Option<T
         .audio_clip(range.clip)
         .ok_or("未找到参考音频片段")?;
     ensure(
-        clip.stretch_ticks.is_none() && clip.loop_ticks.is_none() && clip.semitones == 0,
+        clip.stretch_ticks.is_none() && clip.loop_ticks.is_none() && clip.unprocessed(),
         "实际乐句需要未变速、未循环、未移调的原音",
     )?;
     q.start_s = Some(compare::clip_time(&window, clip, window.start));

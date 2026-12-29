@@ -464,10 +464,23 @@ impl Client {
         let memory = session.conversations.memory_enabled();
         ensure(memory || name != "propose_project_memory", "本工程已关闭记忆")?;
         let wb = &session.workbench;
+        let writing = name.starts_with("propose_") || matches!(name, "generate_accompaniment" | "refine_mix_gain");
+        if writing {
+            session.check_proposal_ready()?;
+            ensure(session.conversations.active().draft_view(wb).is_none(), "请先恢复或放弃待审候选")?;
+        }
+        if self.tools.as_ref().is_none_or(|(id, _)| *id != context) {
+            self.tools = Some((context.clone(), Sandbox::from_candidate(wb, scope)?));
+            self.audio.clear();
+        } else {
+            ensure(scope.is_none(), "本轮已限定范围，只在首个工具调用传 scope")?;
+        }
+        let (_, sandbox) = self.tools.as_mut().unwrap();
+        sandbox.count_call()?;
         if name == "listen_excerpt" {
             ensure(super::agent_worker::Worker::listening_enabled()? && args["audio_input"] == true,
                 "需开启模型听音，并确认外部模型支持音频输入")?;
-            ensure(self.audio.len() < 2, "本轮最多试听两段")?;
+            ensure(self.audio.len() < super::tool_contract::AUDIO_EXCERPTS, "本轮最多试听四段")?;
             let directory = tempfile::tempdir_in(wb.path.parent().ok_or("工程缺少目录")?)?;
             let path = directory.path().join("excerpt.wav");
             let excerpt = if args["audio_clip"].is_u64() {
@@ -482,17 +495,6 @@ impl Client {
             return Ok(json!({"result":{"path":path,"excerpt":excerpt},"context_id":context,
                 "candidate_version":wb.candidate_version_id()?,"candidate_review_id":wb.review_id()?}));
         }
-        let writing = name.starts_with("propose_") || matches!(name, "generate_accompaniment" | "refine_mix_gain");
-        if writing {
-            session.check_proposal_ready()?;
-            ensure(session.conversations.active().draft_view(wb).is_none(), "请先恢复或放弃待审候选")?;
-        }
-        if self.tools.as_ref().is_none_or(|(id, _)| *id != context) {
-            self.tools = Some((context, Sandbox::from_candidate(wb, scope)?));
-        } else {
-            ensure(scope.is_none(), "本轮已限定范围，只在首个工具调用传 scope")?;
-        }
-        let (_, sandbox) = self.tools.as_mut().unwrap();
         if (self.attached && name == "analyze_mix") || name == "propose_mix_calibration" {
             self.mix = Some(PendingMix {
                 id: Value::Null, context: session.context_id()?, tool: true,
@@ -506,7 +508,7 @@ impl Client {
             self.script = Some((Value::Null, session.context_id()?, Box::new(job)));
             return Ok(Value::Null);
         }
-        let mut result = sandbox.call(wb, name, args)?;
+        let mut result = sandbox.dispatch(wb, name, args)?;
         if name == "inspect_song_overview" { result = super::agent::memory_view(result, memory); }
         if sandbox.pending().0.len() != before || (writing && sandbox.has_variants()) {
             if let Err(error) = sandbox.publish(session, false) {

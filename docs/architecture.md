@@ -50,3 +50,9 @@ A project has one owning session. Tracks contain clips that may share a pattern.
 Manual edits use the project command path. The Agent stages groups in a proposal. Review projects the enabled groups against current dependencies. Acceptance creates a single undoable change. Session persistence is separate from the project so pending work can be restored explicitly. Device synchronization and saved revisions are distinct.
 
 The CLI and desktop call the same Rust domain logic. JSONL is a local control interface. Keep it within the same trust boundary as the desktop user. See [CLI usage](cli.md) and [plugin risks](plugins.md).
+
+## Source editing and playback
+
+Format 13 stores vocal labels, reverse state, formant controls and pitch curves at absolute source frames. Compatible adjacent slices can share one continuous render. Playback, waveform overviews and processed pitch checks reference the same span. The stretch cache is disposable. The first use verifies a content digest and later reads reuse the check while file metadata stays unchanged.
+
+The desktop video reference uses a local object URL for the current session. Frame stepping and CLI video queries use the same tempo map. The video stays muted and its bytes are excluded from the project and the model request.

@@ -2003,7 +2003,7 @@ impl Workbench {
     pub(super) fn transcribe_audio(&mut self, clip: u32, target: Option<u32>) -> Result<()> {
         self.check_humming_target(target)?;
         let source = self.project.audio_clip(clip).ok_or("请选择录有单声部哼唱的音频片段")?.1.clone();
-        ensure(source.stretch_ticks.is_none() && source.loop_ticks.is_none() && source.semitones == 0, "请选择原始哼唱片段")?;
+        ensure(source.stretch_ticks.is_none() && source.loop_ticks.is_none() && source.unprocessed(), "请选择原始哼唱片段")?;
         self.humming_target = target;
         self.begin_humming_analysis(source, false)
     }
@@ -2697,7 +2697,7 @@ impl Workbench {
             let path = staged.path().with_extension("wav");
             let file = path.file_name().and_then(|part| part.to_str()).ok_or("无法建立鼓垫素材路径")?.to_owned();
             ensure(frames >= 2, "采样至少需要两帧")?;
-            target.drum_pads.insert(key, DrumPad { file, name: name.chars().take(96).collect(), frames, settings: Default::default() });
+            target.drum_pads.insert(key, DrumPad { file, source_digest:None, name: name.chars().take(96).collect(), frames, settings: Default::default() });
             drop(staged.persist_noclobber(&path)?);
             asset = Some(path);
         } else if target.drum_pads.remove(&key).is_none() {
@@ -2711,10 +2711,18 @@ impl Workbench {
     }
 
     pub(super) fn sample_info(&self, pad: &super::drum_pads::DrumPad) -> Result<(u32, u64)> {
-        let asset = self.project.assets.iter().find(|a| a.is_pad(&pad.file)).ok_or("鼓垫素材未登记")?;
+        ensure(pad.is_valid(), "采样映射无效")?;
+        let asset = self.project.assets.iter().find(|a| a.is_pad(&pad.file));
         let path = self.path.with_extension("barstride-audio").join(&pad.file);
         ensure(path.is_file(), "鼓垫 WAV 素材缺失，请重新载入")?;
-        let (rate, frames) = asset.pad_info(&self.engine, &path)?;
+        let (rate, frames) = if let Some(asset) = asset {
+            asset.pad_info(&self.engine, &path)?
+        } else {
+            // 个人音色刚暂存时，素材尚未进入正式工程的清单。
+            let hash=pad.source_digest.as_ref().ok_or("鼓垫素材未登记")?;
+            ensure(super::project_assets::file_digest(&path)?.0==*hash,"个人采样内容已变化")?;
+            self.engine.read_wav(&path)?
+        };
         ensure(frames >= 2, "采样至少需要两帧")?;
         ensure(pad.frames == 0 || frames == pad.frames, "采样长度变化，请重新载入")?;
         Ok((rate, frames))
@@ -2762,6 +2770,8 @@ impl Workbench {
             slice.settings.start_frame = range[0];
             slice.settings.end_frame = Some(range[1]);
             slice.settings.chromatic = false;
+            slice.settings.round_robin = 0;
+            slice.settings.loop_crossfade_frames = slice.settings.loop_crossfade_frames.min(((range[1]-range[0]-1)/2) as u32);
             slice.settings.root = None;
             target.drum_pads.insert(note, slice);
         }
@@ -3670,7 +3680,7 @@ mod recording_tests {
             "重开后导出采样不一致"
         );
         let mut pending = reopened.project.clone();
-        pending.set_audio_stretch(id, Some(3.0), 3)?;
+        pending.set_audio_stretch(id, Some(3.0), 3, None)?;
         reopened.commit(pending, History::New("测试音频拉伸".into()), false)?;
         let revision = reopened.project.revision;
         let cache = reopened.path.with_extension("barstride-stretch-cache");
@@ -3678,7 +3688,7 @@ mod recording_tests {
         let unrelated = cache.join("other.wav");
         std::fs::write(&unrelated, b"unrelated")?;
         let clip = reopened.project.audio_clip(id).unwrap().1;
-        reopened.engine.audio_waveform(clip, &reopened.project.timing())?;
+        reopened.engine.audio_waveform(clip, Some(&reopened.project))?;
         reopened.export_wav(&folder.join("stretched.wav"))?;
         reopened.start(f64::from(trimmed.start))?;
         assert!((0..40).any(|_| reopened.engine.test_block() > 0.01));

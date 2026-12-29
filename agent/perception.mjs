@@ -16,6 +16,8 @@ export function perception(binding, request, isolated, report) {
   const review = request.mode === "review" && request.review_window;
   const supported = binding.transportSupported ?? Boolean(attachAudio);
   const audioClips = request.project?.tracks?.flatMap(track => track.audio_clips ?? []) ?? [];
+  const editingAudio = request.mode === "edit" && audioClips.length > 0 &&
+    /音\s*mad|鬼畜|人力调音|切字|倒放|音分|共振峰|调音曲线|切片重排|重排切片|vocal tun|pitch correct|formant|stutter|remix/i.test(request.prompt);
   const scope = review ? review.listen : request.clip || audioClips.length;
   const precision = request.precision ?? { kind: "general", minimum: "light" };
   const blind = !binding.customProvider && (["responses", "chat-completions"].includes(protocol)
@@ -126,6 +128,11 @@ export function perception(binding, request, isolated, report) {
     preflight() {
       if (off || isolated || review || request.compact || request.anchor || request.section ||
           /\d+\s*(秒|小节|分|:|s\b)|第.+段/.test(request.prompt)) return;
+      if (editingAudio) {
+        if (audioClips.length === 1 && !request.clip && audioClips[0].duration_s <= 30)
+          return ["search_audio", {clips:[audioClips[0].id],limit:16}];
+        return;
+      }
       const kind = precision.kind;
       const exact = kind === "transcription" || precision.measure;
       if (effective() === "light" && !precision.measure && !exact) return;
@@ -154,6 +161,7 @@ export function perception(binding, request, isolated, report) {
       const instruction = available
         ? "只在用户需要听感或听音比较时调用 listen_excerpt，主观评价须指明实际收到的音频版本。比较时对同一范围做原版与候选 A/B。"
         : "当前仅有本地证据。涉及听感时说明依据和待试听项。";
+      if (editingAudio) return instruction + "这是原声剪辑任务，复用已有源帧、音高和 sha256。一个音源改变多个目标音只测一次，按 pitch 计算每次的半音和音分，不能把 0.01 半音直接取整丢掉。把全句多次 place 放在同一个 propose_audio_plan 内，先暂存，再核验 candidate。仅在确需转谱或多声部辨认时才查 analyze_transcription。";
       const direct = available && effective() === "light" ? "听辨录音或判断音色、风格和编曲听感时结合本地测量听原音短段。" : "";
       const task = precision.kind === "transcription" || precision.kind === "harmony"
         ? "跨段任务先用 focus=structure 分页定位疑点，按需用 crosscheck=[\"auto\"] 复查单段，多轨暂存用 propose_reconstruction。按任务区分主奏身份、音高、起音和和弦。主副声部交叉时按同窗 voice_id 复听前后多拍，比较音色、声像与备选。和弦根音和实测低音分列，核对转位。稀疏段和密集段分别复查。用 analyze_transcription 的 guide 获取同窗拍位、备选音高和疑点，结合本地证据与已授权的原声判断。针对短段按需用 crosscheck 追加混音神经结果和目标分轨，分轨独听用 listen_excerpt。无听音权限注明仅有测量。声部冲突且已安装模型时再选 stem；分离与神经转录可选。持续音不要按谱峰重弹。主奏角色不决定乐器。保留用户指定音源，疑似击弦先用原声钢琴。已有 MIDI 时用 match_timbre 的 track、first_bar、last_bar 配合 family=piano 或 profiles 同乐句试奏，检查 coverage。用 optimize 试内置宏、sample_key 包络或 Surge 可写参数，复听后再暂存。先单音色重放，再检查 unison_layers 和 octave_layers。单凭泛音勿复制一整条旋律。过渡处检查 accent_gaps，逐拍核对鼓、低音与高频起音。音频复刻任务有参考片段时，用 compare_transcription 检查暂存 MIDI，并按 repair_windows 定位修订后复测。verify_transcription 的检测一致性不代表准确率。"

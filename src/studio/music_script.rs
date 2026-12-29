@@ -1585,7 +1585,6 @@ impl Sandbox {
         editable: bool,
         expires: Instant,
     ) -> Result<Job> {
-        self.count_call()?;
         self.preview = None;
         ensure(self.alternatives.is_empty(), "请先完成多方案审查")?;
         if self.base.revision != wb.project.revision {

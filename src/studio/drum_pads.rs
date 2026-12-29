@@ -18,6 +18,8 @@ pub(super) const PAD_KEYS: std::ops::RangeInclusive<u8> = 36..=51;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DrumPad {
     pub file: String,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub source_digest: Option<String>,
     pub name: String,
     #[serde(default)]
     pub frames: u64,
@@ -56,7 +58,17 @@ pub struct SampleSettings {
     pub mode: SampleMode,
     pub polyphony: u8,
     pub choke: u8,
+    #[serde(skip_serializing_if = "zero")]
+    pub round_robin: u8,
+    #[serde(skip_serializing_if = "zero")]
+    pub random_cents: u8,
+    #[serde(skip_serializing_if = "zero")]
+    pub random_centidb: u16,
+    #[serde(skip_serializing_if = "zero")]
+    pub loop_crossfade_frames: u32,
 }
+
+fn zero<T: Default + PartialEq>(n: &T) -> bool { *n == T::default() }
 
 impl Default for SampleSettings {
     fn default() -> Self {
@@ -65,6 +77,7 @@ impl Default for SampleSettings {
             low_key: 0, high_key: 127, low_velocity: 1, high_velocity: 127,
             gain_centidb: 0, pan: 0, tune_cents: 0, attack_ms: 0, decay_ms: 0,
             sustain: 100, release_ms: 10, mode: SampleMode::OneShot, polyphony: 16, choke: 0,
+            round_robin: 0, random_cents: 0, random_centidb: 0, loop_crossfade_frames: 0,
         }
     }
 }
@@ -83,6 +96,12 @@ impl SampleSettings {
             "增益范围为 −60 至 +12 dB，声像范围为 ±100")?;
         ensure(self.attack_ms.max(self.decay_ms).max(self.release_ms) <= 10000 && self.sustain <= 100,
             "包络各段最长 10 秒，保持电平须为 0–100%")?;
+        ensure(self.round_robin <= 16 && (self.round_robin == 0 || self.chromatic),
+            "轮替组为 1–16，组内采样请启用跨键演奏并指定相同键区与力度区间，0 关闭")?;
+        ensure(self.random_cents <= 100 && self.random_centidb <= 600, "随机范围限 100 音分、600 百分贝")?;
+        ensure(self.loop_crossfade_frames == 0 || self.mode == SampleMode::Loop
+            && u64::from(self.loop_crossfade_frames)*2 < end-self.start_frame,
+            "循环交叉淡化须小于采样区间的一半，非循环时请设为零")?;
         ensure((1..=64).contains(&self.polyphony) && self.choke <= 16, "复音数须为 1–64，互斥组须为 0–16")
     }
 }
@@ -90,6 +109,7 @@ impl SampleSettings {
 impl DrumPad {
     pub(super) fn is_valid(&self) -> bool {
         super::project_assets::managed_audio_entry(&self.file)
+            && self.source_digest.as_ref().is_none_or(|hash|hash.len()==64 && hash.bytes().all(|v|v.is_ascii_hexdigit()))
             && self.file.starts_with("pad-")
             && self.file.ends_with(".wav")
             && !self.name.is_empty()
@@ -99,7 +119,7 @@ impl DrumPad {
     }
 }
 
-pub(super) fn mapping(folder: &Path, pads: &BTreeMap<u8, DrumPad>) -> Result<PathBuf> {
+pub(super) fn mapping(engine: &super::engine::Engine, folder: &Path, pads: &BTreeMap<u8, DrumPad>) -> Result<PathBuf> {
     let mut content = String::from("<global> loop_mode=one_shot\n");
     if pads.is_empty() {
         content.push_str("<region> sample=*silence\n");
@@ -115,14 +135,32 @@ pub(super) fn mapping(folder: &Path, pads: &BTreeMap<u8, DrumPad>) -> Result<Pat
         // sfizz 反向读取整份采样，工程区间始终以正向原文件计帧。
         let (from, to) = if s.reverse { (pad.frames - end, pad.frames - s.start_frame) }
             else { (s.start_frame, end) };
-        write!(content, "<group> polyphony={}\n<region> lokey={lo} hikey={hi} pitch_keycenter={root}", s.polyphony)?;
+        write!(content, "<group> polyphony={}\n<region> barstride_pad=1 lokey={lo} hikey={hi} pitch_keycenter={root}", s.polyphony)?;
         write!(content, " lovel={} hivel={}", s.low_velocity, s.high_velocity)?;
+        if s.round_robin != 0 {
+            let members: Vec<_> = pads.iter().filter_map(|(&k,p)| {
+                let t = &p.settings;
+                (t.round_robin == s.round_robin && (t.low_key,t.high_key,t.low_velocity,t.high_velocity)
+                    == (lo,hi,s.low_velocity,s.high_velocity)).then_some(k)
+            }).collect();
+            write!(content," seq_length={} seq_position={}",members.len(),members.partition_point(|&k| k <= key))?;
+        }
+        if s.random_cents != 0 { write!(content," pitch_random={}",s.random_cents)?; }
+        if s.random_centidb != 0 { write!(content," amp_random={}",f64::from(s.random_centidb)/100.)?; }
         if pad.frames > 0 { write!(content, " offset={from} end={to}")?; }
         if s.reverse { content.push_str(" direction=reverse"); }
         match s.mode {
             SampleMode::OneShot => content.push_str(" loop_mode=one_shot"),
             SampleMode::Gate => content.push_str(" loop_mode=no_loop"),
-            SampleMode::Loop => write!(content, " loop_mode=loop_continuous loop_start={from} loop_end={}", to - 1)?,
+            SampleMode::Loop => {
+                // sfizz 从循环起点之前取交叉淡化信号，在用户剪裁范围内预留这段起音。
+                let start = from + u64::from(s.loop_crossfade_frames);
+                write!(content, " loop_mode=loop_continuous loop_start={start} loop_end={}", to - 1)?;
+                if s.loop_crossfade_frames != 0 {
+                    let (rate,_) = engine.read_wav(&folder.join(&pad.file))?;
+                    write!(content," loop_crossfade={}",f64::from(s.loop_crossfade_frames)/f64::from(rate))?;
+                }
+            }
         }
         if s.choke > 0 { write!(content, " group={} off_by={} off_mode=fast", s.choke, s.choke)?; }
         writeln!(content, " volume={} pan={} transpose={} tune={} ampeg_attack={} ampeg_decay={} ampeg_sustain={} ampeg_release={} sample=../{}",

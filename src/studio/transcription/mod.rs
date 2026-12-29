@@ -1148,7 +1148,7 @@ impl Proposal {
                         && self.expected_source.is_some()
                         && clip.stretch_ticks.is_none()
                         && clip.loop_ticks.is_none()
-                        && clip.semitones == 0,
+                        && clip.unprocessed(),
                     "长曲需要原始片段、原始时间和已完成分析的 expected_source",
                 )?;
                 let run = match cached {
@@ -1176,7 +1176,7 @@ impl Proposal {
                 ensure(
                     x.clip.stretch_ticks.is_none()
                         && x.clip.loop_ticks.is_none()
-                        && x.clip.semitones == 0,
+                        && x.clip.unprocessed(),
                     "转录落位需要未跟速、移调或循环的原始片段",
                 )?;
                 ensure(

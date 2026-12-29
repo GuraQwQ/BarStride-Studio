@@ -24,3 +24,7 @@ For a checkout, the main application data root is `.barstride`. Installed versio
 **Remote models.** Sending a request can disclose prompts, conversation history, project context, track names and analysis results. Direct model listening also requires explicit audio permission. Use synthetic content to check the connection. Provider retention, billing and access policies depend on the selected service.
 
 **Before sharing.** Review project memory, paths, embedded plugin data and names. Check rights to redistribute the music and samples. Exclude credentials and session history. Redact command transcripts, crash logs and screenshots. Report accidental exposure through the [security process](../SECURITY.md).
+
+## Video and vocal labels
+
+The reference video is opened locally for the current session. The editor does not send its frames to the model. Vocal labels and phrase timings are project text and can appear in Agent or team requests. Remove sensitive labels before using a remote provider.

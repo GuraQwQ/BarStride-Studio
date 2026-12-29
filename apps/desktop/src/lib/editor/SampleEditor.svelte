@@ -8,7 +8,7 @@
   } = $props();
 
   // 父组件按采样内容重建表单，轮询时保留未应用的调整。
-  function initial() { return { ...pad.settings }; }
+  function initial() { return { round_robin:0, random_cents:0, random_centidb:0, loop_crossfade_frames:0, ...pad.settings }; }
   let draft = $state<SampleSettings>(initial());
   let end = $derived(draft.end_frame ?? (pad.frames || undefined));
   let count = $state(2);
@@ -25,6 +25,22 @@
   let max = $derived(cuts[segment + 2] - 2);
   let span = $derived(cuts[cuts.length - 1] - cuts[0]);
   onDestroy(() => { disposed = true; });
+
+  async function findRoot() {
+    if (end == null || end <= draft.start_frame) return;
+    const [from,to] = [draft.start_frame,end];
+    loading = true;
+    message = '';
+    try {
+      const result = await studio.voiceGuide({pad:[track,pitch],from,to,rendered:false});
+      if (disposed || draft.start_frame !== from || end !== to) return;
+      if (result.root == null) { message = '未找到稳定根音，请手动设置'; return; }
+      draft.root = Math.round(result.root);
+      draft.tune_cents = Math.round((draft.root-result.root)*100);
+      message = result.root.toFixed(2)+' MIDI · '+Math.round(result.confidence*100)+'%';
+    } catch (error) { message=String(error); }
+    finally { loading=false; }
+  }
 
   async function detect() {
     loading = true;
@@ -55,6 +71,7 @@
     ['tune_cents', '移调 · 音分', -3600, 3600], ['pan', '声像', -100, 100],
     ['attack_ms', '起音 · ms', 0, 10000], ['decay_ms', '衰减 · ms', 0, 10000],
     ['sustain', '保持 · %', 0, 100], ['release_ms', '释放 · ms', 0, 10000],
+    ['random_cents', '随机音高 · 音分', 0, 100], ['random_centidb', '随机电平 · 0.01 dB', 0, 600],
     ['polyphony', '复音数', 1, 64], ['choke', '互斥组 · 0 关', 0, 16],
   ] as const;
 
@@ -62,7 +79,7 @@
     event.preventDefault();
     if (disabled) return;
     void onAct({ kind: 'configure_sample', track, key: pitch, settings: {
-      ...draft, end_frame: draft.end_frame ?? null, root: draft.root ?? null,
+      ...draft, round_robin:draft.chromatic ? draft.round_robin : 0, loop_crossfade_frames:draft.mode==='loop' ? draft.loop_crossfade_frames : 0, end_frame: draft.end_frame ?? null, root: draft.root ?? null,
     } });
   }
 </script>
@@ -80,14 +97,19 @@
     <label>起始帧<input type="number" required min="0" max={end ? end - 2 : undefined} bind:value={draft.start_frame} /></label>
     <label>结束帧 · 不含<input type="number" min={draft.start_frame + 2} max={pad.frames || undefined}
       placeholder={pad.frames ? String(pad.frames) : '文件末尾'} bind:value={draft.end_frame} /></label>
+    <button type="button" disabled={loading||!end} onclick={findRoot}>检测根音并微调</button>
     <label>根音 · MIDI<input type="number" min="0" max="127" placeholder={String(pitch)} bind:value={draft.root} /></label>
     <div>
       <label><input type="checkbox" bind:checked={draft.reverse} />反向</label>
       <label title="覆盖全部音高，可与其他鼓垫叠加"><input type="checkbox" bind:checked={draft.chromatic} />跨键演奏</label>
     </div>
     {#if draft.chromatic}
+      <label title="相同键区与力度区间按鼓垫顺序轮流发声">轮替组 · 0 关<input type="number" min="0" max="16" bind:value={draft.round_robin} required /></label>
       <label>最低键<input type="number" min="0" max={draft.high_key} bind:value={draft.low_key} required /></label>
       <label>最高键<input type="number" min={draft.low_key} max="127" bind:value={draft.high_key} required /></label>
+    {/if}
+    {#if draft.mode==='loop'}
+      <label>循环交叉淡化 · 帧<input type="number" min="0" max={end ? Math.floor((end-draft.start_frame-1)/2) : undefined} bind:value={draft.loop_crossfade_frames} required /></label>
     {/if}
     {#each fields as [key, label, min, max]}
       <label>{label}<input type="number" required {min} {max} bind:value={draft[key]} /></label>
@@ -96,6 +118,7 @@
     <button class="primary" type="submit">应用参数</button>
   </fieldset>
 </form>
+{#if message}<small role="alert">{message}</small>{/if}
 {#if pitch < 51}
   <fieldset disabled={disabled || loading}>
     <legend>按已应用区间切片</legend>
@@ -103,7 +126,6 @@
     <label><input type="checkbox" bind:checked={transient} onchange={() => { cuts = []; message = ''; }}/>瞬态切片，关闭则等分</label>
     <button disabled={!Number.isInteger(count) || count < 2 || count > 52 - pitch}
       onclick={detect}>{cuts.length ? '重算切点' : '预览切点'}</button>
-    {#if message}<small role="alert">{message}</small>{/if}
     {#if cuts.length}
       <div class="wave">
         <svg viewBox="0 0 300 48" preserveAspectRatio="none" aria-hidden="true">
