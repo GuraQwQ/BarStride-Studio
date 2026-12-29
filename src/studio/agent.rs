@@ -1739,9 +1739,13 @@ impl Conversation {
         for (_, plan) in &d.variants {
             wb.group_limits.check(&plan.groups, 0, [0,0])?;
         }
-        wb.check_candidate_sources(&candidate)?;
-        // 允许不相干的手动修改。重新投影时逐组检查引用、授权、锁与时间范围。
-        wb.stage_batch(candidate.clone())?;
+        // 失效的校准仍可恢复后停用。若同一素材还阻止了编辑投影，提示先恢复原件。
+        if let Err(error)=wb.check_candidate_references(candidate).and_then(|_|wb.stage_batch(candidate.clone())) {
+            if let Err(issue)=candidate.check_measurements(wb) {
+                return Err(format!("{error}。{issue}。草稿已保留，请先恢复原素材再打开").into());
+            }
+            return Err(error);
+        }
         wb.variants = if d.single { Vec::new() } else { d.variants.clone() };
         wb.variant = d.selected;
         wb.candidate_thread = Some(self.id.clone());

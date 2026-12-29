@@ -1998,6 +1998,14 @@ impl Engine {
     pub fn test_block(&self)->f32 {self.hosted_block().0}
 
     #[cfg(barstride_local_verify)]
+    pub fn test_cue_offset(&self) -> i32 {
+        unsafe {
+            let offset=self._dll.get::<unsafe extern "C" fn(Handle)->i32>(b"ma_test_cue_offset").unwrap();
+            offset(self.handle.as_ptr())
+        }
+    }
+
+    #[cfg(barstride_local_verify)]
     pub fn test_cue_block(&self) -> [f32; 6] {
         let mut levels = [0.; 6];
         unsafe {

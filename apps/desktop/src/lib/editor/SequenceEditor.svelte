@@ -4,7 +4,7 @@
 
   let { clip, revision, mode, notes, drumKeys, track, disabled, onEdit, onPreview, onClose }: {
     clip:Clip; revision:number; mode:'steps'|'transform'; notes:Note[]; drumKeys?:[number,string][]; track?:Track;
-    disabled:boolean; onEdit:(action:StudioAction)=>void; onPreview:(pitch:number,velocity:number)=>void; onClose:()=>void;
+    disabled:boolean; onEdit:(action:StudioAction)=>Promise<boolean>|void; onPreview:(pitch:number,velocity:number)=>void; onClose:()=>void;
   } = $props();
 
   let dialog: HTMLDialogElement;
@@ -15,7 +15,8 @@
   const transforms = [
     ['arpeggio','琶音','步距 · tick',240,'同时起音的和弦按音高轮奏，负值从高到低。'],
     ['strum','扫弦','间隔 · tick',28,'逐音推迟起音，保留松键位置。负值从高到低。'],
-    ['chop','切音','等份数',4,'每个音切为 2–32 份，保留原始总长。'],
+    ['chop','切音','等份数',4,'切为 2–32 份，沿原时间分割弯音、压力与滑动。'],
+    ['retrigger','切音并重触发表情','等份数',4,'切为 2–32 份，每份从头重放完整表情。'],
     ['grace','装饰音','音程 · 半音',-2,'在音头加入弱奏辅助音，音程为 ±1–12 半音。'],
     ['flam','倚击','间隔 · tick',42,'同键提前轻击，间隔为 1–240 tick。'],
     ['groove','律动模板','网格 · tick',240,'对齐最近格点，再按循环偏移调整起音。每格偏移最多半格。'],
@@ -72,16 +73,38 @@
     index=grid.rows.length-1;
     at=0;
   }
+  let submitting=$state(false);
+  const divisions=$derived(current[0]==='chop'||current[0]==='retrigger');
+  const expanded=$derived.by(()=>{
+    if(mode!=='transform')return 0;
+    if(divisions)return notes.length*amount;
+    if(current[0]==='flam'||current[0]==='grace')return notes.length*2;
+    if(current[0]!=='arpeggio'||!amount)return notes.length;
+    const chords=new Map<number,Note[]>();
+    for(const note of notes){
+      const chord=chords.get(note.start)??[];
+      chord.push(note);
+      chords.set(note.start,chord);
+    }
+    let count=0;
+    for(const chord of chords.values())if(chord.length>1){
+      const step=Math.abs(amount);
+      const rounds=Math.ceil(Math.max(...chord.map(n=>n.length))/step);
+      const first=chord.reduce((a,b)=>(a.pitch-b.pitch||a.id-b.id)*Math.sign(amount)<0?a:b);
+      count+=rounds-Number(first.length===step);
+    }
+    return count;
+  });
   const invalid = $derived(mode==='steps'
     ? (append && occupied) || grid.rows.some(r=>r.cells.some(c=>Math.abs(c.shift)>grid.step/2 || c.at>=r.cycle ||
         ![c.shift,c.velocity,c.repeat,c.probability,c.gate].every(Number.isInteger) || c.velocity<1 || c.velocity>127
         || c.probability<0 || c.probability>100 || c.repeat<1 || c.repeat>8 || c.gate<1 || c.gate>100))
       || (!clip.stepGrid && !grid.rows.some(r=>r.cells.length))
-    : !notes.length || notes.length>2048 || (current[0]==='groove' && (!groove.trim() || offsets.length>64
+    : !notes.length || notes.length>2048 || expanded>2048 || (divisions && (!Number.isInteger(amount)||amount<2||amount>32||notes.some(n=>n.length<amount))) || (current[0]==='groove' && (!groove.trim() || offsets.length>64
        || offsets.some(v=>!Number.isInteger(v) || Math.abs(v)>amount/2))));
-  function submit(e:SubmitEvent) {
+  async function submit(e:SubmitEvent) {
     e.preventDefault();
-    if (disabled || stale || invalid) return;
+    if (disabled || stale || invalid || submitting) return;
     const groups:Extract<StudioAction,{kind:'propose_batch'}>['groups']=[];
     if (mode==='steps') {
       if (append) groups.push({tool:'propose_track_and_clip',args:{operation:'duplicate_clip',title:'保留原版并复制片段',clip:clip.id}});
@@ -89,8 +112,10 @@
         title:'步进网格 · '+grid.rows.filter(r=>r.cells.length).length+' 行',grid:$state.snapshot(grid)}});
     } else groups.push({tool:'propose_midi_transform',args:{clip:clip.id,title:current[1],kind:current[0],amount,
       ids:notes.map(n=>n.id),groove:current[0]==='groove'?offsets:undefined}});
-    onEdit({kind:'propose_batch',expected_revision:revision,expected_candidate:null,groups});
-    dialog.close();
+    submitting=true;
+    try {
+      if(await onEdit({kind:'propose_batch',expected_revision:revision,expected_candidate:null,groups})) dialog.close();
+    } finally { submitting=false; }
   }
 </script>
 
@@ -178,11 +203,13 @@
       <div class="pitches">{#each notes.slice(0,12) as n}<span>{pitchName(n.pitch)} · {n.start}</span>{/each}</div>
     {/if}
     {#if stale}<p role="alert">工程或选音已变化，请重新打开。</p>
+    {:else if expanded>2048}<p role="alert">将产生 {expanded} 项改动，超过 2048 项上限。请减少选音或调整参数。</p>
+    {:else if invalid && mode==='transform' && divisions}<p role="alert">请选择音符并切为 2–32 份，每份至少 1 tick。</p>
     {:else if invalid}<p role="status">{mode==='steps'?'请添加鼓点并检查微移范围。':'检查选音数量（1–2048）和律动偏移。'}</p>{/if}
     <footer>
       <span>在候选中试听，采纳后可整体撤销。</span>
       <button type="button" onclick={()=>dialog.close()}>取消</button>
-      <button class="primary" type="submit" disabled={disabled||stale||invalid}>生成试听候选</button>
+      <button class="primary" type="submit" disabled={disabled||stale||invalid||submitting}>生成试听候选</button>
     </footer>
   </form>
 </dialog>

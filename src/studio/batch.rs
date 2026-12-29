@@ -489,7 +489,13 @@ mod tests {
         assert!(types.contains(&json!("string")) && types.contains(&json!("null")));
         for name in BATCH_TOOLS {
             let args = batch_schema(name).unwrap();
-            assert!(args["properties"].is_object(), "{name}");
+            if *name=="propose_mixer_edit" {
+                let variants=args["oneOf"].as_array().unwrap();
+                assert_eq!(variants.iter().map(|v|v["properties"]["kind"]["enum"][0].as_str().unwrap())
+                    .collect::<Vec<_>>(),["parallel","trim","map_cc"]);
+            } else {
+                assert!(args["properties"].is_object(), "{name}");
+            }
         }
         assert!(batch_schema("accept").is_none());
     }

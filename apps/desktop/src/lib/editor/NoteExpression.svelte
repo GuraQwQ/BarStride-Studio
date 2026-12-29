@@ -102,11 +102,13 @@
       const expression = clear ? null : {
         ...base, lift: lift ?? base.lift, points: mergeExpression(base, changes, source.length, note.length),
       };
+      if (!before && expression && expression.lift===neutral.lift &&
+          expression.points.every(p=>dimensions.every(([key])=>p[key]===neutral.points[0][key]))) continue;
       if (expression && expression.points.length > 4096) {
         overflow = true;
         return;
       }
-      if (JSON.stringify(expression) !== JSON.stringify(before)) edits.push({ note: note.id, expression });
+      if (clear ? before !== null : JSON.stringify(expression) !== JSON.stringify(base)) edits.push({ note: note.id, expression });
     }
     if (edits.length === 1) onEdit({ kind: 'set_note_expression', clip: clip.id, ...edits[0] });
     else if (edits.length) onEdit({ kind: 'set_note_expressions', clip: clip.id, edits });

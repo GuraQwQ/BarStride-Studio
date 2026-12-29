@@ -139,6 +139,18 @@ impl RenderSpec {
                 self.stems.iter().any(|tap|stem_track(t,*tap)))),"请指定不重复且有对应分轨类型的轨道")
     }
 
+    fn check_range(&self, song:&Song) -> Result<()> {
+        let opts=self.options(song)?;
+        if self.format!=Some(AudioFormat::Flac) {
+            let timing=song.timing();
+            let tail=if opts.tail_ms==u32::MAX {0} else {opts.tail_ms};
+            let frames=export_frames(timing.frame(opts.start,self.sample_rate),
+                timing.frame(opts.end,self.sample_rate),self.sample_rate,tail)?;
+            wav_bytes(frames,self.bits,1)?;
+        }
+        Ok(())
+    }
+
     fn options(&self, song: &Song) -> Result<RenderOptions> {
         ensure(
             matches!(
@@ -385,7 +397,7 @@ impl RenderPlan {
             let range=timing.bars(first,last);
             spec.start_tick=range.start;
             spec.end_tick=Some(range.end.min(song.end()));
-            spec.options(song)?;
+            spec.check_range(song)?;
             let suffix=if stems {""}else if spec.format==Some(AudioFormat::Flac){".flac"}else{".wav"};
             entries.push(json!({"path":format!("{:02}-{first}-{last}{suffix}",index+1),"spec":spec,"stems":stems}));
         }
@@ -405,6 +417,7 @@ pub struct QueueEntry {
 
 #[derive(Serialize)]
 struct Queue {
+    transcription_solo:bool,
     total:usize,
     completed:Vec<PathBuf>,
     failed:Option<PathBuf>,
@@ -434,6 +447,9 @@ pub(crate) struct ExportJob {
     delivery:Option<serde_json::Value>,
     #[serde(skip_serializing_if="Option::is_none")]
     preview_review_id: Option<String>,
+    #[serde(skip)]
+    source_project_id:Option<String>,
+    transcription_solo:bool,
     #[serde(skip)]
     pending: Option<Pending>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -817,8 +833,10 @@ impl ExportJob {
             .prefix(".barstride-export-")
             .tempdir_in(parent)?;
         let mut source = source.clone();
+        let mut source_project_id=None;
         // 冻结音频混合了尾音和后续新音。仅在离线副本里还原原轨，让引擎截断输入后计算衰减。
         if options.tail_ms != 0 && source.tracks.iter().any(|track| track.frozen.is_some()) {
+            source_project_id=Some(content_id("project",&serde_json::to_vec(&source)?));
             for track in &mut source.tracks {
                 track.frozen = None;
             }
@@ -863,7 +881,7 @@ impl ExportJob {
             ));
         }
         Ok(Self {
-            queue:None,
+            queue:None, transcription_solo:false, source_project_id,
             running: true,
             progress: 0.0,
             error: None,
@@ -965,13 +983,18 @@ impl ExportJob {
             ensure(receipt["render_media_stamp"]==super::workbench::MixJob::team_stamp(wb,&pending.source)?,
                 "交付期间素材、音色或插件已改变，本次未发布，请重新复核")?;
         }
+        let projection_id=content_id("project",&serde_json::to_vec(&pending.source)?);
         let mut report = json!({
             "version":1,"revision":self.revision,"delivery":self.delivery,"preview_review_id":self.preview_review_id,
             "rendered_files":self.rendered_files,"reused_files":self.reused_files,"input_files":self.input_files,"file_count":self.files.len(),"spec":self.spec,"channels":2,"normalization":"none",
             "encoding":if self.spec.format == Some(AudioFormat::Flac) {"flac"} else if self.spec.bits == 32 {"float"} else {"pcm"},
-            "projection_id":content_id("project",&serde_json::to_vec(&pending.source)?),
+            "source_project_id":self.source_project_id.as_ref().unwrap_or(&projection_id),
+            "projection_id":projection_id,
             "spec_id":content_id("render",&serde_json::to_vec(&self.spec)?),
             "start_frame":start,"end_frame_exclusive":end,"resolved_tail_ms":pending.options.tail_ms,
+            "transcription_solo":self.transcription_solo,
+            "mix_tracks":pending.source.tracks.iter().map(|t|json!({"id":t.id,"name":t.name,
+                "muted":t.mix.muted,"solo":t.mix.solo})).collect::<Vec<_>>(),
             "routing":pending.source.routing_view()["edges"], "files":self.files,"warnings":self.warnings
         });
         super::delivery::seal(&mut report)?;
@@ -1045,6 +1068,12 @@ impl ExportJob {
     }
 }
 
+impl Workbench {
+    pub(super) fn transcription_solo(&self)->bool {
+        self.audition_solo && self.candidate.as_ref().is_some_and(|c|self.transcription_reference(c).is_some())
+    }
+}
+
 impl StudioSession {
     pub(super) fn begin_bounce(&mut self, track: u32, mut spec: RenderSpec) -> Result<()> {
         ensure(!self.export_job.as_ref().is_some_and(|j| j.running) && !self.workbench.recording_pending()
@@ -1074,13 +1103,14 @@ impl StudioSession {
         ensure(draft.groups.iter().any(|g|g.enabled), "请启用要试听的改动")?;
         wb.check_candidate_sources(draft)?;
         let mut preview = wb.candidate_preview(draft)?;
-        let isolated = wb.audition_solo && wb.transcription_reference(draft).is_some();
+        let isolated = wb.transcription_solo();
         ensure(!isolated || !stems, "请先退出复刻独听，再生成整套待审分轨")?;
         if isolated {
             let tracks = preview.tracks.iter().filter(|t| t.id >= wb.project.next_id).map(|t| t.id).collect();
             Workbench::isolate_tracks(&mut preview, &tracks);
         }
         let mut job = ExportJob::start(wb,path,spec,stems,false,None,Some((&preview,review_id)),None)?;
+        job.transcription_solo=isolated;
         if isolated { job.warnings.push("仅导出复刻声部，未叠加原录音。".into()); }
         job.warnings.push("此文件为待审候选试听，尚未采纳到正式工程。".into());
         self.export_job=Some(job);
@@ -1167,6 +1197,9 @@ impl StudioSession {
             Some(wb.candidate_preview(candidate)?)
         } else {None};
         let source=preview.as_ref().unwrap_or(&wb.project);
+        let transcription_solo=review_id.is_some() && wb.transcription_solo();
+        ensure(!transcription_solo || !entries.iter().any(|entry|entry.stems),
+            "请先退出复刻独听，再生成整套待审分轨")?;
         let mut paths=HashSet::new();
         for entry in &mut entries {
             let path=&entry.path;
@@ -1187,9 +1220,9 @@ impl StudioSession {
                     !manifest_path(path,false).try_exists()?,"输出清单已存在或路径重复")?;
             }
             entry.spec.check_tracks(source,entry.stems)?;
-            entry.spec.options(source)?;
+            entry.spec.check_range(source).map_err(|e|format!("{} · {e}",path.display()))?;
         }
-        let mut queue=Queue{total:entries.len(),completed:vec![],failed:None,remaining:entries.into(),revision,review_id};
+        let mut queue=Queue{transcription_solo,total:entries.len(),completed:vec![],failed:None,remaining:entries.into(),revision,review_id};
         let first=queue.remaining.pop_front().expect("非空队列");
         self.run_entry(&queue,first)?;
         self.export_job.as_mut().expect("已开始导出").queue=Some(queue);
@@ -1200,6 +1233,8 @@ impl StudioSession {
         self.persist_windows()?;
         ensure(queue.revision==self.workbench.project.revision,"工程变化，后续导出已停止")?;
         if let Some(id)=&queue.review_id {
+            ensure(queue.transcription_solo==self.workbench.transcription_solo(),
+                "复刻独听状态已改变，后续导出已停止")?;
             self.preview_candidate_file(entry.path,entry.spec,queue.revision,id.clone(),entry.stems)
         }else{
             self.begin_render(entry.path,entry.spec,entry.stems,false,false)
@@ -1237,6 +1272,29 @@ impl StudioSession {
             job.abort(&self.workbench.engine, "已取消导出".into());
         }
     }
+}
+
+#[cfg(all(test,barstride_local_verify))]
+#[test]
+fn queue_checks_late_wav_before_first_export() -> Result<()> {
+    use super::{song::{Change,BuiltinInstrument},workbench::HOSTED_ENGINE_TEST};
+    let _engine=HOSTED_ENGINE_TEST.lock().unwrap_or_else(|e|e.into_inner());
+    let dir=tempfile::tempdir_in(std::path::absolute(".barstride")?)?;
+    let mut session=StudioSession::open_project(dir.path().join("队列.bar"),true)?;
+    let song=&mut session.workbench.project;
+    let track=song.add_track(BuiltinInstrument::Synth)?;
+    let length=song.timing().tick_at_seconds(3000.);
+    song.apply(Change::AddClip{track,start:0,length})?;
+    let revision=song.revision;
+    let first=dir.path().join("短.wav");
+    let entries=serde_json::from_value(json!([
+        {"path":first,"spec":{"end_tick":960}},
+        {"path":dir.path().join("长.wav"),"spec":{"sample_rate":192000,"bits":32,"tail_ms":0}}
+    ]))?;
+    let error=session.begin_queue(revision,None,entries).unwrap_err().to_string();
+    assert!(error.contains("RIFF") && error.contains("长.wav"),"{error}");
+    assert!(!first.exists() && session.export_job.is_none());
+    Ok(())
 }
 
 #[cfg(test)]

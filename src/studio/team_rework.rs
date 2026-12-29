@@ -126,7 +126,7 @@ impl Team {
             + r.first_review.summary.len() as u64
             + 64;
         if self.plan.review_audio {
-            estimate += report["render_limit_needed"].as_u64().unwrap_or(0) * AUDIO_WINDOW_TOKENS;
+            estimate += report["audio_attachments"].as_u64().unwrap_or(0) * AUDIO_WINDOW_TOKENS;
         }
         for &i in &refresh {
             let used = self

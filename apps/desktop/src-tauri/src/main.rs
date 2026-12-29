@@ -271,17 +271,28 @@ async fn studio_video_index(video:std::path::PathBuf) -> Result<Value,String> {
         .map_err(|e|e.to_string())).await.map_err(|e|e.to_string())?
 }
 
-#[tauri::command]
-async fn studio_mux_video(app:tauri::AppHandle,video:std::path::PathBuf,audio:std::path::PathBuf,start:u32,fingerprint:String,cuts:Option<Vec<barstride_studio::studio::video::Cut>>) -> Result<Value,String> {
+async fn soundtrack(app:tauri::AppHandle,audio:std::path::PathBuf,start:u32)
+    ->Result<barstride_studio::studio::video::Soundtrack,String> {
     let (tx,rx)=std::sync::mpsc::sync_channel(1);
-    let wav=audio.clone();
     app.run_on_main_thread(move || {
-        let _=tx.send(with_session(|s|s.video_offset(start,&wav).map_err(|e|e.to_string())));
+        let _=tx.send(with_session(|s|s.video_audio(start,audio).map_err(|e|e.to_string())));
     }).map_err(|e|e.to_string())?;
-    let offset=tauri::async_runtime::spawn_blocking(move ||rx.recv()).await.map_err(|e|e.to_string())?
-        .map_err(|_|"工作台已关闭".to_string())??;
+    tauri::async_runtime::spawn_blocking(move ||rx.recv()).await.map_err(|e|e.to_string())?
+        .map_err(|_|"工作台已关闭".to_string())?
+}
+
+#[tauri::command]
+async fn studio_video_audio(app:tauri::AppHandle,audio:std::path::PathBuf,start:u32,duration_us:u64)->Result<Value,String> {
+    let source=soundtrack(app,audio,start).await?;
+    tauri::async_runtime::spawn_blocking(move ||source.inspect(duration_us).map_err(|e|e.to_string()))
+        .await.map_err(|e|e.to_string())?
+}
+
+#[tauri::command]
+async fn studio_mux_video(app:tauri::AppHandle,video:std::path::PathBuf,audio:std::path::PathBuf,start:u32,fingerprint:String,cuts:Option<Vec<barstride_studio::studio::video::Cut>>,audio_check:Value) -> Result<Value,String> {
     let path=audio.with_extension("mp4");
-    tauri::async_runtime::spawn_blocking(move || barstride_studio::studio::video::mux(&video,&audio,&path,offset,Some(&fingerprint),cuts.as_deref())
+    let source=soundtrack(app,audio,start).await?;
+    tauri::async_runtime::spawn_blocking(move || barstride_studio::studio::video::mux(&video,source,&path,Some(&audio_check),Some(&fingerprint),cuts.as_deref())
         .map_err(|e|e.to_string())).await.map_err(|e|e.to_string())?
 }
 
@@ -585,6 +596,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             studio_choose_library,
             studio_media_library,
             studio_video_index,
+            studio_video_audio,
             studio_mux_video,
             studio_time_map,
             studio_voice_guide,

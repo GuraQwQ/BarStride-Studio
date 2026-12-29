@@ -393,25 +393,24 @@ fn project_tracks(song:&mut Song,map:TimeMap,spans:Vec<Span>,mut seen:HashSet<u3
                 if r.len() != pattern.length as usize {
                     let mut p = pattern.clone();
                     p.id = song.allocate()?;
-                    p.step_grid = None;
+                    let mut remap=BTreeMap::new();
                     p.length = r.len() as u32;
                     p.notes
                         .retain(|n| n.start < r.end && n.start + n.length > r.start);
-                    let mut original=std::mem::take(&mut p.expression);
+                    let original=std::mem::take(&mut p.expression);
                     for n in &mut p.notes {
                         let old=n.id;
                         n.id = song.allocate()?;
                         let start = n.start.max(r.start);
                         n.length = (n.start + n.length).min(r.end) - start;
-                        if let Some(mut curve)=original.remove(&old){
-                            let cut=start-n.start;
-                            let prior=curve.points.partition_point(|p|p.tick<=cut).saturating_sub(1);
-                            curve.points.drain(..prior);
-                            curve.points.retain(|p|p.tick<cut+n.length);
-                            for p in &mut curve.points {p.tick=p.tick.saturating_sub(cut);}
-                            p.expression.insert(n.id,curve);
+                        if p.step_grid.is_some() {remap.insert(old,n.id);}
+                        if let Some(curve)=original.get(&old){
+                            p.expression.insert(n.id,curve.slice(start-n.start,n.length));
                         }
                         n.start = start - r.start;
+                    }
+                    if let Some(binding)=&mut p.step_grid {
+                        binding.slice(r.clone(),&remap,&pattern)?;
                     }
                     p.midi_controls.retain(|e| r.contains(&e.tick));
                     for e in &mut p.midi_controls {

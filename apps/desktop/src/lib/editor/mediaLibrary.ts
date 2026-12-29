@@ -5,7 +5,7 @@ export type Library = {
   next_offset:number|null;
   analysis:{
     sample_rate:number;channels:number;wav:string;preview_seconds:number;
-    source_bpm:number|null;estimated_bpm:number|null;tagged_bpm:number|null;source_key:string|null;
+    source_bpm:number|null;estimated_bpm:number|null;tagged_bpm:number|null;source_key:string|null;source_key_origin:'input'|'filename'|'unknown';
     target_bpm:number;target_key:string;tempo_ratio:number|null;semitones:number|null;
   }|null;
 };

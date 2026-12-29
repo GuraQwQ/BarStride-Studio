@@ -283,6 +283,7 @@ fn contract(name: &str, access: &str) -> Value {
         "match_media_timing" => vec!["target_bpm","target_key","tempo_ratio","semitones"],
         "plan_render_queue" => vec!["revision","entries","written"],
         "browse_media" => vec!["banks","items","total","next_offset","analysis"],
+        "inspect_video_audio" => vec!["video_start_tick","duration_us","audio","sha256","seconds","audio_offset_seconds","padding_seconds","project_revision","mix_revision","source_status","projection_id"],
         "video_index" => vec!["file","bytes","frames","timestamps_us","fingerprint","duration_us"],
         "mux_video" => vec!["path","bytes","audio_offset_seconds","video_codec","audio_codec","cuts","edited_frames"],
         "measure_render" => vec!["delivery","comparison","stem_balance","mono_power_ratio","stereo_correlation","active_400ms_lufs","algorithm","sample_rate","channels","frames","integrated_lufs",

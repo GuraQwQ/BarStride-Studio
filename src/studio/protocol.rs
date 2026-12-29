@@ -53,7 +53,8 @@ enum Request {
     PlanRenderQueue { #[serde(flatten)] query:super::render::RenderPlan },
     MatchMediaTiming { #[serde(flatten)] query:super::media_library::MatchTiming },
     BrowseMedia { #[serde(flatten)] query:super::media_library::Query },
-    MuxVideo {video:PathBuf,audio:PathBuf,path:PathBuf,#[serde(default)] video_start_tick:u32,fingerprint:Option<String>,cuts:Option<Vec<super::video::Cut>>},
+    InspectVideoAudio {audio:PathBuf,duration_us:u64,#[serde(default)] video_start_tick:u32},
+    MuxVideo {audio_check:Option<Value>,video:PathBuf,audio:PathBuf,path:PathBuf,#[serde(default)] video_start_tick:u32,fingerprint:Option<String>,cuts:Option<Vec<super::video::Cut>>},
     TimeMap {
         #[serde(flatten)]
         input: crate::studio::time_map::TimeQuery,
@@ -274,8 +275,9 @@ fn execute(session: &mut StudioSession, request: Request, compact: bool, target:
         Request::PlanRenderQueue{query}=>query.inspect(&session.workbench.project),
         Request::MatchMediaTiming{query}=>query.inspect(&session.workbench.project),
         Request::BrowseMedia{query}=>session.browse_media(query),
-        Request::MuxVideo {video,audio,path,video_start_tick,fingerprint,cuts}=>{
-            super::video::mux(&video,&audio,&path,session.video_offset(video_start_tick,&audio)?,fingerprint.as_deref(),cuts.as_deref())
+        Request::InspectVideoAudio{audio,duration_us,video_start_tick}=>session.video_audio(video_start_tick,audio)?.inspect(duration_us),
+        Request::MuxVideo {video,audio,path,video_start_tick,fingerprint,cuts,audio_check}=>{
+            super::video::mux(&video,session.video_audio(video_start_tick,audio)?,&path,audio_check.as_ref(),fingerprint.as_deref(),cuts.as_deref())
         }
         Request::TimeMap { input } => session.time_map(input),
         Request::InspectSong { page: None } => Ok(session.inspect_song()),

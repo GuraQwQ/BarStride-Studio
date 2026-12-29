@@ -206,10 +206,6 @@ fn phrase_plan(notes: &[PhraseNote], mono: &[f32], guide: &Value, clip: u32, sha
             let f=p[0].as_u64()?;
             (vowel<=f && f<hi && p[2].as_f64()?>=0.78).then_some((f,p[1].as_f64()?))
         }).collect();
-        let mut pitch: Vec<_> = points.iter().map(|p|p.1).collect();
-        pitch.sort_unstable_by(f64::total_cmp);
-        let root = if pitch.len()>=3 { Some(pitch[pitch.len()/2]) } else { None };
-        let shift = n.pitch.zip(root).map(|(goal,mid)| ((goal-mid)*100.).round() as i32);
         let mut slice = super::song::AudioClip { start:n.start, sample_rate:rate, offset:lo, frames:hi-lo,
             source_frames:from+total, stretch_ticks:Some(n.length), ..Default::default() };
         let mut length=n.length;
@@ -240,18 +236,28 @@ fn phrase_plan(notes: &[PhraseNote], mono: &[f32], guide: &Value, clip: u32, sha
                 ticks=(lower+upper)/2;
             }
         }
+        let segment=|f:u64| {
+            let local=(f-lo)*u64::from(length)/(hi-lo);
+            turns.partition_point(|&(at,_)|u64::from(at)<=local)
+        };
+        let mut pitches=vec![Vec::new();turns.len()+1];
+        for &(f,p) in &points { pitches[segment(f)].push(p); }
+        let roots:Vec<_>=pitches.iter_mut().map(|values|{
+            values.sort_unstable_by(f64::total_cmp);
+            (values.len()>=3).then(||values[values.len()/2])
+        }).collect();
+        let root=roots[0];
+        let shift=n.pitch.zip(root).map(|(goal,mid)| ((goal-mid)*100.).round() as i32);
         let mut reason = if !playable { Some("局部时长超出拉伸范围") }
+            else if !turns.is_empty() && roots.contains(&None) {Some("拖腔部分缺少稳定元音，请调整字界或音长")}
             else if n.pitch.is_some() && root.is_none() { Some("发声不足，请核对元音或取消该字的目标音高") }
             else if shift.is_some_and(|s|s.abs()>2400) { Some("目标超出移调范围") } else { None };
         let mut curve: Vec<(u64,i32)> = Vec::new();
-        if let (Some(base),Some(goal),Some(mid)) = (shift,n.pitch,root) {
+        if let (Some(base),Some(goal)) = (shift,n.pitch) {
             // 拖腔只改变同一个字的调音曲线，避免重复字头。未发声的间隔回到原调。
-            let mut heard=[false;16];
             for &(f,p) in &points {
-                if (p-mid).abs()<=3. {
-                    let local=(f-lo)*u64::from(length)/(hi-lo);
-                    let k=turns.partition_point(|&(at,_)|u64::from(at)<=local);
-                    heard[k]=true;
+                let k=segment(f);
+                if let Some(mid)=roots[k] && (p-mid).abs()<=3. {
                     let target=if k==0 {goal} else {turns[k-1].1};
                     let cents = ((target-p)*100.).round() as i32;
                     if ((target-mid)*100.).round().abs()>2400. {reason=Some("目标超出移调范围");}
@@ -267,7 +273,6 @@ fn phrase_plan(notes: &[PhraseNote], mono: &[f32], guide: &Value, clip: u32, sha
                 }
             }
             if let Some(&(f,_))=curve.last() && hi>f+hop { curve.push((f+hop,-base)); }
-            if heard[..=turns.len()].contains(&false) { reason=Some("拖腔部分缺少稳定元音，请调整字界或音长"); }
         }
         syllables.push(json!({"label":n.label,"phoneme":n.phoneme,"start":n.start,"pitch":n.pitch,"melisma":turns,
             "from_frame":lo,"to_frame":hi,
@@ -314,6 +319,50 @@ fn guided_melisma_keeps_one_onset_and_unshifted_consonant() -> Result<()> {
     assert!(plan(&words)?["operations"].is_null());
     words[0].vowel_frame=Some(4000);
     assert!(plan(&words).is_err());
+    Ok(())
+}
+
+#[test]
+fn melisma_measures_each_vowel_segment() -> Result<()> {
+    for (a,b) in [(60.,67.),(67.,60.)] {
+        let words:Vec<PhraseNote>=serde_json::from_value(json!([{"label":"啊","start":0,
+            "pitch":a,"length":960,"melisma":[[480,b]]}]))?;
+        for mode in ["准音","颤音","滑音","静音"] {
+            let points:Vec<_>=(0..50).map(|i|{
+                let p=if i<25 {a} else {b};
+                let f=match mode {
+                    "颤音"=>p+0.3*(i as f64).sin(),
+                    "滑音"=>a+(b-a)*((i as f64-20.)/10.).clamp(0.,1.),
+                    _=>p,
+                };
+                json!([i*80,f,if mode=="静音" && i>=25 {0.}else{0.95}])
+            }).collect();
+            let guide=json!({"from":0,"sample_rate":8000,"points":points});
+            let plan=phrase_plan(&words,&[0.2;4000],&guide,7,"sha",&Default::default(),false)?;
+            if mode=="静音" {
+                assert!(plan["operations"].is_null() && plan["syllables"][0]["issue"].is_string());
+            } else {
+                assert_eq!(plan["operations"].as_array().unwrap().len(),1);
+                if mode=="准音" {
+                    assert_eq!(plan["operations"][0]["semitones"],0);
+                    assert!(plan["operations"][0]["tuning"]["curve"].as_array().unwrap().iter().all(|p|p[1]==0));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn melisma_rejects_actual_silent_tail() -> Result<()> {
+    let mono:Vec<_>=(0..8000).map(|i|if i<4000 {
+        0.25*(std::f32::consts::TAU*220.*i as f32/8000.).sin()
+    }else{0.}).collect();
+    let guide=pitch_track(&mono,8000,0,0.25)?;
+    let words:Vec<PhraseNote>=serde_json::from_value(json!([{"label":"啊","start":0,
+        "pitch":57,"length":1920,"vowel_frame":0,"melisma":[[960,64]]}]))?;
+    let plan=phrase_plan(&words,&mono,&guide,1,"",&Default::default(),false)?;
+    assert!(plan["operations"].is_null() && plan["syllables"][0]["root"].is_number());
     Ok(())
 }
 

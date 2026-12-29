@@ -410,7 +410,7 @@ impl StudioSession {
             "metronome": {"enabled": workbench.metronome, "countIn": workbench.count_in},
             "midiInputs": workbench.engine.midi_inputs().unwrap_or_default(),
             "canUndo": workbench.can_undo(), "canRedo": workbench.can_redo(), "candidate": null, "audition": audition,
-            "auditionConfig": workbench.audition_range().map(|range| json!({"start":range.start,"end":range.end,"solo":workbench.audition_solo})),
+            "auditionConfig": workbench.audition_range().map(|range| json!({"start":range.start,"end":range.end,"solo":workbench.audition_solo,"exportSolo":workbench.transcription_solo()})),
             "undoLabel": workbench.undo_label(), "redoLabel": workbench.redo_label(), "history": workbench.history(),
             "conversation": conversation, "conversations": self.conversations.view(workbench),
             "instrumentProfiles": super::instrument::installed_profiles(&workbench.engine),

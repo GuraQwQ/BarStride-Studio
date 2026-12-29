@@ -101,7 +101,7 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
       连续虚拟隔离可在 authorize 之外传 additional:[{track,slot,path,revision}]，合计最多 4 槽，逐槽查看 probe.isolations 的 dry_ratio、fade_frames 及硬切与实测重入跳变 raw_return_step_ppm、return_step_ppm。多槽部分加载失败时保留该槽的干声与 load_error。
       adjust_probe_slot（authorize、probe_id 取本轮 probe.probe_id、generation 取 restart_ack、parameter 为参数 ID、value 为 0–1000000 整数）仅临时调整虚拟副本，查看 parameter_sequence、parameter_ack、parameter_rejected、wet_returns、longest_dry。
       restart_probe_slot（authorize、probe_id、generation）使用同一授权仅重建故障效果进程，保留虚拟走带和干声延迟。用 isolation.restart_ack 核对重启代次。检查 isolation.max_process_us、pacing_misses 和 max_lag_us。
-      probe_playback 指定 isolate:true、authorize:{track,slot,path,revision} 使用单乐器或效果槽隔离，仅限虚拟图。支持至多 64 个已授权参数的自动化，不支持侧链、旁通自动化、编辑器和在线静态调参。查看 probe.isolation 的 automation_lanes、automation_writes 和 midi_lost。
+      probe_playback 指定 isolate:true、authorize:{track,slot,path,revision} 使用单乐器或效果槽隔离，仅限虚拟图。支持至多 64 个已授权参数的自动化，不支持侧链、旁通自动化、编辑器和在线静态调参。查看 probe.isolation 的 automation_lanes、automation_writes 和 midi_lost。slot_latency 和 total_latency 分别为插件和含桥接申报帧数，note_to_wet_frames 是首个起音到首次湿声的观察帧差。
       probe_playback 可传 bridge:true 接管走带、定位、回到开头与停止。audible:false 为虚拟回调，bypass:{track,slot,path,revision} 仅在副本旁通一个 VST3 效果，不能与 authorize 同用。
       安全模式可用 authorize:{track,slot,path,revision} 仅为本次诊断或试听授权一个已跳过的槽。
       analyze_long（clip、redo? 相对起止帧对）、cancel_long 从 longAnalysis 查看进度与风险。
@@ -122,11 +122,12 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
       inspect_plugin_parameters（track、instrument，可选 effect_id、parameter_id、name、offset、limit，最多 32 项/页）
       time_map（tick、bar、seconds、frame、video_frame、video_time_us 六选一，变帧率填相对首帧显示时间（微秒），固定帧率传 fps 1–240 和可选 video_start_tick，bar 可带 beat 和 tick_in_beat，可选 sample_rate，默认 48000）
     list_personal_presets 指定 phrase 时，recommended_id 只推荐本页音域匹配、映射完整、采样校验通过且资源版本相符的音色。search_audio 传 phrase 时可在顶层设 fit_notes:true 按谱拟合字长。
-    browse_media {bank?,directory?,query?,offset?,limit?,media_id?,tick?,source_bpm?,source_key?}。仅本机，bank 与 directory 互斥。import_audio 可传 library:{bank,media_id} 复核素材。
+    browse_media {bank?,directory?,query?,offset?,limit?,media_id?,tick?,source_bpm?,source_key?}。仅本机，bank 与 directory 互斥。最多 20 万项，analysis.source_key_origin 指明 input、filename 或 unknown。import_audio 可传 library:{bank,media_id} 复核素材。
     match_media_timing {tick,source_bpm,source_key?} 返回 tempo_ratio、semitones。plan_render_queue {windows:[[首小节,末小节]],tracks?,spec?} 只规划交付，不写文件。
-    dispatch.start_render_queue {revision,review_id?,entries:[{path,spec,stems}]} 指定 1–32 项绝对新路径。给 review_id 导出待审试听。分轨可用 spec.stem_tracks 选择轨道，查看 export.queue，cancel_export 停止队列。
+    dispatch.start_render_queue {revision,review_id?,entries:[{path,spec,stems}]} 指定 1–32 项绝对新路径。给 review_id 导出待审试听。分轨可用 spec.stem_tracks 选择轨道，启动前检查各项 WAV 容量，切换复刻独听会停止后续项。清单含 transcription_solo 与 mix_tracks。查看 export.queue，cancel_export 停止队列。
     search_audio 可传 guide_clip、guide_offset，phrase 项可用 phoneme、vowel_frame、note_count（引导连音 1–16 个）或 melisma:[[相对tick,MIDI]]。
-    video_index {video} 提取相对首帧 timestamps_us。mux_video {video,audio,path,video_start_tick?,fingerprint?,cuts?} 传入索引的 fingerprint 复查视频，用全曲 WAV 和视频封装新 MP4，设置 BARSTRIDE_VIDEO_TOOLS 指向本地 FFmpeg 目录。cuts 为 1–64 个 {from_frame,to_frame} 半开帧段，按序重排。
+    video_index {video} 提取相对首帧 timestamps_us。inspect_video_audio {audio,duration_us,video_start_tick?} 用成片时长预查 source_status、mix_revision 和 padding_seconds。
+    mux_video {video,audio,path,video_start_tick?,fingerprint?,cuts?,audio_check?} 可附上完整预查回执，传入索引的 fingerprint 复查视频，用全曲 WAV 和视频封装新 MP4，设置 BARSTRIDE_VIDEO_TOOLS 指向本地 FFmpeg 目录。cuts 为 1–64 个 {from_frame,to_frame} 半开帧段，按序重排。
       inspect_routing（source 为 original 或 candidate，查询主链、Bus、发送与侧链）
       inspect_plugin_parameters 可附 source:"candidate" 查询待审音色参数。改预设会重设原乐器参数与自动化。
       list_surge_patches(query:{search?,offset?,limit?}) 查询已安装的 Surge XT，选 patches 中的 ID 传 preview_instrument.profile_id 或 propose_track_instrument.instrument。
@@ -177,8 +178,8 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
       random_cents 0–100、random_centidb 0–600。Agent 用 propose_track_instrument.sample 局部修改已有键。
   键区 chromatic=true 时 low_key/high_key 0–127，力度层 low_velocity/high_velocity 1–127。
   propose_batch 的 propose_step_grid 传 title、clip、grid:{step,swing,seed,rows:[{pitch,cycle,cells:[{at,velocity,probability,repeat,shift,gate}]}]}。
-  step 60–3840 tick，每行 cycle 为 1–64，at 从零起，概率和门长用百分数，repeat 为 1–8。read_clip_notes 返回 step_grid。propose_track_instrument 可给 slice:{key,count,transient?,boundaries?}。
-  propose_midi_transform 可传 ids，新增 arpeggio、strum、chop、grace、flam、groove、reverse、crescendo。变换只作用于选择范围。groove 提供偏移数组。
+  step 60–3840 tick，每行 cycle 为 1–64，at 从零起，概率和门长用百分数，repeat 为 1–8。read_clip_notes 返回 step_grid。区间切分保留原始步号与手改。propose_track_instrument 可给 slice:{key,count,transient?,boundaries?}。
+  propose_midi_transform 可传 ids，新增 arpeggio、strum、chop、retrigger、grace、flam、groove、reverse、crescendo。切音 2–32 份，chop 沿原时间分割表情，retrigger 每段重放表情。每次最多 2048 项实际改动。groove 提供偏移数组。
   dispatch.arrange 的 edit.op=range，传 tracks、start、end、mode（split、erase、insert、ripple_delete、duplicate）。全曲 tick 含开始不含结束。Agent 使用 propose_range_edit 的 edit，不传 op。
   dispatch.mixer_edit 的 edit.kind=parallel（tracks、effects、name、db、tap）、trim（tracks、db）、map_cc（clip、cc、track、target、min、max）。Agent 使用 propose_mixer_edit 直接传 edit 内容。
   slice_sample（track、key、count 2–16、transient 默认 false 等分，true 按瞬态至多 count 片；从原键占用相邻空垫）
@@ -287,7 +288,7 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
     role 为 melody/chords/bass/drums（空白范围，notes 可传相对窗口的 [start,length,pitch,velocity] 列表）或 mix（整轨静态增益，allow_pan:true 可授权声像移动至多 25）。
     plan.auto_rework:true 授权首轮复核后至多一次局部返工，默认关闭。review.revise=true 时仅取 targets[0] 和 bars:[首,末]，限任务内 1–4 小节，连带同窗依赖写谱。复用原预算，保留首稿，不自动采纳。
     team.rework.status 为 running、revised、kept 或 skipped。meter.phrasing 提供留白、三音窗、声部交织与底鼓对位线索。
-    plan.review_audio:true 在模型支持且连接已授权时附复核窗口。meter.audio_delivered 和 delivered_windows 记录实际附带情况。
+    plan.review_audio:true 在模型支持且连接已授权时附复核窗口。meter.windows 每窗记录 measured_ticks、excerpts、uncovered_ticks，最多 3 段各 8 秒。meter.audio_delivered 和 delivered_windows 记录实际附带情况。
     expression 仅编辑 controller，points?:[{tick,value}] 使用任务内相对位置。batch_size 每批制作调用数，render_budget 累计抽测次数，review_selection 只读复核模型，续跑与重算均可设置三项。
     team_stage 另传 balance:{tracks,windows:[[首小节,末小节]],lead?,restore_backing?,max_boost_db?,render_budget} 可授权复核后校准。默认提升上限 3 dB，保留原复核版，仍须确认。用 poll_activity 查看进度。
     propose_mix_calibration 同样可传 lead、max_boost_db。lead 仅标出本轮主奏，其他未指定角色的所选轨按和声计算。

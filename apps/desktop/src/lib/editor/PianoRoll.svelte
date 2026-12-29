@@ -32,7 +32,7 @@
     focus: CandidateEdit | null;
     selectedIds: number[];
     onSelect: (ids: number[]) => void;
-    onEdit: (action: StudioAction) => void;
+    onEdit: (action: StudioAction) => Promise<boolean> | void;
     trackId?: number | null;
     tracks?: Track[];
     sections?: Section[];

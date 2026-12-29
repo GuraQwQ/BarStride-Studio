@@ -57,6 +57,9 @@ struct Cell {
 pub struct GridBinding {
     pub grid: StepGrid,
     length: u32,
+    // 保留原始步号、概率种子和跨切点的门长，区间使用初始网格的时间坐标。
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    window: Option<Range<u32>>,
     // 与上一次确定性展开顺序对应。零表示该击已手动修改，后续不再接管。
     pub ids: Vec<u32>,
     // 概率未命中的手改击点没有对应的 ids 槽位。
@@ -65,11 +68,29 @@ pub struct GridBinding {
 }
 
 impl GridBinding {
+    pub(in crate::studio) fn slice(&mut self, range:Range<u32>, remap:&BTreeMap<u32,u32>, original:&crate::studio::song::Pattern)->Result<()> {
+        let prior=self.grid.render_window(self.length,self.window.as_ref())?;
+        ensure(prior.len()==self.ids.len(),"步进绑定数量异常，已保留原片段")?;
+        let offset=self.window.as_ref().map_or(0,|w|w.start);
+        let end=offset.checked_add(range.end).ok_or("步进窗口超出范围")?;
+        // 先比较完整音符，裁切可能恰好抹去手动修改的时值。
+        let notes:BTreeMap<_,_>=original.notes.iter().map(|n|(n.id,*n)).collect();
+        self.ids=prior.into_iter().zip(&self.ids).filter_map(|((_,mut n),id)|{
+            if n.start>=range.end || n.start+n.length<=range.start {return None;}
+            n.id=*id;
+            Some(if notes.get(id)==Some(&n) && !original.expression.contains_key(id) {
+                remap.get(id).copied().unwrap_or(0)
+            } else {0})
+        }).collect();
+        self.window=Some(offset+range.start..end);
+        Ok(())
+    }
+
     pub(in crate::studio) fn validate(&self, next_id: u32) -> Result<()> {
         self.grid.validate()?;
         let mut used = BTreeSet::new();
         ensure(
-            self.length > 0
+            self.length > 0 && self.window.as_ref().is_none_or(|w|!w.is_empty())
                 && self.ids.len() <= 32768
                 && self.skipped.len() <= 32768
                 && self
@@ -139,16 +160,21 @@ impl StepGrid {
         Ok(())
     }
 
-    fn render(&self, length: u32) -> Result<Vec<(Hit, Note)>> {
+    fn render_window(&self, length:u32, window:Option<&Range<u32>>) -> Result<Vec<(Hit, Note)>> {
+        let start_tick=window.map_or(0,|w|w.start);
+        let end_tick=window.map_or(length,|w|w.end.min(length));
         self.validate()?;
         let mut notes = Vec::new();
         let mut budget = 0u64;
         for row in &self.rows {
             for c in &row.cells {
-                let steps = length.div_ceil(self.step);
-                budget += u64::from(steps.div_ceil(row.cycle));
+                // 切点前的连击和切点后的负微移都可能伸入片段。
+                let lo=(start_tick/self.step).saturating_sub(2);
+                let steps=length.div_ceil(self.step).min(end_tick.div_ceil(self.step)+1);
+                let first=lo+(c.at+row.cycle-lo%row.cycle)%row.cycle;
+                budget += u64::from(steps.saturating_sub(first).div_ceil(row.cycle));
                 ensure(budget <= 262144, "步进跨度过大，请缩短片段或加大步长")?;
-                for step in (c.at..steps).step_by(row.cycle as usize) {
+                for step in (first..steps).step_by(row.cycle as usize) {
                     if chance(self.seed, row.pitch, step) >= c.probability {
                         continue;
                     }
@@ -160,19 +186,22 @@ impl StepGrid {
                     for i in 0..c.repeat {
                         let offset = i * width / c.repeat;
                         let tick = start + i64::from(offset);
-                        if tick >= i64::from(length) {
+                        if tick >= i64::from(end_tick) {
                             break;
                         }
                         let duration =
                             (((i + 1) * width / c.repeat - offset) * c.gate / 100).max(1);
+                        let lo=(tick as u32).max(start_tick);
+                        let hi=(tick as u32).saturating_add(duration).min(end_tick);
+                        if lo>=hi {continue;}
                         ensure(notes.len() < 32768, "步进展开超过 32768 音，请缩短片段")?;
                         notes.push((
                             (row.pitch, step, i),
                             Note {
                                 id: 0,
                                 pitch: row.pitch,
-                                start: tick as u32,
-                                length: duration.min(length - tick as u32),
+                                start: lo-start_tick,
+                                length: hi-lo,
                                 velocity: c.velocity,
                             },
                         ));
@@ -187,13 +216,19 @@ impl StepGrid {
         let (track, target) = song.clip(clip).ok_or("请选择 MIDI 片段")?;
         ensure(track.frozen.is_none(), "请先解冻步进轨")?;
         let pattern = song.pattern(target);
-        let length = pattern.length;
-        let mut rendered = self.render(length)?;
+        let mut length=pattern.length;
+        let mut window=None;
+        if let Some(binding)=&pattern.step_grid && let Some(w)=&binding.window {
+            let end=w.start.checked_add(length).ok_or("步进窗口超出范围")?;
+            length=binding.length.max(end);
+            window=Some(w.start..end);
+        }
+        let mut rendered = self.render_window(length,window.as_ref())?;
         let mut old = BTreeMap::new();
         let mut replace = BTreeSet::new();
         if let Some(binding) = &pattern.step_grid {
             old.extend(binding.skipped.iter().map(|&hit| (hit, 0)));
-            let prior = binding.grid.render(binding.length)?;
+            let prior = binding.grid.render_window(binding.length,binding.window.as_ref())?;
             ensure(
                 prior.len() == binding.ids.len(),
                 "步进绑定数量异常，已保留现有音符",
@@ -229,7 +264,7 @@ impl StepGrid {
         pattern.notes.sort_by_key(|n| n.id);
         pattern.step_grid = Some(GridBinding {
             grid: self,
-            length,
+            length, window,
             ids,
             skipped,
         });
@@ -353,7 +388,7 @@ pub(in crate::studio) fn transform(
                     count
                 };
                 ensure(
-                    rounds >= count && rounds <= 2048,
+                    rounds >= count,
                     "琶音步距无法容纳和弦或产生过多音符",
                 )?;
                 for i in 0..rounds {
@@ -383,7 +418,7 @@ pub(in crate::studio) fn transform(
                 }
             }
         }
-        "chop" => {
+        "chop" | "retrigger" => {
             ensure((2..=32).contains(&amount), "每音切分为 2–32 份")?;
             for n in notes {
                 ensure(n.length >= step, "音符过短，无法细分")?;
@@ -552,8 +587,8 @@ mod tests {
                 {"pitch":42,"cycle":3,"cells":[{"at":0,"velocity":75,"probability":52}]}
             ]
         }))?;
-        let notes = grid.render(length)?;
-        assert_eq!(notes, grid.render(length)?);
+        let notes = grid.render_window(length,None)?;
+        assert_eq!(notes, grid.render_window(length,None)?);
         assert_eq!(notes.iter().filter(|(_, n)| n.pitch == 36).count(), 512);
         assert_eq!(notes[512].1.start, 270);
         assert_eq!(notes[513].1.start, 370);
@@ -611,6 +646,86 @@ mod tests {
         assert_eq!(notes[0], manual);
         assert_eq!((notes[1].start, notes[1].velocity), (160, 100));
         song.validate()
+    }
+
+    #[test]
+    fn split_grid_roundtrip_preserves_phase_and_manual_hits() -> Result<()> {
+        use crate::studio::arrangement_edit::{RangeEdit,RangeMode};
+        let mut song=Song::empty();
+        let track=song.add_track(BuiltinInstrument::Synth)?;
+        let clip=song.apply(Change::AddClip{track,start:0,length:3840})?.unwrap();
+        let grid:StepGrid=serde_json::from_value(serde_json::json!({
+            "step":240,"swing":50,"seed":7,"rows":[
+                {"pitch":40,"cycle":3,"cells":[{"at":0,"velocity":99,"repeat":2,"shift":-40}]},
+                {"pitch":44,"cycle":5,"cells":[{"at":1,"velocity":84,"probability":60}]}]
+        }))?;
+        grid.clone().write(&mut song,clip)?;
+        song.editable_pattern(clip)?.notes.remove(1);
+        song.editable_pattern(clip)?.notes[0].length=300;
+        RangeEdit{tracks:vec![track],start:103,end:1460,mode:RangeMode::Split}.apply(&mut song)?;
+        let mut restored:Song=serde_json::from_slice(&serde_json::to_vec(&song)?)?;
+        let clips=restored.tracks[0].clips.clone();
+        assert_eq!(clips.len(),3);
+        for c in clips {
+            assert_eq!(restored.pattern(&c).step_grid.as_ref().unwrap().grid,grid);
+            grid.clone().write(&mut restored,c.id)?;
+            assert_eq!(restored.pattern(&c).notes,song.pattern(&c).notes);
+            let after=restored.clone();
+            grid.clone().write(&mut restored,c.id)?;
+            assert!(restored==after);
+        }
+        let mut changed=grid;
+        changed.rows[0].cells[0].velocity=8;
+        changed.write(&mut restored,clip)?;
+        assert_eq!(restored.pattern(restored.clip(clip).unwrap().1).notes[0].velocity,99);
+        restored.validate()
+    }
+
+    #[cfg(barstride_local_verify)]
+    #[test]
+    fn chop_roundtrip_keeps_expression_and_undo() -> Result<()> {
+        use crate::studio::{mpe::{Expression,Point},session::BatchRequest,workbench::{Command,HOSTED_ENGINE_TEST}};
+        let _engine=HOSTED_ENGINE_TEST.lock().unwrap_or_else(|e|e.into_inner());
+        let folder=tempfile::tempdir_in(std::path::absolute(".barstride")?)?;
+        let path=folder.path().join("切音.bar");
+        let mut wb=Workbench::open(path.clone(),true)?;
+        let track=wb.project.add_track(BuiltinInstrument::Synth)?;
+        let clip=wb.project.apply(Change::AddClip{track,start:0,length:3840})?.unwrap();
+        let id=wb.project.apply(Change::InsertNote{clip,note:Note{id:0,pitch:60,start:80,length:960,velocity:90}})?.unwrap();
+        let expression=Expression{lift:55,points:[0,125,360,720].into_iter().enumerate().map(|(i,tick)|
+            Point{tick,bend_cents:i as i32*100,pressure:i as u8*30,slide:60}).collect()};
+        wb.project.apply(Change::SetNoteExpression{clip,note:id,expression:Some(expression.clone())})?;
+        let export=|wb:&Workbench,name:&str|->Result<Vec<u8>>{
+            let dest=folder.path().join(name);
+            crate::studio::midi_export::export(&wb.project,&dest,false)?;
+            Ok(std::fs::read(dest)?)
+        };
+        let original=export(&wb,"原.mid")?;
+        for kind in ["retrigger","chop"] {
+            let request:BatchRequest=serde_json::from_value(serde_json::json!({
+                "expected_revision":wb.project.revision,"expected_candidate":null,
+                "groups":[{"tool":"propose_midi_transform","args":{"title":"切音","clip":clip,"kind":kind,"amount":4}}]
+            }))?;
+            request.stage(&mut wb)?;
+            wb.accept()?;
+            let p=wb.project.pattern(wb.project.clip(clip).unwrap().1);
+            assert_eq!(p.expression.len(),4);
+            for n in &p.notes {
+                let e=&p.expression[&n.id];
+                if kind=="chop" {assert_eq!(*e,expression.slice(n.start-80,240));}
+                else {assert_eq!(e.points.last().unwrap().tick,180);}
+            }
+            wb.dispatch(Command::Undo)?;
+            assert_eq!(original,export(&wb,&format!("{kind}.mid"))?);
+        }
+        wb.dispatch(Command::Redo)?;
+        let result=export(&wb,"重做.mid")?;
+        assert_ne!(result,original);
+        wb.save()?;
+        drop(wb);
+        let reopened=Workbench::open(path,true)?;
+        assert_eq!(result,export(&reopened,"重开.mid")?);
+        Ok(())
     }
 
     #[test]

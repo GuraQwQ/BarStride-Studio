@@ -4,7 +4,7 @@ import { relative, dirname, resolve } from 'node:path';
 
 // 仅处理 Svelte 模板中的界面文本。脚本、事件、绑定、表单值和传输内容保持原样。
 const visibleAttribute = /^(?:title|placeholder|aria-label|aria-description|aria-valuetext|alt)$/;
-const verbatim = /(?:\b(?:node|entry|request|modelReview|recovery|draft|question|answer|prediction|suggestion|option|message)\??\.(?:text|content|prompt|answer|question|value|options)|\b(?:section|track|project|device|plugin|model|connection|sample|neighbor|activeTrack|activeSection|selectedConnection)\??\.name\b|\.path\b|(?:^|\.)rationale\b|\bdisplayPath\(|\b(?:memory|suggestions|tips)\[|^suggestion\s*\|\||^(?:source|item|option|tip|plan\.title|project\.keySignature|conversation\.context\.summary|group\.details.*)$)/;
+const verbatim = /(?:\b(?:node|entry|request|modelReview|recovery|draft|question|answer|prediction|suggestion|option|message)\??\.(?:text|content|prompt|answer|question|value|options)|\b(?:section|track|project|device|plugin|model|connection|sample|neighbor|activeTrack|activeSection|selectedConnection)\??\.name\b|\.path\b|^check\.audio$|(?:^|\.)rationale\b|\bdisplayPath\(|\b(?:memory|suggestions|tips)\[|^suggestion\s*\|\||^(?:source|item|option|tip|plan\.title|project\.keySignature|conversation\.context\.summary|group\.details.*)$)/;
 
 export const localize: MarkupPreprocessor = ({ content, filename }) => {
   if (!filename || !filename.replaceAll('\\', '/').includes('/src/')) return;

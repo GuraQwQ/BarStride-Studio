@@ -233,7 +233,7 @@ function toolsFor(task, mode, listening, project, goalAction) {
     })))),
     onDemand("propose_range_edit","暂存联动区间编辑","仅整曲授权。edit.tracks 列出所有联动轨，绝对 tick 区间含 start 不含 end，split 切分、erase 清空、insert 插空、ripple_delete 删除并前移、duplicate 重复。",object({...group,edit:object({tracks:list(integer,128),start:integer,end:integer,mode:choice("split","erase","insert","ripple_delete","duplicate")},["tracks","start","end","mode"])},["title","edit"])),
     tool("propose_step_grid","暂存鼓组与切片步进","全片段循环各行。先 read_clip_notes 读 step_grid，再完整提交。step 是 60–3840 tick，swing 为奇数步延迟 tick，seed 为固定种子。每行 pitch 是 MIDI 键，cycle 为 1–64 步，cells 的 at 从 0 起，velocity 1–127、probability 百分数、repeat 1–8、shift 有符号微移 tick、gate 门长百分数。保留手改音。",object({...group,clip:integer,grid:object({step:integer,swing:integer,seed:integer,rows:list(object({pitch:integer,cycle:integer,cells:list(object({at:integer,velocity:integer,probability:integer,repeat:integer,shift:integer,gate:integer},["at","velocity"]),64)},["pitch","cycle","cells"]),32)},["step","rows"])},["title","clip","grid"])),
-    tool("propose_midi_transform", "暂存确定性变换", "对片段小节范围变换。ids 可限定音符。amount 对 arpeggio 琶音、strum 扫弦是有向步距 tick，负值从高到低。chop 切音为分割数 2–32，grace 装饰音为半音差，flam 倚击为间隔 tick，groove 为网格 tick 并附 groove 循环偏移 tick 数组，reverse 反向传 0，crescendo 为渐变力度增量。transpose 的 amount 是半音，quantize 的 amount 是网格 ticks，velocity 是力度增量，length 是时值增量 ticks，humanize 是起音偏移上限 ticks。", object({ ...group, ...barRange, kind: choice("transpose", "quantize", "velocity", "length", "humanize", "arpeggio","strum","chop","grace","flam","groove","reverse","crescendo"), ids:list(integer,2048),groove:list(integer,64), amount: integer }, ["title", "kind", "amount"])),
+    tool("propose_midi_transform", "暂存确定性变换", "对片段小节范围变换。ids 可限定音符。amount 对 arpeggio 琶音、strum 扫弦是有向步距 tick，负值从高到低。chop 沿原时间切分表情，retrigger 每段重放完整表情，均为 2–32 份，grace 装饰音为半音差，flam 倚击为间隔 tick，groove 为网格 tick 并附 groove 循环偏移 tick 数组，reverse 反向传 0，crescendo 为渐变力度增量。transpose 的 amount 是半音，quantize 的 amount 是网格 ticks，velocity 是力度增量，length 是时值增量 ticks，humanize 是起音偏移上限 ticks。", object({ ...group, ...barRange, kind: choice("transpose", "quantize", "velocity", "length", "humanize", "arpeggio","strum","chop","retrigger","grace","flam","groove","reverse","crescendo"), ids:list(integer,2048),groove:list(integer,64), amount: integer }, ["title", "kind", "amount"])),
     onDemand("propose_melody_variation", "生成旋律变奏", "在指定 MIDI 片段和小节内暂存旋律模进。steps 为 ±1–7 音级，保留起音、时值和力度。默认沿用用户点选的音符，也可用 note_ids 缩小范围。", object({ ...barRange, steps: integer, note_ids: list(integer, 128) }, ["steps"])),
     onDemand("propose_rhythm_variation", "生成反拍变奏", "将选区的拍头短音推迟半拍，保留音高、时值与力度。默认沿用用户点选的音符，也可用小节或 note_ids 指定范围。", object({ ...barRange, note_ids: list(integer, 128) })),
     tool("propose_track_and_clip", "暂存编排编辑", "新增轨道或新增、移动、缩放、复制、删除片段。仅新建轨道（add_track 或省略 track 的 add_clip）可设初始推子 db。手写扒谱用 propose_track_instrument 明确选音。start/length 使用全曲 ticks。返回新增稳定 ID。", object({ ...group,
@@ -697,7 +697,7 @@ async function teamMember(task, request) {
         if (!await binding.audioAllowed().catch(()=>false)) reason="permission_changed";
         else {
           attached=attachBlind(body,protocol,windows.map(w=>({
-            label:`第 ${w.first_bar}–${w.last_bar} 小节抽测，最多前 8 秒`, data:w.wav_base64
+            label:`${w.id}，工程 tick [${w.start_tick}, ${w.end_tick})，${w.seconds.toFixed(3)} 秒`, data:w.wav_base64
           })),binding.audioTransport);
           if (!attached) reason="unsupported";
         }

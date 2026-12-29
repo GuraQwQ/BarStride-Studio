@@ -3208,6 +3208,7 @@ extern "C" __declspec(dllexport) unsigned ma_slot_reset_worker_at(Session* s, un
     for (auto& block:pipe.blocks) block.state=0;
     link->next=0;
     link->sent=0;
+    link->epochNote=link->epochWet=0;
     ++link->restarts;
     return 1;
 }
@@ -4971,7 +4972,9 @@ extern "C" __declspec(dllexport) const char* ma_plugin_info(
             set("return_step_ppm",link.blendedStep.load());
             set("longest_dry",link.maxDry.load()); set("invalid_frames",link.nonFinite.load());
             set("epoch",link.epoch.load()); set("first_input",link.epochInput.load());
-            set("first_output",link.epochOutput.load()); set("first_wet",link.epochWet.load());
+            const auto note=link.epochNote.load(), wet=link.epochWet.load();
+            set("first_output",link.epochOutput.load()); set("first_wet",wet); set("first_note_on",note);
+            if (note && wet>=note) set("note_to_wet_frames",wet-note);
             set("dry_frames",link.missed.load()); set("queue_full",link.dropped.load());
             set("late_blocks",link.late.load()); set("latency_changes",shared.changes.load());
             const auto latency=shared.latency.load();
@@ -5347,6 +5350,21 @@ static float hostedBlock(Session* session, std::uint64_t* elapsedNs, float* righ
 extern "C" __declspec(dllexport) float ma_hosted_block(Session* session, std::uint64_t* elapsedNs, float* right) noexcept
 {
     return hostedBlock(session, elapsedNs, right, nullptr);
+}
+
+// 用已知帧位置的单脉冲测量虚拟回调内的软件返听，不含驱动及模数转换。
+extern "C" __declspec(dllexport) int ma_test_cue_offset(Session* session) noexcept
+{
+    if (!session->hosted) return -1;
+    juce::AudioBuffer<float> audio(testOutputs,testBlock);
+    juce::MidiBuffer midi;
+    audio.clear();
+    constexpr int at=37;
+    audio.setSample(0,at,0.5f);
+    session->engine.getDeviceManager().getHostedAudioDeviceInterface().processBlock(audio,midi);
+    for (int i=0;i<testBlock;++i)
+        if (std::abs(audio.getSample(2,i))>0.0001f) return i-at;
+    return -1;
 }
 
 extern "C" __declspec(dllexport) void ma_test_cue_block_v2(Session* session, float* levels) noexcept

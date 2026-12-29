@@ -291,6 +291,7 @@ fn virtual_dual_cue_records_one_take_and_recovers_invalid_routes() -> Result<()>
         assert!(wb.set_inputs(vec![invalid]).is_err());
         assert_eq!(wb.inputs, [mic.clone()]);
     }
+    assert_eq!(wb.engine.test_cue_offset(),0,"虚拟输入脉冲应在同帧送达第一对耳返");
     wb.record_armed(0, None, false)?;
     let mut levels = [0.0f32; 6];
     let blocks = if std::env::var_os("BARSTRIDE_LONG_VIRTUAL").is_some() { 112500 } else { 1024 };

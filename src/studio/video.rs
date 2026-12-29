@@ -199,9 +199,11 @@ fn edit_input(
     video: &Path,
     dir: &Path,
     cuts: &[Cut],
+    expected_us:Option<i64>,
 ) -> Result<(Vec<i64>, i64)> {
     let (pts, duration) = probe(video, false)?;
     let (timeline, lengths, end) = edit_times(cuts, &pts, duration)?;
+    ensure(expected_us.is_none_or(|us|us==end),"镜头时长已变化，请重新核对配音")?;
     let mut list = String::from("ffconcat version 1.0\n");
     for (i, (cut, length)) in cuts.iter().zip(lengths).enumerate() {
         let mut encoder = tool("ffmpeg.exe")?;
@@ -261,16 +263,72 @@ fn edit_input(
     Ok((timeline, end))
 }
 
+pub struct Soundtrack {
+    _lock: File,
+    path:PathBuf,
+    project:super::song::Song,
+    tick:u32,
+    seconds:f64,
+    offset:f64,
+}
+
+impl super::session::StudioSession {
+    pub fn video_audio(&self,tick:u32,path:PathBuf)->Result<Soundtrack> {
+        let time=self.workbench.project.timing();
+        ensure(tick<=time.end_tick(),"请选择工程内的视频起点")?;
+        let lock=open_input(&path)?;
+        let (rate,frames)=self.workbench.engine.read_wav(&path)?;
+        let offset=time.seconds(tick);
+        let seconds=frames as f64/f64::from(rate);
+        ensure(offset<seconds,"视频起点超出总混时长")?;
+        Ok(Soundtrack{_lock:lock,path,project:self.workbench.project.clone(),tick,seconds,offset})
+    }
+}
+
+impl Soundtrack {
+    pub fn inspect(&self,duration_us:u64)->Result<Value> {
+        ensure(duration_us>0,"请提供成片时长")?;
+        let (digest,bytes)=super::project_assets::file_digest(&self.path)?;
+        let projection=super::analysis::content_id("project",&serde_json::to_vec(&self.project)?);
+        let sidecar=self.path.with_added_extension("manifest.json");
+        let manifest=if sidecar.try_exists()? {sidecar} else {self.path.with_file_name("manifest.json")};
+        let mut status="unknown";
+        let mut revision=None;
+        if let Ok(doc)=super::delivery::read_manifest(&manifest)
+            && let Some(row)=doc["files"].as_array().and_then(|rows|rows.iter().find(|row|
+                row["file"].as_str()==self.path.file_name().and_then(|s|s.to_str()))) {
+            revision=doc["revision"].as_u64();
+            status=if row["sha256"]!=digest || row["bytes"]!=bytes {"changed"}
+                else if !doc["preview_review_id"].is_null() {"candidate"}
+                else if !row["track"].is_null() || doc["spec"]["start_tick"]!=0 || row["include_master"]!=true
+                    || doc["spec"]["end_tick"].as_u64().is_some_and(|end|end<u64::from(self.project.end()) && doc["revision"]==self.project.revision) {"partial"}
+                else if doc.get("source_project_id").unwrap_or(&doc["projection_id"])==&projection && doc["revision"]==self.project.revision {"current"}
+                else {"different"};
+        }
+        let padding=(duration_us as f64/1e6+self.offset-self.seconds).max(0.);
+        Ok(json!({"video_start_tick":self.tick,"duration_us":duration_us,"audio":self.path,"sha256":digest,"seconds":self.seconds,"audio_offset_seconds":self.offset,
+            "padding_seconds":padding,"project_revision":self.project.revision,"mix_revision":revision,
+            "source_status":status,"projection_id":projection}))
+    }
+}
+
 pub fn mux(
     video: &Path,
-    audio: &Path,
+    soundtrack: Soundtrack,
     path: &Path,
-    offset: f64,
+    checked: Option<&Value>,
     expected: Option<&str>,
     cuts: Option<&[Cut]>,
 ) -> Result<Value> {
     let source = open_input(video)?;
-    let _audio = open_input(audio)?;
+    let audio=&soundtrack.path;
+    let offset=soundtrack.offset;
+    if let Some(report)=checked {
+        let current=soundtrack.inspect(report["duration_us"].as_u64().ok_or("请重新核对配音时长")?)?;
+        // JS 会把整秒的浮点数写成整数，只核对决定报告内容的稳定字段。
+        ensure(["audio","sha256","video_start_tick","projection_id","source_status","mix_revision"]
+            .iter().all(|key|report[*key]==current[*key]),"工程或音频已变化，请重新核对配音")?;
+    }
     ensure(
         local_disk(path)
             && path
@@ -300,14 +358,16 @@ pub fn mux(
         "-abort_on",
         "empty_output_stream",
     ]);
+    let expected_us=checked.map(|r|r["duration_us"].as_i64().ok_or("成片时长无效")).transpose()?;
     let scratch;
     let timeline = if let Some(cuts) = cuts {
         scratch = tempfile::Builder::new()
             .prefix(".cuts-")
             .tempdir_in(parent)?;
-        Some(edit_input(&mut cmd, video, scratch.path(), cuts)?)
+        Some(edit_input(&mut cmd, video, scratch.path(), cuts,expected_us)?)
     } else {
-        probe(video, true)?;
+        let (_,duration)=probe(video, expected_us.is_none())?;
+        ensure(expected_us.is_none_or(|us|us==duration),"视频时长已变化，请重新核对配音")?;
         input(&mut cmd, video)?;
         None
     };

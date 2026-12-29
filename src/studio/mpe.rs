@@ -50,6 +50,14 @@ impl Expression {
             "逐音表情需要从 0 开始的递增时间点，位于音内，弯音 ±4800 音分，压力、滑动和释放速度 0–127",
         )
     }
+    pub(super) fn slice(&self, start:u32, length:u32) -> Self {
+        let first=self.points.partition_point(|p|p.tick<=start).saturating_sub(1);
+        let end=self.points.partition_point(|p|p.tick<start.saturating_add(length));
+        let mut points=self.points[first..end].to_vec();
+        for p in &mut points {p.tick=p.tick.saturating_sub(start);}
+        Self{lift:self.lift,points}
+    }
+
     pub(super) fn resize(&mut self, old: u32, new: u32) {
         if new == 0 || old == 0 || old == new {
             return;

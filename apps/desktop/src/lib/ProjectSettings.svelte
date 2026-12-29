@@ -354,12 +354,18 @@
               {#if probe.fallback?.length}<small>部分音色不可用，已使用替代音色</small>{/if}
             {:else if probe?.error}<p role="alert">{probe.error}</p>{/if}
             {#if probe?.isolation}
-              {#if probe.isolation.status!=='active'}
-                <p role="alert">效果回退到干声 · {probe.isolation.status}</p>
+              {#each probe.isolations?.length ? probe.isolations : [probe.isolation] as slot,i}
+              <p>#{i+1} · 插件申报 {slot.slot_latency} 帧 · 含桥接 {slot.total_latency} 帧
+                {#if slot.sample_rate}（{(1000*slot.total_latency/slot.sample_rate).toFixed(2)} ms）{/if}
+                {#if slot.note_to_wet_frames!=null} · 首个 MIDI 起音到首个湿声 {slot.note_to_wet_frames} 帧{/if}
+                · 不含声卡往返</p>
+              {#if slot.status!=='active'}
+                <p role="alert">{slot.instrument?'隔离乐器可能静音':'效果回退到干声'} · {slot.status}</p>
               {/if}
+              {/each}
               {#if probe.last_failure}<p>上次故障 {probe.last_failure.status} · 之前回退 {probe.prior_dry_frames} 帧</p>{/if}
               <p>插件最慢 {probe.isolation.max_process_us} μs · 调度超时 {probe.isolation.pacing_misses} · 重启 {probe.restarts??0}</p>
-              <p>处理块 {probe.isolation.processed} · 累计干声回退 {probe.isolation.dry_frames} 帧 · 本轮 {Math.max(0,probe.isolation.dry_frames-(probe.prior_dry_frames??0))} 帧 · 延迟 {probe.isolation.total_latency} 帧 · 槽延迟变化 {probe.isolation.latency_changes} · 队列满 {probe.isolation.queue_full}</p>
+              <p>处理块 {probe.isolation.processed} · 累计干声回退 {probe.isolation.dry_frames} 帧 · 本轮 {Math.max(0,probe.isolation.dry_frames-(probe.prior_dry_frames??0))} 帧 · 槽延迟变化 {probe.isolation.latency_changes} · 队列满 {probe.isolation.queue_full}</p>
             {/if}
           </div>
           <div class="card-block">

@@ -90,14 +90,55 @@ pub struct MixEvidence {
     bpm_tenths: u32,
 }
 
+// 同一测量窗优先覆盖峰值。余下的附件额度用于补听窗首、窗尾，绝不发送预卷。
+fn review_spans(pcm:&[u8],rate:usize,slots:usize)->Vec<Range<usize>> {
+    let frames=pcm.len()/8;
+    let limit=rate*8;
+    if frames<=limit {return vec![0..frames];}
+    let peak=measurement::samples(pcm).enumerate().fold((0,0.),|(at,peak),(i,s)|
+        if s.abs()>peak {(i/2,s.abs())} else {(at,peak)}).0;
+    let mut parts=Vec::new();
+    let mut from=0;
+    for slot in 0..slots {
+        if from==frames {break;}
+        if slot+1==slots && frames-from>limit {
+            from=if peak>=from+limit {peak.saturating_sub(limit/2).min(frames-limit)}
+                else if peak<from {frames-limit} else {from};
+        }
+        let end=frames.min(from+limit);
+        parts.push(from..end);
+        from=end;
+    }
+    parts
+}
+
+#[test]
+fn review_reaches_late_peak_without_preroll() {
+    let mut pcm=vec![0;16*48000*8];
+    let at=15*48000*8+4;
+    pcm[at..at+4].copy_from_slice(&1f32.to_le_bytes());
+    assert_eq!(review_spans(&pcm,48000,1),[384000..768000]);
+    assert_eq!(review_spans(&pcm,48000,3),[0..384000,384000..768000]);
+}
+
 impl MixAnalysis {
-    // 只发送已获授权的评估区间，跳过前卷。保留各窗电平差，由独立测量报告超峰。
-    pub(super) fn team_excerpt(&self,pcm:&Measurement)->String{
+    pub(super) fn team_excerpts(&self,pcm:&Measurement,time:&super::song::TimeMap,
+        slots:usize,audio:&mut Vec<serde_json::Value>)->Vec<serde_json::Value>{
         use base64::prelude::*;
-        let frames=self.audio.frames.min(self.audio.sample_rate as usize*8);
-        let start=self.audio.start_frame*8;
-        let bytes=&pcm.pcm()[start..start+frames*8];
-        BASE64_STANDARD.encode(measurement::audition(measurement::samples(bytes),frames,1.0))
+        let rate=self.audio.sample_rate as usize;
+        let window=&pcm.pcm()[self.audio.start_frame*8..(self.audio.start_frame+self.audio.frames)*8];
+        let mut descriptions=Vec::new();
+        for span in review_spans(window,rate,slots) {
+            let tick=|i|time.tick_at_seconds(time.seconds(self.start)+i as f64/rate as f64).min(self.end);
+            let end=if span.end==self.audio.frames {self.end} else {tick(span.end)};
+            let mut item=serde_json::json!({"id":format!("team-window-{}",audio.len()+1),
+                "start_tick":tick(span.start),"end_tick":end,"seconds":span.len() as f64/rate as f64});
+            descriptions.push(item.clone());
+            let samples=measurement::samples(&window[span.start*8..span.end*8]);
+            item["wav_base64"]=BASE64_STANDARD.encode(measurement::audition(samples,span.len(),1.0)).into();
+            audio.push(item);
+        }
+        descriptions
     }
 
     fn audition(&mut self, pcm: &Measurement, gain: f64) -> Vec<u8> {

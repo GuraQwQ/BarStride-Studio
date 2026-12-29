@@ -27,7 +27,7 @@ pub use super::candidate::{
 #[path = "difference.rs"]
 mod difference;
 pub use difference::run_difference_worker;
-pub(super) use difference::MixJob;
+pub(super) use difference::{BundleWatch,MixJob};
 
 pub enum Command {
     Edit(Change),
@@ -1344,6 +1344,11 @@ impl Workbench {
     }
 
     pub(super) fn check_candidate_sources(&self, candidate: &Candidate) -> Result<()> {
+        self.check_candidate_references(candidate)?;
+        candidate.check_measurements(self)
+    }
+
+    pub(super) fn check_candidate_references(&self, candidate: &Candidate) -> Result<()> {
         let mut verified = HashSet::new();
         for group in candidate.groups.iter().filter(|g| g.enabled) {
             if let Some(h) = &group.humming && let (Some(clip), Some(e)) = (&h.audio_source, &h.transcription)
@@ -1374,6 +1379,7 @@ impl Workbench {
         )?;
         let range = self.audition_range().ok_or("请选择试听区间")?;
         ensure(!range.is_empty(), "请选择试听区间")?;
+        selected.check_measurements(self)?;
         let edited = self.candidate_preview(selected)?;
         let solo = if self.audition_solo {
             self.project
@@ -3316,6 +3322,36 @@ mod recording_tests {
 
     #[test]
     #[cfg(barstride_local_verify)]
+    fn calibrated_accept_rechecks_same_size_audio() -> Result<()> {
+        let _engine=HOSTED_ENGINE_TEST.lock().unwrap_or_else(|e|e.into_inner());
+        let dir=tempfile::tempdir_in(std::path::absolute(".barstride")?)?;
+        let path=dir.path().join("校准.bar");
+        let mut wb=Workbench::open(path.clone(),true)?;
+        let track=wb.project.apply(Change::AddAudioTrack)?.unwrap();
+        let wav=path.with_extension("barstride-audio").join("import-abcdefghijkl.wav");
+        std::fs::create_dir_all(wav.parent().unwrap())?;
+        let audio=|level|analysis::wave(std::iter::repeat_n(level,9600),4800,None);
+        std::fs::write(&wav,audio(0.1))?;
+        wb.project.apply(Change::AddAudioClip{track,clip:AudioClip{file:"import-abcdefghijkl.wav".into(),
+            frames:4800,source_frames:4800,sample_rate:48000,..Default::default()}})?;
+        wb.refresh_assets()?;
+        let mut mix=wb.project.tracks[0].mix;
+        mix.db-=12;
+        let mut group=Workbench::build_group(&wb.project,PlannedGroup{title:"校准".into(),rationale:String::new(),
+            depends_on:vec![],changes:vec![Change::Mix{track,mix}]},1)?;
+        group.set_calibration(0..wb.project.end(),&wb.project,MixJob::team_stamp(&wb,&wb.project)?);
+        wb.candidate=Some(serde_json::from_slice(&serde_json::to_vec(&Candidate{groups:vec![group]})?)?);
+        let revision=wb.project.revision;
+        std::fs::write(&wav,audio(0.2))?;
+        assert!(wb.accept().unwrap_err().to_string().contains("重新测量"));
+        assert!(wb.candidate.is_some() && wb.project.revision==revision);
+        std::fs::write(&wav,audio(0.1))?;
+        wb.accept()?;
+        assert_eq!(wb.project.tracks[0].mix,mix);
+        Ok(())
+    }
+
+    #[test]
     fn midi_take_commits_once_and_survives_reopen() -> Result<()> {
         let _engine = HOSTED_ENGINE_TEST.lock().unwrap_or_else(|error| error.into_inner());
         let folder = tempfile::tempdir_in(std::path::absolute(".barstride")?)?;

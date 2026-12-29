@@ -133,6 +133,7 @@
       <small>试听前 12 秒。原速来自标签、文件名或起音估算，原调来自文件名。可手填覆盖。拖入轨道使用原文件。</small>
       {#if detail}
         <output>{detail.source_bpm?.toFixed(1)??'未知'} BPM · {detail.source_key??'未知调号'}
+          {#if detail.source_key_origin==='filename'}（文件名推断，未分析调性）{:else if detail.source_key_origin==='input'}（手动指定）{/if}
           {#if sync} → {detail.tempo_ratio?.toFixed(2)??'1'}× · {detail.semitones??0} 半音{/if}</output>
       {/if}
       {#if loading}<small role="status">正在读取素材…</small>{/if}

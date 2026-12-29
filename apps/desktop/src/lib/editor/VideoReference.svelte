@@ -141,6 +141,9 @@
     const digest=await crypto.subtle.digest('SHA-256',hashes);
     return Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,'0')).join('');
   }
+  let check=$state.raw<Awaited<ReturnType<typeof studio.videoAudio>>>();
+  let confirmAudio:HTMLDialogElement;
+  const sources={current:'与当前工程修订一致',different:'与当前工程版本不同',unknown:'无法核实版本',partial:'分轨、选段或未经过主链',changed:'文件与清单不符',candidate:'待审候选试听'};
   async function videoAction(exporting:boolean) {
     const opened=url, at=clip?.start??0;
     working=true; notice='';
@@ -158,7 +161,16 @@
       } else {
         const audio=await studio.chooseWav();
         if (!audio || !source || url!==opened || missing || (clip?.start??0)!==at) return;
-        const result=await studio.muxVideo(source.path,audio,at,source.fingerprint,edited?$state.snapshot(cuts):undefined);
+        const version=JSON.stringify(cuts);
+        check=await studio.videoAudio(audio,at,edit.us);
+        if(url!==opened || !source || missing || (clip?.start??0)!==at) return;
+        const approved=await new Promise<boolean>(resolve=>{
+          confirmAudio.returnValue='';
+          confirmAudio.onclose=()=>resolve(confirmAudio.returnValue==='export');
+          confirmAudio.showModal();
+        });
+        if(!approved || url!==opened || !source || missing || (clip?.start??0)!==at || version!==JSON.stringify(cuts)) return;
+        const result=await studio.muxVideo(source.path,audio,at,source.fingerprint,check,edited?$state.snapshot(cuts):undefined);
         if (url===opened) notice=result.path;
       }
     } catch(e) { if (url===opened) notice=String(e); }
@@ -166,6 +178,17 @@
   }
 </script>
 
+<dialog class="studio-dialog" bind:this={confirmAudio} aria-label="核对视频配音">
+  {#if check}
+    <form method="dialog">
+      <h3>核对视频配音</h3>
+      <p style="overflow-wrap:anywhere">{check.audio}</p>
+      <p>{sources[check.source_status]} · 工程修订 {check.project_revision} · 音频修订 {check.mix_revision??'未知'}</p>
+      <p>WAV {check.seconds.toFixed(3)} 秒 · 从 {check.audio_offset_seconds.toFixed(3)} 秒开始 · 预计补静音 {check.padding_seconds.toFixed(3)} 秒</p>
+      <footer><button value="cancel">取消</button><button class="primary" value="export">确认合成 MP4</button></footer>
+    </form>
+  {/if}
+</dialog>
 <input hidden type="file" accept="video/*" bind:this={picker} onchange={load} aria-label="选择参考视频"/>
 {#if url}
   <aside class:left class:collapsed aria-label="视频参考">

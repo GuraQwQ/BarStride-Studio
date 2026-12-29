@@ -294,11 +294,18 @@
       {#if team.meter}
         {@const m = team.meter}
         {#if team.review_audio}
-          <p>{#if team.rework}<strong>{team.rework.status==='revised'||team.rework.status==='running'?t('修订稿'):t('首稿')}</strong> · {/if}复核音频已送达 {m.delivered_windows?.length ?? 0} / {m.windows?.length ?? 1} 窗
+          <p>{#if team.rework}<strong>{team.rework.status==='revised'||team.rework.status==='running'?t('修订稿'):t('首稿')}</strong> · {/if}复核音频已送达 {m.delivered_windows?.length ?? 0} 段 · 测量 {m.windows?.length ?? 1} 窗
             {#if !m.audio_delivered && m.audio_reason} · {audioReasons[m.audio_reason] ?? m.audio_reason}，仅依据谱面与测量复核{/if}</p>
+          {#each m.windows ?? [] as w}
+            {#if w.measured_ticks}
+              <p>测量 {w.measured_ticks.join('–')} tick
+                {#each w.excerpts ?? [] as part}{#if part.delivered} · 已送达 {part.start_tick}–{part.end_tick} tick（{part.seconds.toFixed(2)} 秒）{/if}{/each}
+                {#if w.uncovered_ticks?.length} · 未覆盖 {w.uncovered_ticks.map(r=>r.join('–')).join(' / ')} tick{/if}</p>
+            {/if}
+          {/each}
           {#if team.rework && team.versions[0]?.audio}
             {@const previous=team.versions[0].audio}
-            <p><strong>{team.rework.status==='kept'?t('修订稿'):t('首稿')}</strong> · {t('复核音频已送达')} {previous.delivered} / {previous.windows.length}
+            <p><strong>{team.rework.status==='kept'?t('修订稿'):t('首稿')}</strong> · {t('复核音频已送达')} {previous.delivered} 段 · 测量 {previous.windows.length} 窗
               · {previous.windows.map(([a,b])=>a+'–'+b).join(' / ')}
               {#if !previous.delivered && previous.reason} · {audioReasons[previous.reason] ?? previous.reason}{/if}</p>
           {/if}

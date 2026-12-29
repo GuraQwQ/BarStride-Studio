@@ -56,7 +56,7 @@ struct Link
     std::atomic<unsigned> epoch{1}, restarts{0}, sent{0}, missed{0}, dropped{0}, late{0}, deviceMismatch{0};
     std::atomic<unsigned> wetFrames{0}, returns{0}, maxDry{0}, nonFinite{0};
     std::atomic<unsigned> fadeFrames{0}, rawStep{0}, blendedStep{0};
-    std::atomic<unsigned> epochInput{0}, epochOutput{0}, epochWet{0};
+    std::atomic<unsigned> epochInput{0}, epochOutput{0}, epochWet{0}, epochNote{0};
     explicit Link(juce::String id) : key(std::move(id)) {}
     bool open(bool create)
     {
@@ -147,7 +147,7 @@ public:
         if (epoch != generation)
         {
             generation = epoch; clock = 0; wetFrom = 0; dryRun = fadeLeft = toDry = 0; hadDry = heardWet = false;
-            link->epochInput = link->epochOutput = link->epochWet = 0;
+            link->epochInput = link->epochOutput = link->epochWet = link->epochNote = 0;
         }
         if (const auto n=link->restarts.load(); n!=worker){worker=n;wetFrom=clock+delay;}
         auto callback=link->callbackFrames.load();
@@ -235,6 +235,16 @@ public:
             }
             if (free && block.panic) { pipe.midiLost+=block.eventCount; block.eventCount=0; }
             if (free) pipe.midiSent+=block.eventCount;
+            if (free && isSynth() && !link->epochNote.load())
+                for (unsigned i=0; i<block.eventCount; ++i)
+                {
+                    const auto& e=block.events[i];
+                    if (e.size==3 && (e.bytes[0]&0xf0)==0x90 && e.bytes[2])
+                    {
+                        link->epochNote=static_cast<unsigned>(clock+e.offset+1);
+                        break;
+                    }
+                }
             unsigned used=0, missed=0, longest=dryRun, blended=0;
             auto input=link->epochInput.load(), output=link->epochOutput.load(), firstWet=link->epochWet.load();
             for (int j=0;j<size;++j,++clock,++pos)

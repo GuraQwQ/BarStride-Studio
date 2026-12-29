@@ -804,7 +804,9 @@ fn bs_26_desktop_and_external_agent_share_review() -> Result<()> {
     let context = session.context_id()?;
     let query = json!({"op":"agent_tool","context_id":context,"name":"time_map","args":{"tick":960}});
     let clock = request(&mut session, query.clone());
-    assert_eq!(clock["data"]["result"], request(&mut session, json!({"op":"time_map","tick":960}))["data"]);
+    let mut expected=request(&mut session, json!({"op":"time_map","tick":960}))["data"].clone();
+    expected["tool_calls_left"]=json!(crate::studio::tool_contract::TOOL_CALLS-1);
+    assert_eq!(clock["data"]["result"],expected);
     let note = Note { id: 0, start: 0, pitch: 68, length: 240, velocity: 88 };
     let proposal = request(&mut session, json!({"op":"agent_tool","context_id":context,
         "name":"propose_note_batch","args":{"clip":clip,"title":"动机",

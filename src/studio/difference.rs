@@ -177,16 +177,19 @@ impl Side {
                 if let Some(listen)=self.team_review{
                     let mut readings=vec![];
                     let mut audio=vec![];
+                    let mut spare=3usize.saturating_sub(windows.len());
                     for w in windows{
                         let (data,pcm)=measure(&self.song,w)?;
+                        let excerpts=if listen {
+                            let clips=data.team_excerpts(&pcm,&self.song.timing(),1+spare,&mut audio);
+                            spare-=clips.len()-1;
+                            clips
+                        } else {vec![]};
                         let levels=&data.audio;
                         readings.push(serde_json::json!({"first_bar":w.first_bar,"last_bar":w.last_bar,
-                            "true_peak_dbtp":levels.true_peak_dbtp,"integrated_lufs":levels.integrated_lufs,
+                            "measured_ticks":[data.start,data.end],"excerpts":excerpts,
+                            "uncovered_ticks":[[data.start,data.end]],"true_peak_dbtp":levels.true_peak_dbtp,"integrated_lufs":levels.integrated_lufs,
                             "rms_dbfs":levels.rms_dbfs,"clipped_samples":levels.clipped_samples,"band_rms_dbfs":levels.band_rms_dbfs}));
-                        if listen{
-                            audio.push(serde_json::json!({"first_bar":w.first_bar,"last_bar":w.last_bar,
-                                "wav_base64":data.team_excerpt(&pcm)}));
-                        }
                     }
                     return Ok(serde_json::to_vec(&serde_json::json!({"windows":readings,"review_audio":listen.then_some(audio)}))?);
                 }
@@ -254,7 +257,7 @@ pub fn run_difference_worker() -> Result<()> {
 }
 
 // 包内任意文件发生变化后，旧通知永久失效。目录不支持通知时仍在后台校验完整内容。
-struct BundleWatch(isize);
+pub(in crate::studio) struct BundleWatch(isize);
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -264,7 +267,7 @@ unsafe extern "system" {
 }
 
 impl BundleWatch {
-    fn start(path: &PathBuf) -> Option<Self> {
+    pub(in crate::studio) fn start(path: &std::path::Path) -> Option<Self> {
         use std::os::windows::ffi::OsStrExt;
         if !path.is_dir() {
             return None;
@@ -278,7 +281,7 @@ impl BundleWatch {
             Some(Self(handle))
         }
     }
-    fn unchanged(&self) -> bool {
+    pub(in crate::studio) fn unchanged(&self) -> bool {
         unsafe { WaitForSingleObject(self.0, 0) == 258 }
     }
 }
@@ -498,7 +501,7 @@ fn run_pair(
 ) -> Result<(Option<Timing>, Arc<Audio>)> {
     let watches = files
         .iter()
-        .map(BundleWatch::start)
+        .map(|path|BundleWatch::start(path))
         .collect::<Option<Vec<_>>>();
     let before = fingerprint(&files, &stop)?;
     if let Some(audio) = cached

@@ -1582,7 +1582,7 @@
       </button>
       {#if snapshot}
         {#key snapshot.project.path}
-        <ExportControl bind:this={exportControl} {projectTracks} {candidate} {candidateMix} preflight={snapshot.preflight} review={snapshot.candidate?.reviewId} goalReview={!!snapshot.conversation.goal?.review_open}
+        <ExportControl bind:this={exportControl} exportSolo={!!auditionConfig?.exportSolo} {projectTracks} {candidate} {candidateMix} preflight={snapshot.preflight} review={snapshot.candidate?.reviewId} goalReview={!!snapshot.conversation.goal?.review_open}
           revision={snapshot.project.revision} bounceTrack={activeTrack?.id} exportJob={snapshot.exportJob} projectName={snapshot.project.name} {timeline}
           projectEnd={snapshot.project.end} loopRange={activeLoop ? snapshot.loop : null}
           bind:exportPath busy={busy || recording} canExport={snapshot.project.end > 0}

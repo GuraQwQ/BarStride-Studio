@@ -84,6 +84,8 @@ pub struct CandidateGroup {
     pub(super) vocal_target: Option<(u32, Range<u32>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) calibration_windows: Vec<Range<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    calibration_stamp: Option<String>,
     pub id: u32,
     pub title: String,
     pub rationale: String,
@@ -231,6 +233,13 @@ impl Candidate {
             .any(|group| group.enabled && group.transition_target.is_some())
     }
 
+    pub(super) fn check_measurements(&self, wb:&Workbench)->Result<()> {
+        for group in self.groups.iter().filter(|g|g.enabled) {
+            group.check_calibration(wb)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn measured_mix(&self) -> bool {
         self.groups.iter().any(|group| {
             group.enabled
@@ -369,7 +378,7 @@ impl CandidateGroup {
 
     pub(super) fn humming(song: &Song, target: Option<u32>, start: u32, length: u32, notes: Vec<Note>) -> Self {
         Self {
-            batch_cost: None, write_scope: None, vocal_target: None, calibration_windows: vec![],
+            batch_cost: None, write_scope: None, vocal_target: None, calibration_windows: vec![], calibration_stamp:None,
             id: 1, title: "哼唱旋律".into(), rationale: "根据麦克风音高和原始节奏生成".into(), enabled: true,
             depends_on: Vec::new(), clip: 0, track: target.unwrap_or(0),
             edits: notes.into_iter().map(|after| CandidateEdit { before: None, after, deleted: false }).collect(),
@@ -394,7 +403,7 @@ impl CandidateGroup {
             _ => 0,
         };
         Self {
-            batch_cost: None, write_scope: None, vocal_target: None, calibration_windows: vec![],
+            batch_cost: None, write_scope: None, vocal_target: None, calibration_windows: vec![], calibration_stamp:None,
             id: 0,
             title: String::new(),
             rationale: String::new(),
@@ -655,12 +664,24 @@ impl CandidateGroup {
         self.clip_start + self.scope.start..self.clip_start + self.scope.end
     }
 
-    pub(super) fn set_calibration(&mut self, range: Range<u32>, song: &Song) {
+    pub(super) fn check_calibration(&self, wb:&Workbench)->Result<()> {
+        if let Some(GroupDependency::Calibrated(song) | GroupDependency::Mix{measured:Some(song),..})=&self.dependency {
+            let expected=self.calibration_stamp.as_ref().ok_or("缺少校准素材指纹，请重新测量")?;
+            let actual=super::workbench::MixJob::team_stamp(wb,song)
+                .map_err(|e|format!("无法复核校准素材，请恢复后重新测量。{e}"))?;
+            ensure(&actual==expected,"校准素材已改变，原测量失效，请重新测量")?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_calibration(&mut self, range: Range<u32>, song: &Song, stamp:String) {
+        self.calibration_stamp=Some(stamp);
         self.scope = range;
         self.dependency = Some(GroupDependency::Calibrated(Arc::new(song.clone())));
     }
 
-    pub(super) fn set_mix_window(&mut self, range: Range<u32>, measured_song: &Song) {
+    pub(super) fn set_mix_window(&mut self, range: Range<u32>, measured_song: &Song, stamp:String) {
+        self.calibration_stamp=Some(stamp);
         self.scope = range;
         if let Some(GroupDependency::Mix { measured, .. }) = &mut self.dependency {
             *measured = Some(Arc::new(measured_song.clone()));
@@ -757,6 +778,33 @@ impl CandidateGroup {
                 })?
                 .ok_or("未创建伴奏片段")?;
             created = Some((track, clip));
+        }
+        if let Some(VariationEvidence::Transform{kind,..})=self.variation.as_ref().map(|v|&v.evidence)
+            && matches!(kind.as_str(),"chop"|"retrigger") && !self.before_expression.is_empty() {
+            // 同一原音的切片连续排列，首段沿用原 ID，其余由工程分配。
+            let mut source=None;
+            for (i,edit) in self.edits.iter().enumerate() {
+                let note=edit.after;
+                let id=if let Some(before)=edit.before {
+                    source=Some(before);
+                    indexed(i,song.apply(Change::EditNote(NoteEdit{clip,before,after:note})))?;
+                    before.id
+                } else {
+                    indexed(i,song.apply(Change::InsertNote{clip,note}))?.ok_or("缺少切音 ID")?
+                };
+                let original=source.ok_or("缺少原音符")?;
+                if let Some(curve)=self.before_expression.get(&original.id) {
+                    let expression=if kind=="chop" {
+                        curve.slice(note.start.checked_sub(original.start).ok_or("切音起点无效")?,note.length)
+                    } else {
+                        let mut curve=curve.clone();
+                        curve.resize(original.length,note.length);
+                        curve
+                    };
+                    indexed(i,song.apply(Change::SetNoteExpression{clip,note:id,expression:Some(expression)}))?;
+                }
+            }
+            return Ok(None);
         }
         let operations = self.edits.iter().map(
             |&CandidateEdit {
@@ -882,7 +930,7 @@ impl ClipContext {
 
     pub(super) fn group(&self, scope: Range<u32>, edits: Vec<CandidateEdit>) -> CandidateGroup {
         CandidateGroup {
-            batch_cost: None, write_scope: None, vocal_target: None, calibration_windows: vec![],
+            batch_cost: None, write_scope: None, vocal_target: None, calibration_windows: vec![], calibration_stamp:None,
             id: 0,
             title: "编辑 MIDI 音符".into(),
             rationale: String::new(),
@@ -1087,7 +1135,7 @@ impl Workbench {
             }
             pending.validate()?;
             CandidateGroup {
-                batch_cost: None, write_scope: None, vocal_target: None, calibration_windows: vec![],
+                batch_cost: None, write_scope: None, vocal_target: None, calibration_windows: vec![], calibration_stamp:None,
                 id,
                 title: String::new(),
                 rationale: String::new(),

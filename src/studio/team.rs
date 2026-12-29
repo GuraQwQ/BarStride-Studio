@@ -270,6 +270,37 @@ pub(super) struct Live {
 }
 
 const AUDIO_WINDOW_TOKENS: u64 = 1500;
+
+fn update_coverage(meter:&mut Value,audio_delivered:bool,delivered_calls:&[String]) {
+    for window in meter["windows"].as_array_mut().into_iter().flatten() {
+        let (Some(mut at),Some(end))=(window["measured_ticks"][0].as_u64(),window["measured_ticks"][1].as_u64()) else {continue};
+        let mut gaps=vec![];
+        for part in window["excerpts"].as_array_mut().into_iter().flatten() {
+            let sent=audio_delivered && delivered_calls.iter().any(|id|part["id"]==*id);
+            part["delivered"]=json!(sent);
+            if sent && let (Some(a),Some(b))=(part["start_tick"].as_u64(),part["end_tick"].as_u64()){
+                if at<a {gaps.push([at,a]);}
+                at=b;
+            }
+        }
+        if at<end {gaps.push([at,end]);}
+        window["uncovered_ticks"]=json!(gaps);
+    }
+    meter["audio_delivered"] = json!(audio_delivered);
+    meter["delivered_windows"] = json!(delivered_calls);
+}
+
+#[test]
+fn coverage_only_counts_delivered_audio() {
+    let mut meter=json!({"windows":[{"measured_ticks":[0,15360],"excerpts":[
+        {"id":"a","start_tick":0,"end_tick":7680},{"id":"b","start_tick":7680,"end_tick":15360}]}]});
+    update_coverage(&mut meter,false,&[]);
+    assert_eq!(meter["windows"][0]["uncovered_ticks"],json!([[0,15360]]));
+    update_coverage(&mut meter,true,&["b".into()]);
+    assert_eq!(meter["windows"][0]["uncovered_ticks"],json!([[0,7680]]));
+    update_coverage(&mut meter,true,&["a".into(),"b".into()]);
+    assert_eq!(meter["windows"][0]["uncovered_ticks"],json!([]));
+}
 const PART_LIMIT: usize = 128;
 const TASK_LIMIT: usize = 256;
 
@@ -1200,7 +1231,7 @@ impl Reviewed {
     }
 }
 
-const BAR_LAYOUT: &str = "[起音数,最低MIDI,音级集合(C=0，鼓组为原键),力度范围,节奏动机采样,最长休止[起点,长度]或空值]。采样[小节内tick,时值,MIDI,力度]，负起点表示延音。单个数字表示复用该小节摘要，空值表示休止";
+const BAR_LAYOUT: &str = "[本小节起音的音符数,最低MIDI,音级集合(C=0，鼓组为原键),力度范围,节奏动机采样,最长休止[起点,长度]或空值,不同起点数]。同轨和弦与齐奏按音符分别计数，同 tick 只算一个起点。跨小节延音仅计入音域、动机和休止。采样[小节内tick,时值,MIDI,力度]，负起点表示延音。单个数字表示复用该小节摘要，空值表示休止";
 
 fn score_bars(
     time: &crate::studio::time_map::TimeMap,
@@ -1226,7 +1257,8 @@ fn score_bars(
             let list: Vec<_> = sounding.iter().map(|n| {
                 (n[0] - lo, n[1], crate::studio::audio_index::note_name(n[2] as usize), n[2], n[3])
             }).collect();
-            bars.push(json!([list.len(), list]));
+            let starts=sounding.chunk_by(|a,b|a[0]==b[0]).count();
+            bars.push(json!([list.len(), list, starts]));
             continue;
         }
         let mut end = lo;
@@ -1240,7 +1272,7 @@ fn score_bars(
         if hi.saturating_sub(end) > gap[1] {
             gap = [end - lo, hi - end];
         }
-        let attacks = sounding.iter().filter(|n| n[0] >= lo).count();
+        let note_count = sounding.iter().filter(|n| n[0] >= lo).count();
         let bass = sounding.iter().map(|n| n[2]).min();
         let pitches: std::collections::BTreeSet<_> = sounding.iter()
             .map(|n| if role == Job::Drums { n[2] } else { n[2] % 12 }).collect();
@@ -1252,7 +1284,8 @@ fn score_bars(
             let n = sounding[i * (sounding.len() - 1) / (count - 1).max(1)];
             (i64::from(n[0]) - i64::from(lo), n[1], n[2], n[3])
         }).collect();
-        let summary = json!([attacks, bass, pitches, velocity, motif, (gap[1] > 0).then_some(gap)]);
+        let starts=sounding.iter().filter(|n|n[0]>=lo).count();
+        let summary = json!([note_count, bass, pitches, velocity, motif, (gap[1] > 0).then_some(gap),starts]);
         let repeated = bars.iter().position(|b| b == &summary);
         bars.push(repeated.map_or(summary, |index| json!(first + index as u32)));
     }
@@ -1450,8 +1483,10 @@ impl Team {
         let windows = meter["windows"].as_array().map_or(1, Vec::len).max(1) as u32;
         ensure(self.plan.render_budget.is_none_or(|limit| limit.saturating_sub(self.renders) >= windows),
             &format!("继续音频复核需要重新渲染 {windows} 窗，请先提高累计抽测上限"))?;
+        let attachments=meter["windows"].as_array().into_iter().flatten()
+            .map(|w|w["excerpts"].as_array().map_or(1,|v|v.len().max(1)) as u64).sum::<u64>().clamp(1,3);
         let minimum = self.prompt(song, self.results.len()).len() as u64
-            + 128 + 256 + u64::from(windows) * AUDIO_WINDOW_TOKENS;
+            + 128 + 256 + attachments * AUDIO_WINDOW_TOKENS;
         ensure(self.available_tokens(quota)? >= minimum, "剩余令牌不足以重新抽测并复核，请提高预算")?;
         self.meter = None;
         self.stamp = None;
@@ -1569,6 +1604,11 @@ impl Team {
         });
         let windows=if conflicts.is_empty(){self.review_windows(&wb.project,focus)?}else{vec![]};
         let intervals:Vec<_>=windows.iter().map(|w|[w.first_bar,w.last_bar]).collect();
+        let timing=wb.project.timing();
+        let attachments=if self.plan.review_audio {intervals.iter().map(|&[a,b]|{
+            let ticks=timing.bars(a,b);
+            (timing.frame(ticks.end,48000)-timing.frame(ticks.start,48000)).div_ceil(8*48000)
+        }).sum::<u64>().min(3)} else {0};
         let token_left=self.plan.token_budget.saturating_sub(tokens)
             .min(quota.tokens.map_or(u64::MAX,|v|v.saturating_sub(quota.tokens_used)));
         let tasks_left=quota.tasks.map(|v|v.saturating_sub(quota.tasks_used));
@@ -1577,7 +1617,7 @@ impl Team {
         let minimum=if conflicts.is_empty(){
             let first=refresh.first().copied().unwrap_or(self.results.len());
             self.prompt(&wb.project,first).len() as u64 + (128+256)*requests
-                + if self.plan.review_audio { windows.len() as u64 * AUDIO_WINDOW_TOKENS } else { 0 }
+                + attachments * AUDIO_WINDOW_TOKENS
         } else {0};
         let render_count=windows.len();
         let render_left=self.plan.render_budget.map(|limit|limit.saturating_sub(self.renders));
@@ -1592,7 +1632,7 @@ impl Team {
         }
         Ok(json!({"id":self.id,"revision":self.plan.revision,"picks":self.merged,"conflicts":conflicts,
             "ready":conflicts.is_empty(),"refresh":refresh,"requests":refresh.len()+1,"windows":intervals,
-            "remaining_tokens":token_left,"minimum_tokens":minimum,"remaining_tasks":tasks_left,"render_limit_needed":render_count,"remaining_renders":render_left,
+            "audio_attachments":attachments,"remaining_tokens":token_left,"minimum_tokens":minimum,"remaining_tasks":tasks_left,"render_limit_needed":render_count,"remaining_renders":render_left,
             "remaining_usd":self.plan.cost_budget_usd.filter(|_|unknown==0).map(|v|(v-cost).max(0.0)),
             "cost_unknown":unknown,"selection":self.plan.selection,"review_selection":self.plan.review_selection}))
     }
@@ -2220,12 +2260,12 @@ impl Team {
                 .map(|p| song.clip(p.clip).map(|(t, _)| t.id))
                 .collect();
             let layout = if detailed {
-                "[起音数,音符列表]，每音[小节内tick,长度,音名,MIDI,力度]"
+                "[本小节起音的音符数,音符列表,不同起点数]，同拍和弦与齐奏按音符分计，起点按 tick 去重，不重复计入延音。每音[小节内tick,长度,音名,MIDI,力度]"
             } else {
                 BAR_LAYOUT
             };
             format!(
-                "你是独立只读复核员。已授权换琴的任务 {}，按新音色复核音乐作用。按任务序号对应的轨道 ID 为 {}。same 指本轮同片段同拍号网格的原任务序号，音符时值与音高完全相同，velocity_delta 是每个音的力度变化。对照目标与逐小节谱面，核对节奏、和声、角色及段间动机。若切分缺失或动机没有发展，指出轨号、小节、具体落点和返工方向，将相应任务序号列入 targets。允许转位、省略根音、齐奏、留白与延音。controllers.declared 仅代表配置声明。overlaps 是 MIDI 同音或邻音线索，in_review_window 表示起点落在抽测窗，不能据此断言听觉遮挡。核对 windows 的实际峰值、削波与响度，仅代表抽测段，低电平本身不算失败。只在本次收到音频的窗口评价实际听感，分清听感、测量与谱面线索，无音频不得声称听过。mix 可调整轨增益，任务 {pan_tasks:?} 还获准改声像，按 track_gains 核对实际变化。仅输出 {{\"summary\":\"具体证据与建议\",\"revise\":布尔值,\"targets\":[建议返工的零基序号]{extra}}}。写谱项[序号,角色,首小节,末小节,MIDI范围,逐小节{layout}]。乐谱 {}。测量 {}。",
+                "你是独立只读复核员。已授权换琴的任务 {}，按新音色复核音乐作用。按任务序号对应的轨道 ID 为 {}。same 指本轮同片段同拍号网格的原任务序号，音符时值与音高完全相同，velocity_delta 是每个音的力度变化。对照目标与逐小节谱面，核对节奏、和声、角色及段间动机。若切分缺失或动机没有发展，指出轨号、小节、具体落点和返工方向，将相应任务序号列入 targets。允许转位、省略根音、齐奏、留白与延音。controllers.declared 仅代表配置声明。overlaps 是 MIDI 同音或邻音线索，in_review_window 表示起点落在抽测窗，不能据此断言听觉遮挡。核对 windows 的实际峰值、削波与响度，仅代表抽测段，低电平本身不算失败。只按本次实际收到的音频标签和 tick 区间评价听感，excerpts 是计划片段，uncovered_ticks 为收到回执前的未确认区间，分清听感、测量与谱面线索，无音频不得声称听过。mix 可调整轨增益，任务 {pan_tasks:?} 还获准改声像，按 track_gains 核对实际变化。仅输出 {{\"summary\":\"具体证据与建议\",\"revise\":布尔值,\"targets\":[建议返工的零基序号]{extra}}}。写谱项[序号,角色,首小节,末小节,MIDI范围,逐小节{layout}]。乐谱 {}。测量 {}。",
                 json!(instruments),
                 json!(assignments),
                 json!(scores),
@@ -3288,8 +3328,7 @@ impl Conversation {
                         thinking,
                     };
                     if slot == t.results.len() && !t.text_only_review() && let Some(meter) = &mut t.meter {
-                        meter["audio_delivered"] = json!(audio_delivered);
-                        meter["delivered_windows"] = json!(delivered_calls);
+                        update_coverage(meter,audio_delivered,&delivered_calls);
                         meter["audio_reason"] = json!(reason);
                     }
                     if slot == t.results.len() && t.plan.review_selection.is_some() {
@@ -3414,6 +3453,9 @@ impl Conversation {
             t.stamp = stamp;
             let windows=data.get("windows").cloned().unwrap_or_else(||json!([{"first_bar":t.plan.first_bar,"last_bar":end,"true_peak_dbtp":data["audio"]["true_peak_dbtp"],"integrated_lufs":data["audio"]["integrated_lufs"]}]));
             let mut meter = windows[0].clone();
+            if let Some(fields)=meter.as_object_mut() {
+                for key in ["excerpts","measured_ticks","uncovered_ticks"] {fields.remove(key);}
+            }
             meter["windows"] = windows;
             meter["phrasing"] = ensemble_evidence::summarize(&wb.project, &t.plan, &t.results);
             meter["overlaps"] = json!(live.overlaps);
@@ -3837,6 +3879,17 @@ mod tests {
         assert_eq!(bars[1], 1);
         assert_eq!(bars[8][4][0][0], -320);
         Ok(())
+    }
+
+    #[test]
+    fn score_separates_chords_from_distinct_attacks() {
+        let time=Song::empty().timing();
+        let notes=[[0,4000,60,90],[0,100,64,88],[0,100,67,80],[480,120,67,90]];
+        let bars=score_bars(&time,(1,2),Job::Drums,&notes,false);
+        assert_eq!((bars[0][0].as_u64(),bars[0][6].as_u64()),(Some(4),Some(2)));
+        assert!(bars[1][0]==0 && bars[1][6]==0 && bars[1][1]==60);
+        let detail=score_bars(&time,(1,2),Job::Drums,&notes,true);
+        assert!(detail[0][0]==4 && detail[0][2]==2 && detail[1].is_null());
     }
 
     #[test]

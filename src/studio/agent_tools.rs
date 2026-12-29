@@ -581,7 +581,7 @@ impl Sandbox {
             depends_on: self.groups.iter().filter(|g| g.enabled).map(|g| g.id).collect(),
             changes,
         }, self.groups.len() as u32 + 1)?;
-        group.set_calibration(range, &self.song);
+        group.set_calibration(range, &self.song, job.measured_stamp.clone().ok_or("缺少校准测量指纹")?);
         if automated > 0 {
             group.calibration_windows = job.windows.iter().map(|w| w.range(&self.song)).collect::<Result<_>>()?;
         }
@@ -1245,7 +1245,7 @@ impl Sandbox {
                     && (ids.is_empty() || ids.contains(&note.id))).collect();
                 ensure(!selected.is_empty() && (ids.is_empty() || selected.len()==ids.len() && args.ids.len()==ids.len()),
                     "请选择范围内有效且不重复的音符 ID")?;
-                if matches!(args.kind.as_str(), "arpeggio"|"strum"|"chop"|"grace"|"groove"|"reverse"|"flam"|"crescendo") {
+                if matches!(args.kind.as_str(), "arpeggio"|"strum"|"chop"|"retrigger"|"grace"|"groove"|"reverse"|"flam"|"crescendo") {
                     ensure(self.alternatives.is_empty(), "替代方案已建立，请结束这一轮")?;
                     let edits = sequencer::transform(selected.clone(), &args.kind, args.amount, &args.groove, range.clone())?;
                     for edit in &edits {
@@ -2048,7 +2048,7 @@ impl Sandbox {
             (-6..=6).contains(&args.delta_db) && args.delta_db != 0,
             "请选择 1 至 6 dB 的增益调整幅度",
         )?;
-        let (range, mix, track, before, request) = self.mix_input(workbench, args.scope)?;
+        let (range, mix, track, before, request, stamp) = self.mix_input(workbench, args.scope)?;
         let change = Change::Mix {
             track: args.scope.track,
             mix: Mix {
@@ -2063,7 +2063,7 @@ impl Sandbox {
             mix_gain_is_safe(args.delta_db, &before.audio, &after.audio),
             "主混音余量不足，请减小增益调整或降低轨道电平",
         )?;
-        self.stage_mix_gain(change, range, &track, &before, &after, "")?;
+        self.stage_mix_gain(change, range, &track, &before, &after, "",workbench,stamp)?;
         Ok(
             json!({"group": 1, "track": track, "before": before, "after": after, "preview_only": true}),
         )
@@ -2075,7 +2075,7 @@ impl Sandbox {
             (-24.0..=-1.0).contains(&target),
             "主输出真峰值目标须在 −24 至 −1 dBTP",
         )?;
-        let (range, mix, track, before, request) = self.mix_input(workbench, args.scope)?;
+        let (range, mix, track, before, request, stamp) = self.mix_input(workbench, args.scope)?;
         let (trials, best) = try_mix_gain(
             workbench,
             &self.song,
@@ -2109,7 +2109,7 @@ impl Sandbox {
                     "保留最接近的一版"
                 }
             );
-            self.stage_mix_gain(change, range, &track, &before, &best.measurement, &note)?;
+            self.stage_mix_gain(change, range, &track, &before, &best.measurement, &note,workbench,stamp)?;
             reply["group"] = json!(1);
             reply["after"] = json!(best.measurement);
         }
@@ -2133,6 +2133,7 @@ impl Sandbox {
         MixAnalysis,
         MixAnalysis,
         MixAnalysisRequest,
+        String,
     )> {
         ensure(
             workbench.project.revision == self.base.revision,
@@ -2161,6 +2162,7 @@ impl Sandbox {
         let target = self.song.tracks.iter().find(|t| t.id == scope.track).ok_or("未找到目标轨道")?;
         check_static_gain(target)?;
         let mix = target.mix;
+        let stamp=super::workbench::MixJob::team_stamp(workbench,&self.song)?;
         let track = measure_mix(workbench, &self.song, request)?;
         ensure(track.audio.rms_dbfs.is_some(), "目标轨在选区内没有可测信号")?;
         let master = MixAnalysisRequest {
@@ -2177,6 +2179,7 @@ impl Sandbox {
                 source: ExcerptSource::Candidate,
                 ..master
             },
+            stamp,
         ))
     }
 
@@ -2188,6 +2191,8 @@ impl Sandbox {
         before: &MixAnalysis,
         after: &MixAnalysis,
         refinement: &str,
+        workbench:&Workbench,
+        stamp:String,
     ) -> Result<()> {
         let track_id = track.track.ok_or("请指定来源轨")?;
         let track_rms = track.audio.rms_dbfs.ok_or("目标轨在选区内没有可测信号")?;
@@ -2215,7 +2220,8 @@ impl Sandbox {
             },
             1,
         )?;
-        group.set_mix_window(range, &self.song);
+        group.set_mix_window(range, &self.song,stamp);
+        group.check_calibration(workbench)?;
         Workbench::append_built_group(&mut self.song, &mut self.groups, group)
     }
 

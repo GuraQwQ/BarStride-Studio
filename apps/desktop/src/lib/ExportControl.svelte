@@ -6,8 +6,8 @@
   import Icon from './ui/Icon.svelte';
   import { hint } from './ui/hint.svelte';
 
-  let { projectTracks, candidate, candidateMix, preflight, review, goalReview, revision, bounceTrack, exportJob, exportPath = $bindable(), projectName, timeline, projectEnd = 0, loopRange = null, busy, canExport, canExportMidi, onAct, error }: {
-    projectTracks: Snapshot['project']['tracks']; candidate: Snapshot['candidate']; candidateMix: boolean;
+  let { exportSolo, projectTracks, candidate, candidateMix, preflight, review, goalReview, revision, bounceTrack, exportJob, exportPath = $bindable(), projectName, timeline, projectEnd = 0, loopRange = null, busy, canExport, canExportMidi, onAct, error }: {
+    exportSolo:boolean; projectTracks: Snapshot['project']['tracks']; candidate: Snapshot['candidate']; candidateMix: boolean;
     preflight:Snapshot['preflight'];review?:string|null;goalReview:boolean;revision:number;
     bounceTrack?: number; exportJob: Snapshot['exportJob']; exportPath: string; projectName: string; timeline: Timeline;
     projectEnd?: number; loopRange?: { start: number; end: number } | null;
@@ -165,7 +165,7 @@
   let queueSource=$state('');
   let trackList=$state<number[]>([]);
   let naming=$state('{n}-{name}-{range}');
-  const sourceKey=$derived(JSON.stringify([projectName,revision,preview?openedReview:null]));
+  const sourceKey=$derived(JSON.stringify([projectName,revision,preview?openedReview:null,preview&&exportSolo]));
   function addJob(){
     pickerError='';
     const output=path.trim().replace(/^"(.*)"$/, '$1');
@@ -345,6 +345,7 @@
         {/if}
       </fieldset>
     {/if}
+    {#if preview && exportSolo}<p role="status">仅导出复刻声部。导出分轨前请退出独听。</p>{/if}
     {#if !preview && !exportingStems}<label class="check"><input type="checkbox" bind:checked={overwrite} disabled={exportJob?.running} /> 允许覆盖同名文件{exportingMidi ? '' : '与清单'}</label>{/if}
     {#if !preview && !exportingMidi && !exportJob?.running}
       <button type="button" disabled={busy || invalidRange || (exportingStems && !taps.length)} onclick={check}>检查正式工程依赖</button>
@@ -375,7 +376,7 @@
             {/each}
           </div>
         {/if}
-        {#if queue.length && queueSource!==sourceKey}<p role="alert">工程或试听版本已改变，请清空队列后重新选择。</p>{/if}
+        {#if queue.length && queueSource!==sourceKey}<p role="alert">工程、试听版本或复刻独听已改变，请清空队列后重新选择。</p>{/if}
         <div class="queue-actions">
           <button type="button" disabled={busy||choosing||invalidRange||queue.length>=32||!path.trim()||!!queue.length&&queueSource!==sourceKey||(preview?expired:!canExport)||exportingStems&&!taps.length} onclick={addJob}>加入当前设置</button>
           <button type="button" disabled={!queue.length||busy} onclick={()=>queue=[]}>清空队列</button>

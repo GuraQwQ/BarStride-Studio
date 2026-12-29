@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    sync::{Arc,Mutex},
     collections::BTreeMap,
     fs,
     os::windows::fs::{MetadataExt, OpenOptionsExt},
@@ -134,15 +135,36 @@ impl Selection {
     }
 }
 
-fn files(root: &Path, filter: &str) -> Result<Vec<Item>> {
+struct Index {
+    root:PathBuf,
+    watch:super::workbench::BundleWatch,
+    items:Arc<Vec<Item>>,
+}
+
+// 只复用最近一个目录。先监听再扫描，扫描期间的变化也会让下次查询重新建表。
+fn indexed(root:&Path)->Result<Arc<Vec<Item>>> {
+    static INDEX:Mutex<Option<Index>>=Mutex::new(None);
     directory(root)?;
+    if let Some(index)=INDEX.lock().unwrap_or_else(|e|e.into_inner()).as_ref()
+        && index.root==root && index.watch.unchanged() {
+        return Ok(index.items.clone());
+    }
+    let watch=super::workbench::BundleWatch::start(root);
+    let items=Arc::new(files(root)?);
+    *INDEX.lock().unwrap_or_else(|e|e.into_inner())=watch.map(|watch|Index{
+        root:root.to_owned(),watch,items:items.clone()
+    });
+    Ok(items)
+}
+
+fn files(root: &Path) -> Result<Vec<Item>> {
     let mut queue = vec![root.to_owned()];
     let mut found = Vec::new();
     let mut scanned = 0;
     while let Some(dir) = queue.pop() {
         for entry in fs::read_dir(dir)? {
             scanned += 1;
-            ensure(scanned <= 50000, "目录超过五万项，请选更小的子目录")?;
+            ensure(scanned <= 200000, "目录超过二十万项，请选更小的子目录")?;
             let entry = entry?;
             let info = entry.metadata()?;
             if info.file_attributes() & 0x400 != 0 {
@@ -164,9 +186,6 @@ fn files(root: &Path, filter: &str) -> Result<Vec<Item>> {
                 continue;
             }
             let relative = path.strip_prefix(root)?.to_string_lossy().into_owned();
-            if !relative.to_lowercase().contains(filter) {
-                continue;
-            }
             found.push(Item {
                 id: media_id(&path, &info),
                 path,
@@ -312,15 +331,12 @@ impl Browse {
             Some(id) => Some(map.get(id).ok_or("素材库不存在")?),
             None => q.directory.as_ref(),
         };
-        let list = match root {
-            Some(path) => files(
-                path,
-                &q.query.as_deref().unwrap_or_default().trim().to_lowercase(),
-            )?,
-            None => Vec::new(),
-        };
+        let list=root.map(|path|indexed(path)).transpose()?.unwrap_or_default();
+        let filter=q.query.as_deref().unwrap_or_default().trim().to_lowercase();
+        let matches=|item:&&Item|filter.is_empty() || item.relative.to_lowercase().contains(&filter);
+        let total=if filter.is_empty() {list.len()}else{list.iter().filter(matches).count()};
         let mut items = Vec::new();
-        for item in list.iter().skip(first).take(limit) {
+        for item in list.iter().filter(matches).skip(first).take(limit) {
             let mut row = json!({"id":item.id,"name":item.relative,"bytes":item.bytes});
             if self.desktop {
                 row["path"] = json!(item.path);
@@ -330,7 +346,7 @@ impl Browse {
         let analysis = if let Some(id) = &q.media_id {
             let item = list
                 .iter()
-                .find(|item| item.id == *id)
+                .find(|item| item.id == *id && matches(item))
                 .ok_or("素材已变化，请刷新目录")?;
             self.analyze(item)?
         } else {
@@ -338,7 +354,7 @@ impl Browse {
         };
         let next = first.saturating_add(items.len());
         Ok(
-            json!({"banks":banks,"items":items,"total":list.len(),"next_offset":(next<list.len()).then_some(next),"analysis":analysis}),
+            json!({"banks":banks,"items":items,"total":total,"next_offset":(next<total).then_some(next),"analysis":analysis}),
         )
     }
 
@@ -374,6 +390,7 @@ impl Browse {
         let frames = pcm.len() / channels;
         let mut info = json!({"sample_rate":rate,"channels":channels,"preview_seconds":frames as f64/rate as f64,
             "source_bpm":bpm,"estimated_bpm":estimate,"tagged_bpm":tagged,"source_key":tonic,
+            "source_key_origin":if q.source_key.is_some() {"input"}else if named_key.is_some() {"filename"}else{"unknown"},
             "target_bpm":self.bpm,"target_key":self.target,"semitones":semitones,
             "tempo_ratio":bpm.map(|v|self.bpm/v)});
         if self.desktop {
@@ -397,13 +414,38 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("loop.wav");
         fs::write(&path, b"first")?;
-        let item = files(dir.path(), "")?.pop().unwrap();
+        let item = files(dir.path())?.pop().unwrap();
         let guard = hold(&path, &item.id)?;
         assert!(fs::write(&path, b"replacement").is_err());
         drop(guard);
         fs::write(&path, b"replacement")?;
         assert!(hold(&path, &item.id).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn index_reuses_pages_and_invalidates_nested_changes() -> Result<()> {
+        let dir=tempfile::tempdir_in(std::path::absolute(".barstride")?)?;
+        let sub=dir.path().join("鼓");
+        fs::create_dir(&sub)?;
+        fs::write(sub.join("a.wav"),b"a")?;
+        // 刚关闭的文件仍可能产生一次延迟的写入通知。
+        let mut first=indexed(dir.path())?;
+        assert_eq!(first.len(),1);
+        let mut reused=false;
+        for _ in 0..50 {
+            let next=indexed(dir.path())?;
+            if Arc::ptr_eq(&first,&next) {reused=true; break;}
+            first=next;
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(reused);
+        fs::write(sub.join("b.wav"),b"b")?;
+        for _ in 0..50 {
+            if indexed(dir.path())?.len()==2 {return Ok(());}
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Err("目录变化后没有刷新".into())
     }
 
     #[test]

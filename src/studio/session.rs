@@ -779,16 +779,6 @@ impl StudioSession {
         Ok(context)
     }
 
-    pub fn video_offset(&self, tick:u32, audio:&Path) -> Result<f64> {
-        let time = self.workbench.project.timing();
-        ensure(tick<=time.end_tick(),"请选择工程内的视频起点")?;
-        super::video::local(audio)?;
-        let (rate,frames) = self.workbench.engine.read_wav(audio)?;
-        let seconds=time.seconds(tick);
-        ensure(seconds < frames as f64/f64::from(rate),"视频起点超出总混时长")?;
-        Ok(seconds)
-    }
-
     pub fn time_map(&self, input: super::time_map::TimeQuery) -> Result<Value> {
         self.workbench.project.timing().query(input)
     }

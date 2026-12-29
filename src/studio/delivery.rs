@@ -195,13 +195,7 @@ pub(super) fn verify_local(wb:&Workbench,directory:&Path)->Result<Value>{
     Ok(report)
 }
 
-pub(super) fn verify(directory: &Path) -> Result<Value> {
-    let collected = directory.join("collection.json").try_exists()?;
-    let manifest = directory.join(if collected {
-        "collection.json"
-    } else {
-        "manifest.json"
-    });
+pub(super) fn read_manifest(manifest:&Path)->Result<Value> {
     let metadata = fs::symlink_metadata(&manifest)?;
     ensure(
         metadata.is_file() && metadata.len() <= 32 * 1024 * 1024,
@@ -217,6 +211,17 @@ pub(super) fn verify(directory: &Path) -> Result<Value> {
         doc["manifest_sha256"] == expected,
         "清单内容已变化，请与交付方核对原件",
     )?;
+    Ok(doc)
+}
+
+pub(super) fn verify(directory: &Path) -> Result<Value> {
+    let collected = directory.join("collection.json").try_exists()?;
+    let manifest = directory.join(if collected {
+        "collection.json"
+    } else {
+        "manifest.json"
+    });
+    let doc=read_manifest(&manifest)?;
     let rows = doc["files"].as_array().ok_or("清单缺少文件列表")?;
     ensure(
         doc["version"] == 1 && !rows.is_empty(),
