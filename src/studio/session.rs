@@ -379,6 +379,9 @@ pub enum Action {
         spec: RenderSpec,
     },
     StartRenderQueue {revision:u32,review_id:Option<String>,entries:Vec<super::render::QueueEntry>},
+    PauseRenderQueue,
+    ResumeRenderQueue {id:String,review_id:Option<String>},
+    DiscardRenderQueue {id:String},
     CancelExport,
     ScanPlugins { #[serde(default)] retry: bool, path: Option<String> },
     RelinkPlugin { track: u32, slot: u32, path: String, class_uid: Option<String> },
@@ -610,6 +613,7 @@ pub struct StudioSession {
     pub(super) desktop_patterns: super::snapshot::DesktopPatterns,
     pub(super) conversations: Conversations,
     pub(crate) export_job: Option<ExportJob>,
+    pub(crate) queue_recovery: Option<super::render::Recovery>,
     pub(crate) long_analysis:super::transcription::AnalysisJob,
     pub(crate) separation: super::transcription::stems::Separation,
     pub(crate) plugins: Vec<super::engine::Vst3Plugin>,
@@ -743,6 +747,7 @@ impl StudioSession {
         let mut conversations = Conversations::open(&workbench.path);
         conversations.reconcile_goals(&workbench);
         Ok(Self {
+            queue_recovery:super::render::Recovery::load(&workbench),
             workbench,
             context_patterns: Default::default(),
             desktop_patterns: Default::default(),
@@ -1346,7 +1351,8 @@ impl StudioSession {
             Action::CancelSeparation => { self.separation.cancel(); return Ok(None); }
             Action::CancelStretch => { self.workbench.cancel_stretch(); return Ok(None); }
             Action::CancelHumming => { self.workbench.cancel_humming(); return Ok(None); }
-            Action::CancelExport => { self.cancel_render(); return Ok(None); }
+            Action::PauseRenderQueue => return self.stop_queue(true).map(|_|None),
+            Action::CancelExport => return self.stop_queue(false).map(|_|None),
             Action::CancelDifference => { self.workbench.difference.cancel(); return Ok(None); }
             _ => {}
         }
@@ -2120,6 +2126,8 @@ impl StudioSession {
             }
             Action::BounceTrack { track, spec } => self.begin_bounce(track, spec),
             Action::StartExport { path, spec, overwrite } => self.begin_render(path.into(), spec, false, overwrite, false),
+            Action::ResumeRenderQueue{id,review_id}=>self.recover_queue(&id,review_id,false),
+            Action::DiscardRenderQueue{id}=>self.recover_queue(&id,None,true),
             Action::StartRenderQueue { revision,review_id,entries } => self.begin_queue(revision,review_id,entries),
             Action::StartStems { directory, spec } => self.begin_render(directory, spec, true, false, false),
             Action::RelinkPlugin { track, slot, path, class_uid } => {

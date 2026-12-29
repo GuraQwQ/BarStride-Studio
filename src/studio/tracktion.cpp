@@ -2981,17 +2981,19 @@ struct Session
         if (take.loopEnd) take.transport.setLoopRange({start, project->timeAt(take.loopEnd)});
         take.transport.looping = take.loopEnd != 0;
         take.transport.setPosition(start);
+        auto& sequence = edit.tempoSequence;
+        const auto beats = sequence.getTimeSigAt(start).numerator.get() * static_cast<int>(countIn);
+        edit.setCountInBeatsOverride(beats);
         if (hosted)
         {
-            // 软件宿主没有独立设备回调，先让播放头处理跳转，避免上一遍的位置被当作首块延迟。
+            // 连续从同一位置录音时缓存属性不变，必须显式投递跳转再让虚拟设备处理它。
+            if (auto* context = take.transport.getCurrentPlaybackContext())
+                context->postPosition(start);
             juce::AudioBuffer<float> silence(testOutputs, testBlock);
             silence.clear();
             juce::MidiBuffer midi;
             engine.getDeviceManager().getHostedAudioDeviceInterface().processBlock(silence, midi);
         }
-        auto& sequence = edit.tempoSequence;
-        const auto beats = sequence.getTimeSigAt(start).numerator.get();
-        edit.setCountInBeatsOverride(beats * static_cast<int>(countIn));
         if (!hosted && !take.midiDevice)
         {
             auto& dm = engine.getDeviceManager().deviceManager;
@@ -3175,7 +3177,8 @@ extern "C" __declspec(dllexport) const char* ma_slot_create_v2(Session* s, unsig
         link->data->instrument=slot==0;
         link->data->sampleRate=device->getCurrentSampleRate();
         // 多槽虚拟走带允许加载失败的槽保留等延迟干声。加载成功后用实际补偿覆盖。
-        link->fixedDelay=12*testBlock;
+        link->callbackFrames = std::max(testBlock, device->getCurrentBufferSizeSamples());
+        link->fixedDelay = slot_bridge::delayFor(0, link->callbackFrames.load());
         s->project->isolated.push_back(link);
         s->response=link->key;
         return s->response.toRawUTF8();
@@ -3230,9 +3233,9 @@ extern "C" __declspec(dllexport) unsigned ma_slot_ready_at(Session* s, unsigned 
 {
     auto link=s->project->isolatedSlot(track,slot);
     if (!link || !link->data->ready.load()) return 0;
-    const auto delay=link->data->delay.load();
-    if (delay<testBlock || delay>=slot_bridge::history) return 0;
-    link->fixedDelay=delay;
+    const auto latency = link->data->latency.load();
+    if (latency > slot_bridge::history - 14 * testBlock) return 0;
+    link->fixedDelay = slot_bridge::delayFor(latency, link->callbackFrames.load());
     return 1;
 }
 
@@ -3268,8 +3271,6 @@ extern "C" __declspec(dllexport) unsigned ma_slot_run(Session* s,const wchar_t* 
         instance->prepareToPlay(data.sampleRate,testBlock);
         auto latency=static_cast<unsigned>(instance->getLatencySamples());
         if (latency>slot_bridge::history-14*testBlock) return 0;
-        // 固定宿主补偿，允许插件在预留窗口内变更自身延迟。
-        data.delay=((latency+testBlock-1)/testBlock+12)*testBlock;
         data.latency=latency;
         unsigned next=0, epoch=0;
         uint64_t expected=0, segment=0;
@@ -3303,7 +3304,6 @@ extern "C" __declspec(dllexport) unsigned ma_slot_run(Session* s,const wchar_t* 
                 if (!resetPlugin()) return 0;
                 latency=static_cast<unsigned>(instance->getLatencySamples());
                 if (latency>slot_bridge::history-14*testBlock) return 0;
-                data.delay=((latency+testBlock-1)/testBlock+12)*testBlock;
                 data.latency=latency;
             }
             // 仅在隔离槽处理循环内参与系统音频调度。服务不可用时保持普通调度并回报。
@@ -3982,7 +3982,8 @@ extern "C" __declspec(dllexport) const char* ma_finish_recording(Session* sessio
         const auto* context = recording->transport.getCurrentPlaybackContext();
         const auto end = context && recording->transport.isPlaying() ? context->getPosition() : recording->transport.getPosition();
         const bool interrupted = !recording->checkWriters(*session->project->edit, false) || !recording->transport.isPlaying();
-        const bool discard = cancel != 0 || (!interrupted && recording->countIn && !recording->loopEnd && end < recording->start);
+        const bool discard = cancel != 0;
+        const bool countingIn = !interrupted && recording->countIn && end < recording->start;
         const juce::ScopeGuard restore{[&] { session->restoreRecordingDevice(); }};
         std::vector<Recording*> targets{recording.get()};
         for (auto& other : recording->others) targets.push_back(other.get());
@@ -4005,7 +4006,7 @@ extern "C" __declspec(dllexport) const char* ma_finish_recording(Session* sessio
         for (auto* take : targets)
         {
             const auto position = take->clip ? take->clip->getPosition()
-                : te::ClipPosition{{recording->start, recording->loopEnd ? session->project->timeAt(recording->loopEnd) : end}, {}};
+                : te::ClipPosition{{recording->start, std::max(recording->start, end)}, {}};
             juce::Array<juce::File> files;
             files.add(take->clip ? take->clip->getOriginalFile() : take->file);
             // 无 Tracktion Project 时 TAKE 存直接文件引用，末尾还会重复首遍。
@@ -4023,10 +4024,8 @@ extern "C" __declspec(dllexport) const char* ma_finish_recording(Session* sessio
                 if (!reader || reader->sampleRate <= 0.0 || reader->lengthInSamples <= 0) { complete = false; continue; }
                 const auto start = std::max(recording->start, position.getStart());
                 const auto offset = std::max<juce::int64>(0, std::llround((position.getOffset() + (start - position.getStart())).inSeconds() * reader->sampleRate));
-                const auto stop = recording->loopEnd ? session->project->timeAt(recording->loopEnd) : end;
-                const auto available = reader->lengthInSamples - offset;
-                const auto frames = (interrupted && end <= start) || ((interrupted || recording->loopEnd) && !take->clip) ? available
-                    : std::min<juce::int64>(available, std::llround((stop - start).inSeconds() * reader->sampleRate));
+                // 播放头停在最后一块的起点。WAV 已扣除设备延迟并按遍拆分，显式补录终点由工作台裁切。
+                const auto frames = reader->lengthInSamples - offset;
                 if (frames <= 0) { complete = false; continue; }
                 juce::DynamicObject::Ptr data = new juce::DynamicObject;
                 data->setProperty("id", 0);
@@ -4048,7 +4047,7 @@ extern "C" __declspec(dllexport) const char* ma_finish_recording(Session* sessio
             }
             if (take->clip) take->clip->removeFromParent();
         }
-        if (discard) return "null";
+        if (discard || (countingIn && clips.isEmpty())) return "null";
         if (clips.isEmpty()) return nullptr;
         session->response = juce::JSON::toString(recording->owner
             ? juce::var(juce::Array<juce::var>{juce::var(clips), complete}) : juce::var(juce::Array<juce::var>{clips[0],complete}), true);

@@ -1,5 +1,9 @@
 # Project data and privacy
 
+When audio listening is enabled for a compatible connection, the Agent can request audio by project bars. A mix excerpt excludes pre-roll. You can approve individual listening notes in a proposal, edit or remove them in project memory, or disable memory. Approved notes can enter later prompts as historical context. Changing memory does not delete previous conversation messages or earlier requests from a provider.
+
+An interrupted export leaves a local record next to the project. It contains absolute output paths and file fingerprints. Review these paths before resuming and exclude the record from shared projects. Discarding a queue keeps completed audio. If a staging folder contains unknown files or folders after a process failure, the studio preserves it for inspection.
+
 Global media folders are registered locally. The desktop reads file metadata and local previews. Removing a registered folder keeps the files. A standalone CLI may browse a local folder explicitly. Restricted clients can plan timing from supplied metadata and propose edits. They cannot scan arbitrary directories or launch an export queue.
 
 Optional frame indexing and MP4 export run locally using the FFmpeg directory selected through `BARSTRIDE_VIDEO_TOOLS`. Indexing reads the chosen video and computes a content fingerprint. Export reads the reference and the selected full-mix WAV. No video is included in a model request. Lyrics supplied to a production team are part of its text context.

@@ -221,6 +221,37 @@
     ? Math.max(18, Math.min(30, Math.floor((viewportHeight - (sections.length ? 58 : 27)) / Math.max(1, visibleTracks.length))))
     : trackDensity === 'compact' ? 48 : trackDensity === 'tall' ? 84 : 62);
   const mixById = $derived(new Map(mixTracks.map(t => [t.id, t.mix])));
+  // 只分批生成初次进入视口的密集乐谱缩略图。片段按钮、命中区和键盘操作立即可用。
+  const pendingPaths = new Map<SVGPathElement, Clip['notes']>();
+  let pathFrame = 0;
+  function paintPaths() {
+    const deadline = performance.now() + 4;
+    for (const [node, notes] of pendingPaths) {
+      pendingPaths.delete(node);
+      node.setAttribute('d', notePath(notes));
+      if (performance.now() >= deadline) break;
+    }
+    pathFrame = pendingPaths.size ? requestAnimationFrame(paintPaths) : 0;
+  }
+  function thumbnail(node: SVGPathElement, notes: Clip['notes']) {
+    function update(next: Clip['notes']) {
+      if (next.length < 1024 || node.hasAttribute('d')) {
+        pendingPaths.delete(node);
+        node.setAttribute('d', notePath(next));
+      } else {
+        pendingPaths.set(node, next);
+        if (!pathFrame) pathFrame = requestAnimationFrame(paintPaths);
+      }
+    }
+    update(notes);
+    return { update, destroy() {
+      pendingPaths.delete(node);
+      if (!pendingPaths.size && pathFrame) {
+        cancelAnimationFrame(pathFrame);
+        pathFrame = 0;
+      }
+    } };
+  }
   // 保留各行的网格位置和拖放目标。只在视口附近挂载密集控件、波形和乐谱缩略图。
   const nearby = new SvelteSet<number>();
   let observer: IntersectionObserver | undefined;
@@ -254,15 +285,20 @@
   $effect(() => {
     const element = viewport;
     if (!element) return;
-    viewportTicksWidth = element.clientWidth - headWidth();
-    const saved = untrack(() => ({left: camera.left, top: camera.top}));
-    void rendered().then(() => {
-      if (element !== viewport) return;
-      if (!playing || !display.follow || display.paused) element.scrollLeft = saved.left;
-      expectedLeft = element.scrollLeft;
-      element.scrollTop = saved.top;
+    let restore = true;
+    const size = new ResizeObserver(([entry]) => {
+      viewportTicksWidth = Math.round(entry.contentRect.width) - headWidth();
+      viewportHeight = Math.round(entry.contentRect.height);
+      if (!restore) return;
+      restore = false;
+      if (!camera.left && !camera.top) return;
+      // 等时间线按本次布局得到的宽度展开再恢复上次位置。
+      void rendered().then(() => {
+        if (element !== viewport) return;
+        if (!playing || !display.follow || display.paused) scrollToTickOffset(camera.left);
+        element.scrollTop = camera.top;
+      });
     });
-    const size = new ResizeObserver(() => { viewportTicksWidth = element.clientWidth - headWidth(); });
     size.observe(element);
     element.addEventListener('wheel', wheel, { passive: false });
     return () => {
@@ -1048,7 +1084,7 @@
   </header>
 
   {#if tracks.length > 0 || sections.length > 0}
-    <div class="timeline-scroll" bind:clientHeight={viewportHeight} bind:this={viewport} onscroll={rememberScroll}>
+    <div class="timeline-scroll" bind:this={viewport} onscroll={rememberScroll}>
       <div class="timeline" style:--timeline-width={ticks * tickWidth + 'px'} style:--lane-grid={laneGrid} style:--track-row-h={trackRowHeight + 'px'}>
         {#if sections.length}
           <div class="track-title section-label">曲式</div>
@@ -1103,7 +1139,9 @@
             {#if show}
             {#if folder}<span class="folder-rail" title={`文件夹：${folder.name}`} aria-hidden="true"></span>{/if}
             <div class="track-head-line">
-              {#if overview}<span class="track-index mono">{String(index + 1).padStart(2,'0')}</span>{/if}
+              {#if overview}
+                <span class="track-index mono">{String(index + 1).padStart(2,'0')}</span>
+              {:else}
               <input type="color" class="track-color" aria-label={trackName(track, index) + ' 颜色'}
                 value={rgb(track.color || palette[index % palette.length])}
                 onchange={event => updateTrack(track, track.name, parseInt(event.currentTarget.value.slice(1), 16))} disabled={busy} />
@@ -1111,6 +1149,7 @@
                 use:hint={{ title: track.kind === 'bus' ? 'Bus 总线' : track.kind === 'audio' ? '音频轨道' : 'MIDI 轨道' }}>
                 <Icon name={track.kind === 'bus' ? 'bus' : track.kind === 'audio' ? 'audio' : 'midi'} size={11} />
               </span>
+              {/if}
               {#if rename?.id === track.id}
                 <form class="track-rename" onsubmit={event => { event.preventDefault(); finishRename(track); }}>
                   <input aria-label="轨道名称" maxlength="80" bind:value={rename.value} onblur={() => finishRename(track)}
@@ -1141,6 +1180,7 @@
                 use:hint={{ title: '独奏 (S)', detail: '仅聆听当前独奏轨道（其余非独奏轨自动静音）' }}
                 aria-pressed={shownMix?.solo} onclick={() => adjustMix(track, { solo: !track.mix.solo })}>S</button>
             </div>
+            {#if !overview}
             <div class="track-sliders" style:--slider-accent={tint || 'var(--track-accent, var(--brand))'}>
               <span class="slider-pair">
                 <input type="range" class="fill-range" min="-60" max="6" step="1" value={volDb} aria-label={trackName(track, index) + ' 音量'}
@@ -1160,6 +1200,7 @@
                 </div>
               {/if}
             </div>
+            {/if}
             {/if}
           </div>
           <div class="lane" class:landing={drag?.target === track.id && drag.source !== track.id} role="group" use:observeLane={track.id} aria-label={trackName(track,index)}
@@ -1212,9 +1253,9 @@
                   {:else}
                     <svg class="mini-notes" aria-hidden="true" viewBox={`0 0 ${length} 18`} preserveAspectRatio="none">
                       {#if contour && !moving}
-                        <path class="candidate-contour" d={notePath(contour)} vector-effect="non-scaling-stroke" />
+                        <path class="candidate-contour" use:thumbnail={contour} vector-effect="non-scaling-stroke" />
                       {:else}
-                        <path d={notePath(clip.notes)} vector-effect="non-scaling-stroke" />
+                        <path use:thumbnail={clip.notes} vector-effect="non-scaling-stroke" />
                       {/if}
                     </svg>
                   {/if}
@@ -1419,7 +1460,8 @@
   label { font-size: 12px; color: var(--subtle); white-space: nowrap; }
   label input { width: 46px; text-align: center; }
   /* WebView2 中继承的 scrollbar-color 会覆盖滑块样式，透明边框保留拖动区域。 */
-  .timeline-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; border-top: 1px solid var(--line); background: var(--paper); scrollbar-color: auto; }
+  /* 切换轨道密度时保持标尺宽度，避免纵向滚动条让横向滚动条反复出现。 */
+  .timeline-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; scrollbar-gutter: stable; border-top: 1px solid var(--line); background: var(--paper); scrollbar-color: auto; }
   .timeline-scroll::-webkit-scrollbar:horizontal { height: 12px; }
   .timeline-scroll::-webkit-scrollbar-button:horizontal { display: none; }
   .timeline-scroll::-webkit-scrollbar-track:horizontal { background: var(--panel); margin-inline: 5px; }
@@ -1433,7 +1475,7 @@
   .track-index { color:var(--track-accent); font-size:11px; padding-inline:3px; }
   .overview .track-head { padding-block:0; height:var(--track-row-h); background:var(--panel); border-inline-start:3px solid var(--track-accent); }
   .overview .track-head.chosen { background:color-mix(in srgb,var(--track-accent) 17%,var(--panel)); }
-  .overview .track-sliders,.overview .track-kind-ico,.overview .track-color,.overview .clip span { display:none; }
+  .overview .clip span { display:none; }
   .overview .track-head button { height:calc(var(--track-row-h) - 1px); min-height:0; font-size:11.5px; padding-block:0; }
   .overview .track-head .track-toggle { border-color:transparent; }
   .overview .clip:not(.conflict) { inset-block:0; border-radius:2px; border-color:transparent; background:color-mix(in srgb, var(--accent) 7%, var(--paper)); }
@@ -1509,7 +1551,7 @@
     transition: background-color 120ms var(--ease), border-color 120ms var(--ease), box-shadow 120ms var(--ease), opacity 130ms var(--ease), filter 150ms var(--ease); }
   .clip span { position: absolute; left: 5px; top: 2px; z-index: 1; white-space: nowrap; color: color-mix(in srgb, var(--accent), var(--ink) 28%); }
   :global(:root[data-theme="dark"]) .clip span { color: color-mix(in srgb, var(--accent) 32%, var(--ink)); }
-  .clip.narrow { padding:0; border-inline:0; border-radius:1px; }
+  .clip.narrow { padding:0; border-inline:0; border-radius:1px; transition:none; contain:strict; }
   .clip.chosen { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); background: color-mix(in srgb, var(--accent), var(--paper) 74%); }
   .clip:hover:enabled { border-color: var(--accent); background: color-mix(in srgb, var(--accent), var(--paper) 72%); }
   .lane.dim .clip { filter: saturate(.2); opacity: .7; }

@@ -37,6 +37,17 @@
   }):team?.meter?.windows.map(w=>[w.first_bar,w.last_bar] as [number,number])??[]);
   const balanceBudget=$derived(1+balanceSpans.length*(mixTargets.length+1));
   const whole=(p:TeamPart)=>p.role==='instrument'||p.role==='mix';
+  const isScore=(p:TeamPart)=>!whole(p)&&p.role!=='expression';
+  const offset=$derived(appending?team?.parts.length??0:0);
+  const sources=(parts:TeamPart[])=>parts.flatMap((p,i)=>isScore(p)?[{i,role:p.role}]:[]);
+  let motifSlot=$state<number>();
+  let motifTask=$state(-1);
+  let motifDirection=$state('');
+  function editMotif(i:number,p:TeamPart) {
+    motifSlot=motifSlot===i?undefined:i;
+    motifTask=p.motif?.task??-1;
+    motifDirection=p.motif?.direction??'';
+  }
   function beginPass(){
     if(!team) return;
     first=team.first_bar; last=team.last_bar;
@@ -74,12 +85,18 @@
   let explicit=$state(false);
   const limit=$derived(conversation.script_limits.candidate);
   const slots=$derived.by(()=>{
-    if(explicit) return parts.length;
-    const bars=last-first+1;
-    const nominal=parts.map(p=>whole(p)?1:Math.ceil(bars/(p.role==='drums'?4:p.role==='chords'?8:16)));
-    const crowded=nominal.reduce((n,v)=>n+v,0)>256;
-    const lo=barStart(first,timeline), hi=barStart(last+1,timeline);
-    return parts.reduce((n,p,i)=>{
+    const span=(p:TeamPart)=>explicit?[p.first_bar??first,p.last_bar??last]:[first,last];
+    const width=(p:TeamPart)=>p.role==='drums'?4:p.role==='chords'?8:16;
+    const crowded=parts.reduce((n,p)=>{
+      const [a,b]=span(p);
+      return n+(whole(p)?1:Math.ceil((b-a+1)/width(p)));
+    },offset)>256;
+    return parts.reduce((n,p)=>{
+      if(whole(p)) return n+1;
+      const [a,b]=span(p);
+      const bars=b-a+1;
+      const lo=barStart(a,timeline), hi=barStart(b+1,timeline);
+      const cap=isScore(p)&&p.notes_per_bar?Math.max(1,Math.floor(128/p.notes_per_bar)):16;
       if(!whole(p) && p.replace) {
         const clip=options.find(o=>o.clip===p.clip)?.midi;
         if(clip) {
@@ -87,10 +104,10 @@
           const count=p.role==='expression'
             ? clip.midiControls?.reduce((n,e)=>e.controller===(p.controller??'cc64') && inRange(e.tick)?n+1:n,0)
             : clip.notes.reduce((n,note)=>inRange(note.start)?n+1:n,0);
-          if(count) return n+Math.max(Math.ceil(bars/16),Math.ceil(count/128));
+          if(count) return n+Math.max(Math.ceil(bars/cap),Math.ceil(count/128));
         }
       }
-      return n+(crowded && p.role==='drums'?Math.ceil(bars/8):nominal[i]);
+      return n+Math.ceil(bars/Math.min(cap,crowded&&p.role==='drums'?8:width(p)));
     },0);
   });
   const ids = $derived(parts.map(p => options.find(o=>o.clip===p.clip)?.track));
@@ -98,6 +115,8 @@
     role:p.role,choices:p.role==='instrument'?p.choices:undefined,controller:p.role==='expression'?p.controller??'cc64':undefined,clip:p.clip,replace:!whole(p) && !!p.replace,
     allow_pan:p.role==='mix' && p.allow_pan?true:undefined,
     instruction:p.instruction?.trim()||undefined,
+    notes_per_bar:isScore(p)?p.notes_per_bar??undefined:undefined,
+    motif:isScore(p)?p.motif??undefined:undefined,
     first_bar:explicit?p.first_bar??first:undefined,
     last_bar:explicit?p.last_bar??last:undefined,
     depends_on:explicit?p.depends_on?.map(n=>n+(appending?team?.parts.length??0:0)):undefined
@@ -105,7 +124,9 @@
   const invalid = $derived(ids.includes(undefined) || (explicit && slots+(appending?team?.parts.length??0:0)>256) || last<first || last-first>=128
     || new Set(ids).size>16 || assignments.some((p,i)=>{
       const lo=p.first_bar??first,hi=p.last_bar??last;
-      if (explicit && (lo<first || hi>last || lo>hi || (!whole(p) && hi-lo>=16))) return true;
+      if (explicit && (lo<first || hi>last || lo>hi)) return true;
+      if (p.notes_per_bar!=null && (!Number.isInteger(p.notes_per_bar)||p.notes_per_bar<1||p.notes_per_bar>128)) return true;
+      if (p.motif && !sources([...(appending?team?.parts??[]:[]),...parts.slice(0,i)]).some(q=>q.i===p.motif?.task)) return true;
       if(p.role==='instrument' && (!p.choices?.length || p.choices.length>8))return true;
       return assignments.slice(0,i).some((q,j)=>ids[i]===ids[j] &&
         (whole(p)||whole(q)?p.role===q.role||q.role==='mix'||(!whole(p)&&p.role!=='expression'):p.controller===q.controller && (q.first_bar??first)<=hi && lo<=(q.last_bar??last)));
@@ -113,6 +134,8 @@
   function removePart(index:number) {
     parts.splice(index,1);
     for (const part of parts) {
+      if(part.motif?.task===index+offset) part.motif=undefined;
+      else if(part.motif && part.motif.task>index+offset) part.motif.task--;
       part.depends_on=part.depends_on?.filter(n=>n!==index).map(n=>n>index?n-1:n);
     }
   }
@@ -137,10 +160,13 @@
     previewed='';
     if (await control({op:'team_merge',...merge,preview:check}) && check) previewed=key;
   }
-  const resume = (id:string,redo?:number) => control({op:'team_resume',id,redo,title:versionTitle.trim()||undefined,window:redo!=null&&redo===localSlot?[lo,hi]:undefined,...limits,guidance:redo==null?undefined:guidance.trim()||undefined,
+  const resume = (id:string,redo?:number) => control({op:'team_resume',id,redo,
+    motif:redo!=null&&redo===motifSlot&&motifTask>=0?{task:motifTask,direction:motifDirection.trim()}:undefined,
+    detach_motif:redo!=null&&redo===motifSlot&&motifTask<0||undefined,
+    title:versionTitle.trim()||undefined,window:redo!=null&&redo===localSlot?[lo,hi]:undefined,...limits,guidance:redo==null?undefined:guidance.trim()||undefined,
     selection:switchConnection ? selection : undefined, token_budget:budget, clear_cost_budget:clearLimit});
   let prior = $state('');
-  $effect(()=>{ if(team?.id && prior!==team.id) {prior=team.id; mixTargets=[]; mixWindows=''; backing=false; focusLead=0; maxBoost=3; budget=team.token_budget; picks=[]; previewed=''; appending=false; reviewer=undefined; reviewAudio=false; autoRework=false; batch=team.batch_size??256; renders=team.render_budget??Math.max(12,team.renders+3); switchConnection=false; clearLimit=false; refreshSlots=[]; preserve=[]; manualPriority=[]; localSlot=undefined; guidance=''; versionTitle='';} });
+  $effect(()=>{ if(team?.id && prior!==team.id) {prior=team.id; motifSlot=undefined; mixTargets=[]; mixWindows=''; backing=false; focusLead=0; maxBoost=3; budget=team.token_budget; picks=[]; previewed=''; appending=false; reviewer=undefined; reviewAudio=false; autoRework=false; batch=team.batch_size??256; renders=team.render_budget??Math.max(12,team.renders+3); switchConnection=false; clearLimit=false; refreshSlots=[]; preserve=[]; manualPriority=[]; localSlot=undefined; guidance=''; versionTitle='';} });
 </script>
 
 {#if options.length || active || staged}
@@ -164,7 +190,17 @@
       <p>{team.prompt}</p>
       {#if team.meter?.balance}
         {@const balance=team.meter.balance}
-        <p>校准前后 {balance.before_lufs?.toFixed(1)??'—'} → {balance.after_lufs?.toFixed(1)??'—'} LUFS · 最高 {balance.max_true_peak_dbtp?.toFixed(1)??'—'} dBTP</p>
+        <p>校准前后 {balance.before_lufs?.toFixed(1)??'—'} → {balance.after_lufs?.toFixed(1)??'—'} LUFS · 最高 {balance.max_true_peak_dbtp?.toFixed(1)??'—'} dBTP
+          {#if balance.dynamic_range_lu!=null} · {t('段落动态')} {balance.dynamic_range_lu.toFixed(1)} LU{/if}
+        </p>
+        {#each balance.windows??[] as w}
+          <p class="pass-info">{w.first_bar}–{w.last_bar} {t('小节')}
+            {#if w.after_lufs!=null} · {w.after_lufs.toFixed(1)} LUFS{/if}
+            {#if w.lead_margin_db!=null} · {t('主奏中频相对其他轨')} {w.lead_margin_db.toFixed(1)} dB{/if}
+            {#if w.masked_percent!=null} · {t('同频遮挡风险帧')} {w.masked_percent.toFixed(1)}%{/if}
+            {#if w.onset_collisions!=null} · {t('起音冲突')} {w.onset_collisions}{/if}
+          </p>
+        {/each}
       {/if}
       <p class="pass-info">{team.first_bar}–{team.last_bar} 小节 · {team.group_count} 组 · {team.pass_usage.length} 轮</p>
       {#if team.review}<p><strong>{t('独立复核')}</strong> · {team.review.summary}</p>{/if}
@@ -217,7 +253,8 @@
           {#if outdated}<input type="checkbox" aria-label={t('允许重算')+' '+i} value={i} bind:group={refreshSlots}/>{/if}
           <span><strong>G{part.group} · {team.review?.targets?.includes(i)?'⚑ ':''}{i} · {part.first_bar}–{part.last_bar}</strong> {t(roles[part.role])} #{part.clip} · {part.summary ?? '…'} {#each part.vocals ?? [] as voice} · {t("人声")} #{voice.track} {voice.labels.join(" ")}{/each} {part.instrument ?? part.controller ?? ''} {part.points ?? part.notes ?? ''} {part.db == null ? '' : part.db+' dB'}
             {#if part.allow_pan} · {part.pan == null ? '已授权声像' : '声像'+panLabel(part.pan)}{/if}</span>
-          {#if outdated && !part.replace && (part.notes!=null || (team.rework?.status==='running' && !whole(part) && part.role!=='expression'))}
+          {#if part.motif}<small>{t('动机来源')} #{part.motif.task} {part.motif.direction??''}</small>{/if}
+          {#if outdated && !part.replace && isScore(part)}
             <label><input type="checkbox" value={i} bind:group={preserve}/>保留插音</label>
           {/if}
           {#if track && !outdated && team.status==='ready'}
@@ -227,6 +264,20 @@
             {/each}
             <button disabled={blocked} aria-pressed={locked} onclick={()=>control({op:'team_lock',id:team.id,track:track.id,locked:!locked})}>{locked?t('解锁声部'):t('锁定声部')} · {track.name || '#'+track.id}</button>
             {#if !locked && part.notes!=null}
+              {@const available=sources(team.parts.slice(0,i))}
+              {#if available.length}
+                <button disabled={blocked} aria-pressed={motifSlot===i} onclick={()=>editMotif(i,part)}>{t('调整动机')}</button>
+                {#if motifSlot===i}
+                  <select aria-label={t('动机来源')} bind:value={motifTask}>
+                    <option value={-1}>{t('不引用动机')}</option>
+                    {#each available as source}<option value={source.i}>#{source.i} {t(roles[source.role])}</option>{/each}
+                  </select>
+                  {#if motifTask>=0}
+                    <input aria-label={t('发展方向')} placeholder={t('发展方向')} bind:value={motifDirection} maxlength="500"/>
+                  {/if}
+                  <small>{t('重做时生效，随时可换来源或解除引用。')}</small>
+                {/if}
+              {/if}
               <button disabled={blocked} aria-pressed={localSlot===i} onclick={()=>editWindow(i,part)}>局部返工</button>
               {#if localSlot===i}
                 <label>{t('按小节选择')}
@@ -293,6 +344,15 @@
       {/each}
       {#if team.meter}
         {@const m = team.meter}
+        {#if m.comparison}
+          {@const pair=m.comparison}
+          <p>{t('同窗等响复测')} · {pair.start_tick}–{pair.end_tick} tick
+            {#if pair.matched}
+              · {t('首稿')} {pair.gain_db[0].toFixed(1)} dB · {t('修订稿')} {pair.gain_db[1].toFixed(1)} dB
+              · {pair.delivered?t('两版均已送达'):t('仅本地测量')}
+            {:else} · {pair.reason}{/if}
+          </p>
+        {/if}
         {#if team.review_audio}
           <p>{#if team.rework}<strong>{team.rework.status==='revised'||team.rework.status==='running'?t('修订稿'):t('首稿')}</strong> · {/if}复核音频已送达 {m.delivered_windows?.length ?? 0} 段 · 测量 {m.windows?.length ?? 1} 窗
             {#if !m.audio_delivered && m.audio_reason} · {audioReasons[m.audio_reason] ?? m.audio_reason}，仅依据谱面与测量复核{/if}</p>
@@ -348,19 +408,25 @@
       <h3>{t('复核与授权')}</h3>
       <label><input type="checkbox" bind:checked={reviewAudio} />把抽测音频发给复核模型（需启用音频听评且提供方支持音频输入）</label>
       <p><label><input type="checkbox" bind:checked={autoRework} />首轮复核明确建议时，允许自动返工一次
-        <br/><small>可重做一项写谱任务及依赖它的写谱任务。涉及导入、配器、表情或混音时需手动处理。沿用原预算再次复核，不自动采纳。</small>
+        <br/><small>可重做一项写谱任务及依赖它的写谱任务。涉及导入、配器、表情或混音时需手动处理。沿用原预算同窗复测两版，需额外两次渲染。启用音频听评时最多发送两段各 8 秒的等响对照。</small>
       </label></p>
       {#if !explicit}<details class="rules"><summary><i class="indicator"><Icon name="chevron-down" size={12}/></i>{t('自动分段规则')}</summary><p>鼓组默认每 4 小节一段，预计超过 256 项时放宽到 8 小节。和弦每 8 小节，其余局部任务每 16 小节。改编时按原谱密度和延音调整，每段最多 128 音。后列声部参考前段和前面声部的同段乐谱。</p></details>{/if}
       {/if}
       <h3>{t('声部分工')}</h3>
       <p class="pass-info">同轨写谱或同一控制器的范围不能重叠。改编替换选区内容，混音影响整轨。</p>
-      <p>{explicit?'':'预计'}{t('制作任务数')} {slots+(appending?team?.parts.length??0:0)} / 256 · {t("候选组上限")} {limit} · {t(autoRework && !appending ? '另含一至两次独立复核' : '另含一次独立复核')}</p>
+      <p>{t('预计')}{t('制作任务数')} {slots+(appending?team?.parts.length??0:0)} / 256 · {t("候选组上限")} {limit} · {t(autoRework && !appending ? '另含一至两次独立复核' : '另含一次独立复核')}</p>
       {#if slots>limit}<p>{t('相邻同授权写谱可合组，开始前会核对组数。')}</p>{/if}
       <section class="members">
       {#each parts as part,i}
         <div>
-          <strong>#{i}</strong>
-          <select aria-label="成员角色" bind:value={part.role} onchange={()=>{part.replace=false;part.choices=[];part.allow_pan=false;}}>
+          <strong>#{i+offset}</strong>
+          <select aria-label="成员角色" bind:value={part.role} onchange={e=>{
+              part.replace=false;part.choices=[];part.allow_pan=false;
+              if(['instrument','mix','expression'].includes(e.currentTarget.value)) {
+                part.motif=undefined;part.notes_per_bar=undefined;
+                for(const p of parts) if(p.motif?.task===i+offset) p.motif=undefined;
+              }
+            }}>
             {#each Object.entries(roles) as [key,label]}<option value={key}>{t(label)}</option>{/each}
           </select>
           {#if part.role==='expression'}
@@ -401,6 +467,24 @@
                   {#each parts.slice(0,i) as prior,j}<option value={j}>#{j} {t(roles[prior.role])}</option>{/each}
                 </select>
               </label>
+            {/if}
+          {/if}
+          {#if isScore(part)}
+            {@const available=sources([...(appending?team?.parts??[]:[]),...parts.slice(0,i)])}
+            <label>{t('每小节预计音数')} <input type="number" min="1" max="128" placeholder={t('自动')} bind:value={part.notes_per_bar}/></label>
+            {#if available.length}
+              <label>{t('动机来源')}
+                <select value={part.motif?.task??-1} onchange={e=>{
+                  const task=Number(e.currentTarget.value);
+                  part.motif=task<0?undefined:{task,direction:part.motif?.direction??''};
+                }}>
+                  <option value={-1}>{t('不引用动机')}</option>
+                  {#each available as source}<option value={source.i}>#{source.i} {t(roles[source.role])}</option>{/each}
+                </select>
+              </label>
+              {#if part.motif}
+                <input aria-label={t('发展方向')} placeholder={t('发展方向')} maxlength="500" bind:value={part.motif.direction}/>
+              {/if}
             {/if}
           {/if}
           <input aria-label="声部要求" placeholder="声部要求" maxlength="500" bind:value={part.instruction}/>
@@ -499,6 +583,9 @@
               </div>
             {/each}
           </details>
+        {/if}
+        {#if team.status==='running' && !team.review}
+          <button onclick={()=>control({op:'team_cancel',id:team.id,pause:true})}>{t('暂停并保留进度')}</button>
         {/if}
         <button onclick={()=>control({op:'team_cancel',id:team.id})}>放弃协作</button>
       {:else}

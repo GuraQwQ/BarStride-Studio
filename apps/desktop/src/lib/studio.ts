@@ -309,11 +309,11 @@ export interface Conversation {
     selection:{connection:string|null;model:string|null}; can_restore:boolean; cost_budget_usd:number|null;
     prompt: string; review_audio:boolean; palette?:string; distinct_instruments?:boolean; first_bar:number; last_bar:number; tokens_used:number; token_budget:number;
     cost_unknown:number; cost_usd:number|null; known_cost_usd:number; renders:number;
-    parts: (import('./agent/controls').TeamPart & {group:number;instrument?:string|null;points:number|null;summary:string|null; notes:number|null; db:number|null; pan:number|null})[];
+    parts: (import('./agent/controls').TeamPart & {group:number;motif?:{task:number;direction:string}|null;notes_per_bar?:number|null;instrument?:string|null;points:number|null;summary:string|null; notes:number|null; db:number|null; pan:number|null})[];
     review: TeamReview | null;
     auto_rework:boolean;
     rework:{status:'running'|'revised'|'kept'|'skipped'; task?:number; first_bar?:number; last_bar?:number; reason?:string; first_review?:TeamReview} | null;
-    meter: {balance?:{before_lufs:number|null;after_lufs:number|null;max_true_peak_dbtp:number|null};audio_delivered?:boolean; delivered_windows?:string[]; audio_reason?:string; controllers?:{task:number;track:number;controller:string;instrument:string|null;declared:boolean|null}[];overlaps?:{interval?:number;together?:boolean;in_review_window?:boolean;bar:number;overlap_ticks:number;first:{track:number;pitch:number};second:{track:number;pitch:number}}[];windows:{measured_ticks?:number[];uncovered_ticks?:number[][];excerpts?:{start_tick:number;end_tick:number;seconds:number;delivered?:boolean}[];first_bar:number;last_bar:number;true_peak_dbtp:number|null;integrated_lufs:number|null}[]; first_bar:number; last_bar:number; track_gains:{track:number;before_db:number;after_db:number;delta_db:number;before_pan?:number;after_pan?:number;delta_pan?:number}[]; true_peak_dbtp:number|null; integrated_lufs:number|null} | null;
+    meter: {comparison?:{start_tick:number;end_tick:number;seconds:number;gain_db:number[];matched:boolean;delivered?:boolean;reason?:string};balance?:{before_lufs:number|null;after_lufs:number|null;max_true_peak_dbtp:number|null;dynamic_range_lu?:number;windows?:{first_bar:number;last_bar:number;after_lufs:number;lead_margin_db:number|null;masked_percent:number|null;onset_collisions:number}[]};audio_delivered?:boolean; delivered_windows?:string[]; audio_reason?:string; controllers?:{task:number;track:number;controller:string;instrument:string|null;declared:boolean|null}[];overlaps?:{interval?:number;together?:boolean;in_review_window?:boolean;bar:number;overlap_ticks:number;first:{track:number;pitch:number};second:{track:number;pitch:number}}[];windows:{measured_ticks?:number[];uncovered_ticks?:number[][];excerpts?:{start_tick:number;end_tick:number;seconds:number;delivered?:boolean}[];first_bar:number;last_bar:number;true_peak_dbtp:number|null;integrated_lufs:number|null}[]; first_bar:number; last_bar:number; track_gains:{track:number;before_db:number;after_db:number;delta_db:number;before_pan?:number;after_pan?:number;delta_pan?:number}[]; true_peak_dbtp:number|null; integrated_lufs:number|null} | null;
   } | null;
   goal?: AgentGoal | null;
   past_goals?: AgentGoal[];
@@ -443,7 +443,8 @@ export interface Snapshot {
   conversation: Conversation;
   conversations?: Conversations;
   loop: { enabled: boolean; start: number; end: number } | null;
-  exportJob: { queue?:{total:number;completed:string[];failed?:string|null};preview_review_id?:string; rendered_files:number; reused_files:number; input_files:number; bounce_track?: number; bounce_clip?: number; manifest?: string | null; warnings?: string[]; running: boolean; progress: number; error: string | null; path: string } | null;
+  renderQueueRecovery?: {id:string;revision:number;candidate_version:string|null;transcription_solo:boolean;receipts:string[];entries:{path:string;stems:boolean;spec:RenderSpec}[];error?:string}|null;
+  exportJob: { queue?:{total:number;completed:string[];paused:boolean;failed?:string|null};preview_review_id?:string; rendered_files:number; reused_files:number; input_files:number; bounce_track?: number; bounce_clip?: number; manifest?: string | null; warnings?: string[]; running: boolean; progress: number; error: string | null; path: string } | null;
   plugins: { path: string; name: string; instrument: boolean; class_uid: string; vendor: string; version: string }[];
   pluginInfo: PluginInfo[];
   scanFailures: string[];
@@ -585,6 +586,9 @@ export type StudioAction =
   | { kind: 'preview_slice'; track: number; key: number; from: number; to: number }
   | { kind: 'configure_sample'; track: number; key: number; settings: SampleSettings }
   | { kind: 'drop_drum_pad'; track: number; key: number; file: File }
+  | {kind:'pause_render_queue'}
+  | {kind:'resume_render_queue';id:string;review_id?:string}
+  | {kind:'discard_render_queue';id:string}
   | {kind:'start_render_queue';revision:number;review_id?:string;entries:{path:string;spec:RenderSpec;stems:boolean}[]}
   | { kind: 'start_stems'; directory: string; spec?: RenderSpec }
   | { kind: 'relink_asset'; asset_id: string; path: string }

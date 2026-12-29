@@ -4,7 +4,7 @@
 
 **An Agent-first digital audio workstation for Windows.** Record a take, edit a melody or ask the Agent to try a different ending. Listen to both versions, choose the changes to keep and apply them in one undoable step.
 
-[Download the unsigned Windows x64 preview · v0.1.0-alpha.4](https://github.com/GuraQwQ/BarStride-Studio/releases/tag/v0.1.0-alpha.4) · [简体中文](README.zh-CN.md) · [Quick start](docs/getting-started.md) · [Build from source](docs/building.md) · [CLI](docs/cli.md) · [Roadmap](docs/roadmap.md) · [License](LICENSE)
+[Download the unsigned Windows x64 preview · v0.1.0-alpha.5](https://github.com/GuraQwQ/BarStride-Studio/releases/tag/v0.1.0-alpha.5) · [简体中文](README.zh-CN.md) · [Quick start](docs/getting-started.md) · [Build from source](docs/building.md) · [CLI](docs/cli.md) · [Roadmap](docs/roadmap.md) · [License](LICENSE)
 
 ![Dark comparison view with the original Hook melody on the left, a proposed A5 at the end of bar eight on the right and one change group under review.](docs/screenshots/compare-en.png)
 
@@ -91,7 +91,7 @@ Start with upright piano, finger bass, classical guitar and acoustic drums. Use 
 
 **Before upgrading or sharing**
 
-- The current source saves format 13. Alpha 4 saves format 12. Back up the project, conversation and media folder before upgrading if you need to return to an older build.
+- Alpha 5 saves format 13. Alpha 4 saves format 12. Back up the project, conversation and media folder before upgrading if you need to return to an older build.
 - Voice assignments and transcribed pitches are estimates. Check overlaps and octaves against the source.
 - Scanning runs separately. Playback still hosts plug-ins in process. Hardware coverage remains limited.
 - The preview is unsigned. Automatic updates are unavailable.

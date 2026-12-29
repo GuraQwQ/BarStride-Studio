@@ -15,9 +15,31 @@ impl Team {
         self.rework.as_ref().filter(|r| r.status == "running")
     }
 
+    pub(super) fn rework_bars(&self) -> Option<[u32; 2]> {
+        self.running_rework()?.first_review.bars
+    }
+
+    pub(super) fn rework_baseline(&self, wb: &Workbench) -> Result<Option<Song>> {
+        if self.running_rework().is_none() { return Ok(None); }
+        let old = self.previous.as_ref().ok_or("缺少首稿，无法进行同窗复测")?;
+        ensure(old.stamp.as_ref() == Some(&self.media_stamp(wb)?), "复测素材已变化，请恢复首稿后重新复核")?;
+        let mut draft = self.clone();
+        draft.results.clone_from(&old.results);
+        draft.plan.parts.clone_from(&old.parts);
+        Ok(Some(wb.candidate_preview(&draft.candidate(wb)?)?))
+    }
+
     pub(super) fn discard_unreviewed_rework(&mut self) -> Result<()> {
-        if self.running_rework().is_some() {
-            self.results = self.previous.take().ok_or("缺少返工前的首稿")?.results;
+        if self.running_rework().is_some() || self.patch.is_some_and(|(slot,_)|self.results.get(slot).is_some_and(Option::is_none)) {
+            // 局部回复尚未完成时，以整份已复核的前版接续手改，不能把授权扩成整段。
+            let old=self.previous.take().ok_or("缺少返工前的首稿")?;
+            if old.pinned { self.previous=Some(old.clone()); }
+            self.results=old.results;
+            if !old.parts.is_empty() {self.plan.parts=old.parts;}
+            if !old.inputs.is_empty() {
+                self.inputs=old.inputs;
+                self.mix_tracks=old.mix_tracks;
+            }
             self.patch = None;
             self.redo_guidance = None;
             self.focus = None;
@@ -51,6 +73,7 @@ impl Team {
         wb: &Workbench,
         quota: threads::Quota,
         started: usize,
+        memory: bool,
     ) -> Result<Self> {
         ensure(self.error.is_none(), "请先核实复核请求用量")?;
         let r = self.rework.as_ref().ok_or("缺少复核记录")?;
@@ -113,7 +136,7 @@ impl Team {
                 .is_none_or(|max| started + refresh.len() <= max),
             "本批剩余名额不足",
         )?;
-        let report = next.preview_report(wb, vec![], refresh.clone(), quota)?;
+        let report = next.preview_report(wb, vec![], refresh.clone(), quota,memory)?;
         if let Some(reason) = report["conflicts"][0]["reason"].as_str() {
             return Err(reason.to_owned().into());
         }
@@ -121,7 +144,7 @@ impl Team {
         // 用首稿预估尚未生成的谱面，包含对照窗口、上游摘要和音频。
         next.results.clone_from(&self.results);
         next.meter.clone_from(&self.meter);
-        let mut estimate = next.prompt(&wb.project, self.results.len()).len() as u64
+        let mut estimate = next.request_prompt(&wb.project, self.results.len(),memory).len() as u64
             + 384
             + r.first_review.summary.len() as u64
             + 64;
@@ -136,7 +159,7 @@ impl Team {
                 .find(|a| !a.reviewer && a.slot == i)
                 .map_or(0, |a| a.tokens);
             estimate =
-                estimate.saturating_add(used.max(next.prompt(&wb.project, i).len() as u64 + 384));
+                estimate.saturating_add(used.max(next.request_prompt(&wb.project, i,memory).len() as u64 + 384));
         }
         next.meter = None;
         for i in refresh {
@@ -163,6 +186,7 @@ impl Team {
         wb: &Workbench,
         quota: threads::Quota,
         started: usize,
+        memory: bool,
     ) -> Result<()> {
         let review = self.review.as_ref().ok_or("缺少复核意见")?;
         if self.running_rework().is_some() {
@@ -180,16 +204,21 @@ impl Team {
                 })
                 .is_some_and(|(a, b)| Answer::first_change(a, b).is_some());
             let same_media = first.stamp.is_some() && first.stamp == self.stamp;
-            if same_media && changed && !review.revise && review.improved == Some(true) {
+            let matched = self.meter.as_ref().is_some_and(|m| m["comparison"]["matched"] == true);
+            if same_media && matched && changed && !review.revise && review.improved == Some(true) {
                 r.status = "revised".into();
             } else {
                 // 两版均已复核，保留备选供用户试听。换新 ID，避免过期操作命中。
                 let id = fresh_id()?;
                 r.status = "kept".into();
-                r.reason = Some(if same_media {
-                    review.summary.clone()
-                } else {
+                r.reason = Some(if !same_media {
                     "两轮测量使用的素材不同，请重新复核首稿".into()
+                } else if !matched {
+                    "同窗等响复测不可用，保留首稿供试听".into()
+                } else if !changed {
+                    "目标声部没有变化，保留首稿".into()
+                } else {
+                    review.summary.clone()
                 });
                 first.key = std::mem::replace(&mut self.id, id);
                 std::mem::swap(&mut self.results, &mut first.results);
@@ -215,7 +244,7 @@ impl Team {
                 first_review: review.clone(),
                 reason: None,
             });
-            match self.prepare_rework(wb, quota, started) {
+            match self.prepare_rework(wb, quota, started,memory) {
                 Ok(next) => {
                     *self = next;
                     return Ok(());
@@ -268,7 +297,7 @@ impl Team {
             .take(8)
             .collect();
         format!(
-            "这是末轮复核。首稿意见 {}，同窗对照[序号,起点tick,终点tick,首稿,修订稿]（音符为任务内起点、长度、音高、力度，目标优先，最多8项）{}，首稿谱面线索 {}。核对改动是否解决具体问题、破坏原动机或挤占呼吸。另给 improved 布尔值，仅有明确净改善才为 true，仍需修改则 revise=true。",
+            "这是末轮复核。comparison 记录同窗等响复测，增益与复测 LUFS 顺序为首稿、修订稿。仅当本次收到两版附件才能评价听感，否则按谱面和测量说明判断边界。首稿意见 {}，同窗对照[序号,起点tick,终点tick,首稿,修订稿]（音符为任务内起点、长度、音高、力度，目标优先，最多8项）{}，首稿谱面线索 {}。核对改动是否解决具体问题、破坏原动机或挤占呼吸。另给 improved 布尔值，仅有明确净改善才为 true，仍需修改则 revise=true。",
             json!(r.first_review),
             json!(prior),
             v.meter.as_ref().map_or(&Value::Null, |m| &m["phrasing"])

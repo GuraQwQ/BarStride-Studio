@@ -357,7 +357,10 @@
               {#each probe.isolations?.length ? probe.isolations : [probe.isolation] as slot,i}
               <p>#{i+1} · 插件申报 {slot.slot_latency} 帧 · 含桥接 {slot.total_latency} 帧
                 {#if slot.sample_rate}（{(1000*slot.total_latency/slot.sample_rate).toFixed(2)} ms）{/if}
-                {#if slot.note_to_wet_frames!=null} · 首个 MIDI 起音到首个湿声 {slot.note_to_wet_frames} 帧{/if}
+                {#if slot.note_to_wet_frames!=null}
+                  · 首个 MIDI 起音到首个湿声 {slot.note_to_wet_frames} 帧
+                  {#if slot.sample_rate}（{(1000*slot.note_to_wet_frames/slot.sample_rate).toFixed(2)} ms）{/if}
+                {/if}
                 · 不含声卡往返</p>
               {#if slot.status!=='active'}
                 <p role="alert">{slot.instrument?'隔离乐器可能静音':'效果回退到干声'} · {slot.status}</p>

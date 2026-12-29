@@ -135,15 +135,17 @@ export type PerceptionTask = {
 };
 export type PerceptionState = PerceptionTask & { next_requested?: PerceptionAssist; last_task?: PerceptionTask };
 
-export type TeamPart = {clip: number; vocals?:{track:number; source:number; labels:string[]; note_offset?:number; boundaries?:number[]}[]; first_bar?:number; last_bar?:number; replace?:boolean; allow_pan?:boolean; instruction?:string; depends_on?:number[]; controller?:string; choices?:string[]; role: 'melody' | 'chords' | 'bass' | 'drums' | 'mix' | 'expression' | 'instrument'};
+export type TeamMotif = {task:number; direction?:string};
+export type TeamPart = {clip: number; motif?:TeamMotif|null; notes_per_bar?:number|null; vocals?:{track:number; source:number; labels:string[]; note_offset?:number; boundaries?:number[]}[]; first_bar?:number; last_bar?:number; replace?:boolean; allow_pan?:boolean; instruction?:string; depends_on?:number[]; controller?:string; choices?:string[]; role: 'melody' | 'chords' | 'bass' | 'drums' | 'mix' | 'expression' | 'instrument'};
 type TeamSelection = {connection: string; model: string; thinking?: string};
 export type MergePick = {version:string;task:number;window?:[number,number]};
 type TeamLimits = {review_selection?:TeamSelection;batch_size?:number;render_budget?:number};
 export type AgentControl =
   | {op:'team_start'; plan:TeamLimits & {revision:number; prompt:string; palette?:string; distinct_instruments?:boolean; review_audio?:boolean; auto_rework?:boolean; first_bar:number; last_bar:number; parts:TeamPart[]; selection:TeamSelection; token_budget:number}}
-  | TeamLimits & {op:'team_resume'; id:string; title?:string; window?:[number,number]; append?:TeamPart[]; selection?:TeamSelection; redo?:number; guidance?:string; token_budget:number; clear_cost_budget?:boolean}
+  | TeamLimits & {op:'team_resume'; id:string; title?:string; window?:[number,number]; append?:TeamPart[]; selection?:TeamSelection; redo?:number; motif?:TeamMotif; detach_motif?:boolean; guidance?:string; token_budget:number; clear_cost_budget?:boolean}
   | TeamLimits & {op:'team_rebase'; preview?:boolean; id:string; revision:number; refresh:number[]; preserve?:number[]; manual_priority?:number[]; selection?:TeamSelection; token_budget:number; clear_cost_budget?:boolean}
-  | {op:'team_cancel' | 'team_goal'; id:string}
+  | {op:'team_goal'; id:string}
+  | {op:'team_cancel'; id:string; pause?:boolean}
   | {op:'team_stage';id:string;balance?:{tracks:number[];lead?:number;max_boost_db?:number;windows:[number,number][];restore_backing:boolean;render_budget:number}}
   | {op:'team_pin';id:string;version:string;pinned:boolean}
   | TeamLimits & MergePick & {op:'team_merge';id:string;additional:MergePick[];preview:boolean;title?:string;selection?:TeamSelection;token_budget:number;clear_cost_budget?:boolean}

@@ -191,6 +191,7 @@ pub struct Workbench {
     pub(super) bank_active: bool,
     pub(super) gesture: Option<super::automation_write::Gesture>,
     space_check: std::time::Instant,
+    capture_files: (String,Vec<PathBuf>),
     pub(super) punch_end: Option<u32>,
     pub(super) recording_kind: Option<RecordingKind>,
     pending_midi: Option<(u32, u32, MidiTake)>,
@@ -301,6 +302,7 @@ impl Workbench {
             recording: None,
             pending_recording: None,
             space_check:std::time::Instant::now(),
+            capture_files:Default::default(),
             inputs: Vec::new(), bank_active: false, punch_end: None, gesture:None,
             recording_kind: None,
             pending_midi: None,
@@ -393,8 +395,6 @@ impl Workbench {
 
     fn launch_save(&mut self,automatic:bool)->Result<()> {
         ensure(!self.saving(),"已有后台保存任务")?;
-        let parent=self.path.parent().ok_or("缺少工程目录")?;
-        let mut tmp=tempfile::Builder::new().prefix(&Self::save_prefix(&self.path)).rand_bytes(12).tempfile_in(parent)?;
         let (song,undo,redo,portable)=(self.project.clone(),self.undo.clone(),self.redo.clone(),self.portable);
         let cancel=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag=cancel.clone();
@@ -403,6 +403,8 @@ impl Workbench {
             let write=||->Result<SaveOutputFile>{
                 let start=std::time::Instant::now();
                 use std::io::Write;
+                let parent=path.parent().ok_or("缺少工程目录")?;
+                let mut tmp=tempfile::Builder::new().prefix(&Self::save_prefix(&path)).rand_bytes(12).tempfile_in(parent)?;
                 let mut out=std::io::BufWriter::with_capacity(64*1024,SaveOutput(tmp.as_file_mut(),&flag));
                 fn entries(stack:&[(Song,String)])->Vec<(&Song,&str)>{stack.iter().map(|(s,l)|(s,l.as_str())).collect()}
                 super::song::ProjectHistory::write(&mut out,&song,portable,entries(&undo),entries(&redo))?;
@@ -707,7 +709,7 @@ impl Workbench {
         }
         pending.revision = self.project.revision.checked_add(1).ok_or("修订号已用尽")?;
         pending.next_id = pending.next_id.max(self.project.next_id);
-        pending.validate()?;
+        pending.validate_against(Some(&self.project))?;
         AssetScan::new(&self.engine, &self.path).update(pending, false);
         Ok(())
     }
@@ -2615,6 +2617,9 @@ impl Workbench {
             if std::mem::take(&mut self.bank_active) {
                 let end = self.punch_end.take();
                 let (mut clips, complete) = self.engine.finish_bank()?;
+                if !complete && end.is_none() && self.capture_path().try_exists()? {
+                    self.restore_interrupted_ranges(&mut clips)?;
+                }
                 let timing = self.project.timing();
                 for (_, _, clip) in &mut clips {
                     clip.fit_timeline(&timing);
@@ -2647,10 +2652,18 @@ impl Workbench {
         let take = self.pending_recording.as_ref().ok_or("当前没有录音")?;
         let mut pending = self.project.clone();
         let mut created = None;
+        let mut checked = std::collections::HashMap::new();
         for (source, pass, clip) in take.clips() {
             let path = self.path.with_extension("barstride-audio").join(&clip.file);
-            std::fs::OpenOptions::new().write(true).open(&path)?.sync_all()?;
-            let (rate, frames) = self.engine.read_wav(&path)?;
+            if !checked.contains_key(&path) {
+                if let Some(original)=clip.file.strip_suffix("_recovered.wav") {
+                    let raw=path.with_file_name(format!("{original}.wav"));
+                    ensure(capture::recover_pcm(&raw)?==path,"请复核恢复文件和原录音")?;
+                }
+                std::fs::OpenOptions::new().write(true).open(&path)?.sync_all()?;
+                checked.insert(path.clone(),self.engine.read_wav(&path)?);
+            }
+            let (rate, frames)=checked[&path];
             ensure(rate == clip.sample_rate && frames == clip.source_frames, "录音文件规格已变更")?;
             let track = if pass == 1 {
                 if !pending.tracks.iter().any(|t| t.id == source) {
@@ -3445,28 +3458,70 @@ mod recording_tests {
             ensure(!path.exists() && path.starts_with(std::path::absolute(".barstride")?),"测试目录无效")?;
             let mut wb=Workbench::open(path,true)?;
             let id=wb.dispatch(Command::Edit(Change::AddAudioTrack))?.unwrap();
-            wb.start_recording(id,480)?;
-            for i in 0..720 {
+            if std::env::var_os("BARSTRIDE_TEST_LOOP").is_some() {
+                wb.count_in = false;
+                wb.set_inputs(vec![crate::studio::devices::TrackInput { track:id, armed:true, ..Default::default() }])?;
+                wb.record_armed(480,Some(4320),true)?;
+            } else {
+                wb.start_recording(id,480)?;
+            }
+            for i in 0..752 {
                 wb.engine.test_block();
                 if i%16==0 {std::thread::sleep(Duration::from_millis(6));}
             }
             std::thread::sleep(Duration::from_millis(160));
             std::process::exit(86);
         }
-        let root=tempfile::tempdir_in(std::path::absolute(".barstride")?)?;
-        let status=std::process::Command::new(std::env::current_exe()?).args(["interrupted_capture","--nocapture"])
-            .env("BARSTRIDE_TEST_INTERRUPTION",root.path()).status()?;
-        assert_eq!(status.code(),Some(86));
-        let path=root.path().join("interrupt.bar");
-        let mut wb=Workbench::open(path.clone(),true)?;
-        assert!(wb.recording_pending(),"{:?}",wb.sync_error);
-        wb.stop_recording()?;
-        let c=&wb.project.tracks[0].audio_clips[0];
-        assert_eq!(c.start,480);
-        assert!(c.frames>48000);
-        drop(wb);
-        let wb=Workbench::open(path,true)?;
-        assert!(!wb.recording_pending() && wb.project.tracks[0].audio_clips.len()==1);
+        for looping in [false, true] {
+            let root=tempfile::tempdir_in(std::path::absolute(".barstride")?)?;
+            let mut child=std::process::Command::new(std::env::current_exe()?);
+            if looping { child.env("BARSTRIDE_TEST_LOOP","1"); }
+            let status=child.args(["interrupted_capture","--nocapture"])
+                .env("BARSTRIDE_TEST_INTERRUPTION",root.path()).status()?;
+            assert_eq!(status.code(),Some(86));
+            let path=root.path().join("interrupt.bar");
+            if looping {
+                // 模拟第二遍已写入，但首遍还没截短，且恢复记录写完后又一次退出。
+                let folder=path.with_extension("barstride-audio");
+                let raw=std::fs::read_dir(&folder)?.filter_map(|e|e.ok().map(|f|f.path()))
+                    .find(|p|p.extension().is_some_and(|s|s=="wav")).ok_or("未生成循环录音")?;
+                let copy=folder.join(format!("{}_take_2.wav",raw.file_stem().unwrap().to_string_lossy()));
+                std::fs::copy(&raw,copy)?;
+                let marker=path.with_extension("barstride-capture.json");
+                let capture=std::fs::read(&marker)?;
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    let _lock=std::fs::OpenOptions::new().read(true).share_mode(0).open(&raw)?;
+                    let blocked=Workbench::open(path.clone(),true)?;
+                    assert!(!blocked.recording_pending() && marker.exists(), "首遍被占用时应暂缓该轨恢复");
+                }
+                let first=Workbench::open(path.clone(),true)?;
+                assert!(first.recording_pending());
+                drop(first);
+                std::fs::write(marker,capture)?;
+            }
+            let mut wb=Workbench::open(path.clone(),true)?;
+            assert!(wb.recording_pending(),"{:?}",wb.sync_error);
+            wb.stop_recording()?;
+            assert!(!wb.recording_pending(), "同一批循环重复入队");
+            let segments = |wb: &Workbench| wb.project.tracks.iter().flat_map(|t|t.audio_clips.iter())
+                .map(|c|(c.start,c.offset,c.frames,c.source_frames)).collect::<Vec<_>>();
+            let first=segments(&wb);
+            let saved=first[0].3;
+            // 未关闭的写入器只能救回已实际落盘的完整采样。
+            assert!(saved>96000 && saved<=752*256);
+            assert_eq!(first.iter().map(|c|c.2).sum::<u64>(),saved);
+            for (i,&(start,offset,frames,source)) in first.iter().enumerate() {
+                let at=if looping {96000*i as u64} else {0};
+                assert_eq!((start,offset,source),(480,at,saved));
+                assert_eq!(frames,if looping {96000.min(saved-at)} else {saved});
+            }
+            drop(wb);
+            let wb=Workbench::open(path,true)?;
+            assert!(!wb.recording_pending());
+            assert_eq!(segments(&wb),first);
+        }
         Ok(())
     }
 
@@ -3496,7 +3551,8 @@ mod recording_tests {
         for track in &wb.project.tracks{
             let c=&track.audio_clips[0];
             frames.push(c.frames);
-            assert!(c.frames>=blocks as u64*256-2048);
+            assert_eq!(c.frames,blocks as u64*256);
+            assert_eq!(c.frames,c.source_frames);
         }
         assert_eq!(frames[0],frames[1]);
         eprintln!("录音 {frames:?} 帧，主输出和返听 RMS {peaks:?}");
@@ -3551,6 +3607,8 @@ mod recording_tests {
         assert!(wb.project.tracks[2].audio_clips.is_empty());
         let stereo = &wb.project.tracks[0].audio_clips[0];
         assert_eq!(stereo.start,3840);
+        // 四拍倒数和引擎预留的半拍恰好是 108000 帧。
+        assert_eq!((stereo.frames,stereo.source_frames),(35360,35360));
         crate::studio::reference_audio::read_audio_frames(&path.with_extension("barstride-audio").join(&stereo.file),stereo.offset,stereo.frames,
             |_,_,channels| {assert_eq!(channels,2); Ok(())})?;
         wb.dispatch(Command::Undo)?;
@@ -3579,7 +3637,7 @@ mod recording_tests {
         assert!(wb.record_armed(0, Some(1920), true).is_err());
         wb.record_armed(0, Some(3840), true).map_err(|e|format!("循环启动：{e}"))?;
         let mut level = 0_f32;
-        for i in 0..860 {
+        for i in 0..752 {
             if i % 64 == 0 { wb.engine.pump_messages(); }
             level = level.max(wb.engine.test_block());
             assert_eq!(wb.engine.status().recording, 1);
@@ -3588,10 +3646,15 @@ mod recording_tests {
         wb.stop_recording()?;
         let mut files = HashSet::new();
         for (i, route) in routes[..2].iter().enumerate() {
+            let tail=wb.project.layout.takes.iter().find(|l|l.source==route.track && l.pass==3).ok_or("没有尾遍")?;
+            let tail=wb.project.audio_clip(tail.clip).unwrap().1;
+            assert_eq!((tail.offset,tail.frames,tail.source_frames),(0,512,512));
+            assert!(files.insert(tail.file.clone()));
             let name = format!("#{} · Take 2",route.track);
             let extra = wb.project.tracks.iter().find(|t| t.name == name && t.mix.muted).ok_or("没有第二遍")?;
             for (pass,t) in [&wb.project.tracks[i],extra].into_iter().enumerate() {
                 let clip = &t.audio_clips[0];
+                assert_eq!((clip.frames,clip.source_frames),(96000,96000));
                 assert!(files.insert(clip.file.clone()), "遍次文件重复");
                 let mut samples = vec![];
                 crate::studio::reference_audio::read_audio_frames(&path.with_extension("barstride-audio").join(&clip.file), clip.offset, clip.frames,
@@ -3660,7 +3723,7 @@ mod recording_tests {
         let original = bench.project.audio_clip(id).unwrap().1.clone();
         assert_eq!(original.start, start);
         assert_eq!(original.sample_rate, 48000);
-        assert!(original.frames > 64000);
+        assert_eq!((original.frames,original.source_frames),(76800,76800));
         let source = path.with_extension("barstride-audio").join(&original.file);
         let wav = std::fs::read(&source)?;
         bench.export_wav(&folder.join("original.wav"))?;

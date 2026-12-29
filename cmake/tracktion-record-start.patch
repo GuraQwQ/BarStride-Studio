@@ -1,0 +1,19 @@
+--- a/modules/tracktion_engine/playback/tracktion_TransportControl.cpp
++++ b/modules/tracktion_engine/playback/tracktion_TransportControl.cpp
+@@ -1476,5 +1476,6 @@
+                 else
+                 {
+-                    if (abs (transportState->startTime) < 0.005s)
++                    // 保留所有非负起点，保证录音源与工程中断恢复使用相同的时间原点。
++                    if (transportState->startTime.get() < 0_tp && abs (transportState->startTime) < 0.005s)
+                         transportState->startTime = 0s;
+                 }
+--- a/modules/tracktion_engine/playback/devices/tracktion_WaveInputDevice.cpp
++++ b/modules/tracktion_engine/playback/devices/tracktion_WaveInputDevice.cpp
+@@ -762,4 +762,5 @@
+         auto recordedFileLength = TimeDuration::fromSeconds (recordedFile.getLength());
+
+-        if (recordedFileLength <= 1ms)
++        // 倒数结束可能只剩数帧，仍应建立有效的第一遍。
++        if (recordedFileLength <= 0s)
+             return {};

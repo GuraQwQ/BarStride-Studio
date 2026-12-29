@@ -29,6 +29,8 @@ use super::{
     },
 };
 
+#[path = "listening.rs"]
+mod listening;
 #[path = "music_script.rs"]
 pub mod script;
 #[path = "batch.rs"]
@@ -647,6 +649,7 @@ impl Sandbox {
             };
             return super::arrangement_review::inspect(song, query);
         }
+        if name=="plan_listening" {return self.plan_listening(args);}
         if name=="plan_render_queue" {return read::<super::render::RenderPlan>(args)?.inspect(&self.song);}
         if name=="match_media_timing" {return read::<super::media_library::MatchTiming>(args)?.inspect(&self.song);}
         if name == "inspect_music_blocks" {
@@ -1060,6 +1063,7 @@ impl Sandbox {
                 let preference: Preference = read(args)?;
                 let text = preference.text.trim();
                 let quote = preference.quote.trim();
+                ensure(!text.starts_with("听辨 · "), "分段听辨请引用本轮音频证据，使用 propose_listening_memory")?;
                 ensure(!text.is_empty() && text.chars().count() <= 512, "请将单条工程偏好整理在 512 字内")?;
                 ensure(!quote.is_empty() && self.user_text.iter().any(|message| message.contains(quote)),
                     "请引用本次制作指令或提问回答中的用户原话")?;

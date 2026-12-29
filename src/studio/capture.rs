@@ -2,7 +2,7 @@ use super::*;
 use std::io::{Read, Write};
 
 // JUCE 在关闭写入器时才回填 RIFF 长度。只救援本批次的 24 位 PCM，原件始终只读。
-fn recover_pcm(path: &Path) -> Result<PathBuf> {
+pub(super) fn recover_pcm(path: &Path) -> Result<PathBuf> {
     let mut input = std::fs::File::open(path)?;
     let size = input.metadata()?.len();
     ensure(size <= u32::MAX as u64, "录音超出 RIFF 范围，请手动检查")?;
@@ -39,6 +39,16 @@ fn recover_pcm(path: &Path) -> Result<PathBuf> {
                     meta.is_file() && meta.len() == u64::from(len) + 8,
                     "救援副本与原件不符",
                 )?;
+                let mut prior = std::fs::File::open(&target)?;
+                let mut expected = header.as_slice().chain(input.take(bytes.into()));
+                let mut source = [0u8; 16384];
+                let mut saved = [0u8; 16384];
+                loop {
+                    let n = expected.read(&mut source)?;
+                    if n == 0 { break; }
+                    prior.read_exact(&mut saved[..n])?;
+                    ensure(saved[..n] == source[..n], "救援副本与原件内容不符")?;
+                }
                 return Ok(target);
             }
             let mut copy = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
@@ -82,6 +92,91 @@ struct Capture {
     next_id: u32,
     start: u32,
     duration_ns: Option<u64>,
+    // 记录开始时的精确工程时钟，重开时工程可能尚未保存最近的变速。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bounds: Option<[u64; 2]>,
+}
+
+impl Capture {
+    fn restore_ranges(&self, clips: &mut Vec<(u32, u32, AudioClip)>, unit: i128) -> Result<()> {
+        clips.sort_by_key(|(id, pass, _)| (*id, *pass));
+        let Some([start, end]) = self.bounds else {
+            // 没有工程时钟的采集标识只记录了补录长度。
+            if let Some(ns) = self.duration_ns {
+                for (_, _, clip) in clips {
+                    let frames = (u128::from(ns) * u128::from(clip.sample_rate) + 500_000_000) / 1_000_000_000;
+                    clip.frames = clip.frames.min(frames as u64);
+                }
+            }
+            return Ok(());
+        };
+        let (start, end) = (i128::from(start), i128::from(end));
+        ensure(start < end && end <= unit * 172800, "采集范围无效，请保留原件")?;
+        let frame = |clock: i128, rate: u32| ((clock * i128::from(rate) + unit / 2) / unit) as u64;
+        if self.duration_ns.is_some() {
+            for (_, _, clip) in clips {
+                let rate = clip.sample_rate;
+                clip.frames = clip.frames.min(frame(end, rate) - frame(start, rate));
+            }
+            return Ok(());
+        }
+        ensure(end - start >= unit * 2, "循环录音范围无效，请保留原件")?;
+        // Tracktion 先用两个双精度时间点相减，再换算帧。半帧边界需与已分卷的其他轨完全一致。
+        let seconds = |clock: i128| (clock / 600) as f64 / (unit / 600) as f64;
+        let period = seconds(end) - seconds(start);
+        let boundary = |pass:u32,rate:u32| (period * f64::from(pass) * f64::from(rate)).round() as u64;
+        // 崩溃可能发生在拆分中间。原件仍含整段时，忽略同轨已复制的遍次，以偏移量引用原声。
+        let mut expanded = None;
+        for (owner, pass, clip) in std::mem::take(clips) {
+            if expanded == Some(owner) {
+                continue;
+            }
+            if pass != 1 || clip.frames <= boundary(1, clip.sample_rate) {
+                clips.push((owner, pass, clip));
+                continue;
+            }
+            expanded = Some(owner);
+            let mut offset = 0;
+            let mut pass = 1u32;
+            while offset < clip.frames {
+                // 与引擎按绝对帧取整，避免非整数周期累积误差。
+                let next = boundary(pass, clip.sample_rate).min(clip.frames);
+                ensure(next > offset, "循环录音的采样率无效")?;
+                clips.push((owner, pass, AudioClip {
+                    offset: clip.offset + offset,
+                    frames: next - offset,
+                    ..clip.clone()
+                }));
+                offset = next;
+                pass += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn interrupted_loop_uses_engine_half_frame_boundary() -> Result<()> {
+    let clock = |tick:u64| tick * 625000 * 600;
+    let c=Capture{batch:String::new(),tracks:vec![1],next_id:2,start:3840,duration_ns:None,
+        bounds:Some([clock(3840),clock(7682)])};
+    let mut clips=vec![(1,1,AudioClip{sample_rate:48000,frames:120063,source_frames:120063,..Default::default()})];
+    c.restore_ranges(&mut clips,600*960*1_000_000)?;
+    assert_eq!(clips.len(),2);
+    assert_eq!((clips[0].2.frames,clips[1].2.offset,clips[1].2.frames),(120062,120062,1));
+    Ok(())
+}
+
+fn near_riff_limit(size:u64,rate:u32)->bool {
+    // JUCE 会在超过 4 GiB 后切换 RF64，给写盘队列与停录留十秒双声道 24 位余量。
+    size >= u64::from(u32::MAX) - 65536 - 10 * 6 * u64::from(rate)
+}
+
+#[test]
+fn recording_stops_with_room_for_buffered_audio() {
+    assert!(!near_riff_limit(4_000_000_000,192000));
+    assert!(near_riff_limit(4_290_000_000,192000));
+    assert!(!near_riff_limit(4_290_000_000,48000));
 }
 
 impl Workbench {
@@ -92,6 +187,11 @@ impl Workbench {
             .status()
             .and_then(|s| s.active)
             .map_or(48000, |c| c.sample_rate.max(48000));
+        if self.recording_kind==Some(RecordingKind::Audio) {
+            for file in &self.capture_files.1 {
+                ensure(!near_riff_limit(std::fs::metadata(file)?.len(),rate),"单个录音文件接近 4 GiB，请开始新一段录音")?;
+            }
+        }
         // 预留两秒双通道 24 位录音和写入恢复标识所需空间。
         let reserve = 2 * 6 * u64::from(rate) * count.max(1) as u64 + 1024 * 1024;
         let free = crate::studio::render::free_bytes(self.path.parent().ok_or("工程目录不可用")?)?;
@@ -109,6 +209,14 @@ impl Workbench {
         }
         self.space_check = std::time::Instant::now();
         let inputs = self.inputs.iter().filter(|i| i.armed).count();
+        if self.capture_files.1.len()<inputs.max(1)
+            && let Ok(entries)=std::fs::read_dir(self.path.with_extension("barstride-audio")) {
+            self.capture_files.1=entries.flatten().filter(|e|{
+                let name=e.file_name();
+                let name=name.to_string_lossy();
+                name.starts_with(&self.capture_files.0) && name.ends_with(".wav")
+            }).map(|f|f.path()).collect();
+        }
         self.check_recording_space(inputs)
             .err()
             .map(|e| e.to_string())
@@ -200,7 +308,7 @@ impl Workbench {
     }
 
     pub(super) fn reserve_capture(
-        &self,
+        &mut self,
         tracks: Vec<u32>,
         start: u32,
         end: Option<u32>,
@@ -210,6 +318,7 @@ impl Workbench {
         ensure(!path.try_exists()?, "尚有未收尾的采集记录，请重开工程恢复")?;
         self.check_recording_space(tracks.len())?;
         let timing = self.project.timing();
+        let clock = |tick| timing.clock_units(i128::from(tick) * 600, 1) as u64;
         let duration_ns = end
             .filter(|_| !looping)
             .map(|t| ((timing.seconds(t) - timing.seconds(start)) * 1e9).round() as u64);
@@ -218,8 +327,10 @@ impl Workbench {
             tracks,
             start,
             duration_ns,
+            bounds: end.map(|tick| [clock(start), clock(tick)]),
             next_id: self.project.next_id,
         };
+        self.capture_files=(format!("take-{}_",capture.batch),vec![]);
         write_file(&path, |f| {
             serde_json::to_writer(f, &capture)?;
             Ok(())
@@ -231,6 +342,11 @@ impl Workbench {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),
         }
+    }
+
+    pub(super) fn restore_interrupted_ranges(&self, clips: &mut Vec<(u32, u32, AudioClip)>) -> Result<()> {
+        let capture: Capture = serde_json::from_reader(std::fs::File::open(self.capture_path())?)?;
+        capture.restore_ranges(clips, self.project.timing().frame_units())
     }
 
     // 已知异常批次的原件长期保留。只有用户可决定如何处理不完整的 WAV。
@@ -283,7 +399,7 @@ impl Workbench {
         let used = self.audio_references()?;
         let mut clips = Vec::new();
         let mut issues = Vec::new();
-        let mut retry = false;
+        let mut deferred = HashSet::new();
         let mut found = HashSet::new();
         let prefix = format!("take-{}_", c.batch);
         if let Some(entries) = read_asset_folder(&self.path.with_extension("barstride-audio"))? {
@@ -312,9 +428,6 @@ impl Workbench {
                     continue;
                 }
                 found.insert(owner);
-                if used.contains(&name) {
-                    continue;
-                }
                 let pass = match tail.split_once("_take_") {
                     None => 1,
                     Some((_, n)) => n
@@ -333,19 +446,17 @@ impl Workbench {
                     }) {
                         Ok((file, (rate, frames))) => (file, rate, frames),
                         Err(error) => {
-                            retry |= error
-                                .downcast_ref::<std::io::Error>()
+                            if error.downcast_ref::<std::io::Error>()
                                 .is_some_and(|e| e.kind() != std::io::ErrorKind::UnexpectedEof)
-                                || error.is::<tempfile::PersistError>();
+                                || error.is::<tempfile::PersistError>() {
+                                deferred.insert(owner);
+                            }
                             issues.push(format!("{name} ({error})"));
                             continue;
                         }
                     },
                 };
-                if used.contains(&name) {
-                    continue;
-                }
-                let mut clip = AudioClip {
+                let clip = AudioClip {
                     file: name,
                     sample_rate: rate,
                     start: c.start,
@@ -353,13 +464,7 @@ impl Workbench {
                     frames,
                     ..Default::default()
                 };
-                if let Some(ns) = c.duration_ns {
-                    clip.frames = frames
-                        .min(((ns as u128 * rate as u128 + 500_000_000) / 1_000_000_000) as u64);
-                }
-                if clip.frames > 0 {
-                    clips.push((owner, pass, clip));
-                }
+                clips.push((owner, pass, clip));
             }
         }
         for id in &c.tracks {
@@ -367,7 +472,16 @@ impl Workbench {
                 issues.push(format!("轨道 #{id} 无文件"));
             }
         }
-        clips.sort_by_key(|(id, pass, _)| (*id, *pass));
+        let timing = self.project.timing();
+        // 首遍占用时无法判断后续遍次是否只是副本，整轨留到重试。
+        clips.retain(|(owner, _, _)| !deferred.contains(owner));
+        c.restore_ranges(&mut clips, timing.frame_units())?;
+        // 恢复记录落盘后可能再次中断。先用完整原件识别半拆分的副本，再排除已入队的录音。
+        clips.retain(|(_, _, clip)| !used.contains(&clip.file));
+        for (_, _, clip) in &mut clips {
+            clip.fit_timeline(&timing);
+        }
+        clips.retain(|(_, _, clip)| clip.frames > 0);
         let count = clips.len();
         if count > 0 {
             self.project.next_id = self.project.next_id.max(c.next_id);
@@ -378,13 +492,13 @@ impl Workbench {
             }
             self.write_recovery(true)?;
         }
-        if retry {
+        if !deferred.is_empty() {
             issues.push("临时读写失败，解除占用或释放磁盘空间后重开可重试".into());
         } else {
             self.protect_capture()?;
         }
         self.sync_error = Some(format!(
-            "发现中断录音，可恢复 {count} 段。未拆分的循环按连续原声保留。{}",
+            "发现中断录音，可恢复 {count} 段，已保留原件。{}",
             issues.join("、")
         ));
         Ok(())

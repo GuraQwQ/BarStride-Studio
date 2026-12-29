@@ -2774,7 +2774,7 @@ impl Song {
 
     pub fn validate(&self) -> Result<()> { self.validate_against(None) }
 
-    fn validate_against(&self, prior:Option<&Song>) -> Result<()> {
+    pub(super) fn validate_against(&self, prior:Option<&Song>) -> Result<()> {
         super::direction::validate(self)?;
         ensure(self.schema == SCHEMA && self.next_id > 0, "无效的工程格式")?;
         let timing = self.timing();

@@ -1,5 +1,7 @@
 # Building on Windows x64
 
+The Windows workflow checks the desktop types, runs the core engine regressions, builds the public source tree, installs it silently and verifies the manifest, licenses and CLI on pushes to main and pull requests. Start the workflow manually for downloadable artifacts. The core Cargo package supplies the installer version. Packaging rejects a mismatch with the desktop package. Tauri uses the desktop package version.
+
 Optional video indexing and MP4 export use a local FFmpeg installation. Set `BARSTRIDE_VIDEO_TOOLS` to the absolute folder containing ffprobe.exe and ffmpeg.exe before starting the desktop app or CLI. The tools are not bundled. The [video workflow](cli.md#variable-frame-rate-and-video-export) lists accepted input and output constraints.
 
 The build applies the repository’s Tracktion patches for live MIDI sequence reuse and FourOSC pitch bend sensitivity. Keep the complete `cmake/` directory when building from source. The bend patch depends on the per-channel expression patch. Verify a fresh build and a repeated build when changing either patch.
@@ -43,6 +45,6 @@ Use a Visual Studio x64 developer shell for standalone Cargo commands. For engin
 
 ## Windows package
 
-Run `.\studio.ps1 -BuildInstaller`. Outputs are under `.barstride/packaging`. The [manual workflow](../.github/workflows/windows.yml) has one Windows job and publishes a short-lived build artifact. It does not sign the executable, create a release or need a model key.
+Run `.\studio.ps1 -BuildInstaller`. Outputs are under `.barstride/packaging`. A manual run of the [Windows workflow](../.github/workflows/windows.yml) publishes a short-lived build artifact. It does not sign the executable, create a release or need a model key.
 
 For a directed update keep a previous runtime manifest and specify `-BaseManifest`. Follow the [installation and rollback guide](../packaging/windows/README.md). Confirm the SHA-256 against the expected build, keep project backups, and review [third-party obligations](../packaging/windows/THIRD-PARTY-NOTICES.md) before redistributing binaries.

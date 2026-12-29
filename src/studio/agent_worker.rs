@@ -113,6 +113,27 @@ struct AgentConfig {
     node: Option<PathBuf>,
     #[serde(default)]
     audio_listening: bool,
+    version:Option<u32>,
+    default_connection:Option<String>,
+    connections:Option<Vec<ConnectionAudio>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all="camelCase")]
+struct ConnectionAudio {
+    id:String,
+    #[serde(default)]
+    audio_listening:bool,
+}
+
+impl AgentConfig {
+    fn can_listen(&self)->bool {
+        let Some(items)=&self.connections else {return self.audio_listening};
+        let mut ids=std::collections::HashSet::new();
+        self.version==Some(1) && items.iter().all(|item| !item.id.is_empty() && ids.insert(&item.id))
+            && items.iter().find(|item|Some(&item.id)==self.default_connection.as_ref())
+                .or_else(||items.first()).is_some_and(|item|item.audio_listening)
+    }
 }
 
 fn installed_runtime() -> Option<(PathBuf, PathBuf)> {
@@ -131,7 +152,7 @@ pub fn installed_data_directory() -> Option<PathBuf> {
 
 impl Worker {
     pub(super) fn listening_enabled() -> Result<bool> {
-        Ok(Self::configuration()?.2.audio_listening)
+        Ok(Self::configuration()?.2.can_listen())
     }
 
     fn configuration() -> Result<(PathBuf, PathBuf, AgentConfig)> {
@@ -179,6 +200,7 @@ impl Worker {
         let installed = installed_runtime();
         let (entry, config_path, config) = Self::configuration()?;
         let root = entry.parent().and_then(Path::parent).ok_or("缺少 Agent 工作区目录")?;
+        let audio_listening=config.can_listen();
         let node = std::env::var_os("BARSTRIDE_NODE")
             .or_else(|| config.node.map(|path| root.join(path).into_os_string()))
             .or_else(|| {
@@ -259,7 +281,7 @@ impl Worker {
             input,
             events,
             diagnostics,
-            audio_listening: config.audio_listening,
+            audio_listening,
         })
     }
 

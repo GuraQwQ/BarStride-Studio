@@ -233,6 +233,13 @@
   let diffClip = $state<number | null>(null);
   let sidebarWidths = $state({ ...DEFAULT_SIDEBAR_WIDTHS });
   const visibleSidebar = $derived(mode.view === 'mixer' ? mixerInspectorOpen : mode.view === 'agent' ? agentSidebarOpen : mode.view === 'editor' && windowWidth < 1000 ? compactInspector : sidebarOpen);
+  // 首次进入时先让片段和卷帘接收输入，轨道检查器在下一帧挂载。
+  let inspectorReady = $state(false);
+  $effect(() => {
+    if (inspectorReady || mode.view !== 'editor' || !visibleSidebar || mode.editorPanel !== 'inspector') return;
+    const frame = requestAnimationFrame(() => { inspectorReady = true; });
+    return () => cancelAnimationFrame(frame);
+  });
   const maxSidebar = $derived(Math.max(232, Math.min(560, windowWidth * 0.42)));
   const sidebarWidth = $derived(Math.min(sidebarWidths[mode.view], maxSidebar, windowWidth < 980 ? 268 : 560));
   const arrangementMinimum = $derived(editorHeight < 500 ? 98 : 124);
@@ -614,7 +621,11 @@
       void invoke('studio_notify', {event: notification, english: preferences.language === 'en'})
         .catch(cause => { pushToast('系统通知未发送', { tone: 'warning', detail: String(cause), dedupeKey: 'notify-fail' }); });
     }
-    if (previous?.exportJob?.running && next.exportJob && !next.exportJob.running) {
+    if (action?.kind === 'pause_render_queue') {
+      pushToast('队列已暂停，可继续未完成项', { tone: 'info', dedupeKey: 'export' });
+    } else if (action?.kind === 'resume_render_queue' && previous?.renderQueueRecovery && !next.renderQueueRecovery && !next.exportJob?.running) {
+      pushToast(`已核验全部导出文件 · ${previous.renderQueueRecovery.entries.length}`, { tone: 'success', dedupeKey: 'export' });
+    } else if (previous?.exportJob?.running && next.exportJob && !next.exportJob.running) {
       if (next.exportJob.error) {
         pushToast('导出失败', { tone: 'error', detail: next.exportJob.error, dedupeKey: 'export' });
       } else if (next.exportJob.progress >= 1) {
@@ -935,7 +946,8 @@
       if (next.snapshot.candidate || action.kind==='deliver_goal' || action.kind === 'accept' || action.kind === 'restore_candidate') discarded = false;
       return true;
     } catch (cause) {
-      if (reviewId || ['preflight_export','verify_package','restore_folder','deliver_goal','measure_loopback','write_automation','finish_automation','set_track_inputs','record_armed','configure_audio','reopen_device','stop_recording','cancel_recording','stop'].includes(action.kind)) {
+      if (reviewId || ['start_render_queue','resume_render_queue','discard_render_queue','pause_render_queue',
+        'preflight_export','verify_package','restore_folder','deliver_goal','measure_loopback','write_automation','finish_automation','set_track_inputs','record_armed','configure_audio','reopen_device','stop_recording','cancel_recording','stop'].includes(action.kind)) {
         try { showSnapshot(await studio.snapshot()); } catch { /* 保留原操作的错误信息 */ }
       }
       const message = String(cause);
@@ -1239,9 +1251,12 @@
     }
     channelBank.density = next.mixerDensity;
     hintStore.delay = next.hintDelay;
+    // 切换工作区或调整分栏时，避免重设整页的语言和外观属性。
+    const languageChanged = next.language !== preferences.language;
+    const appearanceChanged = next.theme !== preferences.theme || next.motion !== preferences.motion || next.density !== preferences.density;
     preferences = next;
-    setLanguage(next.language);
-    applyAppearance(next);
+    if (languageChanged) setLanguage(next.language);
+    if (appearanceChanged) applyAppearance(next);
     savePreferences(next);
     if (octaveChanged) keyboardOctave = next.keyboardOctave;
     if (velocityChanged) keyboardVelocity = next.keyboardVelocity;
@@ -1310,7 +1325,7 @@
       items.push(
         {id:'edit-undo',group:'工程编辑',label:'撤销',shortcut:keys.undo,keywords:'undo',disabled:busy||!current.canUndo,run:()=>{void act({kind:'undo'});}},
         {id:'edit-redo',group:'工程编辑',label:'重做',shortcut:keys.redo,keywords:'redo',disabled:busy||!current.canRedo,run:()=>{void act({kind:'redo'});}},
-        {id:'export-dialog',group:'工程编辑',label:'导出',keywords:'export WAV FLAC MIDI 分轨',disabled:busy||recording||(!current.project.end&&!candidate&&!current.exportJob),run:()=>exportControl?.show()},
+        {id:'export-dialog',group:'工程编辑',label:'导出',keywords:'export WAV FLAC MIDI 分轨',disabled:busy||recording||(!current.project.end&&!candidate&&!current.exportJob&&!current.renderQueueRecovery),run:()=>exportControl?.show()},
         {id:'toggle-metronome',group:'工程编辑',label:'节拍器',keywords:'metronome',active:metronome?.enabled,disabled:busy||recording||!metronome,run:()=>{if(metronome)void act({kind:'set_metronome',enabled:!metronome.enabled});}},
       );
       if (arrangement) items.push(
@@ -1583,7 +1598,7 @@
       {#if snapshot}
         {#key snapshot.project.path}
         <ExportControl bind:this={exportControl} exportSolo={!!auditionConfig?.exportSolo} {projectTracks} {candidate} {candidateMix} preflight={snapshot.preflight} review={snapshot.candidate?.reviewId} goalReview={!!snapshot.conversation.goal?.review_open}
-          revision={snapshot.project.revision} bounceTrack={activeTrack?.id} exportJob={snapshot.exportJob} projectName={snapshot.project.name} {timeline}
+          revision={snapshot.project.revision} bounceTrack={activeTrack?.id} exportJob={snapshot.exportJob} recovery={snapshot.renderQueueRecovery} projectName={snapshot.project.name} {timeline}
           projectEnd={snapshot.project.end} loopRange={activeLoop ? snapshot.loop : null}
           bind:exportPath busy={busy || recording} canExport={snapshot.project.end > 0}
           canExportMidi={snapshot.project.tracks.some(track => track.kind === 'midi' && track.clips.length > 0)} onAct={act} {error} />
@@ -1973,7 +1988,7 @@
                     onBindScope={bindAgentScope} onAct={act} onReview={locateFirst} onAnchor={locateAnchor} onEditor={() => showEditor()} />
                 {/key}
               </div>
-            {:else}
+            {:else if inspectorReady}
               <div class="inspector-scroll">
                 {#if activeSection}
                   {#key activeSection.id}

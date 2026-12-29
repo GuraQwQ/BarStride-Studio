@@ -6,8 +6,8 @@
   import Icon from './ui/Icon.svelte';
   import { hint } from './ui/hint.svelte';
 
-  let { exportSolo, projectTracks, candidate, candidateMix, preflight, review, goalReview, revision, bounceTrack, exportJob, exportPath = $bindable(), projectName, timeline, projectEnd = 0, loopRange = null, busy, canExport, canExportMidi, onAct, error }: {
-    exportSolo:boolean; projectTracks: Snapshot['project']['tracks']; candidate: Snapshot['candidate']; candidateMix: boolean;
+  let { recovery, exportSolo, projectTracks, candidate, candidateMix, preflight, review, goalReview, revision, bounceTrack, exportJob, exportPath = $bindable(), projectName, timeline, projectEnd = 0, loopRange = null, busy, canExport, canExportMidi, onAct, error }: {
+    recovery:Snapshot['renderQueueRecovery']; exportSolo:boolean; projectTracks: Snapshot['project']['tracks']; candidate: Snapshot['candidate']; candidateMix: boolean;
     preflight:Snapshot['preflight'];review?:string|null;goalReview:boolean;revision:number;
     bounceTrack?: number; exportJob: Snapshot['exportJob']; exportPath: string; projectName: string; timeline: Timeline;
     projectEnd?: number; loopRange?: { start: number; end: number } | null;
@@ -107,7 +107,7 @@
     trackList=[];
     openedReview=review;
     openedRevision=revision;
-    preview = !!review && (candidateMix || !!exportJob?.running && exportJob.preview_review_id === review);
+    preview = !!review && (exportJob?.running ? exportJob.preview_review_id === review : candidateMix);
     selection = false;
     format = 'wav';
     codec = /\.flac$/i.test(exportPath) ? 'flac' : 'wav';
@@ -222,7 +222,7 @@
   }
 </script>
 
-<button type="button" class="icon-btn export-trigger" class:compact-icon={!exportJob?.running} disabled={!canExport && !exportJob && !review}
+<button type="button" class="icon-btn export-trigger" class:compact-icon={!exportJob?.running} disabled={!canExport && !exportJob && !review && !recovery}
   aria-label={exportJob?.running ? '正在导出' : '导出'}
   use:hint={{ title: exportJob?.running ? '正在导出工程' : '导出文件', detail: '导出 WAV、FLAC、标准 MIDI 或分轨' }}
   onclick={show}>
@@ -363,7 +363,34 @@
         </div>
       {/if}
     {/if}
-    {#if !exportingMidi && !exportJob?.running}
+    {#if recovery && !exportJob?.running}
+      {@const pending=recovery}
+      {@const candidateQueue=!!pending.candidate_version}
+      <section class="queue-panel" aria-label="中断的导出队列">
+        <strong>中断的导出队列 · {candidateQueue?(pending.transcription_solo?'复刻独听':'候选试听'):'正式工程'} · r{pending.revision}</strong>
+        {#if pending.error}<p role="alert">{pending.error}</p>
+        {:else}
+          <p>已登记 {pending.receipts.length} / {pending.entries.length} 项。继续前会复核工程、素材和已写入文件。</p>
+          <details><summary>核对输出位置</summary>
+            {#each pending.entries as entry,i}
+              <p>{i+1} · {entry.path} · {entry.stems?'分轨':entry.spec.format?.toUpperCase()} · {entry.spec.start_tick}–{entry.spec.end_tick??'结尾'} tick</p>
+            {/each}
+          </details>
+          {#if candidateQueue && !review}<p>请先恢复原来的待审候选。</p>{/if}
+        {/if}
+        <div class="queue-actions">
+          <button type="button" class="primary" disabled={busy||choosing||!!pending.error||revision!==pending.revision||candidateQueue&&(!review||exportSolo!==pending.transcription_solo)}
+            onclick={()=>{
+              format='wav';
+              setSource(candidateQueue);
+              openedReview=review;
+              openedRevision=revision;
+              return onAct({kind:'resume_render_queue',id:pending.id,review_id:candidateQueue?review??undefined:undefined});
+            }}>继续队列</button>
+          <button type="button" disabled={busy} onclick={()=>onAct({kind:'discard_render_queue',id:pending.id})}>放弃队列并保留文件</button>
+        </div>
+      </section>
+    {:else if !exportingMidi && !exportJob?.running}
       <details class="queue-panel">
         <summary>批量交付 · 已排 {queue.length} / 32</summary>
         <p>先选择输出位置、格式与范围，再逐项加入。命名可用 {'{name} {n} {range} {type}'}。</p>
@@ -396,11 +423,13 @@
     {/if}
     {#if exportJob?.running}
       <label>导出进度 <progress value={exportJob.progress} max="1"></progress></label>
+      {#if exportJob.queue}<button type="button" disabled={busy} onclick={()=>onAct({kind:'pause_render_queue'})}>暂停队列</button>{/if}
       <button type="button" disabled={busy} onclick={() => void onAct({kind: 'cancel_export'})}>取消导出</button>
     {:else}
       {#if pickerError || error}<p class="error-text" role="alert">{pickerError || error}</p>
       {:else if exportingMidi}
         {#if midiExported}<p class="success-text" role="status">已导出 {midiExported}</p>{/if}
+      {:else if receipt && exportJob?.queue?.paused}<p role="status">队列已暂停，可继续未完成项</p>
       {:else if receipt && exportJob?.error}<p class="error-text" role="alert">{exportJob.error}</p>
       {:else if receipt && exportJob && exportJob.progress >= 1}
         <p class="success-text" role="status">{exportJob.bounce_clip ? `已并轨到静音新轨 · 片段 #${exportJob.bounce_clip}` : '已导出 ' + exportJob.path}</p>

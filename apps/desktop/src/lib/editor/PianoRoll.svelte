@@ -308,20 +308,18 @@
   $effect(() => {
     const surface = canvas;
     if (!surface) return;
-    const measure = () => {
-      const { width, height } = surface.getBoundingClientRect();
+    // 画布无内边距和边框，直接使用本轮布局结果，挂载时不再强制同步排版。
+    const observer = new ResizeObserver(([entry]) => {
+      const { width, height } = entry.contentRect;
+      if (size.width === width && size.height === height) return;
       // 窗口或停靠区改变了行高时，旧手势不再对应同一组音符。
-      if (size.width !== width || size.height !== height) cancelGesture();
+      cancelGesture();
       size = { width, height };
-    };
-    const observer = new ResizeObserver(measure);
+    });
     observer.observe(surface);
-    window.addEventListener('resize', measure);
     surface.addEventListener('wheel', wheel, { passive: false });
-    untrack(measure);
     return () => {
       observer.disconnect();
-      window.removeEventListener('resize', measure);
       surface.removeEventListener('wheel', wheel);
       if (paintFrame) {
         cancelAnimationFrame(paintFrame);

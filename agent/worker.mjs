@@ -117,7 +117,7 @@ function toolsFor(task, mode, listening, project, goalAction) {
   const fetchEvidence = (id,name,args) => listening.collect(name,args, extra =>
     extra ? ask(task, id + "_recheck", "analyze_transcription", extra) : ask(task, id, name, args));
   const tool = (name, label, description, parameters, execute) => ({
-    name, label, description, parameters: (name.startsWith("propose_") && name !== "propose_personal_preset") || ["generate_accompaniment","refine_mix_gain"].includes(name)
+    name, label, description, parameters: (name.startsWith("propose_") && !["propose_personal_preset","propose_listening_memory"].includes(name)) || ["generate_accompaniment","refine_mix_gain"].includes(name)
       ? { ...parameters, properties: { ...parameters.properties, read_set } } : parameters,
     execute: execute ?? (async (id, args) => result(JSON.stringify(await fetchEvidence(id, name, args)))),
   });
@@ -218,7 +218,7 @@ function toolsFor(task, mode, listening, project, goalAction) {
     audioTool("verify_transcription","核对转录候选","核对暂存组的音高、起音与持续时长。reference_clip 为已对齐的 MIDI 真值片段，省略只能检查检测器与候选的一致性。需修正时读取 candidate_clip，用 propose_note_batch 指定 depends_on 原转录组，修正后再次核对。",object({group:integer,reference_clip:optionalId},["group"])),
     tool("lint_candidate", "检查已暂存的候选", "检查已暂存改动的音域和低音区重叠。候选写入回执已包含 MIDI 检查。交付混音前用 measure_audio=true 渲染主输出，检查 −1 dBTP 余量与削波。多个方案时用从 1 开始的 variant 指定单个渲染方案。可用全曲小节 first_bar/last_bar 限定渲染。", object({ variant: optionalId, measure_audio: boolean, first_bar: optionalId, last_bar: optionalId })),
     tool("analyze_mix", "测量选区混音", "按全曲小节测量原版或候选的 RMS、响度、真峰值、满幅样本和频段能量。省略 track 测主混音，指定 MIDI 或音频来源轨测其独听和 Bus、Send 回路在主输出的合计信号。先用工程概览找轨道 ID。", object({ ...mixRange, source }, ["first_bar", "last_bar"])),
-    onDemand("propose_mix_calibration", "校准分轨响度", "仅在用户明确授权整轨平衡时用。选 1–8 条来源轨，主窗取声部齐全的段落，长曲用 check_windows 补稀疏段和过渡段。每窗含预卷最多 30 秒。多窗按 lead 活跃时的中频限制 chords、pad、bass 推子，逐窗实测主输出。保留已混平衡时传 max_boost_db 限制整轨提升。无工程角色时可传 lead 为所选主奏轨 ID，其余无角色轨按和声处理，不改变正式角色。仅获准写伴奏音量自动化时用 restore_backing=true，在 2–3 个不重叠的测量窗内恢复伴奏，最多渲染 14 次。检查 windows、max_true_peak_dbtp 和 renders。优先测当前候选，changed 为真时暂存一组调整。", object({
+    onDemand("propose_mix_calibration", "校准分轨响度", "仅在用户明确授权整轨平衡时用。选 1–8 条来源轨，主窗取声部齐全的段落，长曲用 check_windows 补稀疏段和过渡段。每窗含预卷最多 30 秒。多窗按 lead 活跃时的中频限制 chords、pad、bass 推子，逐窗实测主输出。保留已混平衡时传 max_boost_db 限制整轨提升。无工程角色时可传 lead 为所选主奏轨 ID，其余无角色轨按和声处理，不改变正式角色。仅获准写伴奏音量自动化时用 restore_backing=true，在 2–3 个不重叠的测量窗内恢复伴奏，最多渲染 14 次。检查 windows、max_true_peak_dbtp 和 renders。各窗 lead_margin_db 为校准前主奏中频相对同窗其余 compared_tracks 的余量，masked_percent 为同频竞争能量超过主奏的活跃帧占比，onset_collisions 是相差不超过 30 ms 的中频起音数。结合 dynamic_range_lu 的段间响度差定位返工小节，风险需同窗复听，不凭指标认定听感。优先测当前候选，changed 为真时暂存一组调整。", object({
       tracks: { ...list({ ...integer, minimum: 1 }, 8), minItems: 1, uniqueItems: true },
       ...calibrationRange,
       check_windows: list(object(calibrationRange, ["first_bar", "last_bar"]), 2),
@@ -285,7 +285,9 @@ function toolsFor(task, mode, listening, project, goalAction) {
       variants: args.variants.map(variant => ({ ...variant, groups: variant.groups.map(item => ({ ...item, changes: item.changes.map(change => change.note ? { ...change, note: note(change.note) } : change) })) })),
     })))),
   ];
-  if (listening.available) tools.push(tool("listen_excerpt", "听指定片段", "每轮最多四段，每段最多 30 秒。选中 MIDI 时用 first_bar、last_bar、source。原音频传 audio_clip 与片段内 start_s/end_s，可选 stem 听 HTDemucs 分轨或 role 听 DSP 估计声部，二者择一，听原声时 stem、role 和 follow_at_s 都留空。弱声部可设 boost_weak 或 gain_db 手动补偿。", object({ boost_weak:boolean, gain_db:optional({type:"number",minimum:-30,maximum:30}), first_bar: optionalId, last_bar: optionalId, source, audio_clip:optionalId, ...sourceWindow }), async (id, args) => {
+  tools.push(onDemand("plan_listening","规划分段听辨","按段落、速度和时长规划正式混音窗口，不渲染。bars 为期望每段小节数，默认 4。next_bar 有值时下一轮从该小节继续。",object({first_bar:integer,last_bar:integer,bars:integer},[])));
+  if (listening.available && mode === "edit") tools.push(onDemand("propose_listening_memory","建议记入分段听辨","引用本轮实际收到的正式 mix 音频 evidence_id。text 用单行记录能听到的特征与疑点，每段一条，先于音乐编辑调用。只暂存，用户可修改或删除。",object({evidence_id:text,text},["evidence_id","text"])));
+  if (listening.available) tools.push(tool("listen_excerpt", "听指定片段", "每轮最多四段，每段最多 30 秒。听正式混音传 mix=true 和 plan_listening 给出的 first_bar、last_bar。audition_gain_db 为防削波或极弱信号的试听增益，原始响度须另查测量。选中 MIDI 时用 first_bar、last_bar、source。原音频传 audio_clip 与片段内 start_s/end_s，可选 stem 听 HTDemucs 分轨或 role 听 DSP 估计声部，二者择一，听原声时 stem、role 和 follow_at_s 都留空。弱声部可设 boost_weak 或 gain_db 手动补偿。", object({ mix:boolean, boost_weak:boolean, gain_db:optional({type:"number",minimum:-30,maximum:30}), first_bar: optionalId, last_bar: optionalId, source, audio_clip:optionalId, ...sourceWindow }), async (id, args) => {
     if (!listening.available) throw new Error("本轮请使用本地分析。");
     if (listening.off && (args.role || args.stem || args.follow_at_s != null || args.boost_weak)) {
       throw new Error("辅助已关闭，仅可直接听原声。");
@@ -404,7 +406,7 @@ async function run(task, request) {
   const guidance = {
     ask: "当前为询问模式，读取资料并给出建议。需要澄清时向用户提问。",
     plan: "当前为计划模式，先读取工程和段落，按要求调用 submit_plan 提交可核验的制作步骤。计划提交后等待用户决定。",
-    edit: "制作模式只暂存候选，用户试听确认后提交。MIDI 移调用 propose_midi_transform，创作用 propose_note_batch，空工程先用 propose_track_and_clip 建轨和片段，核实片段 ID 再续写。后续组依赖前组时在 depends_on 列出组号。用户明确授权整轨混音平衡时优先用 propose_mix_calibration。交付混音前用 lint_candidate 实测真峰值。跨会话工程偏好仅在用户明确表达时用 propose_project_memory 单独提议并说明后续用途。",
+    edit: "制作模式只暂存候选，用户试听确认后提交。MIDI 移调用 propose_midi_transform，创作用 propose_note_batch，空工程先用 propose_track_and_clip 建轨和片段，核实片段 ID 再续写。后续组依赖前组时在 depends_on 列出组号。用户明确授权整轨混音平衡时优先用 propose_mix_calibration。交付混音前用 lint_candidate 实测真峰值。分段听辨先用 plan_listening，逐段用 listen_excerpt 听正式混音，收到音频后用 propose_listening_memory 提议记入工程记忆。不得把测量写成听感。跨会话工程偏好仅在用户明确表达时用 propose_project_memory 单独提议并说明后续用途。",
     goal: "当前按已批准的里程碑复查目标和制作证据，可查工程并提出判断。音乐候选由工作台管理。",
   };
   let basePrompt = reviewing
@@ -697,7 +699,7 @@ async function teamMember(task, request) {
         if (!await binding.audioAllowed().catch(()=>false)) reason="permission_changed";
         else {
           attached=attachBlind(body,protocol,windows.map(w=>({
-            label:`${w.id}，工程 tick [${w.start_tick}, ${w.end_tick})，${w.seconds.toFixed(3)} 秒`, data:w.wav_base64
+            label:`${w.version_label ? w.version_label+" · " : ""}${w.id}，工程 tick [${w.start_tick}, ${w.end_tick})，${w.seconds.toFixed(3)} 秒`, data:w.wav_base64
           })),binding.audioTransport);
           if (!attached) reason="unsupported";
         }

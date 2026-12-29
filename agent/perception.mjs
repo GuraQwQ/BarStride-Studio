@@ -18,7 +18,7 @@ export function perception(binding, request, isolated, report) {
   const audioClips = request.project?.tracks?.flatMap(track => track.audio_clips ?? []) ?? [];
   const editingAudio = request.mode === "edit" && audioClips.length > 0 &&
     /音\s*mad|鬼畜|人力调音|切字|倒放|音分|共振峰|调音曲线|切片重排|重排切片|vocal tun|pitch correct|formant|stutter|remix/i.test(request.prompt);
-  const scope = review ? review.listen : request.clip || audioClips.length;
+  const scope = review ? review.listen : request.clip || audioClips.length || request.project?.end > 0;
   const precision = request.precision ?? { kind: "general", minimum: "light" };
   const blind = !binding.customProvider && (["responses", "chat-completions"].includes(protocol)
     || ["google", "google-vertex"].includes(model.provider));

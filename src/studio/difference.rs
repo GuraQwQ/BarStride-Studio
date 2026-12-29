@@ -109,7 +109,7 @@ fn fingerprint(files: &[PathBuf], stop: &Receiver<()>) -> Result<[u8; 32]> {
 #[derive(Serialize, Deserialize)]
 struct Side {
     #[serde(default)]
-    team_review:Option<bool>,
+    team_review: Option<(bool, Option<Box<Song>>)>,
     mix: Option<(Vec<analysis::MixAnalysisRequest>, Option<String>, analysis::Calibration)>,
     song: Song,
     assets: PathBuf,
@@ -174,13 +174,23 @@ impl Side {
                 },
             );
             if plan.tracks.is_empty() {
-                if let Some(listen)=self.team_review{
+                if let Some((listen, baseline)) = self.team_review {
+                    let mut comparison = None;
+                    if let Some(old) = &baseline {
+                        old.validate()?;
+                        ensure(windows.len() == 1 && mix_range(old, &windows, false)? == self.range, "同窗复测需要一对有效的测量选区")?;
+                    }
                     let mut readings=vec![];
                     let mut audio=vec![];
                     let mut spare=3usize.saturating_sub(windows.len());
                     for w in windows{
                         let (data,pcm)=measure(&self.song,w)?;
-                        let excerpts=if listen {
+                        let excerpts = if let Some(old) = &baseline {
+                            let (prior, before) = measure(old, w)?;
+                            let (info, clips) = data.team_pair(&pcm, (&prior, &before), &clock, listen, &mut audio)?;
+                            comparison = Some(info);
+                            clips
+                        } else if listen {
                             let clips=data.team_excerpts(&pcm,&self.song.timing(),1+spare,&mut audio);
                             spare-=clips.len()-1;
                             clips
@@ -191,7 +201,7 @@ impl Side {
                             "uncovered_ticks":[[data.start,data.end]],"true_peak_dbtp":levels.true_peak_dbtp,"integrated_lufs":levels.integrated_lufs,
                             "rms_dbfs":levels.rms_dbfs,"clipped_samples":levels.clipped_samples,"band_rms_dbfs":levels.band_rms_dbfs}));
                     }
-                    return Ok(serde_json::to_vec(&serde_json::json!({"windows":readings,"review_audio":listen.then_some(audio)}))?);
+                    return Ok(serde_json::to_vec(&serde_json::json!({"windows":readings,"comparison":comparison,"review_audio":(listen && !audio.is_empty()).then_some(audio)}))?);
                 }
                 if windows.len()==1 {return Ok(serde_json::to_vec(&measure(&self.song,windows[0])?.0)?);}
                 let mut readings=Vec::new();
@@ -338,8 +348,12 @@ pub(in crate::studio) struct MixJob {
 impl MixJob {
     pub(in crate::studio) fn team_stamp(wb:&Workbench,song:&Song)->Result<String>{
         let files=dependencies([song],&wb.path.with_extension("barstride-audio"),&wb.engine.factory_folder);
+        Self::inputs_stamp(&files)
+    }
+
+    pub(in crate::studio) fn inputs_stamp(files:&[PathBuf])->Result<String>{
         let (_guard,stop)=mpsc::channel();
-        Ok(format!("{:x?}",fingerprint(&files,&stop)?))
+        Ok(format!("{:x?}",fingerprint(files,&stop)?))
     }
 
     pub(in crate::studio) fn start(
@@ -354,17 +368,19 @@ impl MixJob {
     }
 
     pub(in crate::studio) fn start_team(wb:&Workbench,song:Song,windows:Vec<analysis::MixAnalysisRequest>,
-        projection:Option<String>,version:Option<String>,listen:bool)->Result<Self>{
-        Self::launch(wb,song,windows,projection,version,Default::default(),Some(listen))
+        baseline:Option<Song>,listen:bool)->Result<Self>{
+        Self::launch(wb,song,windows,None,None,Default::default(),Some((listen,baseline.map(Box::new))))
     }
 
     fn launch(wb:&Workbench,song:Song,windows:Vec<analysis::MixAnalysisRequest>,projection:Option<String>,
-        version:Option<String>,plan:analysis::Calibration,team_review:Option<bool>)->Result<Self>{
+        version:Option<String>,plan:analysis::Calibration,team_review:Option<(bool, Option<Box<Song>>)>)->Result<Self>{
         wb.engine.require_plugins(&song)?;
         let range = mix_range(&song, &windows, !plan.tracks.is_empty())?;
         let review = wb.review_id()?;
         let assets = wb.path.with_extension("barstride-audio");
-        let files = dependencies([&song], &assets, &wb.engine.factory_folder);
+        let baseline = team_review.as_ref().and_then(|(_, song)| song.as_deref());
+        if let Some(old) = baseline { wb.engine.require_plugins(old)?; }
+        let files = dependencies(std::iter::once(&song).chain(baseline), &assets, &wb.engine.factory_folder);
         let side = serde_json::to_vec(&Side {
             team_review,
             song,

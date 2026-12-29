@@ -405,7 +405,11 @@ impl RenderPlan {
     }
 }
 
-#[derive(Deserialize,JsonSchema)]
+#[path="render_queue.rs"]
+mod render_queue;
+pub(crate) use render_queue::Recovery;
+
+#[derive(Clone,Serialize,Deserialize,JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QueueEntry {
     path:PathBuf,
@@ -420,9 +424,12 @@ struct Queue {
     transcription_solo:bool,
     total:usize,
     completed:Vec<PathBuf>,
+    paused:bool,
     failed:Option<PathBuf>,
     #[serde(skip)]
-    remaining:std::collections::VecDeque<QueueEntry>,
+    plan:Recovery,
+    #[serde(skip)]
+    inputs:(Vec<PathBuf>,String),
     revision:u32,
     review_id:Option<String>,
 }
@@ -625,6 +632,7 @@ struct Publication {
     manifest: (String,u64),
     audio: (String,u64),
     previous: Option<Vec<u8>>,
+    queue: Option<(String,usize)>,
 }
 
 impl Publication {
@@ -640,10 +648,16 @@ impl Publication {
     }
 
     fn recover(path:&Path)->Result<()> {
-        use super::project_assets::file_digest;
         let journal=Self::journal(path);
         if !journal.try_exists()? {return Ok(());}
         let data:Self=serde_json::from_reader(fs::File::open(&journal)?)?;
+        data.finish_recovery(path)
+    }
+
+    fn finish_recovery(&self,path:&Path)->Result<()> {
+        use super::project_assets::file_digest;
+        let journal=Self::journal(path);
+        let data=self;
         let manifest=manifest_path(path,false);
         if manifest.try_exists()? && file_digest(&manifest)?==data.manifest {
             if !path.try_exists()? || file_digest(path)?!=data.audio {
@@ -657,11 +671,12 @@ impl Publication {
         Ok(())
     }
 
-    fn publish(path:&Path,audio:&Path,staged:&Path,overwrite:bool)->Result<()> {
+    fn publish(path:&Path,audio:&Path,staged:&Path,overwrite:bool,queue:Option<&Queue>)->Result<()> {
         use super::project_assets::file_digest;
         let manifest=manifest_path(path,false);
         let journal=Self::journal(path);
         let data=Self{manifest:file_digest(staged)?,audio:file_digest(audio)?,
+            queue:queue.map(|q|(q.plan.id.clone(),q.completed.len())),
             previous:if overwrite && manifest.try_exists()? {Some(fs::read(&manifest)?)} else {None}};
         let mut pending=tempfile::NamedTempFile::new_in(path.parent().ok_or("缺少输出目录")?)?;
         serde_json::to_writer(&mut pending,&data)?;
@@ -983,6 +998,10 @@ impl ExportJob {
             ensure(receipt["render_media_stamp"]==super::workbench::MixJob::team_stamp(wb,&pending.source)?,
                 "交付期间素材、音色或插件已改变，本次未发布，请重新复核")?;
         }
+        if let Some(queue)=&self.queue {
+            ensure(super::workbench::MixJob::inputs_stamp(&queue.inputs.0)?==queue.inputs.1,
+                "队列运行期间素材、音色或插件已变化，未发布当前项，请恢复原文件")?;
+        }
         let projection_id=content_id("project",&serde_json::to_vec(&pending.source)?);
         let mut report = json!({
             "version":1,"revision":self.revision,"delivery":self.delivery,"preview_review_id":self.preview_review_id,
@@ -997,6 +1016,10 @@ impl ExportJob {
                 "muted":t.mix.muted,"solo":t.mix.solo})).collect::<Vec<_>>(),
             "routing":pending.source.routing_view()["edges"], "files":self.files,"warnings":self.warnings
         });
+        if let Some(queue)=&self.queue {
+            report["queue_id"]=json!(queue.plan.id);
+            report["queue_index"]=json!(queue.completed.len());
+        }
         super::delivery::seal(&mut report)?;
         let staged = folder.join("manifest.json");
         let mut output = fs::File::create_new(&staged)?;
@@ -1008,13 +1031,14 @@ impl ExportJob {
             ensure(!self.path.try_exists()?, "分轨目录已存在，请选择新目录")?;
             let check=super::delivery::verify(folder)?;
             ensure(check["complete"]==true,"分轨文件在发布前发生变化，已取消交付")?;
+            if self.queue.is_some() {fs::remove_file(folder.join(render_queue::OWNER))?;}
             super::project_assets::publish_collection(folder,&self.path)?;
         } else {
             ensure(
                 pending.overwrite || (!self.path.try_exists()? && !manifest.try_exists()?),
                 "导出位置已有同名文件",
             )?;
-            Publication::publish(&self.path,&folder.join(&self.files[0].file),&staged,pending.overwrite)?;
+            Publication::publish(&self.path,&folder.join(&self.files[0].file),&staged,pending.overwrite,self.queue.as_ref())?;
         }
         self.pending = None;
         self.running = false;
@@ -1182,90 +1206,6 @@ impl StudioSession {
             }
         }
         Ok(())
-    }
-    pub(super) fn begin_queue(&mut self,revision:u32,review_id:Option<String>,mut entries:Vec<QueueEntry>)->Result<()> {
-        ensure((1..=32).contains(&entries.len()),"单队列支持 1–32 项")?;
-        ensure(!self.export_job.as_ref().is_some_and(|job|job.running) && !self.workbench.recording_pending()
-            && !self.separation.running() && !self.workbench.stretch_processing(),"请等待当前音频任务完成")?;
-        self.persist_windows()?;
-        let wb=&self.workbench;
-        ensure(revision==wb.project.revision,"工程修订已变化，请重新建立队列")?;
-        let preview=if let Some(id)=&review_id {
-            wb.check_review(Some(id))?;
-            let candidate=wb.candidate.as_ref().ok_or("没有待审候选")?;
-            wb.check_candidate_sources(candidate)?;
-            Some(wb.candidate_preview(candidate)?)
-        } else {None};
-        let source=preview.as_ref().unwrap_or(&wb.project);
-        let transcription_solo=review_id.is_some() && wb.transcription_solo();
-        ensure(!transcription_solo || !entries.iter().any(|entry|entry.stems),
-            "请先退出复刻独听，再生成整套待审分轨")?;
-        let mut paths=HashSet::new();
-        for entry in &mut entries {
-            let path=&entry.path;
-            let parent=path.parent().ok_or("需要输出目录")?;
-            ensure(path.is_absolute() && parent.is_dir(),"请填写已有本地目录内的绝对路径")?;
-            let name=path.file_name().and_then(|n|n.to_str()).ok_or("无效输出名称")?;
-            ensure(!name.ends_with([' ','.']) && !name.contains([':', '*','?','"','<','>','|']),"文件名含无效字符")?;
-            let canonical=parent.canonicalize()?.join(name);
-            ensure(paths.insert(canonical.to_string_lossy().to_lowercase()) && !path.try_exists()?,"输出已存在或队列路径重复")?;
-            if entry.stems {
-                ensure(entry.spec.stems.iter().any(|tap|source.tracks.iter().any(|t|stem_track(t,*tap))),"缺少可导出的分轨")?;
-            } else {
-                let extension=path.extension().and_then(|v|v.to_str()).unwrap_or_default();
-                let format=entry.spec.format.unwrap_or_else(||if extension.eq_ignore_ascii_case("flac"){AudioFormat::Flac}else{AudioFormat::Wav});
-                ensure(extension.eq_ignore_ascii_case(format.extension()),"输出扩展名和格式不一致")?;
-                entry.spec.format=Some(format);
-                ensure(paths.insert(manifest_path(&canonical,false).to_string_lossy().to_lowercase()) &&
-                    !manifest_path(path,false).try_exists()?,"输出清单已存在或路径重复")?;
-            }
-            entry.spec.check_tracks(source,entry.stems)?;
-            entry.spec.check_range(source).map_err(|e|format!("{} · {e}",path.display()))?;
-        }
-        let mut queue=Queue{transcription_solo,total:entries.len(),completed:vec![],failed:None,remaining:entries.into(),revision,review_id};
-        let first=queue.remaining.pop_front().expect("非空队列");
-        self.run_entry(&queue,first)?;
-        self.export_job.as_mut().expect("已开始导出").queue=Some(queue);
-        Ok(())
-    }
-
-    fn run_entry(&mut self,queue:&Queue,entry:QueueEntry)->Result<()> {
-        self.persist_windows()?;
-        ensure(queue.revision==self.workbench.project.revision,"工程变化，后续导出已停止")?;
-        if let Some(id)=&queue.review_id {
-            ensure(queue.transcription_solo==self.workbench.transcription_solo(),
-                "复刻独听状态已改变，后续导出已停止")?;
-            self.preview_candidate_file(entry.path,entry.spec,queue.revision,id.clone(),entry.stems)
-        }else{
-            self.begin_render(entry.path,entry.spec,entry.stems,false,false)
-        }
-    }
-
-    pub(super) fn poll_render(&mut self) {
-        if let Some(job) = self.export_job.as_mut().filter(|j| j.running)
-            && let Err(error) = job.step(&self.workbench).and_then(|_| job.finish_bounce(&mut self.workbench))
-        {
-            job.abort(&self.workbench.engine, error.to_string());
-        }
-        let Some(job)=self.export_job.as_mut().filter(|job|!job.running) else{return};
-        let Some(mut queue)=job.queue.take() else{return};
-        if queue.failed.is_some() || queue.completed.len()==queue.total {
-            job.queue=Some(queue);
-            return;
-        }
-        if job.error.is_some() {
-            queue.failed=Some(job.path.clone());
-        }else{
-            queue.completed.push(job.path.clone());
-            if let Some(next)=queue.remaining.pop_front() {
-                let path=next.path.clone();
-                if let Err(error)=self.run_entry(&queue,next) {
-                    queue.failed=Some(path);
-                    if let Some(job)=&mut self.export_job {job.error=Some(error.to_string());}
-                }
-            }
-        }
-        if let Some(job)=&mut self.export_job {job.queue=Some(queue);}
     }
     pub(super) fn cancel_render(&mut self) {
         if let Some(job) = self.export_job.as_mut().filter(|j| j.running) {

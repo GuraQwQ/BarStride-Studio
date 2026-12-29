@@ -15,11 +15,14 @@ barstride --project <工程.bar> [--attach] [--candidate-only] [--safe-plugins]
 安全启动跳过 VST3，独占打开。快照 skippedPlugins。restore_plugin（track、slot、isolate?）显式恢复单槽，默认宿主加载。isolate:true 在子进程运行受支持的单声道或双声道输出乐器（slot:0）及效果器，重复调用可重启；skip_isolated_plugin（track、slot）解除隔离并保留跳过。
 桌面已打开同一工程时自动连接，--attach 要求桌面在线。在线或 --candidate-only 使用内置 Agent 的制作权限，quit 只断开在线连接。
 先用 snapshot(reply:compact) 取得 context_id，再调用 agent_tool(context_id,name,args,scope?)。后续使用最新回执，scope 仅在本轮开始指定。
+混音报告 windows 的 lead_margin_db、masked_percent、onset_collisions 是校准前的同窗分轨估计，dynamic_range_lu 是校准后各窗主输出响度差。
 整轨授权后可用 propose_mix_calibration（tracks 为 1–8 条来源轨 ID、first_bar、last_bar，可选 check_windows 为最多两个 {first_bar,last_bar}）实测并暂存推子。
 每窗含预卷最多 30 秒。多窗按主奏活跃时的中频估算限制伴奏推子。windows 返回各窗主输出实测和 masking 估算，max_true_peak_dbtp 为最高真峰值，renders 为实际渲染次数。propose_track_and_clip 新建轨道可设 db。
 仅获准写伴奏音量自动化时可传 restore_backing:true。选主奏与和声、铺底或贝斯，提供 2–3 个不重叠窗口。最多渲染 14 次，tracks[].automation_points 返回新增点数。
 示例 {"op":"agent_tool","context_id":"填写当前值","name":"inspect_song_overview","args":{}}
-listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio_input:true。仅生成本地临时文件，不自动上传。
+plan_listening {first_bar?,last_bar?,bars?} 按段落、速度与时长返回 windows 和 next_bar。每页至多四窗。mix:true 试听正式混音，请指定全曲小节，附件不含预卷。
+只有内置制作 Agent 能用 propose_listening_memory {evidence_id,text} 将本轮已送达的正式混音听辨建议放进候选。关闭记忆后不会提出新记忆。
+listen_excerpt 指定 mix:true、clip 或 audio_clip 之一，须已开启听音并显式传 audio_input:true。仅生成本地临时文件，不自动上传。
 个人音色：list_personal_presets（search、instrument、style、pitch、favorite、phrase、clip 与 start_s/end_s、offset、limit）
   可传 phrase（MIDI 片段 ID）按实际音符覆盖率排序，检查个人库采样缺件与资源包版本。
   poll_activity 轻量轮询任务、协作、隔离播放和导出，不返回编辑凭证。
@@ -124,7 +127,8 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
     list_personal_presets 指定 phrase 时，recommended_id 只推荐本页音域匹配、映射完整、采样校验通过且资源版本相符的音色。search_audio 传 phrase 时可在顶层设 fit_notes:true 按谱拟合字长。
     browse_media {bank?,directory?,query?,offset?,limit?,media_id?,tick?,source_bpm?,source_key?}。仅本机，bank 与 directory 互斥。最多 20 万项，analysis.source_key_origin 指明 input、filename 或 unknown。import_audio 可传 library:{bank,media_id} 复核素材。
     match_media_timing {tick,source_bpm,source_key?} 返回 tempo_ratio、semitones。plan_render_queue {windows:[[首小节,末小节]],tracks?,spec?} 只规划交付，不写文件。
-    dispatch.start_render_queue {revision,review_id?,entries:[{path,spec,stems}]} 指定 1–32 项绝对新路径。给 review_id 导出待审试听。分轨可用 spec.stem_tracks 选择轨道，启动前检查各项 WAV 容量，切换复刻独听会停止后续项。清单含 transcription_solo 与 mix_tracks。查看 export.queue，cancel_export 停止队列。
+    dispatch.start_render_queue {revision,review_id?,entries:[{path,spec,stems}]} 指定 1–32 项绝对新路径。给 review_id 导出待审试听。分轨可用 spec.stem_tracks 选择轨道，启动前检查各项 WAV 容量，切换复刻独听会停止后续项。清单含 transcription_solo 与 mix_tracks。查看 export.queue，cancel_export 取消当前队列并保留已写入文件。
+    pause_render_queue 保留队列。重开或中断后在紧凑快照读取 render_queue_recovery，用 resume_render_queue {id,review_id?} 显式复核并继续。候选须恢复原版本并用当前 review_id。discard_render_queue {id} 仅放弃队列记录。
     search_audio 可传 guide_clip、guide_offset，phrase 项可用 phoneme、vowel_frame、note_count（引导连音 1–16 个）或 melisma:[[相对tick,MIDI]]。
     video_index {video} 提取相对首帧 timestamps_us。inspect_video_audio {audio,duration_us,video_start_tick?} 用成片时长预查 source_status、mix_revision 和 padding_seconds。
     mux_video {video,audio,path,video_start_tick?,fingerprint?,cuts?,audio_check?} 可附上完整预查回执，传入索引的 fingerprint 复查视频，用全曲 WAV 和视频封装新 MP4，设置 BARSTRIDE_VIDEO_TOOLS 指向本地 FFmpeg 目录。cuts 为 1–64 个 {from_frame,to_frame} 半开帧段，按序重排。
@@ -302,7 +306,8 @@ listen_excerpt 指定 clip 或 audio_clip，须已开启听音并显式传 audio
     conversation.team 给出至多三窗抽测、复核目标及用量。team_resume {id,append?,redo?,guidance?,selection?,token_budget?,cost_budget_usd?} 重做指定成员及依赖它的后续成员。
     team_resume 默认沿用原连接。clear_cost_budget:true 显式解除费用上限，保留未知费用。team_restore {id,version?} 按 versions[].id 恢复，缺省为最近版本。累计用量不回退，billing 按职责、连接和模型分列失败、缺失回执、缓存、token、累计耗时与费用。
     team_rebase {id,revision,refresh:[],preserve?:[],manual_priority?:[],preview?} 可用 preview:true 查看 team.rebase_preview.changed 及含后继的 refresh。 使用 preserve 指定需保留手工插音的非替换写谱任务。预演查看 note_conflicts，manual_priority 仅填同时列入 preserve 且可保留的任务，移除重叠候选音后再预演。refresh 须列出所有直接失效的序号。续作和重算都可传 selection 和预算，切换时须同时指定连接与模型。team_goal {id} 保存分批里程碑，goal_review 打开最终审查。
-    team_cancel {id} 放弃，team_stage {id} 仅送入待审候选。
+    parts[].notes_per_bar 为每小节 1–128 音预估。motif:{task,direction} 可引用此前写谱任务，按零起算序号，在 team_resume {id,redo} 里传 motif 改换或 detach_motif:true 解除。
+    team_cancel {id,pause:true} 暂停并保留已完成项，team_resume {id} 明确继续。team_cancel {id} 放弃，team_stage {id} 仅送入待审候选。
     goal_start 和 goal_resume 可传 one_step:true 完成下一里程碑后暂停，goal_resume 可用 selection:{connection,model,thinking?} 明确换连接和模型。attempts[].peak_window 为最高实测总混窗 [起点,终点,dBTP]。
     goal_start 和 goal_resume 可传累计 render_budget；goal_steer 可传 guidance 或 protect_clip。
     goal_resume 可传 checkpoint 和 arrangement_style（sustained、syncopated 或 arpeggiated），从存档继续另一版编曲。

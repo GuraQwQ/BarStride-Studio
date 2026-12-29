@@ -683,7 +683,7 @@ impl Conversation {
         let memory = project.filter(|_| memory_enabled).map(|song| song.memory.as_slice()).unwrap_or_default();
         let memory_id = {
             use sha2::{Digest, Sha256};
-            super::tool_contract::version_id("memory", &Sha256::digest(serde_json::to_vec(memory)?))
+            super::tool_contract::version_id("memory", &Sha256::digest(serde_json::to_vec(&(memory_enabled,memory))?))
         };
         // 旧工程索引和工具回执也含记忆，变动后只从可见对话重建上下文。
         let replay = !isolated && self.transcript.context["memory_id"].as_str() == Some(&memory_id);
@@ -804,6 +804,7 @@ impl Conversation {
             deadline: started + REQUEST_TIMEOUT,
             scratch: None,
             excerpts: Vec::new(),
+            delivered: Vec::new(),
             listening: Vec::new(),
             review_calls: 0,
             review_evidence: (0..options.review_windows.len().max(1)).map(|_|candidate_review::ReviewEvidence::new(&options.review_groups)).collect(),
@@ -1176,6 +1177,7 @@ impl Conversation {
                         }
                     }
                     run.audio_listening = audio_listening;
+                    run.delivered = delivered_calls.clone();
                     if let Some(sandbox)=run.sandbox.as_mut() {
                         use super::agent_workflow::PerceptionAssist::*;
                         sandbox.assist = match effective {
@@ -1350,13 +1352,21 @@ impl Conversation {
                             }
                             Err(e)=>Err(e),
                         }
-                    } else if name == "propose_project_memory" && !run.memory_enabled {
+                    } else if matches!(name.as_str(),"propose_project_memory"|"propose_listening_memory") && (!run.memory_enabled || self.store.borrow().memory_disabled) {
                         Err("本工程已关闭记忆，请勿提出记忆建议。".into())
                     } else if name == "submit_plan" && run.options.mode == Mode::Plan {
                         self.draft_plan(&mut run, workbench, args)
                     } else if run.options.mode != Mode::Edit && !read_only_tool(&name) {
                         Err("当前模式只允许读取工程和分析音乐".into())
-                    } else if name == "listen_excerpt" && args["audio_clip"].is_u64() {
+                    } else if name=="propose_listening_memory" {
+                        let heard=run.excerpts.iter().find(|(id,data)|run.delivered.contains(id)
+                            && data["mix"]==true && data["evidence_id"]==args["evidence_id"]);
+                        match heard {
+                            Some((_,segment))=>run.sandbox.as_mut().expect("已有工作副本")
+                                .remember_listening(workbench,segment,args),
+                            None=>Err("只能引用本轮已交付给模型的正式混音听辨证据".into()),
+                        }
+                    } else if name == "listen_excerpt" && (args["mix"]==true || args["audio_clip"].is_u64()) {
                         run.listen_reference(workbench, &call_id, args)
                     } else if name == "listen_excerpt" {
                         serde_json::from_value(args)
@@ -1824,6 +1834,8 @@ fn tool_label(name: &str) -> &'static str {
         "lint_candidate" => "检查已暂存的候选",
         "propose_effect_chain" => "暂存效果链改动",
         "propose_bus" => "暂存总线路由",
+        "plan_listening" => "规划分段听辨",
+        "propose_listening_memory" => "建议记入分段听辨",
         "propose_project_memory" => "建议记入工程偏好",
         "listen_excerpt" => "已渲染听音片段",
         "review_pair" => "同窗复核测量",
@@ -1869,6 +1881,7 @@ fn read_only_tool(name: &str) -> bool {
             | "verify_transcription"
             | "compare_reference"
             | "listen_excerpt"
+            | "plan_listening"
             | "inspect_plugin_parameters"
     )
 }
@@ -1888,6 +1901,7 @@ struct Run {
     deadline: Instant,
     scratch: Option<tempfile::TempDir>,
     excerpts: Vec<(String, Value)>,
+    delivered: Vec<String>,
     listening: Vec<ListeningLevel>,
     review_calls: u32,
     review_evidence: Vec<candidate_review::ReviewEvidence>,
@@ -1928,13 +1942,16 @@ impl Run {
         ensure(self.excerpts.len() < super::tool_contract::AUDIO_EXCERPTS,"每轮最多渲染四段音频")?;
         ensure(self.sandbox.as_ref().is_some_and(|s|s.revision()==wb.project.revision),"工程已修改，请重新选择音频")?;
         ensure(args["source"]!="candidate","原素材试听请指定 original")?;
-        args["clip"]=args["audio_clip"].take();
-        let request:super::transcription::Listen=serde_json::from_value(args)?;
         if self.scratch.is_none(){
             self.scratch=Some(tempfile::tempdir_in(wb.path.parent().ok_or("工程缺少目录")?)?);
         }
         let path=self.scratch.as_ref().unwrap().path().join(format!("{}.wav",self.excerpts.len()));
-        let mut excerpt=request.render(wb,&path)?;
+        let mut excerpt=if args["mix"]==true {
+            self.sandbox.as_ref().unwrap().listen_mix(wb,args,&path)?
+        } else {
+            args["clip"]=args["audio_clip"].take();
+            serde_json::from_value::<super::transcription::Listen>(args)?.render(wb,&path)?
+        };
         excerpt.as_object_mut().unwrap().remove("path");
         if let Some((a,b))=self.anchor{
             let range=wb.project.timing().bars(a,b);

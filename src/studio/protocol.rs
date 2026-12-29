@@ -497,7 +497,9 @@ impl Client {
             ensure(self.audio.len() < super::tool_contract::AUDIO_EXCERPTS, "本轮最多试听四段")?;
             let directory = tempfile::tempdir_in(wb.path.parent().ok_or("工程缺少目录")?)?;
             let path = directory.path().join("excerpt.wav");
-            let excerpt = if args["audio_clip"].is_u64() {
+            let excerpt = if args["mix"] == true {
+                sandbox.listen_mix(wb,args,&path)?
+            } else if args["audio_clip"].is_u64() {
                 ensure(args["source"] != "candidate", "原素材试听请指定 original")?;
                 args["clip"] = args["audio_clip"].take();
                 serde_json::from_value::<Listen>(args)?.render(wb, &path)?

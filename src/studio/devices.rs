@@ -294,7 +294,7 @@ fn virtual_dual_cue_records_one_take_and_recovers_invalid_routes() -> Result<()>
     assert_eq!(wb.engine.test_cue_offset(),0,"虚拟输入脉冲应在同帧送达第一对耳返");
     wb.record_armed(0, None, false)?;
     let mut levels = [0.0f32; 6];
-    let blocks = if std::env::var_os("BARSTRIDE_LONG_VIRTUAL").is_some() { 112500 } else { 1024 };
+    let blocks = if std::env::var_os("BARSTRIDE_LONG_VIRTUAL").is_some() { 337500 } else { 1024 };
     for n in 0..blocks {
         if n % 64 == 0 { wb.engine.pump_messages(); }
         for (peak, rms) in levels.iter_mut().zip(wb.engine.test_cue_block()) {
@@ -306,7 +306,8 @@ fn virtual_dual_cue_records_one_take_and_recovers_invalid_routes() -> Result<()>
         && levels[2] > 1.7 * levels[5] && levels[5] > 0.001, "主输出和双耳返 RMS {levels:?}");
     let clips = &wb.project.tracks[0].audio_clips;
     assert_eq!(clips.len(), 1);
-    assert!(clips[0].frames >= blocks as u64 * 256 - 2048);
+    assert_eq!(clips[0].frames, blocks as u64 * 256);
+    assert_eq!(clips[0].source_frames, clips[0].frames);
     eprintln!("主输出和双耳返 RMS {levels:?}，单份录音 {} 帧", clips[0].frames);
     wb.set_inputs(vec![])
 }

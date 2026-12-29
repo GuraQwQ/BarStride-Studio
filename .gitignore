@@ -17,6 +17,7 @@
 *.bar
 *.agent.json
 *.barstride-lock
+*.bar.render-queue.json
 *.barstride-audio/
 *.wav
 *.flac

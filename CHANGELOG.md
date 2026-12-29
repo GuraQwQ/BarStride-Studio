@@ -1,5 +1,15 @@
 # Changes
 
+## 0.1.0-alpha.5 · Windows x64
+
+Back up projects, conversations and media before upgrading. Saving from Alpha 5 writes format 13. To return to Alpha 4, restore a format 12 backup. The incremental installer targets the published Alpha 4 build. Use the full installer for other builds.
+
+- Pause a render queue or reopen the project after an interruption. Review destinations and resume explicitly. The studio checks the project, media, candidate and completed files.
+- Ask the production Agent to listen by passage and propose notes for project memory. Audio requires opt-in and a compatible model. Review, edit or forget notes at any time.
+- Reinterpret a motif or detach it, divide dense writing across tasks, and compare local revisions at matched loudness. Check competing frequency bands, attacks and loudness differences before changing a mix.
+- Record short loop tails and preserve the final input block. Inspect isolated plugin latency in frames and milliseconds.
+- Switch large editor views with less redraw work. Step patterns, linked range edits, parallel returns and multi-note vocal syllables are also included.
+
 ## 0.1.0-alpha.4 · Windows x64
 
 Back up your projects, sessions and media before upgrading. This release saves projects in format 12. The incremental installer requires the published Alpha 3 build.

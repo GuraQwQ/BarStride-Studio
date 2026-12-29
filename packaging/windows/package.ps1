@@ -13,8 +13,14 @@ $cache = [IO.Path]::GetFullPath((Join-Path $root '.barstride/packaging'))
 if ([IO.Path]::GetPathRoot($cache) -ieq 'C:\') { throw '请在非 C 盘工作区构建安装包。' }
 $env:TEMP = $env:TMP = $cache
 $env:CARGO_HOME = Join-Path $root '.barstride/cargo'
-$config = Get-Content -LiteralPath (Join-Path $root 'apps/desktop/src-tauri/tauri.conf.json') -Raw -Encoding utf8 | ConvertFrom-Json
-$version = $config.version
+# 发行号取自 Rust 内核。Tauri 自动使用桌面包版本，两个 Cargo 包必须同步。
+function Get-PackageVersion([string]$Manifest) {
+    $data = cargo metadata --locked --offline --no-deps --format-version 1 --manifest-path (Join-Path $root $Manifest) | ConvertFrom-Json
+    if ($LASTEXITCODE -or $data.packages.Count -ne 1 -or !$data.packages[0].version) { throw "无法读取版本 $Manifest" }
+    return $data.packages[0].version
+}
+$version = Get-PackageVersion 'Cargo.toml'
+if ((Get-PackageVersion 'apps/desktop/src-tauri/Cargo.toml') -cne $version) { throw '内核和桌面版本不一致。' }
 $node = (Get-Command node -ErrorAction Stop).Source
 $nodeInfo = & $node -p 'JSON.stringify({version:process.versions.node,arch:process.arch,platform:process.platform})' | ConvertFrom-Json
 if ($LASTEXITCODE -or $nodeInfo.platform -ne 'win32' -or $nodeInfo.arch -ne 'x64' -or [version]$nodeInfo.version -lt [version]'22.19.0') {

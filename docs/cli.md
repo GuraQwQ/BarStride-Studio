@@ -1,5 +1,17 @@
 # JSONL CLI
 
+## Passage listening, collaboration and recovery
+
+Call `agent_tool` with `name:"plan_listening"` and optional `first_bar`, `last_bar` and `bars` (1–16, default 4). Windows follow section boundaries and the 30-second limit including pre-roll. Use `next_bar` to continue after a page of up to four windows. The plan itself sends no audio. With explicit audio authorization, use `listen_excerpt` with `mix:true` and both bar numbers to hear the committed mix. External callers must also supply `audio_input:true` and receive a temporary WAV without pre-roll.
+
+Only the built-in production Worker can use `propose_listening_memory` with `evidence_id` and `text`. It needs a receipt for audio actually delivered in that turn. Recommendations carry the bars and source revision and require candidate approval. Use `set_project_memory` with the current revision to edit or remove notes. Turning memory off with `set_memory_enabled` prevents new proposals and excludes project memory from subsequent model context. Historical notes can be out of date.
+
+In a score part, `notes_per_bar` estimates 1–128 notes for scheduling. A task with `"motif":{"task":0,"direction":"Keep the upbeat and change the ending"}` uses an earlier task as a creative reference. On `team_resume`, pass a zero-based `redo` with a new `motif` or `detach_motif:true`. Independent `depends_on` constraints remain. Use actual part indices after automatic splitting. Use `team_cancel` with `pause:true` to retain completed tasks, then `team_resume` with the current team ID. Resuming keeps usage and outstanding cost uncertainty.
+
+In each calibration window, `lead_margin_db` compares lead midrange energy with the other measured tracks before adjustment. `masked_percent` counts active frames where competing energy in occupied bands reaches the lead level. `onset_collisions` counts midrange attacks within 30 ms. Check `compared_tracks` because follow-up windows can exclude drums. `dynamic_range_lu` gives the difference between the loudest and quietest measured output windows after adjustment. These are listening cues. Intentional doubling can also produce a high score.
+
+Use `dispatch.pause_render_queue` to keep a queue. A compact snapshot lists `render_queue_recovery` when one is interrupted. Inspect every absolute destination. Supply its `id` to `dispatch.resume_render_queue`. For a candidate, restore the same proposal and supply the current `review_id`. The app verifies project and asset identity, mix selection, destinations, manifests and completed files before continuing. No export starts on open. Keep the sidecar next to the project on the same machine. Use `dispatch.discard_render_queue` with the ID to remove the record or `dispatch.cancel_export` to stop a running queue. Completed files stay in place.
+
 ## Step patterns and edits
 
 Use `agent_tool` or `propose_batch` for edits that must be reviewed. The same candidate can be auditioned from the desktop.

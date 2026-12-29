@@ -121,7 +121,96 @@ fn review_reaches_late_peak_without_preroll() {
     assert_eq!(review_spans(&pcm,48000,3),[0..384000,384000..768000]);
 }
 
+// 在实际截取的同一段上估算 LUFS，量化为试听 WAV 后再复测，避免整段响度掩盖局部差异。
+fn team_loudness(samples: impl Iterator<Item = f64>) -> (Option<f64>, f64) {
+    let mut filters = [KWeight::default(), KWeight::default()];
+    let mut power = Vec::new();
+    let mut peak = 0_f64;
+    let mut samples = samples;
+    while let (Some(l), Some(r)) = (samples.next(), samples.next()) {
+        peak = peak.max(l.abs()).max(r.abs());
+        power.push(filters[0].power(l) + filters[1].power(r));
+    }
+    (integrated_lufs(&power, 48000), peak)
+}
+
+fn matched_team_pair(pair: [&[u8]; 2]) -> Option<([Vec<u8>; 2], [f64; 2], [f64; 2])> {
+    let levels = pair.map(|pcm| team_loudness(measurement::samples(pcm)));
+    let lufs = [levels[0].0?, levels[1].0?];
+    // 只衰减，两边都留至少 1 dB 采样峰值余量。
+    let target = (0..2).map(|i| lufs[i] - (1.0 + 20.0 * levels[i].1.log10()).max(0.0))
+        .fold(f64::INFINITY, f64::min);
+    let gains = lufs.map(|v| target - v);
+    let wav = [0, 1].map(|i| measurement::audition(measurement::samples(pair[i]),
+        pair[i].len() / 8, 10f64.powf(gains[i] / 20.0)));
+    let final_levels = [0, 1].map(|i| team_loudness(wav[i][44..].chunks_exact(2)
+        .map(|s| i16::from_le_bytes([s[0],s[1]]) as f64 / 32768.0)).0);
+    let checked = [final_levels[0]?, final_levels[1]?];
+    ((checked[0] - checked[1]).abs() <= 0.2).then_some((wav, gains, checked))
+}
+
+#[test]
+fn team_pair_rechecks_the_encoded_wavs_and_rejects_silence() {
+    let tone = |amplitude: f32| (0..48000).flat_map(|i| {
+        let sample = amplitude * (std::f32::consts::TAU * 440.0 * i as f32 / 48000.0).sin();
+        [sample, sample].into_iter().flat_map(f32::to_le_bytes)
+    }).collect::<Vec<_>>();
+    let (a, b) = (tone(0.8), tone(0.2));
+    let (_, gain, checked) = matched_team_pair([&a,&b]).unwrap();
+    assert!((gain[0] + 12.04).abs() < 0.1 && gain[1].abs() < 0.01);
+    assert!((checked[0] - checked[1]).abs() <= 0.2);
+    assert!(matched_team_pair([&a,&tone(0.0)]).is_none());
+}
+
 impl MixAnalysis {
+    pub(super) fn team_pair(&self, pcm: &Measurement, prior: (&Self, &Measurement),
+        time: &super::song::TimeMap, listen: bool, audio: &mut Vec<serde_json::Value>)
+        -> Result<(serde_json::Value, Vec<serde_json::Value>)>
+    {
+        use base64::prelude::*;
+        use serde_json::json;
+        let (old, before) = prior;
+        ensure(self.start == old.start && self.end == old.end && self.audio.frames == old.audio.frames
+            && self.audio.sample_rate == 48000 && old.audio.sample_rate == 48000, "两版测量窗不一致")?;
+        let frames = self.audio.frames;
+        let pair = [(before, old), (pcm, self)].map(|(p, m)| {
+            let at = m.audio.start_frame * 8;
+            &p.pcm()[at..at + frames * 8]
+        });
+        // 超过单附件上限，围绕版本差异最大处截同一段，两版均排除预卷。
+        let len = frames.min(8 * 48000);
+        let at = if len == frames { 0 } else {
+            let peak = measurement::samples(pair[0]).zip(measurement::samples(pair[1]))
+                .enumerate().fold((0, 0.0), |(pos, max), (i, (a,b))| {
+                    if (a-b).abs() > max { (i/2, (a-b).abs()) } else { (pos, max) }
+                }).0;
+            peak.saturating_sub(len / 2).min(frames - len)
+        };
+        let tick = |i| if i == frames { self.end }
+            else { time.tick_at_seconds(time.seconds(self.start) + i as f64 / 48000.0).min(self.end) };
+        let mut info = json!({"start_tick":tick(at),"end_tick":tick(at+len),"seconds":len as f64 / 48000.0,
+            "gain_db":[],"matched":false,"delivered":false});
+        let mut descriptions = Vec::new();
+        let slice = pair.map(|p| &p[at*8..(at+len)*8]);
+        if let Some((waves, gain, checked)) = matched_team_pair(slice) {
+            info["matched"] = json!(true);
+            info["gain_db"] = json!(gain);
+            info["matched_lufs"] = json!(checked);
+            if listen {
+                for (label, wav) in ["首稿", "修订稿"].into_iter().zip(waves) {
+                    let mut item = json!({"id":format!("team-window-{}",audio.len()+1),
+                        "version_label":label,"start_tick":tick(at),"end_tick":tick(at+len),"seconds":info["seconds"]});
+                    descriptions.push(item.clone());
+                    item["wav_base64"] = BASE64_STANDARD.encode(wav).into();
+                    audio.push(item);
+                }
+            }
+        } else {
+            info["reason"] = json!("静音、有效时长不足或量化后响度差超过 0.2 LU");
+        }
+        Ok((info, descriptions))
+    }
+
     pub(super) fn team_excerpts(&self,pcm:&Measurement,time:&super::song::TimeMap,
         slots:usize,audio:&mut Vec<serde_json::Value>)->Vec<serde_json::Value>{
         use base64::prelude::*;
@@ -242,6 +331,19 @@ fn measure_mix_window(
     Ok(report)
 }
 
+pub(super) fn listen_mix(wb:&Workbench, request:MixAnalysisRequest, path:&Path)->Result<(String,f64)> {
+    let song=&wb.project;
+    let (report,pcm)=measure_mix_range(wb,song,request,request.range(song)?,None)?;
+    let levels=report.audio;
+    // 预卷只预热音源和效果，不传给模型。
+    let window=&pcm.pcm()[levels.start_frame*8..(levels.start_frame+levels.frames)*8];
+    let peak=measurement::samples(window).map(f64::abs).fold(0.,f64::max);
+    let gain=measurement::audition_gain(peak);
+    let wav=measurement::audition(measurement::samples(window),levels.frames,gain);
+    write_file(path,|f|Ok(f.write_all(&wav)?))?;
+    Ok((report.evidence.evidence_id,20.*gain.log10()))
+}
+
 fn measure_mix_range(
     workbench: &Workbench,
     song: &Song,
@@ -257,11 +359,14 @@ fn measure_mix_range(
 }
 
 // 48 kHz 双声道，40 ms Hann 窗、10 ms 步长。正负频率功率相加，避免反相声道抵消。
-fn mid_power(pcm: &Measurement, levels: &Levels) -> Vec<f64> {
-    mid_band(&pcm.pcm()[levels.start_frame*8..(levels.start_frame+levels.frames)*8])
-}
+// 约三分之一倍频程，250–2500 Hz；同一宽频段里的不同音区不能都算遮挡。
+type Spectrum = [f64;10];
 
 fn mid_band(data:&[u8]) -> Vec<f64> {
+    spectra(data).iter().map(|s|s.iter().sum()).collect()
+}
+
+fn spectra(data:&[u8]) -> Vec<Spectrum> {
     use rustfft::{FftPlanner, num_complex::Complex32};
     const N: usize = 1920;
     let fft = FftPlanner::new().plan_fft_forward(N);
@@ -276,7 +381,9 @@ fn mid_band(data:&[u8]) -> Vec<f64> {
             *x = Complex32::new(samples.next().unwrap() as f32, samples.next().unwrap() as f32) * weight;
         }
         fft.process_with_scratch(&mut buf, &mut scratch);
-        (10..100).map(|k| f64::from(buf[k].norm_sqr() + buf[N-k].norm_sqr())).sum()
+        const BIN:[usize;11]=[10,13,16,20,25,32,40,50,63,80,100];
+        std::array::from_fn(|i|(BIN[i]..BIN[i+1])
+            .map(|k| f64::from(buf[k].norm_sqr() + buf[N-k].norm_sqr())).sum())
     }).collect()
 }
 
@@ -318,10 +425,83 @@ struct Fader {
 struct MidWindow {
     lead: Vec<f64>,
     adjusted_lead: Vec<f64>,
-    backing: Vec<(usize, Vec<f64>)>,
+    backing: Vec<(usize, Vec<f64>, bool)>,
+    melody: Vec<Spectrum>,
+    others: Vec<Spectrum>,
+    accompaniment: Vec<(usize,Vec<Spectrum>)>,
+}
+
+fn combine(target:&mut Vec<Spectrum>, source:&[Spectrum]) {
+    target.resize(source.len(),[0.;10]);
+    for (sum,frame) in target.iter_mut().zip(source) {
+        for (x,y) in sum.iter_mut().zip(frame) { *x+=y; }
+    }
+}
+
+// 主奏占比至少 5% 的频带才计入伴奏竞争能量。
+fn competing(lead:&Spectrum, other:&Spectrum)->f64 {
+    let threshold=lead.iter().sum::<f64>()*0.05;
+    lead.iter().zip(other).filter(|(a,_)|**a>threshold).map(|(_,b)|b).sum()
+}
+
+#[cfg(test)]
+#[test]
+fn measured_masking_requires_coincident_bands() {
+    let lead=[0.996,0.004,0.,0.,0.,0.,0.,0.,0.,0.];
+    let high=[0.,0.,0.,0.,0.,0.,0.,0.,0.,1.];
+    let mut mid=MidWindow::default();
+    mid.add_lead(&[1.;20],0);
+    mid.melody=vec![lead;20];
+    mid.others=vec![high;20];
+    assert_eq!(mid.conflicts(),(20,Some(0.),Some(0.),0));
+    mid.others=vec![lead;20];
+    assert_eq!(mid.conflicts(),(20,Some(0.),Some(100.),0));
+    assert_eq!(attacks(&[0.,0.,0.,1.,1.]),[3]);
+    mid.others.fill([0.;10]);
+    assert_eq!(mid.conflicts(),(20,None,Some(0.),0));
+}
+
+fn attacks(power:&[f64])->Vec<usize> {
+    let gate=power.iter().copied().fold(0.,f64::max)*0.01;
+    let mut result=vec![];
+    // 只计有完整 30 ms 前文可对照的起音，不把跨窗长音的裁剪点当作起音。
+    for (i,&p) in power.iter().enumerate().skip(3) {
+        if p>gate && p>4.*power[i-3]
+            && result.last().is_none_or(|&last|i-last>6) {
+            result.push(i);
+        }
+    }
+    result
 }
 
 impl MidWindow {
+    fn analyze(&mut self) {
+        for (index,frames) in self.accompaniment.drain(..) {
+            let power=self.melody.iter().zip(&frames).map(|(a,b)|competing(a,b)).collect();
+            self.backing.push((index,power,frames.iter().flatten().any(|&p|p>0.)));
+        }
+    }
+
+    fn conflicts(&self)->(usize,Option<f64>,Option<f64>,usize) {
+        let gate=self.lead.iter().copied().fold(0.,f64::max)*10f64.powf(-2.4);
+        let mut active=0;
+        let mut masked=0;
+        let (mut lead,mut other)=(0.,0.);
+        for ((a,b),&p) in self.melody.iter().zip(&self.others).zip(&self.lead) {
+            if p<=0. || p<gate {continue;}
+            active+=1;
+            lead+=p;
+            other+=b.iter().sum::<f64>();
+            if competing(a,b)>=competing(a,a) {masked+=1;}
+        }
+        let attacks_other=attacks(&self.others.iter().map(|x|x.iter().sum()).collect::<Vec<_>>());
+        let collisions=attacks(&self.lead).into_iter()
+            .filter(|i|attacks_other.iter().any(|j|i.abs_diff(*j)<=3)).count();
+        (active,(other>0.).then(||10.*(lead/other).log10()),
+            (active>0).then(||100.*f64::from(masked)/active as f64),collisions)
+    }
+
+
     fn add_lead(&mut self, power: &[f64], gain_db: i32) {
         self.lead.resize(power.len(), 0.);
         self.adjusted_lead.resize(power.len(), 0.);
@@ -341,7 +521,7 @@ impl MidWindow {
             .filter(|&(_, &p)| p >= gate).map(|(p, _)| p).sum::<f64>();
         let before = sum(&self.lead);
         let after = sum(&self.adjusted_lead);
-        for (index, power) in &self.backing {
+        for (index, power, _) in &self.backing {
             let energy = sum(power);
             if energy == 0. { continue; }
             let relative = 10. * (energy / after).log10();
@@ -351,6 +531,18 @@ impl MidWindow {
             ensure(fader.db >= -60 && fader.db >= fader.before_db - 18,
                 "主奏与伴奏中频差距过大，超出单次推子调整范围，请先检查配器")?;
             ratios.push((*index, 10. * (energy / before).log10(), relative));
+        }
+        // 多轨叠加时，单轨均达标仍可能遮挡主奏。只修正同频部分累积超出 3 dB 余量的窗。
+        let combined=ratios.iter().map(|(i,_,relative)|{
+            let t=&faders[*i];
+            10f64.powf((relative+f64::from(t.db-t.before_db))/10.)
+        }).sum::<f64>();
+        if combined>10f64.powf(-0.3) {
+            let trim=(3.+10.*combined.log10()).ceil() as i32;
+            for (i,_,_) in &ratios {
+                let t=&mut faders[*i];
+                t.db=(t.db-trim).max(-60).max(t.before_db-18);
+            }
         }
         Ok((active, ratios))
     }
@@ -410,8 +602,9 @@ pub(super) fn calibrate(
     use serde_json::json;
     let selected = plan.tracks.iter().map(|id| song.tracks.iter().find(|t| t.id == *id)
         .ok_or("未找到目标轨道")).collect::<std::result::Result<Vec<_>, _>>()?;
-    let check_mid = windows.len() > 1 && selected.iter().any(|t| plan.role(t) == Some(TrackRole::Lead))
-        && selected.iter().any(|t| is_backing(plan.role(t)));
+    let inspect = selected.iter().any(|t| plan.role(t)==Some(TrackRole::Lead))
+        && selected.iter().any(|t|plan.role(t)!=Some(TrackRole::Lead));
+    let check_mid = inspect && windows.len()>1 && selected.iter().any(|t|is_backing(plan.role(t)));
     if plan.restore_backing {
         ensure(check_mid, "伴奏回升需要主奏、和声或贝斯，以及至少一个复核窗")?;
         let compared = selected.iter().filter(|t| is_backing(plan.role(t)) || plan.role(t) == Some(TrackRole::Lead)).count();
@@ -445,15 +638,20 @@ pub(super) fn calibrate(
                 let db = (before_db + (target_lufs - lufs).round().clamp(-18., f64::from(plan.max_boost_db.unwrap_or(18))) as i32).clamp(-60, 6);
                 tracks.push(Fader { track: track.id, lufs, target_lufs, before_db, db, volume_points: vec![] });
             }
-            if compare {
-                let power = mid_power(&pcm, &stem.audio);
+            if inspect {
+                let levels=stem.audio;
+                let frames=spectra(&pcm.pcm()[levels.start_frame*8..(levels.start_frame+levels.frames)*8]);
                 if lead {
+                    let power:Vec<f64>=frames.iter().map(|x|x.iter().sum()).collect();
                     mid.add_lead(&power, tracks[i].db - tracks[i].before_db);
+                    combine(&mut mid.melody,&frames);
                 } else {
-                    mid.backing.push((i, power));
+                    combine(&mut mid.others,&frames);
+                    if compare {mid.accompaniment.push((i,frames));}
                 }
             }
         }
+        mid.analyze();
         bands.push(mid);
     }
     let gate = bands.iter().flat_map(|w| w.adjusted_lead.iter().copied()).fold(0., f64::max) * 10f64.powf(-2.4);
@@ -462,13 +660,14 @@ pub(super) fn calibrate(
     if plan.restore_backing {
         ensure(gate > 0., "主奏中频信号不足，无法判断留白")?;
         for ((mid, w), (_, ratios)) in bands.iter().zip(windows).zip(&mut checks) {
-            for (index, power) in &mid.backing {
-                if !power.iter().any(|&p| p > 0.) { continue; }
+            for (index, _, audible) in &mid.backing {
+                if !audible { continue; }
                 let t = &mut tracks[*index];
                 let rest = targets[*index].min(t.db + 6);
                 let mut active = t.db;
                 if let Some((_, _, relative)) = ratios.iter_mut().find(|(i, ..)| i == index) {
-                    active = rest.min(t.db + 3).min(t.before_db + (-8. - *relative).floor() as i32);
+                    let limit=(-8.0_f64).min(-3.-10.*(mid.backing.len() as f64).log10());
+                    active = rest.min(t.db + 3).min(t.before_db + (limit - *relative).floor() as i32).max(t.db);
                     *relative += f64::from(active - t.db);
                 }
                 mid.restore(gate, song, w.range(song)?, t, active, rest);
@@ -494,7 +693,7 @@ pub(super) fn calibrate(
 
     let mut reports = Vec::new();
     let mut max_peak = f64::NEG_INFINITY;
-    for (i, (&request, (active, ratios))) in windows.iter().zip(checks).enumerate() {
+    for (i, (&request, (_, ratios))) in windows.iter().zip(checks).enumerate() {
         let measured = if i == 0 && !changed { None } else { Some(render(&proposed, request)?.0) };
         let audio = &measured.as_ref().unwrap_or(&before).audio;
         ensure(audio.clipped_samples == 0 && audio.true_peak_dbtp.is_some_and(|p| p <= -1.)
@@ -504,14 +703,21 @@ pub(super) fn calibrate(
             let t = &tracks[index];
             json!({"track":t.track, "before_db":prior, "projected_db":relative + f64::from(t.db - t.before_db)})
         }).collect();
+        let (active,margin,masked,collisions)=bands[i].conflicts();
         reports.push(json!({"first_bar":request.first_bar, "last_bar":request.last_bar,
+            "lead_margin_db":margin,"masked_percent":masked,"onset_collisions":collisions,
+            "review_priority":if masked.is_some_and(|p|p>=25.) {"check_masking"}
+                else if collisions>0 {"check_attacks"} else {"none"},
+            "compared_tracks":selected.iter().filter(|t|inspect && (i==0 || check_mid && (plan.role(t)==Some(TrackRole::Lead) || is_backing(plan.role(t))))).map(|t|t.id).collect::<Vec<_>>(),
             "after_lufs":audio.integrated_lufs, "true_peak_dbtp":audio.true_peak_dbtp,
-            "clipped_samples":audio.clipped_samples, "lead_active_frames":check_mid.then_some(active), "masking":masking}));
+            "clipped_samples":audio.clipped_samples, "lead_active_frames":(!bands[i].lead.is_empty()).then_some(active), "masking":masking}));
     }
     Ok(json!({
         "tracks":tracks, "changed":changed, "preview_only":true, "before_lufs":before.audio.integrated_lufs,
         "after_lufs":reports[0]["after_lufs"], "true_peak_dbtp":reports[0]["true_peak_dbtp"],
-        "max_true_peak_dbtp":max_peak, "windows":reports
+        "max_true_peak_dbtp":max_peak, "windows":reports,
+        "dynamic_range_lu":reports.iter().filter_map(|r|r["after_lufs"].as_f64()).fold(f64::NEG_INFINITY,f64::max)
+            - reports.iter().filter_map(|r|r["after_lufs"].as_f64()).fold(f64::INFINITY,f64::min)
     }))
 }
 

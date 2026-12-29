@@ -665,6 +665,10 @@ impl CandidateGroup {
     }
 
     pub(super) fn check_calibration(&self, wb:&Workbench)->Result<()> {
+        if self.is_memory_suggestion() && let Some(stamp)=&self.calibration_stamp {
+            ensure(&super::workbench::MixJob::team_stamp(wb,&wb.project)?==stamp,
+                "听辨素材已变化，请重新试听")?;
+        }
         if let Some(GroupDependency::Calibrated(song) | GroupDependency::Mix{measured:Some(song),..})=&self.dependency {
             let expected=self.calibration_stamp.as_ref().ok_or("缺少校准素材指纹，请重新测量")?;
             let actual=super::workbench::MixJob::team_stamp(wb,song)
@@ -672,6 +676,11 @@ impl CandidateGroup {
             ensure(&actual==expected,"校准素材已改变，原测量失效，请重新测量")?;
         }
         Ok(())
+    }
+
+    pub(super) fn bind_listening(&mut self, stamp:String, range:Range<u32>) {
+        self.scope=range;
+        self.calibration_stamp=Some(stamp);
     }
 
     pub(super) fn set_calibration(&mut self, range: Range<u32>, song: &Song, stamp:String) {
@@ -1449,7 +1458,7 @@ impl Workbench {
                         && !t.audio_clips.iter().any(|c| song.clip_agent_locked(c.id))),
                     _ => false,
                 }),
-            Some(GroupDependency::Project(before)) => group
+            Some(GroupDependency::Project(before)) => (group.calibration_stamp.is_none() || mix_source_matches(before, song)) && group
                 .changes
                 .iter()
                 .all(|change| project_dependency(before, song, change,group.vocal_target.as_ref().map(|(id,_)|*id))),

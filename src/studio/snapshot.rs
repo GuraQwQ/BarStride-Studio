@@ -142,6 +142,7 @@ impl StudioSession {
         json!({"revision":wb.project.revision,"isolated_effects":self.isolated_status(),"edit_timings":wb.timings,"playback_revision":wb.playback_revision,"sync_error":wb.sync_error,"active_thread":self.conversations.active_id(),"saving":wb.saving(),"autosaving":wb.autosaving(),"save_error":wb.save_error,"saved_revision":wb.saved_revision,
             "busy":self.conversations.busy(),"task":{"running":thread.is_running() || thread.goal_running(),"error":thread.error},
             "team":thread.team_view(),"probe":self.probe.status,"export":self.export_job.as_ref().map(|j|j.activity()),
+            "render_queue_recovery":self.queue_recovery,
             "long_analysis_running":self.long_analysis.running(),"separation":self.separation.status(),
             "stretch_processing":wb.stretch_processing(),"humming_processing":wb.humming_processing(),
             "difference_job":wb.difference.status()})
@@ -198,6 +199,7 @@ impl StudioSession {
             "processing":self.long_analysis.running() || wb.stretch_processing() || wb.humming_processing() || self.separation.running(),
             "export":self.export_job, "can_undo":wb.can_undo(), "can_redo":wb.can_redo()
         });
+        state["render_queue_recovery"] = json!(self.queue_recovery);
         if active == id {
             state["recoverable_candidate"] = json!(thread.draft_view(wb));
             state["script_replay"] = self.script_replay_view();
@@ -415,6 +417,7 @@ impl StudioSession {
             "conversation": conversation, "conversations": self.conversations.view(workbench),
             "instrumentProfiles": super::instrument::installed_profiles(&workbench.engine),
         });
+        snapshot["renderQueueRecovery"] = json!(self.queue_recovery);
         snapshot["saving"]=json!(workbench.saving());
         snapshot["autosaving"]=json!(workbench.autosaving());
         snapshot["saveError"]=json!(workbench.save_error);

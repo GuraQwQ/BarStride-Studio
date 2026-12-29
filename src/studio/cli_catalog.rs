@@ -115,7 +115,7 @@ fn access(command: &str) -> &'static str {
         | "dispatch.export_wav"
         | "dispatch.start_candidate_preview"
         | "dispatch.start_export"
-        | "dispatch.start_render_queue"
+        | "dispatch.start_render_queue" | "dispatch.resume_render_queue"
         | "dispatch.start_stems"
         | "dispatch.collect_project" => "output",
         "dispatch.preflight_export" | "dispatch.verify_package" | "dispatch.measure_loopback" | "dispatch.get_plugin_parameters" | "dispatch.audio_devices" => "read",
@@ -158,7 +158,7 @@ fn access(command: &str) -> &'static str {
         | "dispatch.plugin_ui"
         | "dispatch.close_plugin_ui"
         | "dispatch.scan_plugins"
-        | "dispatch.cancel_export" => "workbench",
+        | "dispatch.pause_render_queue" | "dispatch.discard_render_queue" | "dispatch.cancel_export" => "workbench",
         "import_midi" => "edit",
         name if name.starts_with("dispatch.") => "edit",
         _ => "read",
@@ -281,6 +281,8 @@ fn contract(name: &str, access: &str) -> Value {
         "compare_transcription" => vec!["summary","voices","bars","repair_windows","local_recheck","reference_reused","render_budget","retest","context_id"],
         "analyze_transcription" => vec!["source","algorithm","context_id"],
         "match_media_timing" => vec!["target_bpm","target_key","tempo_ratio","semitones"],
+        "dispatch.start_render_queue" | "dispatch.resume_render_queue" | "dispatch.pause_render_queue"
+        | "dispatch.discard_render_queue" => vec!["export","render_queue_recovery","revision"],
         "plan_render_queue" => vec!["revision","entries","written"],
         "browse_media" => vec!["banks","items","total","next_offset","analysis"],
         "inspect_video_audio" => vec!["video_start_tick","duration_us","audio","sha256","seconds","audio_offset_seconds","padding_seconds","project_revision","mix_revision","source_status","projection_id"],

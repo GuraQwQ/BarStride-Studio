@@ -2,10 +2,18 @@
 namespace slot_bridge
 {
 static_assert(std::atomic<unsigned>::is_always_lock_free);
-// 128 帧的设备回调在 3072 帧管线内已有 24 块，还需容纳接收回包前的提交。
+// 容纳拆分后的设备回调，并给短时调度抖动留出排队空间。
 constexpr unsigned capacity = 32, history = 32768;
 constexpr unsigned maxEvents = 256;
 constexpr unsigned maxLanes = 64;
+// 预热后只设定一次补偿。小缓冲留四块，大缓冲留两个设备周期，最多沿用十二块。
+constexpr unsigned delayFor(unsigned latency, unsigned callback)
+{
+    constexpr unsigned block = testBlock;
+    const auto blocks = (callback + block - 1) / block;
+    return ((latency + block - 1) / block + std::clamp(2 * blocks, 4u, 12u)) * block;
+}
+static_assert(delayFor(0, 128) == 1024 && delayFor(513, 256) == 1792 && delayFor(0, 2048) == 3072);
 // 宿主每次设备回调只收一次回包，即使提交时拆成了多个 256 帧块。
 constexpr bool fitsDelay(unsigned delay, unsigned latency, unsigned callback)
 {
@@ -41,7 +49,7 @@ struct Shared
     unsigned laneCount{}, laneIds[maxLanes]{};
     std::atomic<unsigned> automated{0}, inputChannels{0}, outputChannels{0};
     std::atomic<unsigned> midiSent{0}, midiLost{0}, resets{0};
-    std::atomic<unsigned> mmcss{0}, ready{0}, delay{0}, latency{0}, changes{0}, processed{0}, maxProcessUs{0};
+    std::atomic<unsigned> mmcss{0}, ready{0}, latency{0}, changes{0}, processed{0}, maxProcessUs{0};
     std::atomic<unsigned> parameter{0}, value{0}, request{0}, applied{0}, rejected{0};
     Block blocks[capacity];
 };

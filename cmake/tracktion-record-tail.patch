@@ -1,0 +1,69 @@
+--- a/modules/tracktion_engine/playback/devices/tracktion_WaveInputDevice.cpp
++++ b/modules/tracktion_engine/playback/devices/tracktion_WaveInputDevice.cpp
+@@ -651,5 +651,6 @@
+         TimeDuration adjustDurationAtStart;
+         std::atomic<bool> hasHitThreshold { false }, isWaitingToClose { false };
+         bool firstRecCallback = false, recordingWithPunch = false;
++        std::optional<int64_t> pendingInputSample;
+         int adjustSamples = 0;
+         std::atomic<bool> muteTargetNow { false };
+@@ -722,5 +723,6 @@
+
+         // If we didn't get as far as adding any samples, delete the header of the file that will have been written
+-        if (rc->punchTimes.getStart() >= context.getUnloopedPosition())
++        // 播放头指向块首，首块到达后不能据此删除已经写入的录音。
++        if (rc->firstRecCallback)
+         {
+             rc->file.deleteFile();
+@@ -768,5 +770,8 @@
+                                     recordedRange.getLength());
+
+-        if (newClipLen <= 0.01s)
++        if (rc.hasHitThreshold && ! isPunching)
++            newClipLen = recordedFileLength;
++
++        if (newClipLen <= 0.01s && (! rc.hasHitThreshold || isPunching))
+         {
+             CRASH_TRACER
+@@ -932,5 +937,6 @@
+                                                             recordedFileLength));
+
+-            if ((takeEnd - takeStart) < 0.1s)
++            // 按复制器的取整方式比较绝对帧，保留不足一块的尾遍。
++            if (tracktion::toSamples (takeEnd, recordedFile.getSampleRate()) <= tracktion::toSamples (takeStart, recordedFile.getSampleRate()))
+                 break;
+
+@@ -973,5 +979,6 @@
+         {
+             afm.releaseFile (recordedFile);
+-            tempFile.moveFileTo (recordedFile.getFile());
++            if (! tempFile.replaceFileIn (recordedFile.getFile()))
++                return false;
+             filesCreated.add (recordedFile.getFile());
+             afm.forceFileUpdate (recordedFile);
+@@ -1201,5 +1208,18 @@
+             for (auto& recordingContext : recordingContexts)
+             {
+-                const TimeRange blockRange (blockStart, TimeDuration::fromSamples (numSamples, recordingContext->sampleRate));
++                // 设备先采集再应用本块的定位。倒数按输入采样累进，避免跳转前的首块混入。
++                auto inputStart = blockStart;
++                if (recordingContext->firstRecCallback)
++                {
++                    auto& sample = recordingContext->pendingInputSample;
++                    if (auto pending = context.getPendingPositionChange())
++                        sample = tracktion::toSamples (*pending, recordingContext->sampleRate);
++                    if (sample)
++                    {
++                        inputStart = TimePosition::fromSamples (*sample, recordingContext->sampleRate);
++                        *sample += numSamples;
++                    }
++                }
++                const TimeRange blockRange (inputStart, TimeDuration::fromSamples (numSamples, recordingContext->sampleRate));
+
+                 recordingContext->muteTargetNow = recordingContext->muteTimes.overlaps (blockRange);
+@@ -1238,4 +1258,5 @@
+
+                         recordingContext->addBlockToRecord (silence.buffer, 0, silence.buffer.getNumSamples());
++                        recordingContext->addBlockToRecord (inputBuffer, 0, numSamples);
+                         recordingContext->adjustSamples = 0;
+                     }
