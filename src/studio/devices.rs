@@ -26,6 +26,8 @@ pub struct TrackInput {
     pub cue_output: Option<u32>,
     #[serde(default)]
     pub cue_db: i32,
+    #[serde(default)]
+    pub cue_pan: i32,
 }
 
 #[repr(u32)]

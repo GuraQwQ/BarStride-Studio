@@ -45,6 +45,7 @@ mod snapshot;
 pub mod tool_contract;
 mod user_sfz;
 pub mod song;
+pub mod video;
 mod vst3;
 pub mod time_map;
 pub mod workbench;

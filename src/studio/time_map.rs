@@ -25,6 +25,7 @@ pub struct TimeQuery {
     video_frame: Option<u64>,
     fps: Option<f64>,
     video_start_tick: Option<u32>,
+    video_time_us: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,9 +72,12 @@ impl TimeMap {
         ensure(input.bar.is_some() || (input.beat.is_none() && input.tick_in_beat.is_none()), "请同时指定小节")?;
         let anchor = input.video_start_tick.unwrap_or(0);
         ensure(anchor <= end && input.fps.is_none_or(|v|(1.0..=240.).contains(&v))
-            && (input.fps.is_some() || input.video_frame.is_none() && input.video_start_tick.is_none()),
+            && (input.fps.is_some() || input.video_frame.is_none() && (input.video_start_tick.is_none() || input.video_time_us.is_some())),
             "视频帧率须为 1–240，视频起点须在时间轴内")?;
-        let seconds = if let Some(frame) = input.video_frame {
+        let seconds = if let Some(us) = input.video_time_us {
+            ensure(input.video_frame.is_none() && input.seconds.is_none(), "视频显示时间戳不能与视频帧或秒数同时使用")?;
+            Some(self.seconds(anchor) + us as f64/1e6)
+        } else if let Some(frame) = input.video_frame {
             ensure(input.seconds.is_none(), "秒数和视频帧只能传一项")?;
             Some(self.seconds(anchor) + frame as f64/input.fps.unwrap())
         } else { input.seconds };
@@ -97,7 +101,7 @@ impl TimeMap {
                 ensure(frame <= self.frame(end, rate), "采样帧超出时间轴")?;
                 self.nearest_tick(i128::from(frame) * self.frame_units(), rate)
             }
-            _ => return Err("请指定 tick、bar、seconds、frame、video_frame 之一".into()),
+            _ => return Err("请指定 tick、bar、seconds、frame、video_frame、video_time_us 之一".into()),
         };
         ensure(tick <= end, "位置超出时间轴")?;
         let bar = self.bar_at(tick);
@@ -291,6 +295,17 @@ mod tests {
         ] {
             assert!(map.query(serde_json::from_value(query)?).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn video_timestamps_follow_the_anchor_across_tempo_changes() -> Result<()> {
+        let map = mixed_map();
+        let query = |v:Value| -> Result<Value> { map.query(serde_json::from_value(v)?) };
+        let elapsed = ((map.seconds(2400) - map.seconds(1199)) * 1e6).round() as u64;
+        assert_eq!(query(json!({"video_start_tick":1199,"video_time_us":elapsed}))?["tick"],2400);
+        assert!(query(json!({"video_time_us":0,"video_frame":0,"fps":30})).is_err());
+        assert!(query(json!({"video_time_us":0,"seconds":0})).is_err());
         Ok(())
     }
 

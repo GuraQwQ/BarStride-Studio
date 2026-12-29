@@ -49,6 +49,8 @@ enum Request {
         #[serde(flatten)]
         query: PluginQuery,
     },
+    VideoIndex {video:PathBuf},
+    MuxVideo {video:PathBuf,audio:PathBuf,path:PathBuf,#[serde(default)] video_start_tick:u32,fingerprint:Option<String>},
     TimeMap {
         #[serde(flatten)]
         input: crate::studio::time_map::TimeQuery,
@@ -265,6 +267,10 @@ fn execute(session: &mut StudioSession, request: Request, compact: bool, target:
         Request::Snapshot => Ok(session.snapshot()),
         Request::Transport => Ok(serde_json::to_value(session.transport())?),
         Request::History => Ok(session.history()),
+        Request::VideoIndex {video}=>super::video::index(&video),
+        Request::MuxVideo {video,audio,path,video_start_tick,fingerprint}=>{
+            super::video::mux(&video,&audio,&path,session.video_offset(video_start_tick,&audio)?,fingerprint.as_deref())
+        }
         Request::TimeMap { input } => session.time_map(input),
         Request::InspectSong { page: None } => Ok(session.inspect_song()),
         Request::InspectSong { page: Some(page) } => session.inspect_song_page(page),

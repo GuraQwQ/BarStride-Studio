@@ -135,7 +135,7 @@ export type PerceptionTask = {
 };
 export type PerceptionState = PerceptionTask & { next_requested?: PerceptionAssist; last_task?: PerceptionTask };
 
-export type TeamPart = {clip: number; first_bar?:number; last_bar?:number; replace?:boolean; allow_pan?:boolean; instruction?:string; depends_on?:number[]; controller?:string; choices?:string[]; role: 'melody' | 'chords' | 'bass' | 'drums' | 'mix' | 'expression' | 'instrument'};
+export type TeamPart = {clip: number; vocals?:{track:number; source:number; labels:string[]; note_offset?:number; boundaries?:number[]}[]; first_bar?:number; last_bar?:number; replace?:boolean; allow_pan?:boolean; instruction?:string; depends_on?:number[]; controller?:string; choices?:string[]; role: 'melody' | 'chords' | 'bass' | 'drums' | 'mix' | 'expression' | 'instrument'};
 type TeamSelection = {connection: string; model: string; thinking?: string};
 export type MergePick = {version:string;task:number;window?:[number,number]};
 type TeamLimits = {review_selection?:TeamSelection;batch_size?:number;render_budget?:number};

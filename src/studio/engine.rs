@@ -43,7 +43,7 @@ type StartInstrumentPreview = unsafe extern "C" fn(Handle, *const u16, *const Tr
 type InstrumentPreviewStatus = unsafe extern "C" fn(Handle) -> InstrumentPreviewState;
 type InstrumentFallback = unsafe extern "C" fn(Handle, u32) -> u32;
 type Play = unsafe extern "C" fn(Handle, u32, f64) -> u32;
-type InputRoutes = unsafe extern "C" fn(Handle, *const [u32; 7], usize, *const u16, u32, u32, u32) -> u32;
+type InputRoutes = unsafe extern "C" fn(Handle, *const [u32; 8], usize, *const u16, u32, u32, u32) -> u32;
 type RecordStart = unsafe extern "C" fn(Handle, u32, f64, u32, *const u16) -> u32;
 type MidiRecordStart = unsafe extern "C" fn(Handle, u32, u32, u32, *const u16, u32) -> u32;
 type SetMetronome = unsafe extern "C" fn(Handle, u32) -> u32;
@@ -514,6 +514,7 @@ pub struct Engine {
     choose_audio: HostText,
     choose_stems_directory: HostText,
     choose_sfz: HostText,
+    choose_video: HostText,
     stretch_wav: StretchWav,
     open_plugin_ui: PluginCommand,
     close_plugin_ui: PluginCommand,
@@ -667,7 +668,7 @@ impl Engine {
             let difference = *library.get(b"ma_set_difference")?;
             let play = *library.get(b"ma_play")?;
             let record_start = *library.get(b"ma_record_start")?;
-            let input_routes = *library.get(b"ma_input_routes_v2")?;
+            let input_routes = *library.get(b"ma_input_routes_v3")?;
             let slot_release = *library.get(b"ma_slot_release")?;
             let record_stop = *library.get(b"ma_finish_recording")?;
             let midi_inputs = *library.get(b"ma_midi_inputs")?;
@@ -697,6 +698,7 @@ impl Engine {
             let choose_midi = *library.get(b"ma_choose_midi")?;
             let choose_audio = *library.get(b"ma_choose_audio")?;
             let choose_stems_directory = *library.get(b"ma_choose_stems_directory")?;
+            let choose_video = *library.get(b"ma_choose_video")?;
             let choose_sfz = *library.get(b"ma_choose_sfz")?;
             let stretch_wav = *library.get(b"ma_render_warped_audio")?;
             let open_plugin_ui = *library.get(b"ma_open_plugin_ui")?;
@@ -784,7 +786,7 @@ impl Engine {
                 reopen,
                 vst3_paths,
                 choose_vst3,
-                choose_wav, choose_midi, choose_audio, choose_stems_directory, choose_sfz, stretch_wav,
+                choose_wav, choose_midi, choose_audio, choose_stems_directory, choose_sfz, choose_video, stretch_wav,
                 open_plugin_ui,
                 close_plugin_ui,
                 plugin_ui_is_open,
@@ -1426,7 +1428,7 @@ impl Engine {
 
     pub(super) fn route_inputs(&self, routes: &[super::devices::TrackInput], start: Option<u32>, count_in: bool, loop_end: u32) -> Result<()> {
         let rows: Vec<_> = routes.iter().map(|r| [r.track, r.channel, r.stereo as u32, r.armed as u32,
-            r.monitor as u32, r.cue_output.unwrap_or(u32::MAX), r.cue_db as u32]).collect();
+            r.monitor as u32, r.cue_output.unwrap_or(u32::MAX), r.cue_db as u32, r.cue_pan as u32]).collect();
         if start.is_some() { std::fs::create_dir_all(&self.asset_folder)?; }
         let folder = wide(&self.asset_folder);
         match unsafe { (self.input_routes)(self.handle.as_ptr(), rows.as_ptr(), rows.len(),
@@ -1748,6 +1750,7 @@ impl Engine {
             "audio" => self.choose_audio,
             "stems" => self.choose_stems_directory,
             "sfz" => self.choose_sfz,
+            "video" => self.choose_video,
             _ => return Err("未知文件选择类型".into()),
         };
         let response = unsafe { choose(self.handle.as_ptr()) };
@@ -1918,9 +1921,9 @@ impl Engine {
     }
 
     pub(super) fn isolate_effect(&mut self, song: &Song, track: u32, slot: u32) -> Result<()> {
-        ensure(slot != 0 && !self.is_isolated_effect(track, slot)
+        ensure((track != 0 || slot != 0) && !self.is_isolated_effect(track, slot)
             && self.skipped_plugins(song).any(|(t, s, _)| (t, s) == (track, slot)),
-            "只能隔离安全模式下未加载的 VST3 效果槽")?;
+            "只能隔离安全模式下未加载的 VST3 插件槽")?;
         match super::render::offline::LiveSlot::start(self, song, track, slot) {
             Ok(worker) => {
                 self.isolated_effects.insert((track, slot), worker);

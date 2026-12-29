@@ -1,5 +1,7 @@
 # Building on Windows x64
 
+Optional video indexing and MP4 export use a local FFmpeg installation. Set `BARSTRIDE_VIDEO_TOOLS` to the absolute folder containing ffprobe.exe and ffmpeg.exe before starting the desktop app or CLI. The tools are not bundled. The [video workflow](cli.md#variable-frame-rate-and-video-export) lists accepted input and output constraints.
+
 The build applies the repository’s Tracktion patches for live MIDI sequence reuse and FourOSC pitch bend sensitivity. Keep the complete `cmake/` directory when building from source. The bend patch depends on the per-channel expression patch. Verify a fresh build and a repeated build when changing either patch.
 
 Use PowerShell 7 from a short checkout path such as `D:\src\BarStride-Studio`. The current build and resource installers require a local volume other than C. Allow several GB for dependencies and intermediate files. Spaces are supported. Very deep paths may exceed Windows tool limits.

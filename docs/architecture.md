@@ -1,5 +1,7 @@
 # Architecture
 
+The team projects each vocal phrase into a dependent audio group. Projection checks the original recording, destination permissions and occupancy again before commit. Reprises store an independent score. Isolated instruments and effects exchange bounded audio and MIDI blocks with a local worker. Optional video indexing and muxing run off the desktop UI thread and share the project tempo map.
+
 The workbench checks merge selections and their dependencies before running a production pass. Preview reports are transient. Pinning protects a stored version across interrupted reviews. Pending changes stay outside the accepted song.
 
 MIDI content edits can share background saves in projects containing audio and plugins. A native editor requires a current playback revision. The engine reuses aligned audio clips and cached MIDI sequences only after verifying the timeline and topology. Full synchronization remains available on a mismatch.

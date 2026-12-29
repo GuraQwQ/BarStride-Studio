@@ -158,7 +158,7 @@
         <summary><i class="indicator"><Icon name="chevron-down" size={12}/></i>{t('声部分工')} · {team.parts.length}</summary>
         <section class="members">
           {#each team.parts as p}
-            <p>{tracks.find(track=>track.clips.some(c=>c.id===p.clip))?.name || '#'+p.clip} · {t(roles[p.role])} · {p.first_bar}–{p.last_bar}　{p.summary ?? ''}</p>
+            <p>{tracks.find(track=>track.clips.some(c=>c.id===p.clip))?.name || '#'+p.clip} · {t(roles[p.role])} · {p.first_bar}–{p.last_bar}　{p.summary ?? ''}{#each p.vocals ?? [] as voice} · {t("人声")} #{voice.track} {voice.labels.join(" ")}{/each}</p>
           {/each}
         </section>
       </details>
@@ -201,12 +201,16 @@
         {@const length=barStart(part.last_bar!+1,timeline)-barStart(part.first_bar!,timeline)}
         <div>
           {#if outdated}<input type="checkbox" aria-label={t('允许重算')+' '+i} value={i} bind:group={refreshSlots}/>{/if}
-          <span><strong>G{part.group} · {team.review?.targets?.includes(i)?'⚑ ':''}{i} · {part.first_bar}–{part.last_bar}</strong> {t(roles[part.role])} #{part.clip} · {part.summary ?? '…'} {part.instrument ?? part.controller ?? ''} {part.points ?? part.notes ?? ''} {part.db == null ? '' : part.db+' dB'}
+          <span><strong>G{part.group} · {team.review?.targets?.includes(i)?'⚑ ':''}{i} · {part.first_bar}–{part.last_bar}</strong> {t(roles[part.role])} #{part.clip} · {part.summary ?? '…'} {#each part.vocals ?? [] as voice} · {t("人声")} #{voice.track} {voice.labels.join(" ")}{/each} {part.instrument ?? part.controller ?? ''} {part.points ?? part.notes ?? ''} {part.db == null ? '' : part.db+' dB'}
             {#if part.allow_pan} · {part.pan == null ? '已授权声像' : '声像'+panLabel(part.pan)}{/if}</span>
           {#if outdated && !part.replace && (part.notes!=null || (team.rework?.status==='running' && !whole(part) && part.role!=='expression'))}
             <label><input type="checkbox" value={i} bind:group={preserve}/>保留插音</label>
           {/if}
           {#if track && !outdated && team.status==='ready'}
+            {#each new Set(part.vocals?.map(v=>v.track)) as vocal}
+              {@const held=team.locked_tracks.includes(vocal)}
+              <button disabled={blocked} aria-pressed={held} onclick={()=>control({op:'team_lock',id:team.id,track:vocal,locked:!held})}>{held?t('解锁声部'):t('锁定声部')} · {t('人声')} #{vocal}</button>
+            {/each}
             <button disabled={blocked} aria-pressed={locked} onclick={()=>control({op:'team_lock',id:team.id,track:track.id,locked:!locked})}>{locked?t('解锁声部'):t('锁定声部')} · {track.name || '#'+track.id}</button>
             {#if !locked && part.notes!=null}
               <button disabled={blocked} aria-pressed={localSlot===i} onclick={()=>editWindow(i,part)}>局部返工</button>

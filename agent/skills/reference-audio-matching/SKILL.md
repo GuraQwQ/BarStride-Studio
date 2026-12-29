@@ -7,6 +7,8 @@ description: 音 MAD 与鬼畜切字、原声调音、音分与共振峰、滑�
 
 ## 原声切片与调音
 
+连续录音先核对人声来源、授权范围、语言和实际字音数。按音节拆词，明确字头时传源文件绝对帧。在 search_audio 顶层把 fit_notes 设为 true 可缩短无法拉到谱长的字。逐个检查返回的 issue、review_boundary、shortened 与实际 length。过密、气声或咬字不清时先分句再查，按原顺序将可用 operations 送入候选，试听辅音、音尾和伴奏抢位。缺字不补造歌词，不把测量结果当成人耳听辨。
+
 需要保留原声时，先读工程中的音频轨与片段。用 `search_audio` 指定 clips、target_pitch、target_seconds，记录素材的 sha256 和绝对源帧边界。单段可以加 contour=true，最多 30 秒，读 region.root 和每 10 ms 的曲线。无稳定基频的擦音和气声保留为原声，不伪造音高。首尾检查是否误切辅音。整理短字、停顿和重复的关系，避免声音从头铺到尾。
 
 用 `propose_audio_plan` 的 place 复用原素材，按 source 的 clip、sha256、from_frame、to_frame，指定目标 start 和 length（工程 tick）。按次序安放，interval 和 repeat 可实现等距连打。要留下静音间隔时使 length 小于 interval。需要改原片段用 edit，保持节拍或时长。保留人声时带上 `tuning.preserve_formants=true`。校音须同时用检索的 semitones 与 tuning.cents。没有检索建议才按（目标 MIDI − 实测 MIDI）×100 得到总音分，再拆成整数半音和余下的音分。tuning 整组替换，保留用户未要求修改的曲线及倒放设置。滑音和颤音用 tuning.curve 的 [绝对源帧,相对音分] 转折点，合计 ±2400 音分以内。优先用少量转折点，避免逐帧复制。需要倒放用 tuning.reverse。短切加小于切片长度的数毫秒首尾淡化。

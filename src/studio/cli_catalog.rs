@@ -104,7 +104,7 @@ fn access(command: &str) -> &'static str {
         | "dispatch.resume_agent"
         | "dispatch.cancel_agent" => "agent",
         name if name.starts_with("agent_control.") => "agent",
-        "export_midi"
+        "mux_video" | "export_midi"
         | "render_source"
         | "render_excerpt"
         | "compare_render"
@@ -266,7 +266,7 @@ fn contract(name: &str, access: &str) -> Value {
         "propose_music_script" => vec!["candidate_version","preview_only","change_set_id","groups"],
         "music_script_history" => vec!["scripts"],
         "cancel_music_script" => vec!["cancelled"],
-        "list_personal_presets" => vec!["total","presets","pending","next_offset","candidate_version"],
+        "list_personal_presets" => vec!["total","presets","recommended_id","pending","next_offset","candidate_version"],
         "propose_personal_preset" => vec!["pending","requires_user_confirmation","replaces"],
         "preview_personal_preset" => vec!["path"],
         "review_personal_preset" => vec!["preset_id","approved"],
@@ -279,6 +279,8 @@ fn contract(name: &str, access: &str) -> Value {
         "match_timbre" => vec!["phrase","render_budget","coverage","matches","personal","optimization","cache_hits","skipped","context_id"],
         "compare_transcription" => vec!["summary","voices","bars","repair_windows","local_recheck","reference_reused","render_budget","retest","context_id"],
         "analyze_transcription" => vec!["source","algorithm","context_id"],
+        "video_index" => vec!["file","bytes","frames","timestamps_us","fingerprint"],
+        "mux_video" => vec!["path","bytes","audio_offset_seconds","video_codec","audio_codec"],
         "measure_render" => vec!["delivery","comparison","stem_balance","mono_power_ratio","stereo_correlation","active_400ms_lufs","algorithm","sample_rate","channels","frames","integrated_lufs",
             "true_peak_dbtp","peak_dbfs","rms_dbfs","clipped_samples","full_scale_samples"],
         "submit_blind_review" => vec!["judgment", "judgment_status", "mapping", "source"],

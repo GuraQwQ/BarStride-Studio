@@ -155,7 +155,7 @@
     }catch(cause){error=String(cause);}
     finally{checkingSlots=false;}
   }
-  const selectedSlots=$derived(snapshot?.skippedPlugins.filter(p=>p.slot!==0 && isolatedSlots.includes(slotKey(p))) ?? []);
+  const selectedSlots=$derived(snapshot?.skippedPlugins.filter(p=>isolatedSlots.includes(slotKey(p))) ?? []);
   function probeSelected() {
     if(!snapshot || selectedSlots.length<2 || selectedSlots.length>4) return;
     const revision=snapshot.project.revision;
@@ -2002,7 +2002,7 @@
   <dialog id="safe-plugins" class="studio-dialog" aria-label="恢复插件">
     <DialogClose/>
     <h2>安全模式 · 已跳过的 VST3</h2>
-    <p>普通恢复在宿主内加载插件。隔离恢复只对本次会话有效，适用于无侧链及参数自动化的立体声效果器。</p>
+    <p>普通恢复在宿主内加载插件。隔离恢复只对本次会话有效，适用于无侧链及参数自动化的立体声效果器与 MIDI 乐器。断开时效果器回退干声，乐器静音。</p>
     {#each snapshot?.isolatedSlots ?? [] as plugin}
       {@const report=liveSlots.find(p=>p.track===plugin.track && p.slot===plugin.slot) ?? snapshot?.pluginInfo.find(p=>p.track===plugin.track && p.slot===plugin.slot)?.isolation}
       <p>#{plugin.track} · {plugin.slot} · {report?.status ?? '—'}
@@ -2015,19 +2015,19 @@
       <p>上次插件加载中断。可逐槽确认恢复，或排除故障后再允许下次启动尝试全部插件。</p>
       <button disabled={busy || recording} onclick={()=>void act({kind:'retry_plugin_startup'})}>下次重开尝试正常加载</button>
     {/if}
-    {#if (snapshot?.skippedPlugins.filter(p=>p.slot!==0).length ?? 0)>1}
+    {#if (snapshot?.skippedPlugins.length ?? 0)>1}
       <button disabled={busy || recording || snapshot?.probe?.state==='running' || selectedSlots.length<2 || selectedSlots.length>4}
-        onclick={probeSelected}>{t('连续隔离所选效果')} · {selectedSlots.length} / 4</button>
+        onclick={probeSelected}>{t('连续隔离所选插件')} · {selectedSlots.length} / 4</button>
     {/if}
     {#each snapshot?.skippedPlugins ?? [] as plugin}
       {@const probeId=snapshot?.probe?.probe_id}
       {@const slotState=snapshot?.probe?.isolations?.find(p=>p.track===plugin.track && p.slot===plugin.slot)}
-      {#if plugin.slot!==0 && (snapshot?.skippedPlugins.length??0)>1}
+      {#if (snapshot?.skippedPlugins.length??0)>1}
         <label><input type="checkbox" bind:group={isolatedSlots} value={slotKey(plugin)} disabled={busy || snapshot?.probe?.state==='running'}/>
           {t('授权虚拟诊断')} · #{plugin.track} / {plugin.slot} · {plugin.path}</label>
       {/if}
       {#if slotState}
-        <p>#{plugin.track} / {plugin.slot} · {slotState.status} · {t('处理块')} {slotState.processed} · {t('累计干声回退')} {slotState.dry_frames}
+        <p>#{plugin.track} / {plugin.slot} · {slotState.status} · {t('处理块')} {slotState.processed} · {t('累计干声回退')} {slotState.dry_frames}{#if slotState.midi_lost} · {t('丢失 MIDI')} {slotState.midi_lost}{/if}
           · {t('最长干声段')} {slotState.longest_dry ?? 0} · {t('湿声重入')} {slotState.wet_returns ?? 0}
           {#if slotState.dry_ratio!=null} · {t('干声占比')} {(slotState.dry_ratio*100).toFixed(3)}%{/if}
           · {t('回湿淡化帧')} {slotState.fade_frames??0}
@@ -2060,18 +2060,18 @@
       {/if}
       <p><button disabled={busy || recording || snapshot?.probe?.state==='running'}
         onclick={() => snapshot && void act({kind:'probe_playback',start:0,audible:true,bridge:true,authorize:{...plugin,revision:snapshot.project.revision}})}>仅本次隔离试听</button>
-      {#if plugin.slot!==0}
         <button disabled={busy || recording || snapshot?.probe?.state==='running'}
           onclick={() => snapshot && void act({kind:'probe_playback',start:0,isolate:true,authorize:{...plugin,revision:snapshot.project.revision}})}>单槽隔离诊断</button>
         {#if snapshot?.probe?.state==='running' && snapshot.probe.bridge && slotState && ['exited','stalled','latency_exceeded','restart_failed'].includes(slotState.status) && (slotState.restarts??0)===(slotState.restart_ack??0)}
-          <button disabled={busy || recording} onclick={()=>snapshot && probeId && slotState?.restart_ack!=null && void act({kind:'restart_probe_slot',probe_id:probeId,generation:slotState.restart_ack,authorize:{...plugin,revision:snapshot.project.revision}})}>只重启故障效果</button>
+          <button disabled={busy || recording} onclick={()=>snapshot && probeId && slotState?.restart_ack!=null && void act({kind:'restart_probe_slot',probe_id:probeId,generation:slotState.restart_ack,authorize:{...plugin,revision:snapshot.project.revision}})}>只重启故障插件</button>
         {:else}
           <button disabled={busy || recording || snapshot?.probe?.state==='running'} onclick={()=>snapshot && void act({kind:'probe_playback',start:0,isolate:true,bridge:true,authorize:{...plugin,revision:snapshot.project.revision}})}>持续单槽诊断</button>
         {/if}
+      {#if plugin.slot!==0}
         <button disabled={busy || recording || snapshot?.probe?.state==='running'}
           onclick={() => snapshot && void act({kind:'probe_playback',start:0,audible:true,bridge:true,bypass:{...plugin,revision:snapshot.project.revision}})}>仅本次旁通此效果</button>
       {/if}
-      {#if plugin.slot!==0}<button disabled={busy || recording || transport.playing} onclick={()=>void act({kind:'restore_plugin',track:plugin.track,slot:plugin.slot,isolate:true})}>隔离恢复</button>{/if}
+      <button disabled={busy || recording || transport.playing} onclick={()=>void act({kind:'restore_plugin',track:plugin.track,slot:plugin.slot,isolate:true})}>隔离恢复</button>
       <button disabled={busy || recording || transport.playing} onclick={() => void act({kind:'restore_plugin', track:plugin.track, slot:plugin.slot})}>恢复轨道 #{plugin.track} · 槽 #{plugin.slot}</button> {plugin.path}</p>
     {:else}<p>本工程没有跳过的插件。</p>{/each}
     {#if snapshot?.probe?.state==='running' && (snapshot.probe.audible || snapshot.probe.bridge)}

@@ -1,5 +1,7 @@
 # Instruments and resource packs
 
+Personal presets share verified samples by content across projects. Each destination project keeps its own portable copy. Repeated audio imports reuse an identical managed WAV in the same project after its bytes have been checked. In `list_personal_presets`, pass a MIDI clip as `phrase` and inspect `recommended_id`, missing pads and gaps before proposing an instrument. Drum coverage follows the mapped keys and velocity layers.
+
 A blank project has no preselected ensemble. Use an acoustic, synth-pop, band, cinematic or lo-fi template in an empty arrangement. To choose a default for new MIDI tracks on this computer, expand the instrument browser or select an approved personal preset. An unset preference uses the basic synth. Templates and existing tracks keep their own sounds.
 
 Select a sound as A, then select B and compare the same score. Choose matched loudness in candidate review. Switching an instrument may replace its parameters and automation. Check the proposed changes and confirm one version. The other version stays out of the project.

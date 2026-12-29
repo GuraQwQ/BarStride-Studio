@@ -13,6 +13,10 @@
   let armed = $state(true);
   let cue = $state(0);
   let cueDb = $state(0);
+  let cuePan = $state(0);
+  const cueOutput = $derived(monitor !== 'off' && cue ? cue : null);
+  const invalidCue = $derived(cueOutput !== null && (!Number.isFinite(cueDb) || cueDb < -96 || cueDb > 6
+    || !Number.isInteger(cuePan) || Math.abs(cuePan) > 100));
   const outs=$derived(snapshot.audioDevices?.active?.output_channels ?? []);
   const pairs=$derived(Array.from({length:Math.max(0,Math.floor(outs.length/2)-1)},(_,i)=>2+i*2));
   const inputs = $derived(snapshot.trackInputs);
@@ -27,6 +31,7 @@
       armed = route?.armed ?? true;
       cue=route?.cue_output ?? 0;
       cueDb=(route?.cue_db ?? 0)/10;
+      cuePan=route?.cue_pan ?? 0;
     });
   });
   const armedCount = $derived(inputs.filter(r=>r.armed).length);
@@ -69,7 +74,8 @@
   }
   function apply(remove=false) {
     const plan = inputs.filter(r=>r.track!==track);
-    if (!remove) plan.push({track, channel:channel-1, stereo, armed, monitor, cue_output:cue||null,cue_db:Math.round(cueDb*10)});
+    if (!remove) plan.push({track, channel:channel-1, stereo, armed, monitor, cue_output:cueOutput,
+      cue_db:cueOutput ? Math.round(cueDb*10) : 0, cue_pan:cueOutput ? cuePan : 0});
     void onAct({kind:'set_track_inputs', inputs:plan});
   }
   function capture(looping:boolean) {
@@ -92,9 +98,10 @@
         {#each pairs as out}<option value={out}>独立返听 · {outs[out]+1} + {outs[out+1]+1}</option>{/each}
       </select></label>
       {#if cue}<label>返听增益 dB<input type="number" step="0.1" min="-96" max="6" bind:value={cueDb}/></label>
+        <label>返听声像<input type="number" step="1" min="-100" max="100" bind:value={cuePan}/></label>
       {:else if !pairs.length}<small>在音频设置中启用至少两对输出，可独立监听输入。</small>{/if}
     {/if}
-    <button disabled={!Number.isInteger(channel)||channel<1||channel>64||!Number.isFinite(cueDb)||cueDb< -96||cueDb>6||(stereo&&channel%2===0)} onclick={()=>apply()}>应用到当前轨</button>
+    <button disabled={!Number.isInteger(channel)||channel<1||channel>64||invalidCue||(stereo&&channel%2===0)} onclick={()=>apply()}>应用到当前轨</button>
     {#if route}<button onclick={()=>apply(true)}>断开当前轨</button>{/if}
     {#if inputs.length}<button onclick={()=>void onAct({kind:'set_track_inputs',inputs:[]})}>全部断开</button>{/if}
     <small>按设备设置中已启用通道的顺序编号。耳机监听可避免扬声器回授。切换设备前请断开录音路由。</small>

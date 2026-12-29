@@ -347,10 +347,15 @@ impl Sound {
                 length: BAR,
             })?
             .ok_or("无法试奏")?;
+        let profile=instrument::track_profile(&song.tracks[0]);
+        let drum_keys=profile.and_then(|p|p.drum_map).map(|map|map.iter()
+            .filter_map(|&(key,_)|(range[0]..=range[1]).contains(&key).then_some(key))
+            .collect::<Vec<_>>());
+        ensure(drum_keys.as_ref().is_none_or(|keys|!keys.is_empty()),"所选音域没有可用鼓键")?;
         for (i, velocity) in [80, 96, 110, 90].into_iter().enumerate() {
-            let target = 60u8
-                .saturating_add([0, 7, 12, 4][i])
-                .clamp(range[0], range[1]);
+            let target = drum_keys.as_ref().map_or_else(
+                ||60u8.saturating_add([0, 7, 12, 4][i]).clamp(range[0],range[1]),
+                |keys|keys[i%keys.len()]);
             let (pitch, velocity) = self
                 .pads
                 .iter()
@@ -518,8 +523,9 @@ pub(super) fn search(wb: &Workbench, q: Search) -> Result<Value> {
     }
     let mut verified = BTreeMap::new();
     let covers = |item: &Preset,unavailable:&[&u8],pitch:u8,velocity:u8| if item.sound.pads.is_empty() {
-            instrument::PROFILES.iter().find(|p|p.id==item.sound.profile).and_then(|p|p.playable_range)
-                .is_none_or(|[lo,hi]|(lo..=hi).contains(&pitch))
+            instrument::PROFILES.iter().find(|p|p.id==item.sound.profile).is_some_and(|p|
+                p.drum_map.map_or_else(||p.playable_range.is_none_or(|[lo,hi]|(lo..=hi).contains(&pitch)),
+                    |map|map.iter().any(|(key,_)|*key==pitch)))
         } else {item.sound.pads.iter().any(|(key,pad)|{
             if unavailable.contains(&key){return false;}
             let key=*key;
@@ -529,7 +535,9 @@ pub(super) fn search(wb: &Workbench, q: Search) -> Result<Value> {
         })};
     let coverage = |item: &Preset,unavailable:&[&u8]| pitches.iter().filter(|&(&(p,v),_)|covers(item,unavailable,p,v))
         .map(|(_,n)|*n).sum::<usize>();
-    if count>0 { items.sort_by_cached_key(|item| std::cmp::Reverse(coverage(item,&[]))); }
+    let outside = |x:&Preset| pitches.iter().filter(|&(&(p,_),_)|!(x.range[0]..=x.range[1]).contains(&p))
+        .map(|(_,n)|*n).sum::<usize>();
+    if count>0 { items.sort_by_cached_key(|item| (std::cmp::Reverse(coverage(item,&[])),outside(item))); }
     let start = q.offset.unwrap_or(0);
     let size = q.limit.unwrap_or(16);
     ensure(
@@ -548,8 +556,8 @@ pub(super) fn search(wb: &Workbench, q: Search) -> Result<Value> {
             v
         })
         .collect();
-    Ok(
-        json!({"total":items.len(),"presets":items.iter().skip(start).take(size).map(|x|{
+    let mut recommended = None;
+    let presets = items.iter().skip(start).take(size).map(|x|{
             let mut row=x.summary(target.as_ref());
             if let Some(clip)=q.phrase {
                 let unavailable:Vec<_>=x.sound.pads.keys().filter(|key|{
@@ -561,13 +569,19 @@ pub(super) fn search(wb: &Workbench, q: Search) -> Result<Value> {
                 let gaps:Vec<_>=pitches.iter().filter(|&(&(p,v),_)|!covers(x,&unavailable,p,v)).take(16)
                     .map(|(&(p,v),n)|json!({"pitch":p,"velocity":v,"notes":n,
                         "reason":if covers(x,&[],p,v){"missing_sample"}else{"unmapped"}})).collect();
-                let outside:usize=pitches.iter().filter(|&(&(p,_),_)|!(x.range[0]..=x.range[1]).contains(&p)).map(|(_,n)|*n).sum();
+                let outside=outside(x);
+                let changed=x.sound.pack.is_some() && version(x.sound.pack.as_deref()).ok().as_ref()!=Some(&x.sound.version);
+                if recommended.is_none() && outside==0 && !changed && unavailable.is_empty() && coverage(x,&[])==count
+                    && instrument::PROFILES.iter().find(|p|p.id==x.sound.profile).is_some_and(|p|instrument::samples_ready(&wb.engine,p)) {
+                    recommended=Some(&x.id);
+                }
                 row["phrase"]=json!({"clip":clip,"notes":count,"outside_preferred_range":outside,"gaps":gaps,"covered":coverage(x,&[]),"playable_with_present_pads":coverage(x,&unavailable),"unavailable_pads":unavailable,
-                    "pack_changed":x.sound.pack.is_some() && version(x.sound.pack.as_deref()).ok().as_ref()!=Some(&x.sound.version)});
+                    "pack_changed":changed});
             }
             row
-        }).collect::<Vec<_>>(),
- "pending":pending,"next_offset":start.checked_add(size).filter(|&n|n<items.len())}),
+        }).collect::<Vec<_>>();
+    Ok(
+        json!({"total":items.len(),"presets":presets,"recommended_id":recommended,"pending":pending,"next_offset":start.checked_add(size).filter(|&n|n<items.len())}),
     )
 }
 pub(super) fn propose(wb: &Workbench, song: &Song, q: Proposal) -> Result<Value> {

@@ -1896,7 +1896,7 @@ impl Workbench {
             ensure(r.channel < 64 && (!r.stereo || r.channel % 2 == 0),
                 "输入索引范围 0–63，立体声从第 1、3、5 等输入开始")?;
             ensure(r.cue_output.is_none_or(|out| (2..=62).contains(&out) && out%2==0)
-                && (-960..=60).contains(&r.cue_db), "独立返听请选主输出以外的立体声对，增益为 -96 至 +6 dB")?;
+                && (-960..=60).contains(&r.cue_db) && (-100..=100).contains(&r.cue_pan), "独立返听请选主输出以外的立体声对，增益为 -96 至 +6 dB，声像为 -100 至 100")?;
         }
         self.stop(None)?;
         if !routes.is_empty() && self.playback_revision != Some(self.project.revision) { self.sync_committed()?; }
@@ -2841,7 +2841,13 @@ impl Workbench {
             let decoded = super::reference_audio::decode_to_wav(path, staged.as_file_mut(), max_seconds)?;
             (decoded.sample_rate, decoded.frames, decoded.source_bpm)
         };
-        let asset = staged.path().with_extension("wav");
+        let digest = super::project_assets::file_digest(staged.path())?;
+        let reused = pending.assets.iter().filter(|item| item.path().starts_with("import-")
+            && item.audio_hash(item.path()) == Some(digest.0.as_str()))
+            .map(|item| folder.join(item.path()))
+            .find(|path| path.parent() == Some(folder.as_path())
+                && super::project_assets::file_digest(path).is_ok_and(|actual| actual == digest));
+        let asset = reused.clone().unwrap_or_else(|| staged.path().with_extension("wav"));
         let clip = AudioClip {
             id: 0, start, file: asset.file_name().and_then(|name| name.to_str()).ok_or("无法建立工程素材路径")?.into(),
             sample_rate, source_frames: frames, offset: 0, frames, start_remainder: 0,
@@ -2850,10 +2856,12 @@ impl Workbench {
         };
         ensure(clip.length(&timing) <= u64::from(end - start), "音频放不进剩余时间轴，请调整起点或换较短的文件")?;
         let created = pending.apply(Change::AddAudioClip { track, clip })?.ok_or("没有创建音频片段")?;
-        staged.as_file().sync_all()?;
-        drop(staged.persist_noclobber(&asset)?);
+        if reused.is_none() {
+            staged.as_file().sync_all()?;
+            drop(staged.persist_noclobber(&asset)?);
+        }
         if let Err(error) = self.commit(pending, History::New("导入参考音频".into()), false) {
-            let _ = std::fs::remove_file(&asset);
+            if reused.is_none() { let _ = std::fs::remove_file(&asset); }
             return Err(error);
         }
         Ok(created)
@@ -3456,7 +3464,8 @@ mod recording_tests {
         wb.count_in=false;
         let a=wb.dispatch(Command::Edit(Change::AddAudioTrack))?.unwrap();
         let b=wb.dispatch(Command::Edit(Change::AddAudioTrack))?.unwrap();
-        let mic=TrackInput{track:a,channel:0,armed:true,monitor:Monitor::In,cue_output:Some(2),..Default::default()};
+        let mic=TrackInput{track:a,channel:0,armed:true,monitor:Monitor::In,cue_output:Some(2),cue_pan:-50,..Default::default()};
+        assert!(wb.set_inputs(vec![TrackInput{cue_pan:101,..mic.clone()}]).is_err());
         wb.set_inputs(vec![mic, TrackInput{track:b,channel:0,stereo:true,armed:true,..Default::default()}])?;
         wb.record_armed(0,None,false)?;
         let mut peaks=[0.0f32;4];
@@ -3467,7 +3476,7 @@ mod recording_tests {
             for (peak,rms) in peaks.iter_mut().zip(wb.engine.test_cue_block()){ *peak=peak.max(rms); }
         }
         wb.stop_recording()?;
-        assert!(peaks[0]<0.001 && peaks[1]<0.001 && peaks[2]>0.01 && peaks[3]>0.01,"主输出和直监听未分开 {peaks:?}");
+        assert!(peaks[0]<0.001 && peaks[1]<0.001 && peaks[2]>peaks[3] && peaks[3]>0.001,"主输出和直监听未分开 {peaks:?}");
         let mut frames=vec![];
         for track in &wb.project.tracks{
             let c=&track.audio_clips[0];

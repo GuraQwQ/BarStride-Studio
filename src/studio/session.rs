@@ -777,6 +777,16 @@ impl StudioSession {
         Ok(context)
     }
 
+    pub fn video_offset(&self, tick:u32, audio:&Path) -> Result<f64> {
+        let time = self.workbench.project.timing();
+        ensure(tick<=time.end_tick(),"请选择工程内的视频起点")?;
+        super::video::local(audio)?;
+        let (rate,frames) = self.workbench.engine.read_wav(audio)?;
+        let seconds=time.seconds(tick);
+        ensure(seconds < frames as f64/f64::from(rate),"视频起点超出总混时长")?;
+        Ok(seconds)
+    }
+
     pub fn time_map(&self, input: super::time_map::TimeQuery) -> Result<Value> {
         self.workbench.project.timing().query(input)
     }
@@ -1417,7 +1427,6 @@ impl StudioSession {
             let uid = uid.ok_or("旧版插件缺少类标识，请在普通模式完成迁移")?;
             let isolated=workbench.engine.is_isolated_effect(track,slot);
             ensure(workbench.transport().playing==0 && workbench.recording.is_none() && !workbench.recording_pending(),"请先停播、停录并完成录音保存")?;
-            ensure(!isolate || slot!=0,"仅支持隔离效果器")?;
             ensure(isolated || workbench.engine.skipped_plugins(&workbench.project).any(|(t,s,_)| (t,s)==(track,slot)), "插件已恢复")?;
             let identity = (path.to_owned(),uid.to_owned());
             self.persist_windows()?;

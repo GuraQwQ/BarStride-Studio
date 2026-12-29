@@ -657,6 +657,8 @@
     border-color: var(--line-soft);
   }
   .channel-add-slot button:hover:enabled { color: var(--brand-text); border-color: var(--selection-line); background: var(--selection); }
+  /* 第一条通道始终参与主推子对齐。其余通道固定宽度，离屏时交给浏览器跳过绘制。 */
+  .channel:not(:first-child) { content-visibility:auto; }
   .channel {
     scroll-snap-align:start;
     position: relative;

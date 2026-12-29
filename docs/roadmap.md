@@ -22,4 +22,4 @@ The development build supports interrupted recording recovery, track folders, ba
 
 ## Source build after Alpha 4
 
-The development branch includes editable pitch curves, sample rotation, vocal cue sharing, slice sequencing, a dynamic EQ and session video reference. Current validation covers monophonic samples, simulated recording routes and selected stereo effects. Further work includes connected speech alignment, longer listening comparisons, physical loopback and instrument isolation.
+The development branch includes editable pitch curves, sample rotation, vocal cue sharing, slice sequencing, a dynamic EQ and session video reference. The team can align syllables from a continuous recording and rework a short passage without rebinding later lyrics. Current checks cover a 128-bar production, simulated cue routing and selected stereo VST3 instruments and effects. Open work includes human singing references, longer blind listening comparisons, physical loopback and a wider plugin matrix.

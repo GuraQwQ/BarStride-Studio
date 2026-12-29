@@ -32,6 +32,8 @@ Press **Ctrl+,** and choose **English** in the first language menu. Select **Res
 
 ## From composition to delivery
 
+In the source build, reuse reviewed phrases, align recorded syllables to a guide and rework a passage in a staged candidate. [See the CLI workflow](docs/cli.md#lead-sheets-continuous-vocals-and-local-review) for vocal production and optional local video delivery.
+
 | Workflow | What you can do |
 | --- | --- |
 | Compose | Arrange sections and reusable MIDI patterns across tempo and meter changes. Edit notes, velocities and controller curves. |
@@ -49,7 +51,7 @@ Check how instruments trade phrases and where the melody leaves space. You can a
 
 Try two arrangements from the same reviewed version. Pin a take, collect phrases from several tasks and choose which expression and mix settings to keep. Check conflicts, dependent tasks and remaining budgets before merging. Audition the result before approving it. See the [production guide](docs/agent.md).
 
-Use a [production team](docs/agent.md) for up to 128 bars and 16 tracks. Write in batches, edit by hand, arrange the existing score and add instrument, expression and mix passes. Review the versions and hand off a mix and stems for approval.
+Use a [production team](docs/agent.md) for up to 128 bars and 16 MIDI tracks plus separate vocal destinations. Write in batches, edit by hand, arrange the existing score and add instrument, expression and mix passes. Review the versions and hand off a mix and stems for approval.
 
 ![Agent workspace with the Night Keys overview, a restore link, a scoped composer and a one-line example below it.](docs/screenshots/agent-en.png)
 

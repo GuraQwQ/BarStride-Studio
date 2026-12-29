@@ -1,8 +1,10 @@
 # Making music with the Agent
 
+A team can reuse a reviewed phrase in a later section, then align existing recordings to its guide notes. The [CLI workflow](cli.md#lead-sheets-continuous-vocals-and-local-review) describes syllable labels, target protection and local rework. Reviewers receive timing flags and score summaries. Direct model listening still requires an enabled audio provider. A request to rework a phrase is a proposal. Compare both versions at matched loudness before accepting.
+
 ## Production team
 
-Open **Production team** in a production chat. Choose 1–128 bars, write a shared brief and assign melody, chords, bass, drums, instruments, MIDI expression or mix to existing MIDI clips on up to 16 tracks. Up to two workers run together. The panel shows the number of tasks and the project's proposal group limit before you start.
+Open **Production team** in a production chat. Choose 1–128 bars, write a shared brief and assign melody, chords, bass, drums, instruments, MIDI expression or mix to existing MIDI clips on up to 16 tracks plus separate vocal destinations. Up to two workers run together. The panel shows the number of tasks and the project's proposal group limit before you start.
 
 The workbench divides parts by density and shares compact bar-level harmony, rhythmic accents, bass, motifs and dynamics across authorized dependencies. Writers can leave a short musical handoff with the phrase location and where they intend to make room. The next member checks it against the actual notes. Explicit tasks retain their ranges. Choose **Choose ranges and dependencies** to work on separate clips on the same track or to set an explicit order. A writing assignment spans at most 16 bars. Note windows on a track must be disjoint. Expression tasks can share a note window and must use distinct controllers there. **Allow local rewriting** authorizes replacing existing notes in that window. A note crossing a boundary must be resolved first. Mixing changes the whole track’s static level by 1–6 dB. Enable pan changes explicitly to move up to 25 points, alone or with a gain change. A frozen, locked or volume-automated mix target is unavailable.
 

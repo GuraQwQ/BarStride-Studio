@@ -80,6 +80,8 @@ pub struct CandidateGroup {
     pub(super) batch_cost: Option<[usize;2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) write_scope: Option<WriteScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) vocal_target: Option<(u32, Range<u32>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) calibration_windows: Vec<Range<u32>>,
     pub id: u32,
@@ -366,7 +368,7 @@ impl CandidateGroup {
 
     pub(super) fn humming(song: &Song, target: Option<u32>, start: u32, length: u32, notes: Vec<Note>) -> Self {
         Self {
-            batch_cost: None, write_scope: None, calibration_windows: vec![],
+            batch_cost: None, write_scope: None, vocal_target: None, calibration_windows: vec![],
             id: 1, title: "哼唱旋律".into(), rationale: "根据麦克风音高和原始节奏生成".into(), enabled: true,
             depends_on: Vec::new(), clip: 0, track: target.unwrap_or(0),
             edits: notes.into_iter().map(|after| CandidateEdit { before: None, after, deleted: false }).collect(),
@@ -391,7 +393,7 @@ impl CandidateGroup {
             _ => 0,
         };
         Self {
-            batch_cost: None, write_scope: None, calibration_windows: vec![],
+            batch_cost: None, write_scope: None, vocal_target: None, calibration_windows: vec![],
             id: 0,
             title: String::new(),
             rationale: String::new(),
@@ -877,7 +879,7 @@ impl ClipContext {
 
     pub(super) fn group(&self, scope: Range<u32>, edits: Vec<CandidateEdit>) -> CandidateGroup {
         CandidateGroup {
-            batch_cost: None, write_scope: None, calibration_windows: vec![],
+            batch_cost: None, write_scope: None, vocal_target: None, calibration_windows: vec![],
             id: 0,
             title: "编辑 MIDI 音符".into(),
             rationale: String::new(),
@@ -1066,7 +1068,7 @@ impl Workbench {
             }
             pending.validate()?;
             CandidateGroup {
-                batch_cost: None, write_scope: None, calibration_windows: vec![],
+                batch_cost: None, write_scope: None, vocal_target: None, calibration_windows: vec![],
                 id,
                 title: String::new(),
                 rationale: String::new(),
@@ -1289,6 +1291,15 @@ impl Workbench {
     }
 
     fn group_matches(&self, song: &Song, group: &CandidateGroup) -> bool {
+        // 只检查正式工程的占位，候选中较早放置的同轨字音不属于人工插改。
+        if let Some((id, range))=&group.vocal_target {
+            let Some(track)=self.project.tracks.iter().find(|t| t.id==*id) else {return false};
+            if track.kind!=super::song::TrackKind::Audio || track.frozen.is_some()
+                || track.audio_clips.iter().any(|c|self.project.clip_agent_locked(c.id)
+                    || (c.start<range.end && u64::from(c.start)+c.length(&self.project.timing())>u64::from(range.start))) {
+                return false;
+            }
+        }
         if group.tone.is_none() && song.timing_points != group.timing_points {
             return false;
         }
@@ -1371,7 +1382,7 @@ impl Workbench {
             Some(GroupDependency::Project(before)) => group
                 .changes
                 .iter()
-                .all(|change| project_dependency(before, song, change)),
+                .all(|change| project_dependency(before, song, change,group.vocal_target.as_ref().map(|(id,_)|*id))),
             None => {
                 (song.time_sig_num, song.time_sig_den) == group.timing
                     && song.clip(group.clip).is_some_and(|(track, clip)| {
@@ -1687,7 +1698,7 @@ fn bus_inputs(song: &Song, bus: u32) -> impl Iterator<Item = (u32, bool, Option<
     })
 }
 
-fn project_dependency(before: &Song, current: &Song, change: &Change) -> bool {
+fn project_dependency(before: &Song, current: &Song, change: &Change, vocal:Option<u32>) -> bool {
     let audio = |id| before.audio_clip(id).is_some_and(|(t,c)| {
         current.audio_clip(id).is_some_and(|(now,clip)| {
             if now.id!=t.id || now.frozen.is_some() {return false;}
@@ -1744,11 +1755,12 @@ fn project_dependency(before: &Song, current: &Song, change: &Change) -> bool {
         }
         Change::Batch { changes } => changes
             .iter()
-            .all(|change| project_dependency(before, current, change)),
+            .all(|change| project_dependency(before, current, change,vocal)),
         Change::AddTrack | Change::AddBus | Change::AddAudioTrack => {
             before.next_id == current.next_id
         }
-        Change::AddAudioClip { track:id, clip:c } => before.next_id==current.next_id && audio(c.id)
+        // 协作人声只从既有源复制到已验证的目标轨，不按预先分配的片段号引用新字音。
+        Change::AddAudioClip { track:id, clip:c } => (before.next_id==current.next_id || vocal==Some(*id)) && audio(c.id)
             && before.audio_clip(c.id).is_some_and(|(_,s)|s.file==c.file && c.offset>=s.offset && c.offset.checked_add(c.frames).is_some_and(|end|end<=s.offset+s.frames))
             && current.tracks.iter().find(|t| t.id==*id).is_none_or(|t|t.kind==super::song::TrackKind::Audio && t.frozen.is_none()),
         Change::SplitAudioClip {clip,..} => before.next_id==current.next_id && audio(*clip),
@@ -1882,13 +1894,13 @@ fn bs_18_track_dependencies_keep_boundaries_and_clip_edits_keep_notes() -> Resul
     let base = project_base(&song, std::slice::from_ref(&mix));
     assert!(base.patterns[0].notes.is_empty());
     assert_eq!(base.patterns[0].length, 3840);
-    assert!(project_dependency(&base, &song, &mix));
+    assert!(project_dependency(&base, &song, &mix,None));
     let resize = Change::ResizeClip { clip, length: 1920 };
     let original = project_base(&song, std::slice::from_ref(&resize));
     song.apply(Change::InsertNote { clip, note: Note { id: 0, pitch: 67, velocity: 90, start: 300, length: 120 } })?;
-    assert!(!project_dependency(&original, &song, &resize));
-    assert!(project_dependency(&base, &song, &mix));
+    assert!(!project_dependency(&original, &song, &resize,None));
+    assert!(project_dependency(&base, &song, &mix,None));
     song.apply(mix.clone())?;
-    assert!(!project_dependency(&base, &song, &mix));
+    assert!(!project_dependency(&base, &song, &mix,None));
     Ok(())
 }

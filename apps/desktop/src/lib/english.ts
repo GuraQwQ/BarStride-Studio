@@ -1,5 +1,17 @@
 // 仅包含界面文案，键名沿用中文源文本。
 export const english: Readonly<Record<string, string>> = {
+  "连续隔离所选插件": "Run selected plugins in isolation",
+  "只重启故障插件": "Restart failed plugin",
+  "丢失 MIDI": "Lost MIDI events",
+  "返听声像": "Cue pan",
+  "选择同一原文件并读取显示时间戳": "Select the same video to read frame timestamps",
+  "选择全曲 WAV，在同目录生成同名 MP4，保留原画面并替换音轨": "Select a full mix WAV to replace the soundtrack and save a matching MP4 beside it",
+  "首帧对齐 · 使用原始时码": "First frame aligned · source timestamps",
+  "读取逐帧时码": "Read timestamps",
+  "合成 MP4": "Mux MP4",
+  "正在处理视频…": "Processing video…",
+  "人声": "Vocals",
+  "请选择当前参考视频的原文件": "Choose the current reference video file",
   "按根音映射采样": "Map samples by root",
   "检测未指定根音的采样，按力度层重排键区，同音轮替。可整体撤销。": "Detect missing roots, map each velocity layer and rotate notes at the same pitch. Undo as one edit.",
   "字或音素": "Words or phonemes",

@@ -1,19 +1,41 @@
-// 双声道插入槽。音频线程不等待插件，错过播放时刻的效果块改用等延迟干声。
+// 双声道隔离槽。音频线程不等待插件，效果超时回退等延迟干声，乐器超时淡出到静音。
 namespace slot_bridge
 {
 static_assert(std::atomic<unsigned>::is_always_lock_free);
-constexpr unsigned capacity = 16, history = 32768;
+// 128 帧的设备回调在 3072 帧管线内已有 24 块，还需容纳接收回包前的提交。
+constexpr unsigned capacity = 32, history = 32768;
+constexpr unsigned maxEvents = 256;
+// 宿主每次设备回调只收一次回包，即使提交时拆成了多个 256 帧块。
+constexpr bool fitsDelay(unsigned delay, unsigned latency, unsigned callback)
+{
+    return latency <= delay && delay - latency >= callback;
+}
+static_assert(fitsDelay(3072, 1024, 2048) && !fitsDelay(3072, 1025, 2048));
+static_assert(std::is_trivially_copyable_v<juce::AudioPlayHead::PositionInfo>);
+struct PlayHead final : juce::AudioPlayHead
+{
+    juce::Optional<PositionInfo> position;
+    juce::Optional<PositionInfo> getPosition() const override { return position; }
+};
+
+struct ShortEvent { uint16_t offset; uint8_t size, bytes[3]; };
 struct Block
 {
     std::atomic<unsigned> state{0}; // 0 可写，1 交给插件，2 处理完成
     uint64_t start{};
     unsigned length{}, epoch{}, latency{}, warmup{};
+    unsigned eventCount{};
+    bool panic{};
+    juce::AudioPlayHead::PositionInfo position;
+    ShortEvent events[maxEvents]{};
     float audio[2][testBlock]{};
 };
 
 struct Shared
 {
     double sampleRate{};
+    bool instrument{};
+    std::atomic<unsigned> midiSent{0}, midiLost{0}, resets{0};
     std::atomic<unsigned> ready{0}, delay{0}, latency{0}, changes{0}, processed{0}, maxProcessUs{0};
     std::atomic<unsigned> parameter{0}, value{0}, request{0}, applied{0}, rejected{0};
     Block blocks[capacity];
@@ -24,7 +46,8 @@ struct Link
     juce::String key;
     HANDLE mapping{}, event{};
     Shared* data{};
-    unsigned track{}, slot{}, fixedDelay{};
+    unsigned track{}, slot{}, fixedDelay{}, next{};
+    std::atomic<unsigned> callbackFrames{testBlock};
     std::atomic<unsigned> epoch{1}, restarts{0}, sent{0}, missed{0}, dropped{0}, late{0}, deviceMismatch{0};
     std::atomic<unsigned> wetFrames{0}, returns{0}, maxDry{0}, nonFinite{0};
     std::atomic<unsigned> fadeFrames{0}, rawStep{0}, blendedStep{0};
@@ -55,7 +78,10 @@ class Insert final : public te::Plugin
 {
     struct Frame {uint64_t at{}; unsigned epoch{}; float left{}, right{};};
     std::array<Frame,history> wet{}, dry{};
-    unsigned next{}, generation{}, worker{}, dryRun{};
+    unsigned generation{}, worker{}, dryRun{};
+    tracktion::tempo::Sequence::Position beat{te::createPosition(edit.tempoSequence)};
+    tracktion::tempo::Sequence::Position loopStart{te::createPosition(edit.tempoSequence)};
+    tracktion::tempo::Sequence::Position loopEnd{te::createPosition(edit.tempoSequence)};
     unsigned fadeLength = 240;
     unsigned fadeLeft{}, toDry{};
     float tailL{}, tailR{};
@@ -71,12 +97,21 @@ public:
     juce::String getName() const override {return "Isolated VST3";}
     juce::String getSelectableDescription() override {return getName();}
     juce::String getPluginType() override {return xmlTypeName;}
+    bool isSynth() override { return link && link->slot==0; }
+    bool takesMidiInput() override { return isSynth(); }
+    bool producesAudioWhenNoAudioInput() override { return isSynth(); }
+    bool noTail() override { return false; }
+    void midiPanic() override { if (isSynth()) reset(); }
     int getNumOutputChannelsGivenInputs(int) override {return 2;}
     double getLatencySeconds() override {return link ? link->fixedDelay / link->data->sampleRate : 0.0;}
     void initialise(const te::PluginInitialisationInfo& info) override
     {
         fadeLength = std::max(1u, static_cast<unsigned>(info.sampleRate / 200.0));
-        if (link) link->deviceMismatch = info.sampleRate != link->data->sampleRate || info.blockSizeSamples > 8 * testBlock;
+        if (link)
+        {
+            link->deviceMismatch = info.sampleRate != link->data->sampleRate || info.blockSizeSamples > 8 * testBlock;
+            link->callbackFrames = std::max(testBlock, info.blockSizeSamples);
+        }
         reset();
     }
     void deinitialise() override {}
@@ -84,8 +119,11 @@ public:
     void applyToBuffer(const te::PluginRenderContext& ctx) override
     {
         auto* buffer = ctx.destBuffer;
-        if (!link || !buffer || buffer->getNumChannels()<1) return;
+        if (!link || !buffer || buffer->getNumChannels()<1 || ctx.bufferNumSamples<=0) return;
         auto& pipe = *link->data;
+        const auto* midi = isSynth() ? ctx.bufferForMidiMessages : nullptr;
+        if (midi && midi->isAllNotesOff) reset();
+        int messageIndex = 0;
         const auto epoch = link->epoch.load();
         const auto delay = link->fixedDelay;
         if (epoch != generation)
@@ -93,14 +131,17 @@ public:
             generation = epoch; clock = 0; wetFrom = 0; dryRun = fadeLeft = toDry = 0; hadDry = heardWet = false;
             link->epochInput = link->epochOutput = link->epochWet = 0;
         }
-        if (const auto n=link->restarts.load(); n!=worker){worker=n;next=0;wetFrom=clock+delay;}
+        if (const auto n=link->restarts.load(); n!=worker){worker=n;wetFrom=clock+delay;}
+        auto callback=link->callbackFrames.load();
+        if (static_cast<unsigned>(ctx.bufferNumSamples)>callback)
+            link->callbackFrames=callback=static_cast<unsigned>(ctx.bufferNumSamples);
         const bool loading=!pipe.ready.load() || link->deviceMismatch.load();
         for (auto& b : pipe.blocks)
         {
             if (b.state.load(std::memory_order_acquire) != 2) continue;
             const unsigned count=b.length, latency=b.latency, skip=b.warmup;
             const auto start=b.start;
-            if (b.epoch == epoch && latency <= delay-testBlock && count <= testBlock && start <= clock && skip < count)
+            if (b.epoch == epoch && fitsDelay(delay,latency,callback) && count <= testBlock && start <= clock && skip < count)
             {
                 const uint64_t time = start + delay - latency;
                 if (time+skip < clock) ++link->late;
@@ -117,17 +158,67 @@ public:
         }
         auto* l = buffer->getWritePointer(0,ctx.bufferStartSample);
         auto* r = buffer->getNumChannels()>1 ? buffer->getWritePointer(1,ctx.bufferStartSample) : nullptr;
+        juce::AudioPlayHead::PositionInfo position;
+        auto& transport=edit.getTransport();
+        position.setIsPlaying(ctx.isPlaying);
+        position.setIsRecording(transport.isRecording());
+        position.setIsLooping(transport.looping);
+        if (position.getIsLooping())
+        {
+            const auto loop=transport.getLoopRange();
+            loopStart.set(loop.getStart());
+            loopEnd.set(loop.getEnd());
+            position.setLoopPoints(juce::AudioPlayHead::LoopPoints{loopStart.getPPQTime(),loopEnd.getPPQTime()});
+        }
+        // PluginNode 已从 editTime 扣除整条链路的延迟，此处还原本槽输入块的工程时间。
+        const auto origin=ctx.editTime.getStart()+tracktion::TimeDuration::fromSamples(delay,pipe.sampleRate);
         for (int pos=0; pos<ctx.bufferNumSamples;)
         {
-            auto& block = pipe.blocks[next%capacity];
+            auto& block = pipe.blocks[link->next%capacity];
             const bool free = !loading && block.state.load(std::memory_order_acquire)==0;
             const int size=std::min(testBlock,ctx.bufferNumSamples-pos);
-            if (free) {block.start=clock;block.epoch=epoch;block.length=static_cast<unsigned>(size);}
+            if (free)
+            {
+                const auto time=origin+ctx.editTime.getLength()*(static_cast<double>(pos)/ctx.bufferNumSamples);
+                beat.set(time);
+                const auto meter=beat.getTimeSignature();
+                position.setTimeInSeconds(time.inSeconds());
+                position.setTimeInSamples(tracktion::toSamples(time,pipe.sampleRate));
+                position.setBpm(beat.getTempo());
+                position.setTimeSignature(juce::AudioPlayHead::TimeSignature{meter.numerator,meter.denominator});
+                position.setPpqPosition(beat.getPPQTime());
+                position.setPpqPositionOfLastBarStart(beat.getPPQTimeOfBarStart());
+                block.position=position;
+                block.start=clock;
+                block.epoch=epoch;
+                block.length=static_cast<unsigned>(size);
+                block.eventCount=0;
+                block.panic=false;
+            }
+            for (;midi && messageIndex<midi->size();++messageIndex)
+            {
+                const auto& event=(*midi)[messageIndex];
+                const int frame=std::clamp(juce::roundToInt(event.getTimeStamp()*pipe.sampleRate),0,ctx.bufferNumSamples-1);
+                if (frame>=pos+size) break;
+                const int bytes=event.getRawDataSize();
+                if (!free || block.eventCount>=maxEvents || bytes<1 || bytes>3 || frame<pos)
+                {
+                    ++pipe.midiLost;
+                    if (free) block.panic=true;
+                    continue;
+                }
+                auto& out=block.events[block.eventCount++];
+                out.offset=static_cast<uint16_t>(frame-pos);
+                out.size=static_cast<uint8_t>(bytes);
+                std::copy_n(event.getRawData(),bytes,out.bytes);
+            }
+            if (free && block.panic) { pipe.midiLost+=block.eventCount; block.eventCount=0; }
+            if (free) pipe.midiSent+=block.eventCount;
             unsigned used=0, missed=0, longest=dryRun, blended=0;
             auto input=link->epochInput.load(), output=link->epochOutput.load(), firstWet=link->epochWet.load();
             for (int j=0;j<size;++j,++clock,++pos)
             {
-                const auto a=l[pos], b=r?r[pos]:a;
+                const auto a=isSynth()?0.f:l[pos], b=!isSynth() && r?r[pos]:a;
                 if (free) {block.audio[0][j]=a;block.audio[1][j]=b;}
                 const auto play=clock+delay;
                 dry[play%history]={play,epoch,a,b};
@@ -189,7 +280,7 @@ public:
             link->maxDry=std::max(link->maxDry.load(),longest);
             link->epochInput=input; link->epochOutput=output; link->epochWet=firstWet;
             if (!free) {if (!loading) ++link->dropped;continue;}
-            ++next;
+            ++link->next;
             ++link->sent;
             block.state.store(1,std::memory_order_release);
             SetEvent(link->event);

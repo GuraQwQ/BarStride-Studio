@@ -142,6 +142,18 @@ fn worker_executable() -> Result<PathBuf> {
 }
 
 fn extract_slot(song: &mut Song, track: u32, slot: u32) -> Result<SlotRequest> {
+    if slot==0 {
+        let t=song.track_mut(track)?;
+        ensure(t.frozen.is_none() && !t.automation.iter().any(|v|v.instrument), "请先解除冻结和乐器参数自动化")?;
+        let path=t.instrument.clone().ok_or("缺少外部乐器")?;
+        let uid=t.instrument_uid.clone().filter(|s|!s.is_empty()).ok_or("隔离乐器缺少类标识")?;
+        let mut parameters=Vec::new();
+        t.plugin_parameters.retain(|p|{
+            if !p.instrument {return true;}
+            parameters.push([p.parameter,p.value]); false
+        });
+        return Ok(SlotRequest{ key:String::new(),path,uid,state:t.instrument_state.take(),parameters });
+    }
     let (effects, params, automation, lanes) = if track == 0 {
         (
             &mut song.master_effects,
@@ -257,7 +269,7 @@ impl LiveSlot {
 
     pub(in crate::studio) fn project(&self, song: &mut Song, track: u32, slot: u32) -> Result<()> {
         ensure(extract_slot(song, track, slot)? == self.request,
-            "隔离效果的插件身份、状态或参数已变更，请停止播放并重新授权该槽")
+            "隔离插件的身份、状态或参数已变更，请停止播放并重新授权该槽")
     }
 
     pub(in crate::studio) fn report(&self, stats: &mut serde_json::Value) -> Result<()> {
@@ -272,8 +284,7 @@ impl LiveSlot {
             "exited"
         } else if stats["device_mismatch"] == 1 {
             "device_mismatch"
-        } else if stats["slot_latency"].as_u64().unwrap_or_default() + 256
-            > stats["total_latency"].as_u64().unwrap_or_default() {
+        } else if stats["latency_exceeded"] == true {
             "latency_exceeded"
         } else if worker.last_progress.elapsed() > Duration::from_millis(500) {
             "stalled"
@@ -706,9 +717,7 @@ fn probe_graph(
                     } else {
                         "loading"
                     }
-                } else if stats["slot_latency"].as_u64().unwrap_or_default() + 256
-                    > stats["total_latency"].as_u64().unwrap_or_default()
-                {
+                } else if stats["latency_exceeded"] == true {
                     "latency_exceeded"
                 } else if worker.last_progress.elapsed() > Duration::from_millis(500) {
                     "stalled"
@@ -769,7 +778,7 @@ fn probe_graph(
     )?;
     engine.play(false, None)?;
     ensure(isolated.iter().all(|w|w.routed),"音频未流经所有隔离槽")?;
-    let degraded=readings.iter().any(|s|s["status"]!="active" || s["processed"]==0 || s["dry_frames"]!=0);
+    let degraded=readings.iter().any(|s|s["status"]!="active" || s["processed"]==0 || s["dry_frames"]!=0 || s["midi_lost"].as_u64().unwrap_or(0)>0);
     let reply = json!({"state":if degraded {"degraded"} else {"ready"},"isolation":readings.first(),"isolations":readings,"seek_ack":acknowledged,"final_tick":final_tick,"revision":song.revision,"blocks":blocks,"frames_per_block":256,"sample_rate":48000,
         "max_left_rms":peak,"max_right_rms":right_peak,"fallback":fallback,"silent":peak==0. && right_peak==0.,"max_callback_us":max_us,"overruns":overruns,"latencies":previous,"changes":changes});
     serde_json::to_writer(fs::File::create_new(folder.join("probe.json"))?, &reply)?;
@@ -794,15 +803,15 @@ impl Probe {
         isolate: bool,
         additional: Vec<Slot>,
     ) -> Result<()> {
-        ensure(additional.is_empty() || (isolate && bridge && additional.len()<=3),"同时隔离 2–4 个效果需要连续虚拟诊断")?;
+        ensure(additional.is_empty() || (isolate && bridge && additional.len()<=3),"同时隔离 2–4 个插件需要连续虚拟诊断")?;
         let mut permits=Vec::new();
         let mut isolated=Vec::new();
         if isolate {
             ensure(!audible && authorize.is_some() && bypass.is_none(),"虚拟隔离需要逐槽授权")?;
             for slot in authorize.iter().cloned().chain(additional) {
-                ensure(slot.slot!=0 && slot.revision==wb.project.revision && !isolated.contains(&(slot.track,slot.slot))
+                ensure(slot.revision==wb.project.revision && !isolated.contains(&(slot.track,slot.slot))
                     && wb.project.vst3_slots().any(|(t,s,p,id)|t==slot.track && s==slot.slot && p==slot.path && id.is_some_and(|id|!id.is_empty())),
-                    "请为虚拟走带逐一指定当前工程中未重复的 VST3 效果槽")?;
+                    "请为虚拟走带逐一指定当前工程中未重复的 VST3 插件槽")?;
                 isolated.push((slot.track,slot.slot));
                 permits.push(slot);
             }

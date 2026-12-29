@@ -26,6 +26,7 @@
 #include <map>
 #include <set>
 #include <span>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -2318,7 +2319,7 @@ struct ProjectEdit
         const auto restored = slot.fallback && factorySfz(builtin).file
             && factory.getChildFile(factorySfz(builtin).file).existsAsFile();
         const auto remote = std::ranges::find_if(isolated, [&](const auto& link) {
-            return id != 0 && id == link->slot && (link->track == 0 ? &runtime == &master
+            return path.endsWithIgnoreCase(".vst3") && id == link->slot && (link->track == 0 ? &runtime == &master
                 : tracks.contains(link->track) && &runtime == &tracks.at(link->track));
         });
         const auto* proxy = dynamic_cast<slot_bridge::Insert*>(slot.plugin.get());
@@ -3157,11 +3158,12 @@ extern "C" __declspec(dllexport) const char* ma_slot_create(Session* s, unsigned
         if (!device || !device->isOpen() || device->getCurrentSampleRate() <= 0
             || device->getCurrentBufferSizeSamples() > 8 * testBlock
             || s->playingDifference || s->recording || s->project->edit->getTransport().isPlaying()
-            || !slot || s->project->isolatedSlot(track,slot)) return nullptr;
+            || (!track && !slot) || s->project->isolatedSlot(track,slot)) return nullptr;
         auto link=std::make_shared<slot_bridge::Link>(juce::String("Local\\BarStrideSlot-")+juce::Uuid().toString());
         if (!link->open(true)) return nullptr;
         link->track=track;
         link->slot=slot;
+        link->data->instrument=slot==0;
         link->data->sampleRate=device->getCurrentSampleRate();
         // 多槽虚拟走带允许加载失败的槽保留等延迟干声。加载成功后用实际补偿覆盖。
         link->fixedDelay=12*testBlock;
@@ -3192,6 +3194,7 @@ extern "C" __declspec(dllexport) unsigned ma_slot_reset_worker_at(Session* s, un
     pipe.processed=0;
     pipe.request=pipe.applied=pipe.rejected=0;
     for (auto& block:pipe.blocks) block.state=0;
+    link->next=0;
     link->sent=0;
     ++link->restarts;
     return 1;
@@ -3228,8 +3231,10 @@ extern "C" __declspec(dllexport) unsigned ma_slot_run(Session* s,const wchar_t* 
         slot_bridge::Link link{juce::String(key)};
         if (!s->hosted || !link.key.startsWith("Local\\BarStrideSlot-") || !link.open(false)) return 0;
         auto& data=*link.data;
+        const bool instrument=data.instrument;
+        slot_bridge::PlayHead playHead;
         PluginSlot fx;
-        fx.plugin=createPlugin(*s->project->edit,s->project->factory,juce::String(path),false,
+        fx.plugin=createPlugin(*s->project->edit,s->project->factory,juce::String(path),instrument,
             BuiltinInstrument::synth,BuiltinEffect::none,fx.fallback,juce::String(uid));
         auto* instance=fx.instance();
         if (!instance || (state && *state && !restorePluginState(fx,juce::String(state)))) return 0;
@@ -3240,7 +3245,10 @@ extern "C" __declspec(dllexport) unsigned ma_slot_run(Session* s,const wchar_t* 
             p->setValueNotifyingHost(static_cast<float>(params[2*i+1])/parameterScale);
         }
         instance->disableNonMainBuses();
-        if (instance->getTotalNumInputChannels()!=2 || instance->getTotalNumOutputChannels()!=2) return 0;
+        if (instance->getTotalNumOutputChannels()!=2 || (instrument
+            ? (!instance->acceptsMidi() || instance->getTotalNumInputChannels()>2)
+            : instance->getTotalNumInputChannels()!=2)) return 0;
+        instance->setPlayHead(&playHead);
         instance->setRateAndBufferSizeDetails(data.sampleRate,testBlock);
         instance->prepareToPlay(data.sampleRate,testBlock);
         auto latency=static_cast<unsigned>(instance->getLatencySamples());
@@ -3248,12 +3256,24 @@ extern "C" __declspec(dllexport) unsigned ma_slot_run(Session* s,const wchar_t* 
         // 固定宿主补偿，允许插件在预留窗口内变更自身延迟。
         data.delay=((latency+testBlock-1)/testBlock+12)*testBlock;
         data.latency=latency;
-        data.ready=1;
         unsigned next=0, epoch=0;
         uint64_t expected=0, segment=0;
         juce::AudioBuffer<float> audio(2,testBlock);
         juce::MidiBuffer midi;
+        midi.ensureSize(slot_bridge::maxEvents*16+1024);
         juce::ScopedNoDenormals noDenormals;
+        if (instrument)
+        {
+            // 有些乐器在首次 processBlock 才装入音色，预热完成后再向宿主声明就绪。
+            audio.clear();
+            instance->processBlock(audio,midi);
+            instance->reset();
+            latency=static_cast<unsigned>(instance->getLatencySamples());
+            if (latency>slot_bridge::history-14*testBlock) return 0;
+            data.delay=((latency+testBlock-1)/testBlock+12)*testBlock;
+            data.latency=latency;
+        }
+        data.ready=1;
         for (;;)
         {
             auto& b=data.blocks[next%slot_bridge::capacity];
@@ -3275,11 +3295,30 @@ extern "C" __declspec(dllexport) unsigned ma_slot_run(Session* s,const wchar_t* 
             const auto size=b.length;
             const auto start=b.start;
             if (size==0 || size>testBlock) return 0;
-            if (b.epoch!=epoch || start!=expected) {instance->reset();epoch=b.epoch;segment=start;}
+            playHead.position=b.position;
+            const bool discontinuity=b.epoch!=epoch || start!=expected || b.panic;
+            if (discontinuity) {instance->reset();epoch=b.epoch;segment=start;++data.resets;}
             expected=start+size;
             audio.setSize(2,static_cast<int>(size),false,false,true);
             for (int i=0;i<2;++i) audio.copyFrom(i,0,b.audio[i],static_cast<int>(size));
             midi.clear();
+            if (instrument)
+            {
+                if (discontinuity)
+                    for (int channel=1;channel<=16;++channel)
+                    {
+                        midi.addEvent(juce::MidiMessage::controllerEvent(channel,64,0),0);
+                        midi.addEvent(juce::MidiMessage::allSoundOff(channel),0);
+                        midi.addEvent(juce::MidiMessage::allNotesOff(channel),0);
+                    }
+                if (b.eventCount>slot_bridge::maxEvents) return 0;
+                for (unsigned i=0;i<b.eventCount;++i)
+                {
+                    auto& msg=b.events[i];
+                    if (!msg.size || msg.size>3 || msg.offset>=size) return 0;
+                    midi.addEvent(msg.bytes,msg.size,msg.offset);
+                }
+            }
             const auto started=std::chrono::steady_clock::now();
             instance->processBlock(audio,midi);
             const auto elapsed=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-started).count();
@@ -3590,9 +3629,17 @@ extern "C" __declspec(dllexport) std::uint32_t ma_instrument_fallback(Session* s
 extern "C" __declspec(dllexport) TransportState ma_state(Session* session) noexcept
 {
     auto& transport = session->project->edit->getTransport();
-    const auto* context = transport.getCurrentPlaybackContext();
-    auto seconds = transport.isPlaying() && context ? context->getPosition().inSeconds()
-                                                    : transport.getPosition().inSeconds();
+    auto seconds = transport.getPosition().inSeconds();
+    if (auto* context = transport.getCurrentPlaybackContext(); transport.isPlaying() && context)
+    {
+        // 自然停播等最后的隔离块播出，跳转排队时不能沿用上一段的可听位置。
+        if (session->recording || session->project->isolated.empty())
+            seconds = context->getPosition().inSeconds();
+        else if (const auto target = context->getPendingPositionChange())
+            seconds = target->inSeconds();
+        else if (!context->isPlayPending())
+            seconds = std::max(0.0, context->getAudibleTimelineTime().inSeconds());
+    }
     if (transport.isPlaying() && !session->recording && session->looping && session->hosted
         && seconds >= session->project->timeAt(session->loopEnd).inSeconds())
     {
@@ -3619,7 +3666,7 @@ extern "C" __declspec(dllexport) TransportState ma_state(Session* session) noexc
 struct InputRoute
 {
     std::uint32_t track, channel, stereo, armed, monitor, cueOutput;
-    std::int32_t cueDb;
+    std::int32_t cueDb, cuePan;
 };
 
 static void disconnectInputs(Session& session)
@@ -3660,7 +3707,7 @@ static juce::File recordingFolder(const wchar_t* folder)
 }
 
 // 仅在用户显式设置监听或开始录音时连接输入。回放、离线渲染不读取设备路由。
-extern "C" __declspec(dllexport) std::uint32_t ma_input_routes_v2(Session* session, const InputRoute* routes,
+extern "C" __declspec(dllexport) std::uint32_t ma_input_routes_v3(Session* session, const InputRoute* routes,
     std::size_t size, const wchar_t* folder, std::uint32_t start, std::uint32_t countIn, std::uint32_t loopEnd) noexcept
 {
     try
@@ -3701,7 +3748,7 @@ extern "C" __declspec(dllexport) std::uint32_t ma_input_routes_v2(Session* sessi
             if (!session->findTrack(r.track) || !targets.insert(r.track).second || r.channel >= count
                 || r.stereo > 1 || (r.stereo && (r.channel % 2 || r.channel + 1 >= count))
                 || r.monitor > 2 || r.armed > 1) return 2;
-            if (r.cueDb < -960 || r.cueDb > 60 || (r.cueOutput != UINT32_MAX
+            if (r.cuePan < -100 || r.cuePan > 100 || r.cueDb < -960 || r.cueDb > 60 || (r.cueOutput != UINT32_MAX
                 && (r.cueOutput < 2 || r.cueOutput % 2 || r.cueOutput >= outputs || r.cueOutput + 1 >= outputs))) return 6;
             const int channel = static_cast<int>(r.channel);
             inputs.emplace_back("BarStride Input " + juce::String(r.track), channel, r.stereo ? channel + 1 : -1, true);
@@ -3734,6 +3781,7 @@ extern "C" __declspec(dllexport) std::uint32_t ma_input_routes_v2(Session* sessi
                 cue->getOutput().setOutputToDeviceID(output->getDeviceID());
                 if (cue->getOutput().getOutputDevice(false) != output || !cue->getVolumePlugin()) return 6;
                 cue->getVolumePlugin()->setVolumeDb(static_cast<float>(r.cueDb) * 0.1f);
+                cue->getVolumePlugin()->setPan(static_cast<float>(r.cuePan) / 100.0f);
                 id = cue->itemID;
             }
             te::InputDeviceInstance* input = nullptr;
@@ -4586,8 +4634,9 @@ static const char* chooseMedia(Session* session, int kind) noexcept
         const COMDLG_FILTERSPEC midi{L"标准 MIDI", L"*.mid;*.midi"};
         const COMDLG_FILTERSPEC audio{L"参考音频", L"*.wav;*.mp3;*.flac;*.ogg;*.oga"};
         const COMDLG_FILTERSPEC sfz{L"SFZ 采样音色", L"*.sfz"};
-        const auto dialog = openFileDialog(kind == 4 ? L"选择 SFZ 采样音色" : kind == 1 ? L"选择标准 MIDI" : L"选择参考音频",
-                                           kind == 4 ? sfz : kind == 1 ? midi : kind == 2 ? audio : wav);
+        const COMDLG_FILTERSPEC video{L"视频", L"*.mp4;*.mov;*.m4v;*.mkv;*.webm"};
+        const auto dialog = openFileDialog(kind == 5 ? L"定位参考视频源文件" : kind == 4 ? L"选择 SFZ 采样音色" : kind == 1 ? L"选择标准 MIDI" : L"选择参考音频",
+                                           kind == 5 ? video : kind == 4 ? sfz : kind == 1 ? midi : kind == 2 ? audio : wav);
         if (dialog && kind == 3)
         {
             DWORD flags{};
@@ -4613,6 +4662,7 @@ extern "C" __declspec(dllexport) const char* ma_choose_wav(Session* session) noe
 extern "C" __declspec(dllexport) const char* ma_choose_midi(Session* session) noexcept { return chooseMedia(session, 1); }
 extern "C" __declspec(dllexport) const char* ma_choose_audio(Session* session) noexcept { return chooseMedia(session, 2); }
 extern "C" __declspec(dllexport) const char* ma_choose_stems_directory(Session* session) noexcept { return chooseMedia(session, 3); }
+extern "C" __declspec(dllexport) const char* ma_choose_video(Session* session) noexcept { return chooseMedia(session, 5); }
 extern "C" __declspec(dllexport) const char* ma_choose_sfz(Session* session) noexcept { return chooseMedia(session, 4); }
 
 extern "C" __declspec(dllexport) std::uint32_t ma_render_warped_audio(
@@ -4816,6 +4866,8 @@ extern "C" __declspec(dllexport) const char* ma_plugin_info(
             info->setProperty("latencySamples", static_cast<int>(link.fixedDelay));
             juce::DynamicObject::Ptr stats(new juce::DynamicObject());
             const auto set=[&](auto key, unsigned v){stats->setProperty(key,static_cast<juce::int64>(v));};
+            stats->setProperty("instrument",link.slot==0);
+            set("midi_sent",shared.midiSent.load());set("midi_lost",shared.midiLost.load());set("resets",shared.resets.load());
             set("worker_ready",shared.ready.load());set("restart_ack",link.restarts.load());
             set("sample_rate",static_cast<unsigned>(shared.sampleRate));set("device_mismatch",link.deviceMismatch.load());
             set("sent",link.sent.load()); set("processed",shared.processed.load());
@@ -4828,7 +4880,9 @@ extern "C" __declspec(dllexport) const char* ma_plugin_info(
             set("first_output",link.epochOutput.load()); set("first_wet",link.epochWet.load());
             set("dry_frames",link.missed.load()); set("queue_full",link.dropped.load());
             set("late_blocks",link.late.load()); set("latency_changes",shared.changes.load());
-            set("max_process_us",shared.maxProcessUs.load()); set("slot_latency",shared.latency.load()); set("total_latency",link.fixedDelay);
+            const auto latency=shared.latency.load();
+            set("max_process_us",shared.maxProcessUs.load()); set("slot_latency",latency); set("total_latency",link.fixedDelay);
+            stats->setProperty("latency_exceeded",!slot_bridge::fitsDelay(link.fixedDelay,latency,link.callbackFrames.load()));
             info->setProperty("isolation",juce::var(stats.get()));
         }
         const auto tail = instance ? instance->getTailLengthSeconds() : 0.0;
