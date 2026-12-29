@@ -205,7 +205,8 @@
   let agentSidebarOpen = $state(false);
   let mixerInspectorOpen = $state(false);
   let windowWidth = $state(typeof window !== 'undefined' ? window.innerWidth : 1280);
-  let editorHeight = $state(600);
+  let editorBounds = $state<DOMRectReadOnly>();
+  const editorHeight = $derived(Math.round(editorBounds?.height ?? 600));
   const taskHeight = $derived(preferences.musicTask === 'arrange' ? 'arrangeHeight' : 'performHeight');
   let resizingRatio = $state<number | null>(null);
   const arrangementRatio = $derived(resizingRatio ?? preferences[taskHeight] / 100);
@@ -462,6 +463,9 @@
   }
 
   function showEditor(panel = mode.editorPanel) {
+    // 移除仍含输入焦点的对话区会触发新旧工作区同时排版。
+    const active = document.activeElement;
+    if (mode.view === 'agent' && active instanceof HTMLElement && active.closest('.agent-main')) active.blur();
     mode = { view: 'editor', editorPanel: panel };
   }
 
@@ -1724,7 +1728,7 @@
         {/if}
       {:else}
         <main class="editor-main" class:layout-arrangement={editorLayout === 'arrangement'} class:layout-roll={editorLayout === 'roll'} class:with-lower-mixer={lowerMixerOpen}
-          bind:clientHeight={editorHeight} style:--arrangement-height={`${arrangementHeight}px`} style:--lower-mixer-height={`${lowerMixerSize}px`}>
+          bind:contentRect={editorBounds} style:--arrangement-height={`${arrangementHeight}px`} style:--lower-mixer-height={`${lowerMixerSize}px`}>
           {#if editorLayout !== 'roll'}
             <div class="panel arrangement-dock">
               <Arrangement task={preferences.musicTask} onTask={chooseTask} onPhrase={focusPhrase} previewClips={arrangementPreview} {mixLocked} {mixTracks} bind:this={arrangement} bind:camera={arrangementCamera} {rollRange} bind:picked playing={transport.playing} loopback={snapshot.loopback} assets={snapshot.assets} project={snapshot.project} tracks={projectTracks} peaks={trackPeaks} end={snapshot.project.end} timelineLimit={snapshot.project.timelineEnd} tick={transport.tick} trackId={selection.track} {loopRange} onLoopRange={changeLoopRange}

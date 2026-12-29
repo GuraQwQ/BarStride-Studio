@@ -12,6 +12,7 @@
         "title": "BarStride Studio",
         "create": false,
         "dragDropEnabled": false,
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI --autoplay-policy=no-user-gesture-required --disable-gpu-rasterization --disable-accelerated-2d-canvas --disable-skia-graphite",
         "width": 1280,
         "height": 800,
         "minWidth": 800,

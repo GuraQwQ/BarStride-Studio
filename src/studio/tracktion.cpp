@@ -293,10 +293,91 @@ struct TransportState
 struct StereoLevel { float left = 0.0f, right = 0.0f; };
 struct MasterMeter { float lufs = -std::numeric_limits<float>::infinity(), left = 0.0f, right = 0.0f; };
 
+class EngineProperties final : public juce::PropertiesFile
+{
+public:
+    explicit EngineProperties(const juce::File& path) : PropertiesFile(path, deferredOptions())
+    {
+        if (!isValidFile())
+            juce::Logger::writeToLog(juce::String::fromUTF8("无法读取 Settings.xml，本次保留原文件"));
+    }
+
+    ~EngineProperties() override
+    {
+        timer.stopTimer();
+        finishWrite();
+        if (!needsToBeSaved()) return;
+        // 基类析构会直接覆盖磁盘文件，退出时也走同一套读写检查。
+        setNeedsToBeSaved(false);
+        if (!writeSettings(getFile(), getAllProperties())) reportFailure();
+    }
+
+private:
+    static Options deferredOptions()
+    {
+        Options result;
+        result.millisecondsBeforeSaving = -1;
+        return result;
+    }
+
+    void propertyChanged() override
+    {
+        if (!isValidFile()) { sendChangeMessage(); return; }
+        PropertiesFile::propertyChanged();
+        timer.startTimer(2000);
+    }
+
+    static void reportFailure()
+    {
+        juce::Logger::writeToLog(juce::String::fromUTF8("无法保存引擎设置 Settings.xml"));
+    }
+
+    static bool writeSettings(const juce::File& path, const juce::StringPairArray& values)
+    {
+        juce::PropertiesFile copy(path, deferredOptions());
+        if (!copy.isValidFile()) return false;
+        if (copy.getAllProperties() == values) return true;
+        copy.getAllProperties() = values;
+        return copy.save();
+    }
+
+    void finishWrite()
+    {
+        if (!writer.valid()) return;
+        try { if (writer.get()) return; }
+        catch (...) {}
+        setNeedsToBeSaved(true);
+        reportFailure();
+    }
+
+    void saveSnapshot()
+    {
+        if (writer.valid() && writer.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+        finishWrite();
+        // JUCE 保存时会持锁同步磁盘，只在复制当前键值时占用原设置锁。
+        try
+        {
+            juce::StringPairArray values(false);
+            {
+                const juce::ScopedLock lock(getLock());
+                if (!needsToBeSaved()) { timer.stopTimer(); return; }
+                values = getAllProperties();
+                setNeedsToBeSaved(false);
+            }
+            writer = std::async(std::launch::async, writeSettings, getFile(), values);
+        }
+        catch (...) { setNeedsToBeSaved(true); reportFailure(); }
+    }
+
+    std::future<bool> writer;
+    juce::TimedCallback timer{[this] { saveSnapshot(); }};
+};
+
 class Settings final : public te::PropertyStorage
 {
 public:
     explicit Settings(juce::File path) : PropertyStorage("BarStride Studio"), folder(std::move(path)) {}
+    juce::PropertiesFile& getPropertiesFile() override { return properties; }
     juce::File getAppPrefsFolder() override { return folder; }
     juce::File getAppCacheFolder() override { return folder; }
     juce::var getProperty(te::SettingID setting, const juce::var& fallback) override
@@ -307,6 +388,7 @@ public:
     }
 private:
     juce::File folder;
+    EngineProperties properties{folder.getChildFile("Settings.xml")};
 };
 
 class DeviceBehaviour final : public te::EngineBehaviour

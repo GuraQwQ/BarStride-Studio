@@ -1,5 +1,10 @@
 # Changes
 
+## Unreleased
+
+- Keep the selected track available while dense arrangements and distant mixer controls load in stages. Windows uses software rasterization for the desktop and its 2D canvases while retaining GPU compositing. Performance depends on the WebView2 runtime and graphics driver.
+- Save engine preferences in the background, retry temporary write failures and preserve unreadable settings files. If the file was locked at startup, release the lock and reopen the project before changing preferences.
+
 ## 0.1.0-alpha.5 · Windows x64
 
 Back up projects, conversations and media before upgrading. Saving from Alpha 5 writes format 13. To return to Alpha 4, restore a format 12 backup. The incremental installer targets the published Alpha 4 build. Use the full installer for other builds.

@@ -112,6 +112,7 @@
   let menuElement = $state<HTMLDivElement>();
   let menuTrigger: HTMLElement | undefined;
   let viewport = $state<HTMLDivElement>();
+  let trackTitle = $state<HTMLDivElement>();
   let ruler = $state<HTMLDivElement>();
   let rulerDrag: { gesture: RulerDrag; target: HTMLButtonElement; x:number; label?:number } | null = null;
   let loopPreview = $state<LoopRange | null>(null);
@@ -221,35 +222,54 @@
     ? Math.max(18, Math.min(30, Math.floor((viewportHeight - (sections.length ? 58 : 27)) / Math.max(1, visibleTracks.length))))
     : trackDensity === 'compact' ? 48 : trackDensity === 'tall' ? 84 : 62);
   const mixById = $derived(new Map(mixTracks.map(t => [t.id, t.mix])));
-  // 只分批生成初次进入视口的密集乐谱缩略图。片段按钮、命中区和键盘操作立即可用。
+  // 密集轨道分帧进入视口，选中轨和正在操作的轨道始终同步挂载。
+  const overscan = 360;
+  const pendingLanes = new Map<number, number>();
   const pendingPaths = new Map<SVGPathElement, Clip['notes']>();
-  let pathFrame = 0;
-  function paintPaths() {
+  let paintFrame = 0;
+  function schedulePaint() {
+    if (pendingLanes.size || pendingPaths.size) {
+      if (!paintFrame) paintFrame = requestAnimationFrame(paintVisible);
+    } else if (paintFrame) {
+      cancelAnimationFrame(paintFrame);
+      paintFrame = 0;
+    }
+  }
+  function paintVisible() {
+    paintFrame = 0;
+    let buttons = 0;
+    for (const [lane, count] of pendingLanes) {
+      if (buttons && buttons + count > 512) break;
+      pendingLanes.delete(lane);
+      nearby.add(lane);
+      buttons += count;
+    }
     const deadline = performance.now() + 4;
     for (const [node, notes] of pendingPaths) {
       pendingPaths.delete(node);
       node.setAttribute('d', notePath(notes));
       if (performance.now() >= deadline) break;
     }
-    pathFrame = pendingPaths.size ? requestAnimationFrame(paintPaths) : 0;
+    schedulePaint();
   }
   function thumbnail(node: SVGPathElement, notes: Clip['notes']) {
     function update(next: Clip['notes']) {
-      if (next.length < 1024 || node.hasAttribute('d')) {
+      const dense = next.length >= 1024;
+      // 方形端点保留不足一像素的短音，密集总览避免逐个端点做抗锯齿。
+      node.style.strokeLinecap = dense ? 'square' : '';
+      node.style.shapeRendering = dense ? 'crispEdges' : '';
+      if (!dense || node.hasAttribute('d')) {
         pendingPaths.delete(node);
         node.setAttribute('d', notePath(next));
       } else {
         pendingPaths.set(node, next);
-        if (!pathFrame) pathFrame = requestAnimationFrame(paintPaths);
+        schedulePaint();
       }
     }
     update(notes);
     return { update, destroy() {
       pendingPaths.delete(node);
-      if (!pendingPaths.size && pathFrame) {
-        cancelAnimationFrame(pathFrame);
-        pathFrame = 0;
-      }
+      schedulePaint();
     } };
   }
   // 保留各行的网格位置和拖放目标。只在视口附近挂载密集控件、波形和乐谱缩略图。
@@ -261,17 +281,28 @@
       observer.disconnect();
       observer=undefined;
       nearby.clear();
+      pendingLanes.clear();
+      schedulePaint();
     }
     observer ??= new IntersectionObserver(entries=>{
-      for(const {target,isIntersecting} of entries) {
+      // 跳转时先挂载可见行，再处理上下方的预取行。
+      const outside = ({boundingClientRect: rect, rootBounds: box}: IntersectionObserverEntry) =>
+        box && (rect.bottom <= box.top + overscan || rect.top >= box.bottom - overscan) ? 1 : 0;
+      for (const {target, isIntersecting} of entries.sort((a, b) => outside(a) - outside(b))) {
         if (!target.isConnected) continue;
-        const key=Number((target as HTMLElement).dataset.track);
-        if (isIntersecting || target.matches(':focus-within') || target.previousElementSibling?.matches(':focus-within')) nearby.add(key);
-        else nearby.delete(key);
+        const {track, clips} = (target as HTMLElement).dataset;
+        const key = Number(track);
+        if (!isIntersecting) {
+          pendingLanes.delete(key);
+          if (!target.matches(':focus-within') && !target.previousElementSibling?.matches(':focus-within')) nearby.delete(key);
+        } else if (Number(clips) > 64 && !target.querySelector('.lane-target')) {
+          pendingLanes.set(key, Number(clips));
+        } else nearby.add(key);
       }
-    },{root, rootMargin:'360px 0px'});
+      schedulePaint();
+    },{root, rootMargin:`${overscan}px 0px`});
     observer.observe(node);
-    return {destroy(){observer?.unobserve(node); nearby.delete(id);}};
+    return {destroy(){observer?.unobserve(node); nearby.delete(id); pendingLanes.delete(id); schedulePaint();}};
   }
   const templateAvailable = $derived(!tracks.length && !sections.length);
   const selectedAudio = $derived(tracks.some(track => track.id === trackId && track.kind === 'audio'));
@@ -284,11 +315,19 @@
   // 每个 tick 保持相同像素宽度，变点后的小节按拍号改变宽度。
   $effect(() => {
     const element = viewport;
-    if (!element) return;
+    const title = trackTitle;
+    if (!element || !title) return;
     let restore = true;
-    const size = new ResizeObserver(([entry]) => {
-      viewportTicksWidth = Math.round(entry.contentRect.width) - headWidth();
-      viewportHeight = Math.round(entry.contentRect.height);
+    let width = 0, header = 0;
+    const size = new ResizeObserver(entries => {
+      for (const entry of entries) {
+        if (entry.target === title) header = entry.borderBoxSize[0].inlineSize;
+        else {
+          width = Math.round(entry.contentRect.width);
+          viewportHeight = Math.round(entry.contentRect.height);
+        }
+      }
+      viewportTicksWidth = Math.max(0, width - header);
       if (!restore) return;
       restore = false;
       if (!camera.left && !camera.top) return;
@@ -300,6 +339,7 @@
       });
     });
     size.observe(element);
+    size.observe(title, { box: 'border-box' });
     element.addEventListener('wheel', wheel, { passive: false });
     return () => {
       size.disconnect();
@@ -1098,7 +1138,7 @@
             {/each}
           </div>
         {/if}
-        <div class="track-title">轨道 <span>{tracks.length}</span>{#if previewClips}<span class="preview-label">B 候选轮廓</span>{/if}</div>
+        <div class="track-title" bind:this={trackTitle}>轨道 <span>{tracks.length}</span>{#if previewClips}<span class="preview-label">B 候选轮廓</span>{/if}</div>
         <div class="ruler" aria-label="全曲小节" bind:this={ruler} style:--ruler-cursor={rulerCursor}
           title={onLoopRange ? '拖动定位，Shift 拖动设置循环区间' : '拖动定位'}>
           {#each labels as { bar, start, end } (bar)}
@@ -1205,7 +1245,7 @@
           </div>
           <div class="lane" class:landing={drag?.target === track.id && drag.source !== track.id} role="group" use:observeLane={track.id} aria-label={trackName(track,index)}
             ondragover={e=>{if(poolClip && track.kind==='audio' && !track.frozen)e.preventDefault()}} ondrop={e=>dropMedia(e,track)}
-            class:dim data-track={track.id} data-midi={track.kind === 'midi' ? '' : undefined} data-track-color={index % 6} style:--track-tint={tint}>
+            class:dim data-track={track.id} data-clips={track.clips.length} data-midi={track.kind === 'midi' ? '' : undefined} data-track-color={index % 6} style:--track-tint={tint}>
             {#if show}
             <button type="button" class="lane-target" aria-label={trackName(track, index) + ' 编排空白'}
               title={track.kind === 'midi' ? '双击新建四小节片段' : undefined} onclick={() => onSelect(track.id, null)} ondblclick={event => addAt(event, track)}></button>

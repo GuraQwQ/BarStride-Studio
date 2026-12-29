@@ -1,6 +1,6 @@
 <script lang="ts">
   import {effectBypass, switchEffect} from '../studio';
-  import { onDestroy, tick, untrack } from 'svelte';
+  import { onDestroy, tick } from 'svelte';
   import { slide } from 'svelte/transition';
   import { motionDuration } from '../preferences';
   import TrackMix from './TrackMix.svelte';
@@ -66,6 +66,17 @@
   let channels = $state<HTMLDivElement>();
   const density = $derived(bank.density);
   let viewportWidth = $state(0);
+  // 首条通道负责对齐主推子。保留全部轨头和宽度，下一帧补齐远处的推子与路由。
+  const firstChannel = $derived.by(() => {
+    const anchor = bank.track === trackId ? tracks.findIndex(t => t.id === bank.first) : -1;
+    return anchor >= 0 ? anchor : tracks.findIndex(t => t.id === trackId);
+  });
+  let allStrips = $state(false);
+  $effect(() => {
+    if (allStrips || tracks.length <= 32) return;
+    const frame = requestAnimationFrame(() => { allStrips = true; });
+    return () => cancelAnimationFrame(frame);
+  });
   const column = $derived(density === 'compact'
     ? Math.min(92, Math.max(62, Math.floor(viewportWidth / Math.min(16, Math.max(1, tracks.length)))))
     : density === 'normal' ? viewportWidth >= 308 && tracks.length * 154 > viewportWidth
@@ -225,7 +236,9 @@
   $effect(() => {
     const row = channels, width = column, selected = trackId;
     if (!row || !viewportWidth) return;
-    untrack(() => {
+    // 通道宽度写入样式之前恢复位置，会被旧的滚动范围截断。
+    void tick().then(() => {
+      if (row !== channels || width !== column || selected !== trackId) return;
       const anchor = tracks.findIndex(t => t.id === bank.first);
       if (anchor >= 0 && (lastTrack ?? bank.track) === selected) {
         row.scrollLeft = Math.round((anchor + bank.offset) * width);
@@ -393,12 +406,14 @@
               </div>
             {/if}
           </div>
-          <TrackMix referenceDb={originalGains?.get(track.id)} {track} compact={density === 'compact'} peak={trackPeak(track)} {busy} {onAct} {onMixPreview} strip />
-          {#if density==='compact'}
-            <button type="button" class="mini-route" aria-label={name + ' 输出与发送'} use:hint={{title:name,detail:'在检查器查看输出与发送'}}
-              onclick={()=>onInspect(track, 'routing')}><Icon name="bus" size={13}/>{#if track.sends.length}{track.sends.length}{/if}</button>
-          {:else}
-            <TrackRouting {track} {tracks} {busy} {onAct} strip showSends={rackOpen} />
+          {#if tracks.length <= 32 || allStrips || !index || track.id === trackId || Math.abs(index - firstChannel) <= 24}
+            <TrackMix referenceDb={originalGains?.get(track.id)} {track} compact={density === 'compact'} peak={trackPeak(track)} {busy} {onAct} {onMixPreview} strip />
+            {#if density==='compact'}
+              <button type="button" class="mini-route" aria-label={name + ' 输出与发送'} use:hint={{title:name,detail:'在检查器查看输出与发送'}}
+                onclick={()=>onInspect(track, 'routing')}><Icon name="bus" size={13}/>{#if track.sends.length}{track.sends.length}{/if}</button>
+            {:else}
+              <TrackRouting {track} {tracks} {busy} {onAct} strip showSends={rackOpen} />
+            {/if}
           {/if}
         </section>
       {:else}
