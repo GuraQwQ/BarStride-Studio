@@ -25,7 +25,10 @@ function session() {
   const ort = createRequire(import.meta.url)(join(root,'onnxruntime_binding.node'));
   ort.initOrtOnce(3,Tensor);
   const s = new ort.InferenceSession();
-  s.loadModel(path(pack.files[0]),{intraOpNumThreads:4, interOpNumThreads:1});
+  const options={intraOpNumThreads:4, interOpNumThreads:1};
+  // 此图的 MatMul 与批归一化融合会把三维输入送入二维 Gemm。
+  if(id==='piano-crnn') options.graphOptimizationLevel='disabled';
+  s.loadModel(path(pack.files[0]),options);
   return s;
 }
 function read(name) {
@@ -87,6 +90,138 @@ function demix(s,input){
     if(side.length) writeFileSync(join(work,'side'+i),convert(sides[i],44100,rate,input.length));
   }
 }
+// 峰值两侧须单调，按邻帧斜率插值到 10 ms 帧之间。
+function peakShift(y,j,stride,n,threshold){
+  if(y[j]<threshold) return;
+  for(let d=0;d<n;d++){
+    if(y[j+d*stride]<y[j+(d+1)*stride] || y[j-d*stride]<y[j-(d+1)*stride]) return;
+  }
+  const l=y[j-stride],r=y[j+stride];
+  return (r-l)/Math.max(1e-8,2*(y[j]-Math.min(l,r)));
+}
+
+// 只对同时八度和疑似重击检查 80 ms 窗内的分音，避免把拍频起伏当作第二次触键。
+function partials(x,at,pitch,count){
+  const start=Math.round(at*16000), n=1280, hz=440*2**((pitch-69)/12);
+  return Array.from({length:count},(_,k)=>{
+    const f=hz*(k+1);
+    if(f>=8000) return 0;
+    const c=2*Math.cos(2*Math.PI*f/16000);
+    let a=0,b=0;
+    for(let i=0;i<n;i++){
+      const v=(x[start+i]??0)*(1-Math.cos(2*Math.PI*i/n))+c*a-b;
+      b=a; a=v;
+    }
+    return Math.sqrt(Math.max(0,a*a+b*b-c*a*b));
+  });
+}
+
+function piano(s,input){
+  check(input.length<=32*rate,'钢琴分析单窗最多 32 秒');
+  const x=convert(input,rate,16000), duration=input.length/rate;
+  const notes=[], carried=[], pedals=[], active=Array(88).fill(null), audio=new Float32Array(160000);
+  const outputs={reg_onset:null,reg_offset:null,frame:null,velocity:null,
+    pedal_onset:null,pedal_offset:null,pedal_frame:null};
+  let down=null, release=null, pedalOn=0, wasHeld=false;
+  function end(p,at){
+    const a=active[p];
+    if(!a) return;
+    // 止音峰若更靠近起音，改用持续帧消失或下一次同键起音的时刻。
+    const stop=a.stop>(a.start_s+at)/2 ? Math.min(a.stop,at) : at;
+    if(stop-a.start_s>=0.03) (a.carry_in?carried:notes).push({pitch:p+21,start_s:a.start_s,end_s:stop,
+      velocity:a.velocity,confidence:a.onset,onset:a.onset,carry_in:a.carry_in});
+    active[p]=null;
+  }
+  // 每个 10 秒窗保留中间 5 秒，跨窗保留按键与踏板状态。
+  for(let pos=0;pos<x.length;pos+=80000){
+    const from=pos-40000;
+    audio.fill(0);
+    audio.set(x.subarray(Math.max(0,from),from+audio.length),Math.max(0,-from));
+    const o=s.run({audio:new Tensor('float32',audio,[1,160000])},outputs,{});
+    for(const k of Object.keys(outputs)){
+      check(o[k].dims.join()===('1,1001,'+(k.startsWith('pedal')?1:88)) &&
+        o[k].data.every(v=>v>=0 && v<=1),'钢琴模型输出异常');
+    }
+    for(let t=250;t<750;t++){
+      const at=(from+t*160)/16000;
+      if(at>=duration) break;
+      const held=o.pedal_frame.data[t]>.5;
+      if(held && !wasHeld && down==null){
+        down=at;
+        pedalOn=Math.max(...o.pedal_onset.data.subarray(t-10,t+11));
+      }
+      wasHeld=held;
+      if(held) release=null;
+      else release??=at;
+      const up=peakShift(o.pedal_offset.data,t,1,4,.2);
+      if(down!=null && (up!=null || release!=null && at-release>=.1)){
+        const stop=up!=null ? Math.min(duration,at+up/100) : release;
+        if(stop>down) pedals.push([down,stop,pedalOn]);
+        down=null;
+      }
+      for(let p=0;p<88;p++){
+        const j=t*88+p;
+        const shift=peakShift(o.reg_onset.data,j,88,2,.5);
+        if(shift!=null){
+          const start_s=Math.max(0,at+shift/100);
+          end(p,Math.min(duration,start_s));
+          active[p]={start_s,onset:o.reg_onset.data[j],velocity:Math.max(1,Math.round(127*o.velocity.data[j]))};
+        }else if(at===0 && o.frame.data[j]>.1){
+          // 左边界只有持续帧，不参加重击和八度筛选，只能续接上一块的真实起音。
+          active[p]={start_s:0,onset:0,velocity:Math.max(1,Math.round(127*o.velocity.data[j])),carry_in:true};
+        }else if(active[p]){
+          const off=peakShift(o.reg_offset.data,j,88,4,.3);
+          if(off!=null) active[p].stop??=at+off/100;
+          if(o.frame.data[j]<=.1) end(p,at);
+        }
+      }
+    }
+  }
+  for(let p=0;p<88;p++) end(p,duration);
+  if(down!=null) pedals.push([down,duration,pedalOn]);
+  notes.sort((a,b)=>a.start_s-b.start_s||a.pitch-b.pitch);
+  const out=[], last=[];
+  let first=0;
+  for(const a of notes){
+    const {pitch,start_s}=a;
+    const prev=last[pitch];
+    if(prev && start_s-prev.end_s<.05 && a.onset<prev.onset-.04){
+      // 上方八度触键会抬高偶次分音，低音重击还应有奇次分音的上升。
+      const before=partials(x,start_s-.08,pitch,4), after=partials(x,start_s,pitch,4);
+      const level=amps=>amps.reduce((u,v)=>u+v);
+      if(level(after)<1.05*level(before) || after[0]+after[2]<1.1*(before[0]+before[2])){
+        prev.end_s=a.end_s;
+        continue;
+      }
+    }
+    while(notes[first].start_s<=start_s-.018) first++;
+    let lower=0,upper=0;
+    for(let j=first;j<notes.length && notes[j].start_s<start_s+.018;j++){
+      if(notes[j].pitch===pitch-12) lower=notes[j].onset;
+      if(notes[j].pitch===pitch+12) upper=notes[j].onset;
+    }
+    if(Math.max(lower,upper)>a.onset+.18) continue;
+    if(lower>a.onset-.08){
+      const [f1,f2,f3,f4,,f6,,f8]=partials(x,start_s,pitch-12,8);
+      if(f2<1.3*f1 && f4+f6+f8<.6*(f1+f3)) continue;
+    }
+    last[pitch]=a;
+    out.push(a);
+  }
+  // 权重的止音目标已含踏板延音，只附踏板证据，不重复延长音符。
+  for(const [d,u,strength] of pedals){
+    const held=out.filter(a=>d<a.end_s && u>a.start_s && a.end_s-u<=.1 && a.pedal_start_s==null);
+    // 单次松键也会触发踏板帧，弱踏板信号需跨不同起音才采信。
+    if(strength<.5 && (!held.length || held.at(-1).start_s-held[0].start_s<.06)) continue;
+    for(const a of carried) if(d<a.end_s && a.end_s-u<=.1 && a.pedal_start_s==null) held.push(a);
+    for(const a of held){a.pedal_start_s=d; a.pedal_end_s=u;}
+  }
+  out.push(...carried);
+  // 左边界可能看不到踩踏峰。独立保留抬踏时间，只供已有踏板证据续接。
+  if(out.length && pedals[0]?.[0]===0) out[0].pedal_tail_s=pedals[0][1];
+  return out;
+}
+
 function transcribe(s,input){
   const mono=convert(input,rate,22050);
   const active=Array(88).fill(null), notes=[];
@@ -126,9 +261,13 @@ function transcribe(s,input){
     }
   }
   for(let p=0;p<88;p++) end(p,mono.length/22050);
-  writeFileSync(join(work,'notes.json'),JSON.stringify(notes.sort((a,b)=>a.start_s-b.start_s||a.pitch-b.pitch)));
+  return notes.sort((a,b)=>a.start_s-b.start_s||a.pitch-b.pitch);
 }
 try {
   const s=session();
-  try { (id==='demucs'?demix:transcribe)(s,read('audio')); } finally { s.dispose(); }
+  try {
+    const input=read('audio');
+    if(id==='demucs') demix(s,input);
+    else writeFileSync(join(work,'notes.json'),JSON.stringify((id==='piano-crnn'?piano:transcribe)(s,input)));
+  } finally { s.dispose(); }
 } catch(e) { console.error(String(e.message).slice(0,400)); process.exitCode=1; }

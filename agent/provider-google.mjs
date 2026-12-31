@@ -1,4 +1,5 @@
 import { ConfigError } from "./provider.mjs";
+import { isAudioTool } from "./audio-transport.mjs";
 
 function attachAudio(model, payload, audioResults) {
   const native = Number(model.id.match(/^gemini-(\d+)/)?.[1]) >= 3;
@@ -6,14 +7,14 @@ function attachAudio(model, payload, audioResults) {
   let index = 0;
   const expected = audioResults.filter(Boolean).length;
   const responses = payload.contents.flatMap(item => item.parts ?? [])
-    .filter(part => part.functionResponse?.name === "listen_excerpt");
+    .filter(part => isAudioTool(part.functionResponse?.name));
   if (!expected || responses.length !== audioResults.length) return false;
   for (const content of payload.contents) {
     contents.push(content);
     const attachments = [];
     for (const part of content.parts ?? []) {
       const result = part.functionResponse;
-      if (result?.name !== "listen_excerpt") continue;
+      if (!isAudioTool(result?.name)) continue;
       const audio = audioResults[index++];
       if (!audio) continue;
       const inline = { inlineData: { mimeType: audio.mimeType, data: audio.data } };

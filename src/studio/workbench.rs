@@ -3168,19 +3168,7 @@ impl Workbench {
         self.measure_song(song, excerpt, measure_audio)
     }
 
-    pub(super) fn render_staged(
-        &self,
-        song: &Song,
-        clip: u32,
-        request: ExcerptRequest,
-        path: &Path,
-    ) -> Result<Excerpt> {
-        let excerpt = Self::clip_excerpt(song, clip, request)?;
-        self.render_window(&excerpt, song, path)?;
-        Ok(excerpt)
-    }
-
-    fn clip_excerpt(song: &Song, clip: u32, request: ExcerptRequest) -> Result<Excerpt> {
+    pub(super) fn clip_excerpt(song: &Song, clip: u32, request: ExcerptRequest) -> Result<Excerpt> {
         let context = ClipContext::capture(song, clip)?;
         let timing = song.timing();
         let ExcerptRequest {
@@ -3258,7 +3246,7 @@ impl Workbench {
         self.excerpt_renders.get()
     }
 
-    fn excerpt(&self, clip_id: u32, request: ExcerptRequest) -> Result<(Excerpt, Option<Song>)> {
+    pub(super) fn excerpt(&self, clip_id: u32, request: ExcerptRequest) -> Result<(Excerpt, Option<Song>)> {
         let edited = if request.source == ExcerptSource::Candidate {
             let candidate = self
                 .candidate

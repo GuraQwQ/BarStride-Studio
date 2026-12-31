@@ -32,6 +32,13 @@ pub struct Performance {
 }
 
 impl Performance {
+    fn key_length(&self, length: u32, limit: u32) -> u32 {
+        let gate = self.gate_percent.unwrap_or(100);
+        if gate == 100 { return length; }
+        let ticks = ((u64::from(length) * u64::from(gate) + 50) / 100) as u32;
+        ticks.max(1).min(limit.max(1))
+    }
+
     pub(super) fn apply(&self, group: &mut CandidateGroup) -> Result<()> {
         let velocity = self.velocity_percent.unwrap_or(100);
         let gate = self.gate_percent.unwrap_or(100);
@@ -61,10 +68,7 @@ impl Performance {
         for edit in group.edits.iter_mut().rev() {
             let n = &mut edit.after;
             let limit = next[n.pitch as usize];
-            if gate != 100 {
-                let ticks = ((u64::from(n.length) * u64::from(gate) + 50) / 100) as u32;
-                n.length = ticks.max(1).min(limit.saturating_sub(n.start).max(1));
-            }
+            n.length = self.key_length(n.length, limit.saturating_sub(n.start));
             next[n.pitch as usize] = n.start;
             n.velocity = ((n.velocity * velocity + 50) / 100).clamp(1, 127);
         }
@@ -113,18 +117,36 @@ impl Evidence {
             return vec![];
         }
         notes.sort_by_key(|n| n.start);
-        let mut result = Vec::new();
+        let mut result: Vec<Event> = Vec::new();
         let mut held_until = 0;
         let mut pedal_until = 0;
         let timing = song.timing();
         let mut bends = BTreeMap::new();
         let mut tails = BTreeMap::new();
+        let mut measured = Vec::new();
         if (style.bend || style.pedal)
             && let Some(clip) = group.humming.as_ref().and_then(|h| h.audio_source.as_ref())
         {
             let origin = (clip.clock_start(&timing) as f64 / timing.frame_units() as f64
                 + self.start_frame.saturating_sub(clip.offset) as f64) / self.sample_rate as f64;
             for event in &self.notes {
+                if self.algorithm == PIANO_LONG && style.pedal
+                    && let (Some(down), Some(up)) = (event.evidence["pedal_start_s"].as_f64(), event.evidence["pedal_end_s"].as_f64())
+                {
+                    let tick = |s: f64| timing.tick_at_seconds(origin+s).saturating_sub(group.clip_start);
+                    let (at, end) = (tick(event.start_s), tick(event.release().unwrap_or(event.end_s)));
+                    let first = notes.partition_point(|n| n.start < at);
+                    let limit = group.range().len() as u32;
+                    let length = end.min(limit).saturating_sub(at);
+                    let next = if style.gate_percent.unwrap_or(100) > 100 {
+                        notes[first..].iter().find(|n| n.start > at && n.pitch == event.pitch).map_or(limit, |n| n.start)
+                    } else { limit };
+                    let expected = style.key_length(length, next.saturating_sub(at));
+                    if length > 0 && notes[first..].iter().take_while(|n| n.start == at).any(|n| n.pitch == event.pitch && n.length == expected) {
+                        let to = tick(up).min(limit - 1);
+                        if tick(down) < to { measured.push((tick(down), to)); }
+                    }
+                }
                 if style.pedal && style.gate_percent.unwrap_or(100)==100 && let Some(release)=event.release() {
                     let tick=|s:f64| timing.tick_at_seconds(origin+s).saturating_sub(group.clip_start);
                     tails.insert((tick(event.start_s),event.pitch,tick(release)),tick(event.sounding_end()));
@@ -149,6 +171,18 @@ impl Evidence {
                 }
             }
         }
+        // 钢琴模型只写有证据的踏板，跨重击保持按下，同一时段内多音共用一对事件。
+        measured.sort_unstable();
+        for (down, up) in measured {
+            if down <= pedal_until && let Some(last) = result.last_mut() {
+                last.tick = up.max(pedal_until);
+            } else {
+                result.push(Event {tick:down, controller:Control::Cc(64), value:127});
+                result.push(Event {tick:up, controller:Control::Cc(64), value:0});
+            }
+            pedal_until = up.max(pedal_until);
+        }
+        pedal_until = 0;
         let mut i = 0;
         while i < notes.len() {
             let n = notes[i];
@@ -165,7 +199,7 @@ impl Evidence {
                 });
             }
             // 滚奏和弦允许错开 50 ms，下一次独立起音前释放踏板。
-            if style.pedal && n.start >= pedal_until {
+            if style.pedal && self.algorithm != PIANO_LONG && n.start >= pedal_until {
                 let limit = timing.tick_at_seconds(timing.seconds(group.clip_start+n.start)+0.05);
                 let count = notes[i..].partition_point(|p| group.clip_start + p.start <= limit);
                 let keys = &notes[i..i+count];
@@ -212,6 +246,7 @@ impl Evidence {
                 value: 127,
             });
         }
+        if self.algorithm == PIANO_LONG { result.sort_by_key(|e| e.tick); }
         result
     }
 }
@@ -245,6 +280,33 @@ fn measured_pedal_tail_follows_source_but_not_manual_lengths() {
     assert!(evidence.controls(&song,&group).is_empty());
 }
 
+#[test]
+fn clipped_piano_pedal_follows_gate_and_respects_manual_edits() -> Result<()> {
+    let song=Song::empty();
+    let key=Note { id:1, pitch:60, velocity:80, start:192, length:1728 };
+    let mut group=CandidateGroup::humming(&song,None,0,1920,vec![key]);
+    let style=Performance{pedal:true,gate_percent:Some(90),..Default::default()};
+    let audio=group.humming.as_mut().unwrap();
+    audio.audio_source=Some(AudioClip{sample_rate:48000,frames:96000,source_frames:96000,..Default::default()});
+    let evidence=Evidence {
+        bpm_tenths:1200, source_id:"test".into(), algorithm:PIANO_LONG.into(), start_frame:0, end_frame:96000,
+        sample_rate:48000, role:None, region_frames:Some([0,48000]), voice_id:None, new_track_sound:None,
+        performance:Some(style.clone()),
+        notes:vec![DetectedNote {
+            start_s:0.1, end_s:1.5, pitch:60, velocity:80, confidence:0.95,
+            role:"accompaniment".into(), instrument:"piano".into(), alternatives:vec![],
+            evidence:json!({"pedal_start_s":0.2,"pedal_end_s":1.5}),
+        }],
+    };
+    audio.transcription=Some(std::sync::Arc::new(evidence.clone()));
+    style.apply(&mut group)?;
+    let curve=evidence.controls(&song,&group);
+    assert_eq!(curve.iter().map(|p|(p.tick,p.value)).collect::<Vec<_>>(), [(384,127),(1919,0)]);
+    group.edits[0].after.length-=1;
+    assert!(evidence.controls(&song,&group).is_empty());
+    Ok(())
+}
+
 impl Reconstruction {
     pub(crate) fn sources(&self, song: &Song) -> Result<String> {
         let (track, clip) = song.audio_clip(self.clip).ok_or("原始音频已移除")?;
@@ -275,7 +337,8 @@ impl Reconstruction {
             clip: self.clip,
             ..Default::default()
         };
-        let run = window.long(wb, clip, Some(0))?;
+        let piano = self.expected_source.starts_with("piano-");
+        let run = window.run_blocks(&wb.path, clip, Some(0), None, piano.then_some(&wb.engine.factory_folder))?;
         ensure(
             !run.id.is_empty() && self.expected_source == run.id,
             "整曲证据已变化或未完成，请重新分析",
@@ -336,7 +399,7 @@ impl Reconstruction {
             };
             let mut group = Proposal {
                 window,
-                backend: Some("dsp_long".into()),
+                backend: Some(if piano { "piano_long" } else { "dsp_long" }.into()),
                 instrument,
                 expected_source: Some(run.id.clone()),
                 region_frames: Some([from, to]),

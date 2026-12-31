@@ -65,8 +65,8 @@ pub(crate) fn available() -> serde_json::Value {
     let (_, root) = dirs();
     let ok = |name: &str| root.join("models").join(name).is_file();
     let runtime = ok("onnxruntime_binding.node") && ok("onnxruntime.dll");
-    json!({"basic_pitch":runtime && ok("nmp.onnx"),"demucs":runtime && ok("htdemucs_6s.onnx"),"stems":STEMS,
-      "install":"设置 → 资源下载，选择 Basic Pitch 或 HTDemucs 6s。仅本地推理，未选用时不加载。"})
+    json!({"piano_crnn":runtime && ok("piano_crnn.onnx") && ok("PianoCRNN.txt") && ok("PianoCRNN-MIT.txt"),"basic_pitch":runtime && ok("nmp.onnx"),"demucs":runtime && ok("htdemucs_6s.onnx"),"stems":STEMS,
+      "install":"设置 → 资源下载，选择 Piano CRNN、Basic Pitch 或 HTDemucs 6s。仅本地推理，未选用时不加载。"})
 }
 
 fn infer(x: &Input, model: &str, cancel: &AtomicBool) -> Result<tempfile::TempDir> {
@@ -112,7 +112,7 @@ fn infer(x: &Input, model: &str, cancel: &AtomicBool) -> Result<tempfile::TempDi
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
             child.wait()?;
-            return Err("已取消分离".into());
+            return Err("本地推理已取消".into());
         }
         if let Some(status) = child.try_wait()? {
             break status;
@@ -185,7 +185,79 @@ struct Activation {
     end_s: f64,
     confidence: f32,
     onset: f32,
+    pedal_start_s: Option<f64>,
+    pedal_end_s: Option<f64>,
+    #[serde(default)]
+    carry_in: bool,
+    pedal_tail_s: Option<f64>,
 }
+fn mark_lead(notes: &mut [DetectedNote]) {
+    // 未分离的高声部仅标为主线假设，同起音的次高音保留在伴奏。
+    let mut next = 0;
+    while next < notes.len() {
+        let start = next;
+        while next < notes.len() && notes[next].start_s - notes[start].start_s < 0.04 {
+            next += 1;
+        }
+        if let Some(n) = notes[start..next]
+            .iter_mut()
+            .filter(|n| n.pitch >= 55)
+            .max_by_key(|n| n.pitch)
+        {
+            n.role = "lead".into();
+        }
+    }
+}
+
+pub(super) fn piano(
+    x: &Input,
+    cancel: &AtomicBool,
+    bank: Option<&super::calibration::Bank>,
+    pcm: &[f32],
+    channels: usize,
+) -> Result<Vec<DetectedNote>> {
+    ensure(available()["piano_crnn"] == true, "请先在资源下载中安装 Piano CRNN，或关闭钢琴模型使用通用分析（dsp_long）")?;
+    let tmp = infer(x, "piano-crnn", cancel)?;
+    let out: Vec<Activation> = serde_json::from_slice(&fs::read(tmp.path().join("notes.json"))?)?;
+    let duration = x.samples.len() as f64 / x.clip.sample_rate as f64;
+    let mut notes = Vec::with_capacity(out.len());
+    let mut carried = Vec::new();
+    for a in out {
+        ensure((21..=108).contains(&a.pitch) && (1..=127).contains(&a.velocity)
+            && (0.0..=1.).contains(&a.confidence) && (0.0..=1.).contains(&a.onset)
+            && a.start_s >= 0. && a.start_s < a.end_s && a.end_s <= duration + 0.001
+            && (!a.carry_in || a.start_s == 0. && a.onset == 0.),
+            "钢琴模型返回无效音符")?;
+        let mut evidence = json!({"backend":super::PIANO_LONG, "onset":a.onset});
+        if let Some(up) = a.pedal_tail_s {
+            ensure(up > 0. && up <= duration + 0.001, "钢琴模型返回无效抬踏时间")?;
+            evidence["pedal_tail_s"] = json!(up.min(duration));
+        }
+        match (a.pedal_start_s, a.pedal_end_s) {
+            (Some(d), Some(u)) if d >= 0. && d < u && u <= duration + 0.001 && d < a.end_s && u > a.start_s => {
+                evidence["pedal_start_s"] = json!(d);
+                evidence["pedal_end_s"] = json!(u.min(duration));
+            }
+            (None,None) => {}
+            _ => return Err("钢琴模型返回无效踏板区间".into()),
+        }
+        let target = if a.carry_in {
+            evidence["carry_in"] = json!(true);
+            &mut carried
+        } else { &mut notes };
+        target.push(DetectedNote { pitch:a.pitch, velocity:a.velocity, start_s:a.start_s,
+            end_s:a.end_s.min(duration), confidence:a.confidence,
+            role:if a.pitch < 48 {"bass"} else {"accompaniment"}.into(),
+            instrument:"piano".into(), alternatives:vec![], evidence });
+    }
+    if let Some(bank) = bank {
+        super::calibration::refine(bank, pcm, channels, x.clip.sample_rate, &mut notes, cancel)?;
+    }
+    mark_lead(&mut notes);
+    notes.extend(carried);
+    Ok(notes)
+}
+
 pub(super) fn notes(x: &Input, stem: Option<&str>) -> Result<Vec<DetectedNote>> {
     ensure(
         available()["basic_pitch"] == true,
@@ -223,21 +295,7 @@ pub(super) fn notes(x: &Input, stem: Option<&str>) -> Result<Vec<DetectedNote>> 
           evidence:json!({"onset":a.onset,"backend":PITCH,"stem":stem,"instrument_basis":"仅按分离通道或音域估计，未独立识别乐器","instrument_risk":"待试听确认","instrument_confidence":0.})});
     }
     if stem.is_none() || stem == Some("other") {
-        // 未分离的高声部仅标为主线假设，同起音的次高音保留在伴奏。
-        let mut next = 0;
-        while next < notes.len() {
-            let start = next;
-            while next < notes.len() && notes[next].start_s - notes[start].start_s < 0.04 {
-                next += 1;
-            }
-            if let Some(n) = notes[start..next]
-                .iter_mut()
-                .filter(|n| n.pitch >= 55)
-                .max_by_key(|n| n.pitch)
-            {
-                n.role = "lead".into();
-            }
-        }
+        mark_lead(&mut notes);
     }
     super::pitch::connect_voices(&mut notes);
     let rate = x.clip.sample_rate as f64;

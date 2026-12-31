@@ -1,5 +1,5 @@
 import { modelProfile } from "./model-profiles.mjs";
-import { attachBlind } from "./audio-transport.mjs";
+import { attachBlind, isAudioTool } from "./audio-transport.mjs";
 
 const guidance = {
   off: "用户关闭了听音辅助，不自动分析或使用专属扒谱工具。",
@@ -80,6 +80,7 @@ export function perception(binding, request, isolated, report) {
   publish();
   return {
     audioByCall,
+    mono: protocol === "responses" && binding.audioTransport === "pcm16",
     off,
     get available() { return available; },
     get verifyDifference() { return !off && (effective() === "enhanced" || (!manual && precision.measure === true)); },
@@ -183,7 +184,7 @@ export function perception(binding, request, isolated, report) {
         return [];
       }
       // 历史回合可能复用调用 ID，旧回执仅保留其在协议中的位置。
-      const results = messages.filter(item => item.role === "toolResult" && item.toolName === "listen_excerpt");
+      const results = messages.filter(item => item.role === "toolResult" && isAudioTool(item.toolName));
       const pending = new Map(audioByCall);
       for (let i = results.length - 1; i >= 0; i--) {
         const id = results[i].toolCallId;

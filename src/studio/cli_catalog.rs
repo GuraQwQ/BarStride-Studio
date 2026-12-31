@@ -369,7 +369,7 @@ pub fn describe(mut state: Value, command: Option<&str>) -> Result<Value> {
         serde_json::from_value(state["group_limits"].clone()).unwrap_or_default();
     state["limits"] = json!({"music_script":crate::studio::session::script::limits(),"audio_format":"wav", "seconds_including_preroll":30,
         "measure_render":{"sample_rate":48000,"channels":2,"standalone":true,"lead_path_max_seconds":30},
-        "transcription":{"seconds":180,"stem":"HTDemucs 6s","backend":["dsp","basic_pitch","dsp_long"],"long_seconds":1800,"blocks_per_call":6,"models_query":"analyze_transcription","page_limit":256,"timbre_seconds":12,"verify_any_midi":"compare_transcription"},
+        "transcription":{"seconds":180,"stem":"HTDemucs 6s","backend":["dsp","basic_pitch","dsp_long","piano_long"],"long_seconds":1800,"blocks_per_call":6,"piano_blocks_per_call":2,"models_query":"analyze_transcription","page_limit":256,"timbre_seconds":12,"verify_any_midi":"compare_transcription"},
         "tool_calls_per_turn":crate::studio::tool_contract::TOOL_CALLS, "audio_attachments_per_turn":crate::studio::tool_contract::AUDIO_EXCERPTS, "review_pairs_per_turn":3, "compare_render":{"ab":2,"with_repeats":4},
         "batch_groups":limits.batch, "candidate_groups":limits.candidate,"jsonl_bytes":MAX_LINE,"batch_bytes":MAX_BATCH_BYTES,"batch_items":MAX_BATCH_ITEMS,
         "inspect_assets":{"limit":128},"inspect_song":{"track_limit":16,"clip_limit_per_track":32},

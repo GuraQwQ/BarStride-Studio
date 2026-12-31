@@ -718,6 +718,46 @@ fn recover_attacks(frames: &[Frame], roles: &mut [[&'static str; PITCHES]]) {
     }
 }
 
+// 在重击拆分和鼓声判定后才收短阻尼尾音，避免改变下一音的起音搜索范围。
+fn refine_damped_end(frames: &[Frame], note: &mut DetectedNote) {
+    if note.release().is_some() {
+        return; // 独立松键与踏板余响仍需两个时间。
+    }
+    let start = (note.start_s / PERIOD).round() as usize;
+    let end = (note.end_s / PERIOD).round() as usize;
+    let amplitude = |i: usize| frames[i][note.pitch as usize].amplitude;
+    let mut after = 0f32;
+    let mut tail = 0f32;
+    for i in (start + 4..end.saturating_sub(4)).rev() {
+        // 用未过门限的基频幅值。80 ms 后应持续减弱，若仍有 200 ms 则须进一步衰减。
+        after = after.max(amplitude(i + 4));
+        if i + 10 < end {
+            tail = tail.max(amplitude(i + 10));
+            // 长尾前的比较窗不能还处于起音上升沿，否则会把拨弦本身当成止音。
+            if amplitude(i - 2) > amplitude(i - 4) * 1.1 {
+                continue;
+            }
+        }
+        let level = amplitude(i);
+        if level <= 1e-6
+            || amplitude(i + 4) >= level * 0.4
+            || after > level * 0.6
+            || tail > level * 0.15
+        {
+            continue;
+        }
+        // 相邻 80 ms 窗的降幅还须增加约 4 dB，排除自然指数衰减。取首次半功率点。
+        let before = (i - 4..i).map(amplitude).fold(0f32, f32::max);
+        if level >= before * 0.5
+            && amplitude(i + 4) * before < level * level * 0.63
+            && let Some(crossing) = (i + 1..=i + 4)
+                .find(|&j| amplitude(j) < level * std::f32::consts::FRAC_1_SQRT_2)
+        {
+            note.end_s = crossing as f64 * PERIOD;
+        }
+    }
+}
+
 pub(super) fn analyze(samples: &[f32], side: &[f32], rate: u32) -> Vec<DetectedNote> {
     if samples.is_empty() || rate < 1000 {
         return Vec::new();
@@ -867,6 +907,7 @@ pub(super) fn analyze(samples: &[f32], side: &[f32], rate: u32) -> Vec<DetectedN
     let mut last = [None::<usize>; 128];
     for i in 0..notes.len() {
         if notes[i].role != "drums" {
+            refine_damped_end(&frames, &mut notes[i]);
             continue;
         }
         if let Some(k) = last[notes[i].pitch as usize].replace(i) {
@@ -1463,6 +1504,34 @@ mod tests {
     }
 
     #[test]
+    fn damping_ends_a_note_but_a_quieter_sustain_does_not() {
+        for (pitch, floor, expected) in [(47, 0., 0.37), (69, 0., 0.37), (69, 0.3, 1.)] {
+            let mut samples = chord_audio(&[(pitch, 0.2)]);
+            for (i, s) in samples.iter_mut().enumerate() {
+                let t = i as f32 / 12000.;
+                *s *= (-1.5 * t).exp() * (-24. * (t - 0.37).max(0.)).exp().max(floor);
+            }
+            let notes = analyze(&samples, &[], 12000);
+            let key: Vec<_> = notes.iter().filter(|n| n.pitch == pitch as u32).collect();
+            assert_eq!(key.len(), 1);
+            assert!(key[0].start_s < 0.05 && (key[0].end_s - expected).abs() < 0.05, "{key:?}");
+            assert!(key[0].release().is_none());
+        }
+    }
+
+    #[test]
+    fn an_attack_followed_by_fast_natural_decay_is_not_a_damper() {
+        let mut samples = chord_audio(&[(43, 0.2)]);
+        for (i, s) in samples.iter_mut().enumerate() {
+            let t = (i as f32 / 12000. - 0.12).max(0.);
+            *s *= (t / 0.004).min(1.) * (-12. * t).exp();
+        }
+        let notes = analyze(&samples, &[], 12000);
+        let key = notes.iter().find(|n| n.pitch == 43 && n.role != "drums").unwrap();
+        assert!(key.end_s > 0.6, "{key:?}");
+    }
+
+    #[test]
     fn key_release_tracks_harmonic_drop_not_volume() {
         for damp in [true,false] {
             let mut mix=chord_audio(&[(59,0.16),(67,0.16)]);
@@ -1478,6 +1547,7 @@ mod tests {
             let notes=analyze(&mix,&[],12000);
             assert_eq!(notes.iter().map(|n|n.pitch).collect::<Vec<_>>(),[59,67]);
             for n in notes {
+                assert!(n.end_s > 0.95);
                 if damp {assert!((n.release().unwrap()-0.34).abs()<=PERIOD);}
                 else {assert!(n.release().is_none());}
             }

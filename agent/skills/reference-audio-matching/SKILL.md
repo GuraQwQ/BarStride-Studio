@@ -47,12 +47,18 @@ description: 音 MAD 与鬼畜切字、原声调音、音分与共振峰、滑�
 
 非循环片段只需校正局部拍位时，读取现有 warp、源帧范围和时间图，再用 `propose_audio_plan` 的 `edit.warp` 提交全部内部锚点。每点按 [绝对源帧, 片段内相对 tick] 排列，两列严格递增。保留无需改动的锚点。带锚点的片段可按时间轴拆分，按源帧截取部分素材的 place 仍需先回轨。未经授权不得清空锚点。
 
+钢琴独奏优先用 `analyze_transcription` 的 `backend=piano_long`、`focus=notes`。不传起止或分离声部。模型在本机推理，每次最多新算两个 26 秒块。若 `complete=false`，用相同参数续算。按 `tool_calls_left` 预留提案和复核次数。30 分钟冷缓存需 35 次分析，超出单轮预算时报告进度，待用户明确继续后复用已完成分块。翻页只用于查看证据，候选针对整个来源。以最后的 `source.source_id` 作为 `expected_source`，用 `propose_audio_transcription` 的相同 backend、`align_to_beats=false` 和 `performance.pedal=true` 在新轨保留复音和 CC64。无需拆轨时不要按角色过滤。核对同键重击与踏板区间，严格区分实测衰减与估计松键。模型缺失时使用通用长曲分析并说明局限。
+
 完整片段长曲取证可用 `analyze_transcription` 的 backend=dsp_long、focus=notes，最长 30 分钟。每次新算至多 6 块，complete 为 false 时按相同参数续做。完成后用返回的 source.source_id 传 expected_source，按原时间核对跨窗延音和同音重奏。修改长曲局部时传入 region_frames，按相对片段的整数采样帧指定左闭右开选区，只取其中起音。corrections 的秒数仍相对整个片段，index 始终取原检测编号。先核实疑点与漏音，再补删改并提交候选。保留人工 MIDI。
 
 全工程和限定小节的 `audio_plan` 里程碑沿用相同 lanes。comp 显式列出已有素材、选段和重叠区。curve 需用户授权，核对边界与联动，脚本还要 ramp 权限。仅引用正式工程已有 ID。对拍和增益分步给出验收标准。出现手改或材料过期时保留人工结果，重新读受影响范围。已暂停的目标由用户明确续做，测量与试听分别说明来源。
 
 
 ## 逐字调音与回听
+
+优先同一口气的自然短语，先听原速词组能否连贯，再选近音域的元音承担旋律。尽量保留字头、韵尾和呼吸，辅音不要均分拉长。若大幅移调才勉强到音，先换同词录音、移调伴奏或让乐器补出高音。素材多寡用同词同谱同响度对照，不能用目标音准证明歌词可懂。
+
+暂存后读 `tuning_check`，检查候选独听的波形跃变、空隙和真峰值。实际收到音频时先按时间听写，再核对目标词、发颤、断字与金属音。用同一组小节对比候选总混和独听。独听清楚而混音模糊时查遮蔽，独听也模糊时先还原连续词组，减小移调和伸缩，再听同窗。听音失败保留候选并说明缺口，避免重放编辑。
 
 对明确给出歌词和旋律的单声部素材，优先在一次 `search_audio` 中给出单个 clip 和 `phrase`。每字用 `label`（字、音节或音素）、绝对 `start`、`length`（tick）和目标 `pitch`（MIDI）。原声气口不填 pitch。读回 `phrase.syllables`，核对声带起止与歌词顺序。遇到 `review_boundary` 或 `issue`，先缩小区间、查原音或按源绝对帧给对应字指定 `from_frame` 后重算。此工具按能量谷分字，歌词由制作者提供。不要声称识别了未知歌词。核对后把 `phrase.operations` 交给 `propose_audio_plan` 的新音频轨。用户要求独立试听时在候选里处理原轨，保留锁定与无关手改。
 

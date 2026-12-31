@@ -33,5 +33,6 @@ SOFTWARE.
 模型与推理库不随基础安装器分发。安装或修复时校验 [下载清单](agent/models.mjs) 中的版本与 SHA-256。资源目录 `models/` 保留各自的许可与声明。
 
 - [Basic Pitch ICASSP 2022](https://github.com/spotify/basic-pitch/tree/fa5997af0a8210982619003269994a1be25eddf3)，Spotify AB，Apache-2.0，随附 BasicPitch.txt。
+- [High-resolution Piano Transcription with Pedals](https://arxiv.org/abs/2010.01815)，Qiuqiang Kong、Bochen Li、Xuchen Song、Yuan Wan、Yuxuan Wang，2020 年。Qiuqiang Kong 发布的[原始权重](https://doi.org/10.5281/zenodo.4034264)采用 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)。stelee 从 [Genius-Society 的副本](https://huggingface.co/Genius-Society/piano_trans)转换为 [ONNX](https://huggingface.co/stelee/piano-transcription-onnx/tree/24c14424609da2cc2c4b16d051365904327dd242)，模型卡标注 MIT。BarStride 按需下载未修改的转换版，解码参考 [piano_transcription_inference](https://github.com/qiuqiangkong/piano_transcription_inference/tree/566057930a8423aa31b91296e7002c513269446d)。随附 PianoCRNN.txt 及 PianoCRNN-MIT.txt。
 - [HTDemucs 6s ONNX](https://huggingface.co/smank/htdemucs-onnx/tree/fb1fd25aa6260c253d86bbb4aa26b73aebc79f10)，上游 [Meta Demucs](https://github.com/facebookresearch/demucs) 和 [Mixxx 的 ONNX 导出](https://github.com/mixxxdj/demucs)，模型发布者标注 MIT，随附 Demucs.txt。
-- [ONNX Runtime 1.22.0](https://github.com/microsoft/onnxruntime/tree/v1.22.0)，Microsoft，MIT，随附 MIT.txt 及 NOTICE.txt。两个可选模型共用 Windows x64 CPU 运行库。
+- [ONNX Runtime 1.22.0](https://github.com/microsoft/onnxruntime/tree/v1.22.0)，Microsoft，MIT，随附 MIT.txt 及 NOTICE.txt。可选模型共用 Windows x64 CPU 运行库。

@@ -426,7 +426,7 @@ export interface Snapshot {
   separation?: { state: 'running'; clip: number; frames: number; completed: number }
     | { state: 'ready'; clip: number; revision: number; bus: number; tracks: {stem: string; track: number; clip: number}[] }
     | { state: 'cancelled'; clip: number } | { state: 'failed'; clip: number; error: string } | null;
-  longAnalysis: {segments?: {segment:number;region_frames:[number,number];start_s:number;end_s:number;index_range:[number,number];roles:Record<string,number>;risks:number;key:string|null;tempo:{bpm:number|null};repeat_of:number|null}[];state:string;clip:number;done?:number;blocks?:number;total?:number;computed?:number;reused?:number;error?:string;source_id?:string;risk_count?:number;risk_offset?:number;previous_offset?:number|null;next_offset?:number|null;risks?:{index:number;pitch:number;drums:boolean;start_s:number;end_s:number;voice:number|null;confidence:number;velocity:number;release_s:number|null;alternatives:number[];reason:"voice"|"drum_overlap"|"confidence"|"octave"|"release"}[]}|null;
+  longAnalysis: {piano:boolean;segments?: {segment:number;region_frames:[number,number];start_s:number;end_s:number;index_range:[number,number];roles:Record<string,number>;risks:number;key:string|null;tempo:{bpm:number|null};repeat_of:number|null}[];state:string;clip:number;done?:number;blocks?:number;total?:number;computed?:number;reused?:number;error?:string;source_id?:string;risk_count?:number;risk_offset?:number;previous_offset?:number|null;next_offset?:number|null;risks?:{index:number;pitch:number;drums:boolean;start_s:number;end_s:number;voice:number|null;confidence:number;velocity:number;release_s:number|null;alternatives:number[];reason:"voice"|"drum_overlap"|"confidence"|"octave"|"release"}[]}|null;
   portablePlugins:boolean;
   preflight: {review_id?:string;revision:number; ready:boolean; frozen_tracks:number[];rebuild_frozen:boolean;stem_count:number;
     issues:{name:string; track?:number;slot?:number;history:boolean;blocking:boolean;unfreeze?:boolean;action:string;pack?:string}[];
@@ -542,7 +542,8 @@ export type NoteOperation =
 export type StudioAction =
   | { kind: 'propose_batch'; keep_first?:boolean; expected_revision: number; expected_candidate: string | null; groups: ({tool:'propose_range_edit';args:{title:string;edit:RangeEdit}} | {tool:'propose_track_and_clip';args:{operation:'duplicate_clip';title:string;clip:number}} | {tool:'propose_step_grid';args:{title:string;clip:number|{$ref:string};grid:StepGrid}} | {tool:'propose_midi_transform';args:{title:string;clip:number;kind:string;amount:number;ids:number[];groove?:number[]}} | { tool: 'propose_track_instrument'; args: { track: number; instrument: string } } |
     {tool:'propose_reconstruction';args:{clip:number;expected_source:string;region_frames:[number,number];parts:{role:string;performance?:{dynamics:boolean;pedal?:boolean}}[]}} |
-    {tool:'propose_audio_transcription';args:{clip:number;backend:'dsp_long';region_frames:[number,number];expected_source:string;min_confidence:number;role?:'drums';corrections:NoteCorrection[]}})[] }
+    {tool:'propose_audio_transcription';args:{clip:number;region_frames:[number,number];expected_source:string;min_confidence:number;corrections:NoteCorrection[]} &
+      ({backend:'dsp_long';role?:'drums'} | {backend:'piano_long';performance:{pedal:true};align_to_beats:false})})[] }
   | {kind:'preflight_export';spec:RenderSpec;stems:boolean}
   | {kind:'start_candidate_preview';path:string;stems?:boolean;revision:number;review_id:string;spec:RenderSpec}
   | {kind:'verify_package';directory:string}
@@ -554,7 +555,7 @@ export type StudioAction =
   | {kind:'probe_playback';start:number;additional?:{track:number;slot:number;path:string;revision:number}[];isolate?:boolean;audible?:boolean;bridge?:boolean;bypass?:{track:number;slot:number;path:string;revision:number};authorize?:{track:number;slot:number;path:string;revision:number}}
   | {kind:'measure_loopback';clips:number[];tick:number;threshold?:number}
   | {kind:'cancel_probe'|'retry_capture'|'cancel_long'}
-  | {kind:'analyze_long';clip:number;redo?:[number,number]}
+  | {kind:'analyze_long';clip:number;redo?:[number,number];piano?:boolean}
   | {kind:'page_long_risks';clip:number;source_id:string;offset:number}
   | {kind:'switch_take';group:number;output:number;stamp:string;index:number;clip:number;fork?:boolean;start?:number;end?:number}
   | { kind: 'add_bus' }

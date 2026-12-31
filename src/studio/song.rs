@@ -690,6 +690,34 @@ impl AudioClip {
         ((self.units_until(tick, timing) + unit / 2) / unit) as u64
     }
 
+    // 以播放方向展开循环，保留相位。调用方在源帧与工程小节之间共用这一映射。
+    pub(super) fn playback_frame(&self, tick: u32, timing: &TimeMap) -> u64 {
+        if self.loop_ticks.is_none() {
+            return self.frames_at(tick, timing).min(self.frames);
+        }
+        let Some(cycle) = self.stretch_ticks else {
+            return self.loop_phase_frames + self.frames_at(tick, timing);
+        };
+        let elapsed = u64::from(tick.saturating_sub(self.start));
+        let period = u64::from(cycle);
+        if self.warp.is_empty() {
+            return self.loop_phase_frames + elapsed / period * self.frames
+                + self.mapped_frame((elapsed % period) as u32, cycle);
+        }
+        let position = elapsed + u64::from(self.warp_phase.unwrap_or_default());
+        position / period * self.frames + self.mapped_frame((position % period) as u32, cycle)
+    }
+
+    pub(super) fn tick_for_playback_frame(&self, frame: u64, timing: &TimeMap) -> u32 {
+        let mut lo = self.start;
+        let mut hi = lo.saturating_add(self.length(timing) as u32);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.playback_frame(mid, timing) < frame { lo = mid + 1; } else { hi = mid; }
+        }
+        lo
+    }
+
     pub(super) fn trim(&mut self,start:u32,end:u32,timing:&TimeMap)->Result<()> {
         let finish = self.start + self.length(timing) as u32;
         ensure(

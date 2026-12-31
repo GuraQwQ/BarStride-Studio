@@ -78,8 +78,11 @@
     <div class="evidence" aria-live="polite">
       <strong>{perception.last_task ? '上次' : '本次'} · {assistText(assistLabels[task.effective])}</strong>
       <span>{task.model}</span>
-      <p>{reasons[task.reason ?? ''] ?? '本地分析'}{#if task.audio_delivered} · 音频请求完成，听辨结果另验{#each task.delivered ?? [] as item}
-          <span title={`片段 ${item.excerpt.clip} · ${item.excerpt.start}–${item.excerpt.end} tick`}>{item.excerpt.source === 'reference' ? (item.excerpt.role ? '分离试听' : '原素材') : item.excerpt.source === 'original' ? '原版' : '候选'}</span>{/each}
+      <p>{reasons[task.reason ?? ''] ?? '本地分析'}{#if task.audio_delivered} · 音频请求完成，听辨结果另验{#each task.delivered ?? [] as { excerpt }}
+          {@const target = excerpt.mix ? (excerpt.track == null ? '主混音' : `轨道 ${excerpt.track} 独听`) : `片段 ${excerpt.clip}`}
+          <span title={`${target} · ${excerpt.start}–${excerpt.end} tick`}>{excerpt.source === 'reference'
+            ? (excerpt.stem || excerpt.role ? `分离试听 · ${excerpt.stem ?? excerpt.role}` : '原素材')
+            : `${excerpt.source === 'original' ? '原版' : '候选'} · ${target}`}</span>{/each}
         {:else if task.can_listen} · 尚未发送音频{/if}</p>
       {#if task.precision && tasks[task.precision.kind]}
         <p>任务 · {tasks[task.precision.kind]}{task.precision.measure && task.precision.kind !== 'measurement' ? ' · 混音测量' : ''}{task.precision.uncertain ? ' · 证据较弱' : ''}</p>

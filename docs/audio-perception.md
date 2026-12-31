@@ -18,6 +18,12 @@ To test a connection, save the model and grant audio permission, then choose **C
 
 For a timbre judgment, audition the source. For a note ID or start time, inspect MIDI. For clipping, use measured peaks. A generated description alone does not prove the model received the clip.
 
+## Check tuned vocals
+
+With assistance active, an ordinary pitch or stretch proposal can trigger a short check on the candidate track. Local measurements include the largest sample step and its time, eight RMS levels and internal quiet intervals. These locate possible cuts or missing consonants. They cannot establish what words are audible.
+
+When the connection allows audio and the model supports it, the Agent can hear the candidate excerpt. Compare the same bars in the full mix and listen for changes in consonants, breath and vowel transitions. A mono attachment cannot establish stereo width. Only delivered excerpts of the committed master are eligible for listening memory. Anonymous comparisons stay separate.
+
 ## Compare models
 
 In Agent settings, save a connection with audio input enabled and at least two compatible models. The comparison runs the first four eligible models at most. The CLI also accepts an explicit `models` list of two to four distinct IDs in the `test_audio` request. Both rounds use a shared synthetic melody within the round, with the model order reversed for round two. A model can make up to four billable requests. Each trial checks a silent control request without an attachment before asking for the pitch order with the audio attached.

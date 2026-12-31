@@ -64,7 +64,7 @@ pub enum Action {
     AddAudioTrack,
     ImportMidi { path: PathBuf, start: u32 },
     ImportAudio { track: Option<u32>, path: PathBuf, start: u32, library: Option<super::media_library::Selection> },
-    AnalyzeLong { clip:u32, redo:Option<[u64;2]> },
+    AnalyzeLong { clip:u32, redo:Option<[u64;2]>, #[serde(default)] piano:bool },
     PageLongRisks { clip: u32, source_id: String, offset: usize },
     CancelLong,
     SeparateAudio { clip: u32 },
@@ -1563,9 +1563,9 @@ impl StudioSession {
                 self.long_analysis.page(workbench, clip, &source_id, offset)?;
                 return Ok(None);
             }
-            Action::AnalyzeLong {clip,redo}=>{
+            Action::AnalyzeLong {clip,redo,piano}=>{
                 ensure(!self.separation.running() && !self.export_job.as_ref().is_some_and(|j|j.running),"请先结束分离或导出")?;
-                self.long_analysis.start(workbench,clip,redo)?;
+                self.long_analysis.start(workbench,clip,redo,piano)?;
                 return Ok(None)
             }
             Action::SetMidiChain { clip, revision, chain } => {

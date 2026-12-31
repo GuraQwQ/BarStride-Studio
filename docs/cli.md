@@ -28,7 +28,9 @@ Send up to eight stages to `dispatch.set_midi_chain`. The clip snapshot exposes 
 
 ## Passage listening, collaboration and recovery
 
-Call `agent_tool` with `name:"plan_listening"` and optional `first_bar`, `last_bar` and `bars` (1–16, default 4). Windows follow section boundaries and the 30-second limit including pre-roll. Use `next_bar` to continue after a page of up to four windows. The plan itself sends no audio. With explicit audio authorization, use `listen_excerpt` with `mix:true` and both bar numbers to hear the committed mix. External callers must also supply `audio_input:true` and receive a temporary WAV without pre-roll.
+Call `agent_tool` with `name:"plan_listening"` and optional `first_bar`, `last_bar` and `bars` (1–16, default 4). Windows follow section boundaries and the 30-second limit including pre-roll. Use `next_bar` to continue after a page of up to four windows. The plan itself sends no audio. With explicit audio authorization, use `listen_excerpt` with `mix:true` and both bar numbers to hear the mix. Both tools accept `source` (`original` by default or `candidate` for a single enabled proposal) and an optional source `track` for solo playback. Mix receipts identify the rendered projection and candidate version, include the WAV SHA-256 and report `audio.waveform`. External callers must also supply `audio_input:true` and receive a temporary WAV without pre-roll.
+
+A pitch or timing proposal can include a `tuning_check` window. In ordinary editing, the built-in Agent uses the remaining tool budget to measure that window or audition a short candidate solo when audio input is authorized. External clients can pass its track and bars to `analyze_mix` or `listen_excerpt` with `source:"candidate"`. An audition failure leaves the staged edit intact.
 
 Only the built-in production Worker can use `propose_listening_memory` with `evidence_id` and `text`. It needs a receipt for audio actually delivered in that turn. Recommendations carry the bars and source revision and require candidate approval. Use `set_project_memory` with the current revision to edit or remove notes. Turning memory off with `set_memory_enabled` prevents new proposals and excludes project memory from subsequent model context. Historical notes can be out of date.
 
@@ -241,13 +243,29 @@ Omit `--instrument` for the four-part workflow. For a solo recording, pass the i
 
 ## Polyphony and voice assignment
 
-The default `dsp` detector, `polyphonic-v12`, searches up to MIDI 108 subject to source sample rate. Leads may enter high registers. Weak attacks and short decays can be misidentified. Glockenspiel and similar instruments may sound an octave from their written pitch. Slow attacks may lag key presses. Check isolated stems or the original passage first. `verify_transcription` scores the actual reference MIDI pitches and onsets.
+The default `dsp` detector, `polyphonic-v13`, searches up to MIDI 108 subject to source sample rate. Leads may enter high registers. Weak attacks and short decays can be misidentified. Glockenspiel and similar instruments may sound an octave from their written pitch. Slow attacks may lag key presses. Check isolated stems or the original passage first. `verify_transcription` scores the actual reference MIDI pitches and onsets.
 
 Single-window and `dsp_long` source IDs change with the detector version. Long recordings recompute older blocks. Analyze again after upgrading and use `source_id`, `voice_id` and event indices from the same run.
 
+## Whole-piece piano transcription
+
+Install **Piano CRNN** from Downloads. Processing runs on the local CPU. For an original, unwarped recording, use the piano option in the long analysis panel or query a clip for up to 1,800 seconds.
+
+```json
+{"op":"analyze_transcription","clip":2,"backend":"piano_long","focus":"notes","limit":16}
+```
+
+Repeat until `complete` is true. Each call analyzes up to two new 26-second blocks, with three seconds of neighboring audio on either side. Page size changes the view only. The desktop background command `dispatch.analyze_long` takes `piano:true` and reports the mode as `longAnalysis.piano`. Use the resulting `source.source_id` in this `propose_batch.groups` item.
+
+```json
+{"tool":"propose_audio_transcription","args":{"clip":2,"backend":"piano_long","mode":"polyphonic","align_to_beats":false,"performance":{"pedal":true},"expected_source":"SOURCE_ID"}}
+```
+
+Omit `track` for one new piano track. The proposal keeps the detected timing. A new strike closes the earlier key without lifting the entire pedal. A release under sustained sound is an estimate. Check repeated passages and neighboring attacks before relying on a key-up time. The model can confuse resonance and soft repetitions. With a strong waveform match to the bundled upright, BarStride measures damping against its individual samples. These measurements do not establish the same accuracy on other instruments or room recordings. The piano path writes CC64 from detected pedal intervals. It does not capture continuous half-pedal travel. The general `dsp_long` path remains available without a model.
+
 ## Revise, preview and preflight a selection
 
-After `analyze_long` or `analyze_transcription` with `dsp_long` completes, pass the full source ID and original event indices to `propose_audio_transcription`. Optional `region_frames` is a half-open pair of integer sample frames relative to the clip. Only onsets inside the range are included. Notes extending past its right edge are trimmed. Correction times `start_s` and `end_s` start from the clip origin, even across 30-second blocks. Include `index` in a `corrections` item to edit or delete a detection. Omit it to add a note. Invalid references or ranges reject the whole group. A single proposed new track defaults to solo comparison with the source over the selected range.
+After `analyze_long` or `analyze_transcription` with `dsp_long` or `piano_long` completes, pass the full source ID and original event indices to `propose_audio_transcription`. Optional `region_frames` is a half-open pair of integer sample frames relative to the clip. Only onsets inside the range are included. Notes extending past its right edge are trimmed. Correction times `start_s` and `end_s` start from the clip origin, even across block boundaries. Include `index` in a `corrections` item to edit or delete a detection. Omit it to add a note. Invalid references or ranges reject the whole group. A single proposed new track defaults to solo comparison with the source over the selected range.
 This `propose_batch.groups` item edits seconds 29–32 of a 16 kHz clip. Replace the IDs with values returned by the same query.
 
 ```json
@@ -346,7 +364,7 @@ Replace example IDs with current snapshot values. These edits run in the user wo
 {"op":"dispatch","action":{"kind":"agent_control","operation":{"op":"project_quota","tasks":8,"tokens":75000,"reset":false}}}
 ```
 
-- Analyze an entire original clip up to 1,800 seconds. Each call computes at most six new 30-second blocks. Repeat with the same arguments until `complete:true`. `blocks`, `computed` and `reused` report total, new and reused blocks. Page with `offset` after completion. Each note’s `index` refers to the unfiltered result. Pass `backend=dsp_long` and full `source.source_id` as `expected_source` to `propose_audio_transcription`, with optional `corrections` and `voice_id`. This path preserves timing and excludes separation, following and beat correction. Rerun analysis after cache corruption. `clean_stretch_cache` also clears long-form detections.
+- Analyze an entire original clip up to 1,800 seconds. The DSP path computes at most six new 30-second blocks per call. Repeat with the same arguments until `complete:true`. `blocks`, `computed` and `reused` report total, new and reused blocks. Page with `offset` after completion. Each note’s `index` refers to the unfiltered result. Pass `backend=dsp_long` and full `source.source_id` as `expected_source` to `propose_audio_transcription`, with optional `corrections` and `voice_id`. This path preserves timing and excludes separation, following and beat correction. Rerun analysis after cache corruption. `clean_stretch_cache` also clears long-form detections.
 - `inspect_song` and the Agent’s `inspect_song_overview` expose audio takes, tags and comp sources. Each comp in an audio plan requires a separate lane with an existing audio `track` or `new_track`. Use 2–63 contiguous `{clip,start,end}` segments in project ticks. Up to two may overlap. Crossfades form review groups. Use `curve` on existing audio tracks only. Set `target` to volume, pan or send and supply 2–128 `points` with strictly increasing project ticks and normalized integer `value`. Readback points preserve both sides. Unpreservable Bézier boundaries are rejected. Restricted scripts need `ramp` permission.
 - `project_quota` counts tasks started and tokens reported by providers across chats and restarts. Omit a limit or use null to remove it. Only `reset:true` clears counts. Inspect `conversation.project_quota`. Limits apply at startup, so a running task may exceed them. Goal time, cost and render budgets still apply. Unreported costs remain unknown.
 

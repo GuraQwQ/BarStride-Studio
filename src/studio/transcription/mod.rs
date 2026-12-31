@@ -1,6 +1,8 @@
 //! 以片段原始采样帧定位，候选和分析共用同一份带来源的检测结果。
 pub(super) mod compare;
 mod neural;
+mod calibration;
+mod piano;
 pub(crate) use neural::available as model_availability;
 mod pitch;
 pub(crate) mod stems;
@@ -17,7 +19,7 @@ mod structure;
 mod reconstruct;
 pub use reconstruct::Reconstruction;
 mod background;
-pub(crate) use background::AnalysisJob;
+pub(crate) use background::{AnalysisJob, QueryJob};
 use super::{
     reference_audio,
     session::StudioSession,
@@ -127,7 +129,7 @@ struct Input<'a> {
     core: std::ops::Range<usize>,
     id: String,
 }
-const ALGORITHM: &str = "polyphonic-v12";
+const ALGORITHM: &str = "polyphonic-v13";
 pub(crate) fn tone_source(
     wb: &Workbench,
     clip: u32,
@@ -519,18 +521,13 @@ impl Query {
         requested: &str,
         auto: bool,
     ) -> Result<Value> {
+        if is_long(self.backend.as_deref()) || self.focus == Some(Focus::Structure) {
+            return self.analyze_long(wb, song);
+        }
         if self.focus == Some(Focus::Guide) {
             return self.guide(self.window.load(wb, song, true)?, song, self.crosscheck.as_deref().unwrap_or_default());
         }
-        if self.focus == Some(Focus::Structure) {
-            ensure(self.backend.as_deref().is_none_or(|v|v=="dsp_long") && self.role.is_none() && self.voice_id.is_none()
-                && self.below_confidence.is_none() && self.step_s.is_none(), "structure 仅分析整段原声，不筛选角色或声部")?;
-            return self.analyze_long(wb,song);
-        }
         ensure(self.crosscheck.is_none(), "crosscheck 仅用于 focus=guide 或 structure")?;
-        if self.backend.as_deref() == Some("dsp_long") {
-            return self.analyze_long(wb, song);
-        }
         let mut x = self.window.load(wb, song, true)?;
         let stem = self.stem.as_deref();
         let algorithm = neural::algorithm(self.backend.as_deref(), stem, self.follow_at_s)?;
@@ -820,6 +817,10 @@ pub(crate) fn precision(prompt: &str) -> Value {
 }
 impl Listen {
     pub(crate) fn render(self, wb: &Workbench, path: &Path) -> Result<Value> {
+        self.render_scoped(wb, path, None)
+    }
+
+    pub(super) fn render_scoped(self, wb: &Workbench, path: &Path, range: Option<&std::ops::Range<u32>>) -> Result<Value> {
         Workbench::validate_wav_output(path)?;
         ensure(!path.exists(), "请选择新的试听文件路径")?;
         check_role(self.role.as_deref())?;
@@ -827,7 +828,26 @@ impl Listen {
         ensure(x.duration() <= 30., "试听最长 30 秒")?;
         let rate = x.clip.sample_rate;
         let mut data = x.info();
-        let span = x.span(&wb.project);
+        let clip = x.clip;
+        let timing = wb.project.timing();
+        let finish = clip.start.saturating_add(clip.length(&timing) as u32);
+        let left = range.map_or(clip.start, |r| r.start.max(clip.start));
+        let right = range.map_or(finish, |r| r.end.min(finish));
+        ensure(left < right, "试听窗口超出选择范围")?;
+        let frames = x.core.len() as u64;
+        let from = if clip.tuning.reverse { clip.frames - x.start - frames } else { x.start };
+        let begin = clip.playback_frame(left, &timing);
+        let start = begin + (from + clip.frames - begin % clip.frames) % clip.frames;
+        let stop = start + frames;
+        // 仅允许在选区内完整出现的一次原声。倒放和对拍不改变附件本身的源帧顺序。
+        let span = if stop <= clip.playback_frame(right, &timing) {
+            let a = clip.tick_for_playback_frame(start + 1, &timing).saturating_sub(1).max(left);
+            let b = clip.tick_for_playback_frame(stop, &timing).min(right);
+            a..b
+        } else {
+            ensure(range.is_none(), "试听源帧超出选择范围")?;
+            x.span(&wb.project)
+        };
         let original_rms = x.clip_rms();
         if let Some(stem) = self.stem.as_deref() {
             ensure(self.role.is_none(), "试听时 stem 与 role 请选择一项")?;
@@ -934,10 +954,11 @@ pub(crate) fn check_source(wb: &Workbench, group: &CandidateGroup) -> Result<()>
             start_s: Some(seconds(e.start_frame)),
             end_s: Some(seconds(e.end_frame)),
         };
-        if e.algorithm == LONG {
+        if matches!(e.algorithm.as_str(), LONG | PIANO_LONG) {
             let current = wb.project.audio_clip(clip.id).ok_or("转录来源已移除")?.1;
             return ensure(
-                window.long(wb, current, None)?.id == e.source_id,
+                window.run_blocks(&wb.path, current, None, None,
+                    (e.algorithm == PIANO_LONG).then_some(&wb.engine.factory_folder))?.id == e.source_id,
                 "长曲源音频已变化，请重新分析",
             );
         }
@@ -1091,7 +1112,7 @@ impl Proposal {
                 Some(id) => id,
                 None => match role {
                     Some("drums") => "builtin:drums/virtuosity",
-                    Some("bass") => "builtin:bass/finger_yr",
+                    Some("bass") if self.backend.as_deref() != Some("piano_long") => "builtin:bass/finger_yr",
                     _ if super::instrument::installed_profiles(&wb.engine)
                         .iter()
                         .any(|p| p.id == "builtin:keyboard/grand") =>
@@ -1129,7 +1150,7 @@ impl Proposal {
             }),
             "按声部转录需有效 voice_id 和 expected_source，使用检测原始时间",
         )?;
-        ensure(self.region_frames.is_none() || self.backend.as_deref() == Some("dsp_long"),
+        ensure(self.region_frames.is_none() || is_long(self.backend.as_deref()),
             "按原始帧选段需要长曲检测结果")?;
         let corrections = self.corrections.unwrap_or_default();
         ensure(
@@ -1138,7 +1159,8 @@ impl Proposal {
         )?;
         let timing = song.timing();
         let (clip, first, count, source_id, algorithm, found) =
-            if self.backend.as_deref() == Some("dsp_long") {
+            if is_long(self.backend.as_deref()) {
+                let piano = self.backend.as_deref() == Some("piano_long");
                 let clip = song.audio_clip(self.window.clip).ok_or("音频片段已删除")?.1;
                 ensure(
                     mode == "polyphonic"
@@ -1153,13 +1175,14 @@ impl Proposal {
                 )?;
                 let run = match cached {
                     Some(run) => run,
-                    None => self.window.long(wb, clip, Some(0))?,
+                    None => self.window.run_blocks(&wb.path, clip, Some(0), None,
+                        piano.then_some(&wb.engine.factory_folder))?,
                 };
                 ensure(
                     !run.id.is_empty(),
                     "长曲缓存不完整，请先用 analyze_transcription 续算",
                 )?;
-                (clip, 0, clip.frames, run.id, LONG.to_string(), run.notes)
+                (clip, 0, clip.frames, run.id, if piano { PIANO_LONG } else { LONG }.to_owned(), run.notes)
             } else {
                 let mut x = self.window.load(wb, song, mode == "polyphonic")?;
                 let stem = self.stem.as_deref();
@@ -1261,6 +1284,8 @@ impl Proposal {
             .map(|(i, n)| (i, n.clone()))
             .collect();
         let mut seen = std::collections::HashSet::new();
+        let use_release = self.performance.as_ref().is_some_and(|p|p.pedal &&
+            (algorithm == PIANO_LONG || p.gate_percent.unwrap_or(100)==100));
         for (position, c) in corrections.into_iter().enumerate() {
             ensure(c.start_s.is_none_or(|s| s >= 0. && (from..to).contains(&frame(s)))
                 && c.end_s.is_none_or(|s| (from+1..=to).contains(&frame(s))),
@@ -1275,8 +1300,13 @@ impl Proposal {
                     continue;
                 }
                 let n = keep.entry(id).or_insert_with(|| found[id].clone());
-                if c.pitch.is_some() || c.start_s.is_some() || c.end_s.is_some() {
-                    n.evidence["release_s"]=Value::Null;
+                // 改键或改起点后沿用界面显示的松键时刻。显式改回声尾也是一次时值修订。
+                let key_end = if use_release { n.release().unwrap_or(n.end_s) } else { n.end_s };
+                if c.pitch.is_some_and(|p| p != n.pitch)
+                    || c.start_s.is_some_and(|s| frame(s) != frame(n.start_s))
+                    || c.end_s.is_some_and(|s| frame(s) != frame(key_end)) {
+                    n.end_s = key_end;
+                    n.evidence["release_s"] = Value::Null;
                 }
                 n.pitch = c.pitch.unwrap_or(n.pitch);
                 n.start_s = c.start_s.unwrap_or(n.start_s);
@@ -1305,7 +1335,6 @@ impl Proposal {
             "当前声部没有符合条件的音符，请调整窗口或置信度",
         )?;
         let mut notes = Vec::new();
-        let use_release = self.performance.as_ref().is_some_and(|p|p.pedal && p.gate_percent.unwrap_or(100)==100);
         for n in keep.values() {
             ensure(
                 n.start_s >= 0. && (from..to).contains(&frame(n.start_s))
@@ -1364,6 +1393,11 @@ impl Proposal {
 
 // 长曲复用短窗检测。签名只看算法、原始帧和 PCM，翻页、筛选、人工修正均不污染检测缓存。
 const LONG: &str = "long-v1";
+const PIANO_LONG: &str = "piano-crnn-v6";
+
+fn is_long(backend: Option<&str>) -> bool {
+    matches!(backend, Some("dsp_long" | "piano_long"))
+}
 
 struct LongRun {
     id: String,
@@ -1374,10 +1408,13 @@ struct LongRun {
 }
 
 impl Window {
-    fn long(&self, wb: &Workbench, clip: &AudioClip, budget: Option<usize>) -> Result<LongRun> {
-        self.run_blocks(&wb.path,clip,budget,None)
-    }
-    fn run_blocks(&self, project:&Path,clip:&AudioClip,budget:Option<usize>,job:Option<&background::Progress>)->Result<LongRun>{
+    fn run_blocks(&self, project:&Path,clip:&AudioClip,budget:Option<usize>,job:Option<&background::Progress>,factory:Option<&Path>)->Result<LongRun>{
+        let piano = factory.is_some();
+        let algorithm = if piano { PIANO_LONG } else { ALGORITHM };
+        let bank = factory.and_then(|root| {
+            let sfz = super::instrument::factory_path(root, "piano/BarstrideUprightPianoKW.sfz");
+            calibration::Bank::open(sfz.parent()?.parent()?)
+        });
         let rate = u64::from(clip.sample_rate);
         ensure(
             self.start_s.unwrap_or_default() == 0.0
@@ -1385,9 +1422,10 @@ impl Window {
                     .end_s
                     .is_none_or(|s| (s * rate as f64).round() as u64 == clip.frames)
                 && clip.frames <= rate * 1800,
-            "dsp_long 处理完整原片段，最长 30 分钟",
+            "长曲分析处理完整原片段，最长 30 分钟",
         )?;
-        let step = 30 * rate;
+        let step = if piano { piano::STEP } else { 30 } * rate;
+        let margin = if piano { 3 } else { 1 } * rate;
         let cache = project.with_extension("barstride-stretch-cache");
         let mut hash = Sha256::new();
         let mut run = LongRun {
@@ -1402,7 +1440,7 @@ impl Window {
         let mut left = 0u64;
         let mut pending = Vec::new();
         let mut paused = false;
-        // 每次续做顺序读一遍，保留相邻块各一秒上下文，避免逐块从文件头解码。
+        // 每次续做顺序读一遍，保留相邻块重叠区，避免逐块从文件头解码。
         reference_audio::read_audio_frames(
             &file,
             clip.offset,
@@ -1418,16 +1456,17 @@ impl Window {
                 }
                 pending.extend_from_slice(chunk);
                 while start < clip.frames {
-                    let right = (start + step + rate).min(clip.frames);
+                    let right = (start + step + margin).min(clip.frames);
                     let len = (right - left) as usize * channels;
                     let Some(pcm) = pending.get(..len) else { break };
                     let mut identity = Sha256::new();
                     identity.update(format!(
-                        "{ALGORITHM}/{LONG}/{sr}/{channels}/{}/{}/{}",
+                        "{algorithm}/{LONG}/{sr}/{channels}/{}/{}/{}",
                         clip.offset + left,
                         right - left,
                         start - left
                     ));
+                    if let Some(b) = &bank { identity.update(b.id.as_bytes()); }
                     for value in pcm {
                         identity.update(value.to_le_bytes());
                     }
@@ -1459,6 +1498,14 @@ impl Window {
                             }
                             let notes = if pcm.iter().all(|&s| s == 0.) {
                                 vec![]
+                            } else if piano {
+                                let samples: Vec<f32> = pcm.chunks_exact(channels)
+                                    .map(|f| (f[0] + f[channels - 1]) * 0.5).collect();
+                                let x = Input { clip, start:left, core:0..samples.len(), samples,
+                                    side:Vec::new(), id:key.clone() };
+                                let local = std::sync::atomic::AtomicBool::new(false);
+                                let cancel = job.map_or(&local, |p| p.cancel);
+                                neural::piano(&x, cancel, bank.as_ref(), pcm, channels)?
                             } else if channels == 1 {
                                 pitch::analyze(pcm, &[], sr)
                             } else {
@@ -1479,19 +1526,18 @@ impl Window {
                             run.computed += 1;
                             serde_json::from_slice(&bytes)?
                         };
-                        windows::stitch(
-                            &mut run.notes,
-                            block,
-                            left as f64 / rate as f64,
-                            start as f64 / rate as f64,
-                        );
+                        if piano {
+                            piano::stitch(&mut run.notes, block, left as f64 / rate as f64, start as f64 / rate as f64);
+                        } else {
+                            windows::stitch(&mut run.notes, block, left as f64 / rate as f64, start as f64 / rate as f64);
+                        }
                     }
                     if let Some(job)=job {job.done.store(run.computed+run.reused,std::sync::atomic::Ordering::Relaxed);}
                     start += step;
                     if start >= clip.frames {
                         break;
                     }
-                    let next = start - rate;
+                    let next = start - margin;
                     pending.drain(..(next - left) as usize * channels);
                     left = next;
                 }
@@ -1503,17 +1549,23 @@ impl Window {
         }
         ensure(start >= clip.frames, "转录未读到完整素材")?;
         run.id = super::project_assets::hex(&hash.finalize());
+        if piano { run.id.insert_str(0, "piano-"); }
         run.notes
             .sort_by(|a, b| a.start_s.total_cmp(&b.start_s).then(a.pitch.cmp(&b.pitch)));
+        if piano { piano::release(&mut run.notes); }
         pitch::connect_voices(&mut run.notes);
         Ok(run)
     }
 }
 impl Query {
-    fn analyze_long(&self, wb: &Workbench, song: &Song) -> Result<Value> {
-        let (_, clip) = song.audio_clip(self.window.clip).ok_or("未找到音频片段")?;
+    fn validate_long(&self) -> Result<()> {
+        if self.focus == Some(Focus::Structure) {
+            ensure((self.backend.is_none() || is_long(self.backend.as_deref())) && self.role.is_none() && self.voice_id.is_none()
+                && self.below_confidence.is_none() && self.step_s.is_none(), "structure 仅分析整段原声，不筛选角色或声部")?;
+        } else {
+            ensure(self.crosscheck.is_none(), "crosscheck 仅用于 focus=guide 或 structure")?;
+        }
         let limit = self.limit.unwrap_or(64);
-        let offset = self.offset.unwrap_or(0);
         let cutoff = self.below_confidence.unwrap_or(1.);
         check_role(self.role.as_deref())?;
         ensure(
@@ -1524,10 +1576,25 @@ impl Query {
                 && (0.0..=1.).contains(&cutoff)
                 && matches!(self.focus, None | Some(Focus::Notes | Focus::Structure)),
             "长曲使用原始音频和 notes 或 structure，每页 1–256 项",
-        )?;
-        let run = self.window.long(wb, clip, Some(6))?;
+        )
+    }
+
+    fn analyze_long(&self, wb: &Workbench, song: &Song) -> Result<Value> {
+        self.validate_long()?;
+        let (_, clip) = song.audio_clip(self.window.clip).ok_or("未找到音频片段")?;
+        let piano = self.backend.as_deref() == Some("piano_long");
+        let run = self.window.run_blocks(&wb.path, clip, Some(if piano { 2 } else { 6 }), None,
+            piano.then_some(&wb.engine.factory_folder))?;
+        self.long_result(wb, song, clip, run)
+    }
+
+    fn long_result(&self, wb:&Workbench, song:&Song, clip:&AudioClip, run:LongRun) -> Result<Value> {
+        let limit = self.limit.unwrap_or(64);
+        let offset = self.offset.unwrap_or(0);
+        let cutoff = self.below_confidence.unwrap_or(1.);
         let complete = !run.id.is_empty();
-        let mut result = json!({"algorithm":LONG,"complete":complete,"blocks":run.total,
+        let algorithm = if self.backend.as_deref() == Some("piano_long") { PIANO_LONG } else { LONG };
+        let mut result = json!({"algorithm":algorithm,"complete":complete,"blocks":run.total,
             "reused":run.reused,"computed":run.computed,"source":{"clip":clip.id,"start_frame":clip.offset,
             "end_frame":clip.offset+clip.frames,"sample_rate":clip.sample_rate,"clip_offset_s":0.0,
             "duration_s":clip.frames as f64 / f64::from(clip.sample_rate)}});

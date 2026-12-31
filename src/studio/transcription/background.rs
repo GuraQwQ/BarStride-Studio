@@ -9,7 +9,7 @@ use std::sync::{
 pub(super) struct Progress<'a> {
     pub done: &'a AtomicUsize,
     pub redo: Option<std::ops::Range<u64>>,
-    cancel: &'a AtomicBool,
+    pub(super) cancel: &'a AtomicBool,
 }
 impl Progress<'_> {
     pub fn check(&self) -> Result<()> {
@@ -41,6 +41,67 @@ fn file_stamp(wb: &Workbench, source: &AudioClip) -> Result<(u64, std::time::Sys
     let meta = std::fs::metadata(wb.engine.asset_folder.join(&source.file))?;
     Ok((meta.len(), meta.modified()?))
 }
+
+// Agent 的单次查询仍按两块续算。停止会话或超时时随 Run 释放工作线程，取消正在执行的模型。
+pub(crate) struct QueryJob {
+    _worker: AudioWorker,
+    rx: mpsc::Receiver<std::result::Result<LongRun, String>>,
+    query: Query,
+    source: AudioClip,
+    stamp: (u64, std::time::SystemTime),
+}
+
+impl QueryJob {
+    pub(crate) fn start(wb: &Workbench, song: &Song, query: Query) -> Result<Self> {
+        query.validate_long()?;
+        let window = query.window;
+        let source = song.audio_clip(window.clip).ok_or("未找到音频片段")?.1;
+        let stamp = file_stamp(wb, source)?;
+        let expected = crate::studio::audio_plan::hash(song, &source.file)?.to_owned();
+        let file = wb.engine.asset_folder.join(&source.file);
+        let path = wb.path.clone();
+        let factory = wb.engine.factory_folder.clone();
+        let structure = query.focus == Some(Focus::Structure);
+        let clip = source.clone();
+        let (tx, rx) = mpsc::channel();
+        let worker = AudioWorker::start("钢琴转录", move |cancel| {
+            let progress = Progress { done: &AtomicUsize::new(0), redo: None, cancel };
+            let run = || -> Result<LongRun> {
+                let run = window.run_blocks(&path, &clip, Some(2), Some(&progress), Some(&factory))?;
+                progress.check()?;
+                if !run.id.is_empty() {
+                    let mut input = std::fs::File::open(&file)?;
+                    let (hash, _) = crate::studio::project_assets::digest_checked(&mut input, || progress.check())?;
+                    ensure(hash == expected, "素材已变化，请刷新清单后重新分析")?;
+                    if structure {
+                        super::structure::describe(&path, &clip, &run, Some(&progress))?;
+                    }
+                }
+                Ok(run)
+            };
+            let _ = tx.send(run().map_err(|e| e.to_string()));
+        })?;
+        Ok(Self { _worker: worker, rx, query, source: source.clone(), stamp })
+    }
+
+    pub(crate) fn poll(&self, wb: &Workbench, song: &Song) -> Option<Result<Value>> {
+        let run = match self.rx.try_recv() {
+            Ok(Ok(run)) => run,
+            Ok(Err(error)) => return Some(Err(error.into())),
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => return Some(Err("钢琴转录线程已中断".into())),
+        };
+        if song.audio_clip(self.source.id).is_none_or(|(_, clip)| *clip != self.source)
+            || file_stamp(wb, &self.source).ok() != Some(self.stamp)
+        {
+            return Some(Err(crate::studio::tool_contract::fault(
+                "STALE_CONTEXT", "snapshot", "转录期间音频已变化，请重新分析",
+            )));
+        }
+        Some(self.query.long_result(wb, song, &self.source, run))
+    }
+}
+
 struct Task {
     stamp: (u64, std::time::SystemTime),
     worker: AudioWorker,
@@ -53,6 +114,7 @@ struct Task {
 #[derive(Default)]
 pub(crate) struct AnalysisJob {
     task: Option<Task>,
+    piano: bool,
     last: Value,
     completed: Option<(AudioClip, String, (u64, std::time::SystemTime))>,
     risks: Vec<Risk>,
@@ -65,8 +127,8 @@ impl AnalysisJob {
     pub fn status(&self, wb: &Workbench) -> Value {
         match &self.task {
             Some(t) => {
-                json!({"state":if t.cancelling{"cancelling"}else{"running"},"clip":t.source.id,
-                "blocks":t.source.frames.div_ceil(u64::from(t.source.sample_rate)*30),"done":t.done.load(Ordering::Relaxed)})
+                json!({"state":if t.cancelling{"cancelling"}else{"running"},"clip":t.source.id,"piano":self.piano,
+                "blocks":t.source.frames.div_ceil(u64::from(t.source.sample_rate)*if self.piano { piano::STEP } else { 30 }),"done":t.done.load(Ordering::Relaxed)})
             }
             None => {
                 if let Some((source, hash, stamp)) = &self.completed
@@ -78,7 +140,7 @@ impl AnalysisJob {
                             != Some(hash.as_str())
                         || file_stamp(wb, source).ok() != Some(*stamp))
                 {
-                    return json!({"state":"stale","clip":source.id});
+                    return json!({"state":"stale","clip":source.id,"piano":self.piano});
                 }
                 self.last.clone()
             }
@@ -117,7 +179,7 @@ impl AnalysisJob {
         self.select_page(offset);
         Ok(())
     }
-    pub fn start(&mut self, wb: &Workbench, clip: u32, redo: Option<[u64; 2]>) -> Result<()> {
+    pub fn start(&mut self, wb: &Workbench, clip: u32, redo: Option<[u64; 2]>, piano: bool) -> Result<()> {
         ensure(!self.running(), "已有长曲任务")?;
         let source = wb
             .project
@@ -142,6 +204,7 @@ impl AnalysisJob {
         let hash = crate::studio::audio_plan::hash(&wb.project, &source.file)?.to_owned();
         let c = source.clone();
         let expected = hash.clone();
+        let factory = piano.then(|| wb.engine.factory_folder.clone());
         let (tx, rx) = mpsc::channel();
         let done = Arc::new(AtomicUsize::new(0));
         let count = done.clone();
@@ -157,7 +220,7 @@ impl AnalysisJob {
                     start_s: None,
                     end_s: None,
                 };
-                let result = window.run_blocks(&path, &c, Some(60), Some(&progress))?;
+                let result = window.run_blocks(&path, &c, Some(70), Some(&progress), factory.as_deref())?;
                 progress.check()?;
                 ensure(
                     !result.id.is_empty()
@@ -191,6 +254,7 @@ impl AnalysisJob {
             };
             let _ = tx.send(run().map_err(|e| e.to_string()));
         })?;
+        self.piano = piano;
         self.risks = Vec::new();
         self.task = Some(Task {
             stamp,
@@ -234,6 +298,7 @@ impl AnalysisJob {
                 Err(error) => json!({"state":"error","clip":id,"error":error}),
             }
         };
+        self.last["piano"] = json!(self.piano);
         self.completed = if self.last["state"] == "ready" {
             let identity = (t.source.clone(), t.hash.clone(), t.stamp);
             self.select_page(0);
@@ -243,4 +308,58 @@ impl AnalysisJob {
         };
         self.task = None;
     }
+}
+
+#[cfg(all(test, barstride_local_verify))]
+#[test]
+fn agent_piano_query_resumes_and_rejects_stale_results() -> Result<()> {
+    use crate::studio::{agent_tools::Sandbox, analysis, project_assets::AssetScan, workbench::HOSTED_ENGINE_TEST};
+    use std::time::{Duration, Instant};
+
+    let _engine = HOSTED_ENGINE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir_in(std::path::absolute(".barstride")?)?;
+    let mut wb = Workbench::open(dir.path().join("query.bar"), true)?;
+    let track = wb.project.apply(Change::AddAudioTrack)?.unwrap();
+    let file = "import-abcdefghijkl.wav";
+    std::fs::create_dir_all(&wb.engine.asset_folder)?;
+    // 静音走相同的分块和落盘路径，无需本机安装钢琴模型。
+    let frames = 53 * 8000;
+    let mut wav = analysis::wave_header(frames, 8000, 1, true);
+    wav.resize(44 + frames * 2, 0);
+    let path = wb.engine.asset_folder.join(file);
+    std::fs::write(&path, &wav)?;
+    let clip = wb.project.apply(Change::AddAudioClip { track, clip: AudioClip {
+        file: file.into(), frames: frames as u64, source_frames: frames as u64, sample_rate: 8000,
+        ..Default::default()
+    }})?.unwrap();
+    AssetScan::new(&wb.engine, &wb.path).update(&mut wb.project, true);
+    let args = json!({"clip":clip,"backend":"piano_long","focus":"notes"});
+    let query = |wb: &Workbench| -> Result<Value> {
+        let mut sandbox = Sandbox::new(&wb.project, None, None, vec![], None);
+        sandbox.count_call()?;
+        let job = sandbox.start_transcription(wb, args.clone())?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(result) = sandbox.poll_transcription(wb, &job) {
+                return result;
+            }
+            ensure(Instant::now() < deadline, "后台转录超时")?;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let first = query(&wb)?;
+    assert!(first["complete"] == false && first["computed"] == 2);
+    assert_eq!(first["tool_calls_left"], crate::studio::tool_contract::TOOL_CALLS - 1);
+    let next = query(&wb)?;
+    assert!(next["complete"] == true && next["computed"] == 1 && next["reused"] == 2);
+    assert!(next["source"]["source_id"].as_str().unwrap().starts_with("piano-"));
+    let mut sandbox = Sandbox::new(&wb.project, None, None, vec![], None);
+    let job = sandbox.start_transcription(&wb, args.clone())?;
+    wb.project.revision += 1;
+    assert!(sandbox.poll_transcription(&wb, &job).unwrap().is_err());
+    drop(job);
+    wav.push(0);
+    std::fs::write(path, wav)?;
+    assert!(query(&wb).unwrap_err().to_string().contains("素材已变化"));
+    Ok(())
 }

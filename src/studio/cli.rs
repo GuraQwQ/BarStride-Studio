@@ -20,7 +20,10 @@ barstride --project <工程.bar> [--attach] [--candidate-only] [--safe-plugins]
 每窗含预卷最多 30 秒。多窗按主奏活跃时的中频估算限制伴奏推子。windows 返回各窗主输出实测和 masking 估算，max_true_peak_dbtp 为最高真峰值，renders 为实际渲染次数。propose_track_and_clip 新建轨道可设 db。
 仅获准写伴奏音量自动化时可传 restore_backing:true。选主奏与和声、铺底或贝斯，提供 2–3 个不重叠窗口。最多渲染 14 次，tracks[].automation_points 返回新增点数。
 示例 {"op":"agent_tool","context_id":"填写当前值","name":"inspect_song_overview","args":{}}
-plan_listening {first_bar?,last_bar?,bars?} 按段落、速度与时长返回 windows 和 next_bar。每页至多四窗。mix:true 试听正式混音，请指定全曲小节，附件不含预卷。
+plan_listening {first_bar?,last_bar?,bars?,source?,track?} 按段落、速度与时长返回 windows 和 next_bar。每页至多四窗。
+listen_excerpt 的 mix:true 使用全曲小节，source 选 original 或 candidate，可传来源轨 track 独听，附件不含预卷。
+混音回执包含 WAV 的 sha256、projection_id、candidate_version 和 audio.waveform。不得用波形代替听感。
+内置制作 Agent 暂存移调或伸缩后可通过 tuning_check 自动复核候选短窗。音频附件受模型听音授权和本轮额度限制。
 只有内置制作 Agent 能用 propose_listening_memory {evidence_id,text} 将本轮已送达的正式混音听辨建议放进候选。关闭记忆后不会提出新记忆。
 listen_excerpt 指定 mix:true、clip 或 audio_clip 之一，须已开启听音并显式传 audio_input:true。仅生成本地临时文件，不自动上传。
 个人音色：list_personal_presets（search、instrument、style、pitch、favorite、phrase、clip 与 start_s/end_s、offset、limit）
@@ -107,7 +110,7 @@ listen_excerpt 指定 mix:true、clip 或 audio_clip 之一，须已开启听音
       probe_playback 指定 isolate:true、authorize:{track,slot,path,revision} 使用单乐器或效果槽隔离，仅限虚拟图。支持至多 64 个已授权参数的自动化，不支持侧链、旁通自动化、编辑器和在线静态调参。查看 probe.isolation 的 automation_lanes、automation_writes 和 midi_lost。slot_latency 和 total_latency 分别为插件和含桥接申报帧数，note_to_wet_frames 是首个起音到首次湿声的观察帧差。
       probe_playback 可传 bridge:true 接管走带、定位、回到开头与停止。audible:false 为虚拟回调，bypass:{track,slot,path,revision} 仅在副本旁通一个 VST3 效果，不能与 authorize 同用。
       安全模式可用 authorize:{track,slot,path,revision} 仅为本次诊断或试听授权一个已跳过的槽。
-      analyze_long（clip、redo? 相对起止帧对）、cancel_long 从 longAnalysis 查看进度与风险。
+      analyze_long（clip、redo? 相对起止帧对、piano? 使用本地钢琴模型）、cancel_long 从 longAnalysis 查看进度与风险。
       page_long_risks（clip、source_id、offset）按 previous_offset、next_offset 翻页，每页最多 64 条，index 是原检测序号。
       arrange 的 edit 支持 load_template（name、template?）及 import_articulations（track、entries）。
 素材：inspect_assets 返回素材清单，可用 offset、limit 分页，每页最多 128 项。dispatch 支持 refresh_assets 和 relink_asset（asset_id、path）。
@@ -156,11 +159,11 @@ listen_excerpt 指定 mix:true、clip 或 audio_clip 之一，须已开启听音
       inspect_song 及 inspect_routing 的输出边提供 automated_targets。dispatch.revert_candidate_region（clip、start、end、if_review）按正式工程 tick 半开区间恢复普通 MIDI 首稿起音。
       dispatch.revert_transcription_region（group、start、end）在修订稿按工程 tick 半开区间还原首稿起音，传 if_review 校验版本。纯复刻独听时 start_candidate_preview 仅输出新轨。
       guide 的 crosscheck[].against_mix 含一一配对计数、未配对起音与同时八度层，均需复听。
-      propose_batch 支持 propose_audio_transcription，新轨可选 performance（gate_percent、velocity_percent、pedal、bend、dynamics），按声部指定 role、expected_source 和 corrections，dsp_long 可传 region_frames 相对起止帧，修订秒数仍相对整个片段。默认复音。按 voice_id 暂存时传同窗 expected_source。新轨可选已安装的内置 instrument，旋律与伴奏默认试奏原声钢琴。已有 track 保留音源。
+      propose_batch 支持 propose_audio_transcription，新轨可选 performance（gate_percent、velocity_percent、pedal、bend、dynamics），按声部指定 role、expected_source 和 corrections，dsp_long 和 piano_long 可传 region_frames 相对起止帧，修订秒数仍相对整个片段。默认复音。按 voice_id 暂存时传同窗 expected_source。新轨可选已安装的内置 instrument，旋律与伴奏默认试奏原声钢琴。已有 track 保留音源。
       compare_transcription（clip 原音频、first_bar、last_bar、可选 track/source/measure_tracks/expected_candidate/render_budget。预算 1–10 次，参考同窗命中可只渲染 1 次，查看 reference_reused。逐段比较任意 MIDI，默认优先重扒疑点小节，recheck=false 可关闭。看 bars[].accent_gaps、impact_gaps 与 voices[].octave_layers，按 local_recheck 修订后传 retest 复测）
       match_timbre（clip、start_s/end_s、可选 stem、family、profiles、surge_search、optimize。family=piano 只试原声钢琴，或选 list_instruments 的 category。family 与 profiles/surge_search 互斥。核对 coverage，省略 clip 标定音色。实际 MIDI 试奏用 track、first_bar、last_bar 和 family、profiles 或 sample_key 替代秒数。optimize 支持内置宏、采样包络和 Surge XT，optimization.groups 需完整暂存并原样传入每组 tone_evidence，可选 source、expected_candidate。实际乐句有效交集 0.4–12 秒。render_budget 为 1–54，coverage.comparison 与 near_tie 提示对照不足及近似并列）
       扒谱先独听原音，先写旋律走向、节奏、乐器假设，再按起音、泛音、左右声道和重复句核验。默认 dsp 无需模型。先用单音色重放实际乐句，检查 voices[].unison_layers 后再叠层。
-      backend=dsp_long 时选 focus=notes，完整原片段最多 1800 秒，每次新算至多 6 个 30 秒块。重复到 complete=true，再用 source.source_id 作 expected_source 提案。
+      backend=dsp_long 或 piano_long 时选 focus=notes，完整原片段最多 1800 秒。通用分析每次新算至多 6 块，钢琴分析使用本地 Piano CRNN，每次至多 2 块。重复到 complete=true，再用 source.source_id 作 expected_source 提案。
       render_source、analyze_transcription 和 propose_audio_transcription 可选 stem=drums/bass/other/vocals/guitar/piano（需 HTDemucs 6s）。
       后两项另可选 backend=basic_pitch（需 Basic Pitch，鼓组用默认 dsp）。乐器标签仅为假设。核对声部、音头、延音和逐轨响度后再扩展整曲。
       verify_transcription（group、可选 expected_candidate、reference_clip。无 MIDI 参考时仅计检测一致性）

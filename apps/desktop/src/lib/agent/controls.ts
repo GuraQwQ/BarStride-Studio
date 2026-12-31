@@ -130,7 +130,10 @@ export type PerceptionTask = {
   profile?: Pick<PerceptionProfile, 'recommended' | 'benchmark'> & { source: 'builtin' | 'connection' | 'default' };
   delivered_calls?: string[];
   audio_delivered?: boolean;
-  delivered?: { call_id: string; excerpt: { source: 'original' | 'candidate' | 'reference'; role?: string; clip: number; start: number; end: number } }[];
+  delivered?: { call_id: string; excerpt: {
+    source: 'original' | 'candidate' | 'reference'; role?: string | null; stem?: string;
+    mix?: boolean; track?: number | null; clip?: number; start: number; end: number;
+  } }[];
   sources?: string[];
 };
 export type PerceptionState = PerceptionTask & { next_requested?: PerceptionAssist; last_task?: PerceptionTask };

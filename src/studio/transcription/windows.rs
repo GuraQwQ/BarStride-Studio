@@ -43,8 +43,10 @@ pub(super) fn stitch(notes: &mut Vec<DetectedNote>, block: Vec<DetectedNote>, of
         if n.end_s <= seam || n.start_s >= seam + STEP_S as f64 {
             continue;
         }
-        if let Some(release) = n.evidence["release_s"].as_f64() {
-            n.evidence["release_s"] = json!(release + offset);
+        for field in ["release_s", "pedal_start_s", "pedal_end_s"] {
+            if let Some(time) = n.evidence[field].as_f64() {
+                n.evidence[field] = json!(time + offset);
+            }
         }
         if n.start_s < seam + 0.04 {
             let best = crossing
@@ -69,8 +71,13 @@ pub(super) fn stitch(notes: &mut Vec<DetectedNote>, block: Vec<DetectedNote>, of
                 let fraction = ((n.end_s - seam) / (n.end_s - prev.start_s)) as f32;
                 prev.confidence += (n.confidence - prev.confidence) * fraction;
                 prev.end_s = n.end_s;
-                if n.evidence.get("release_s").is_some() {
-                    prev.evidence["release_s"] = n.evidence["release_s"].take();
+                for field in ["release_s", "pedal_start_s", "pedal_end_s"] {
+                    if let Some(time) = n.evidence[field].as_f64() {
+                        let time = if field == "pedal_start_s" {
+                            time.min(prev.evidence[field].as_f64().unwrap_or(time))
+                        } else { time };
+                        prev.evidence[field] = json!(time);
+                    }
                 }
                 continue;
             }

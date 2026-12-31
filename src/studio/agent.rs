@@ -21,7 +21,7 @@ use super::{
     candidate::Candidate,
     candidate_review::{self, ModelReview, ReviewTarget},
     song::Song,
-    workbench::{ClipContext, Excerpt, ExcerptRequest, Workbench, bar_span_at},
+    workbench::{ClipContext, Workbench, bar_span_at},
 };
 
 #[path = "team.rs"]
@@ -802,7 +802,6 @@ impl Conversation {
             replace,
             started,
             deadline: started + REQUEST_TIMEOUT,
-            scratch: None,
             excerpts: Vec::new(),
             delivered: Vec::new(),
             listening: Vec::new(),
@@ -820,6 +819,7 @@ impl Conversation {
             response: String::new(),
             script:None,
             mix:None,
+            transcription: None,
             last_tool: None,
         };
         let old_clip = self.transcript.last_clip;
@@ -926,7 +926,7 @@ impl Conversation {
 
     fn stop_worker(&mut self, run: Run) {
         // 等待模型关闭时先持久化未结算状态。本地测量阻塞期间，Worker 正在等待工具回复。
-        if run.mix.is_none() && let Some(a)=self.transcript.goal.as_mut()
+        if run.mix.is_none() && run.transcription.is_none() && let Some(a)=self.transcript.goal.as_mut()
             .and_then(|g|g.attempts.last_mut()).filter(|a|a.task_id==run.task) {
             a.billing_pending=true;
         }
@@ -1126,6 +1126,14 @@ impl Conversation {
                 }
                 completed = Some((started, result));
                 event
+            } else if let Some((event, started, job)) = run.transcription.take() {
+                let sandbox = run.sandbox.as_ref().expect("已有转录工作副本");
+                let Some(result) = sandbox.poll_transcription(workbench, &job) else {
+                    run.transcription = Some((event, started, job));
+                    break;
+                };
+                completed = Some((started, result));
+                event
             } else if let Some((event,started,mut job))=run.script.take(){
                 match job.tick(workbench) {
                     Ok(false)=>{run.script=Some((event,started,job));break;}
@@ -1187,8 +1195,8 @@ impl Conversation {
                     for evidence in &mut run.review_evidence { evidence.delivered(&delivered_calls); }
                     if let Some(trace) = self.trace_mut(run.task) {
                         let delivered: Vec<_> = run.excerpts.iter()
-                            .filter(|(id, _)| delivered_calls.contains(id))
-                            .map(|(id, excerpt)| json!({"call_id":id, "excerpt":excerpt})).collect();
+                            .filter(|(id, _, _)| delivered_calls.contains(id))
+                            .map(|(id, excerpt, _)| json!({"call_id":id, "excerpt":excerpt})).collect();
                         trace.perception = json!({
                             "delivered":delivered, "precision":precision, "profile":profile, "transport_supported":transport_supported,
                             "delivered_calls":delivered_calls,
@@ -1317,6 +1325,15 @@ impl Conversation {
                         let draft = run.sandbox.as_ref().expect("已载入工作副本").pending().1;
                         serde_json::from_value(args).map_err(Into::into)
                             .and_then(|q| super::transcription::compare_staged(workbench, q, draft))
+                    } else if name == "analyze_transcription" && args["backend"] == "piano_long" {
+                        let sandbox = run.sandbox.as_mut().expect("已载入工作副本");
+                        match sandbox.start_transcription(workbench, args.clone()) {
+                            Ok(job) => {
+                                run.transcription = Some((Event::ToolCall { call_id, name, args, request_id }, started, job));
+                                break;
+                            }
+                            Err(error) => Err(error),
+                        }
                     } else if name == "analyze_mix" || calibration {
                         let sandbox = run.sandbox.as_mut().expect("已载入工作副本");
                         // 后台任务可能在回执前中断，先持久化一次预占。启动失败不计费。
@@ -1359,24 +1376,15 @@ impl Conversation {
                     } else if run.options.mode != Mode::Edit && !read_only_tool(&name) {
                         Err("当前模式只允许读取工程和分析音乐".into())
                     } else if name=="propose_listening_memory" {
-                        let heard=run.excerpts.iter().find(|(id,data)|run.delivered.contains(id)
+                        let heard=run.excerpts.iter().find(|(id,data,_)|run.delivered.contains(id)
                             && data["mix"]==true && data["evidence_id"]==args["evidence_id"]);
                         match heard {
-                            Some((_,segment))=>run.sandbox.as_mut().expect("已有工作副本")
+                            Some((_,segment,_))=>run.sandbox.as_mut().expect("已有工作副本")
                                 .remember_listening(workbench,segment,args),
                             None=>Err("只能引用本轮已交付给模型的正式混音听辨证据".into()),
                         }
-                    } else if name == "listen_excerpt" && (args["mix"]==true || args["audio_clip"].is_u64()) {
-                        run.listen_reference(workbench, &call_id, args)
                     } else if name == "listen_excerpt" {
-                        serde_json::from_value(args)
-                            .map_err(Into::into)
-                            .and_then(|request| run.listen_excerpt(workbench, request))
-                            .map(|(path, excerpt)| {
-                                let data = json!({"path":path, "excerpt":excerpt});
-                                run.excerpts.push((call_id.clone(), json!(excerpt)));
-                                data
-                            })
+                        run.listen_excerpt(workbench, &call_id, args)
                     } else {
                         run.sandbox
                             .as_mut()
@@ -1399,8 +1407,15 @@ impl Conversation {
                             a.renders = a.renders.saturating_add(renders);
                         }
                     }
-                    let repeated = failure_args
-                        .is_some_and(|args| run.repeated_call(&name, args, result.is_ok()));
+                    // 冷缓存的整曲分析分批续算，参数相同但每轮有新完成的分块。
+                    let progressed = name == "analyze_transcription" && result.as_ref().is_ok_and(|value|
+                        value["computed"].as_u64().is_some_and(|n| n > 0));
+                    let repeated = if progressed {
+                        run.last_tool = None;
+                        false
+                    } else {
+                        failure_args.is_some_and(|args| run.repeated_call(&name, args, result.is_ok()))
+                    };
                     let no_progress = repeated && result.is_ok();
                     let label = tool_label(&name);
                     if let Some(trace) = self.trace_mut(run.task) {
@@ -1899,8 +1914,7 @@ struct Run {
     replace: bool,
     started: Instant,
     deadline: Instant,
-    scratch: Option<tempfile::TempDir>,
-    excerpts: Vec<(String, Value)>,
+    excerpts: Vec<(String, Value, tempfile::TempDir)>,
     delivered: Vec<String>,
     listening: Vec<ListeningLevel>,
     review_calls: u32,
@@ -1917,6 +1931,7 @@ struct Run {
     response: String,
     script:Option<(Event,Instant,super::agent_tools::script::Job)>,
     mix: Option<(Event, Instant, String, super::workbench::MixJob)>,
+    transcription: Option<(Event, Instant, super::transcription::QueryJob)>,
     last_tool: Option<(String, Value, bool, u8)>,
 }
 
@@ -1937,60 +1952,24 @@ impl Run {
         Ok(())
     }
 
-    fn listen_reference(&mut self, wb: &Workbench, id: &str, mut args:Value)->Result<Value>{
-        ensure(self.audio_listening && self.clip.is_none(),"请在音频范围内开启听音")?;
-        ensure(self.excerpts.len() < super::tool_contract::AUDIO_EXCERPTS,"每轮最多渲染四段音频")?;
-        ensure(self.sandbox.as_ref().is_some_and(|s|s.revision()==wb.project.revision),"工程已修改，请重新选择音频")?;
-        ensure(args["source"]!="candidate","原素材试听请指定 original")?;
-        if self.scratch.is_none(){
-            self.scratch=Some(tempfile::tempdir_in(wb.path.parent().ok_or("工程缺少目录")?)?);
-        }
-        let path=self.scratch.as_ref().unwrap().path().join(format!("{}.wav",self.excerpts.len()));
-        let mut excerpt=if args["mix"]==true {
-            self.sandbox.as_ref().unwrap().listen_mix(wb,args,&path)?
-        } else {
-            args["clip"]=args["audio_clip"].take();
-            serde_json::from_value::<super::transcription::Listen>(args)?.render(wb,&path)?
-        };
-        excerpt.as_object_mut().unwrap().remove("path");
-        if let Some((a,b))=self.anchor{
-            let range=wb.project.timing().bars(a,b);
-            ensure(excerpt["start"].as_u64()>=Some(range.start.into()) && excerpt["end"].as_u64()<=Some(range.end.into()),"试听窗口超出选择范围")?;
-        }
-        self.excerpts.push((id.into(),excerpt.clone()));
-        Ok(json!({"path":path,"excerpt":excerpt}))
-    }
-
-    fn listen_excerpt(
-        &mut self,
-        workbench: &Workbench,
-        request: ExcerptRequest,
-    ) -> Result<(PathBuf, Excerpt)> {
+    fn listen_excerpt(&mut self, wb: &Workbench, id: &str, mut args: Value) -> Result<Value> {
         ensure(self.audio_listening, "模型听音未启用，请使用本地片段分析")?;
-        let clip = self.clip.as_ref().ok_or("请先选择 MIDI 片段")?;
-        ensure(
-            workbench.project.revision == clip.revision,
-            "工程已修改，请基于最新修订重新发送",
-        )?;
+        ensure(!id.is_empty() && self.excerpts.iter().all(|(call, _, _)| call != id), "本轮听音调用标识无效或重复")?;
         ensure(self.excerpts.len() < super::tool_contract::AUDIO_EXCERPTS, "每轮最多渲染四段音频")?;
-        if self.scratch.is_none() {
-            let folder = workbench.path.parent().ok_or("工程缺少目录")?;
-            self.scratch = Some(
-                tempfile::Builder::new()
-                    .prefix(".barstride-listen-")
-                    .tempdir_in(folder)?,
-            );
-        }
-        let folder = self.scratch.as_ref().expect("已创建试听目录");
-        let path = folder.path().join(format!("{}.wav", self.excerpts.len()));
-        let staged = self.sandbox.as_ref().and_then(Sandbox::staged_song);
-        let excerpt = if request.source == super::workbench::ExcerptSource::Candidate
-            && let Some(song) = staged
-        {
-            workbench.render_staged(song, clip.clip, request, &path)?
+        if args["mix"] == true || !args["audio_clip"].is_null() {
+            ensure(self.clip.is_none(), "请在音频范围内开启听音")?;
         } else {
-            workbench.render_excerpt(clip.clip, request, &path)?
-        };
-        Ok((path, excerpt))
+            let clip = self.clip.as_ref().ok_or("请先选择 MIDI 片段")?;
+            ensure(wb.project.revision == clip.revision, "工程已修改，请基于最新修订重新发送")?;
+            ensure(args.is_object() && (args["clip"].is_null() || args["clip"] == clip.clip), "试听片段超出选择范围")?;
+            args["clip"] = clip.clip.into();
+        }
+        let directory = tempfile::tempdir_in(wb.path.parent().ok_or("工程缺少目录")?)?;
+        let path = directory.path().join("excerpt.wav");
+        let sandbox = self.sandbox.as_ref().ok_or("缺少工作副本")?;
+        let mut excerpt = sandbox.listen_excerpt(wb, args, &path)?;
+        excerpt.as_object_mut().unwrap().remove("path");
+        self.excerpts.push((id.into(), excerpt.clone(), directory));
+        Ok(sandbox.with_calls_left(json!({"path":path, "excerpt":excerpt})))
     }
 }

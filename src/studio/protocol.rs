@@ -472,7 +472,7 @@ impl Client {
         Self { restricted: true, attached: true, ..Self::default() }
     }
 
-    fn tool(&mut self, session: &mut StudioSession, context: String, name: &str, mut args: Value,
+    fn tool(&mut self, session: &mut StudioSession, context: String, name: &str, args: Value,
         scope: Option<super::agent_tools::BatchScope>) -> Result<Value> {
         use super::agent_tools::Sandbox;
         if session.context_id()? != context {
@@ -501,16 +501,7 @@ impl Client {
             ensure(self.audio.len() < super::tool_contract::AUDIO_EXCERPTS, "本轮最多试听四段")?;
             let directory = tempfile::tempdir_in(wb.path.parent().ok_or("工程缺少目录")?)?;
             let path = directory.path().join("excerpt.wav");
-            let excerpt = if args["mix"] == true {
-                sandbox.listen_mix(wb,args,&path)?
-            } else if args["audio_clip"].is_u64() {
-                ensure(args["source"] != "candidate", "原素材试听请指定 original")?;
-                args["clip"] = args["audio_clip"].take();
-                serde_json::from_value::<Listen>(args)?.render(wb, &path)?
-            } else {
-                let clip = serde_json::from_value(args["clip"].clone())?;
-                json!(wb.render_excerpt(clip, serde_json::from_value(args)?, &path)?)
-            };
+            let excerpt = sandbox.listen_excerpt(wb, args, &path)?;
             self.audio.push(directory);
             return Ok(json!({"result":{"path":path,"excerpt":excerpt},"context_id":context,
                 "candidate_version":wb.candidate_version_id()?,"candidate_review_id":wb.review_id()?}));

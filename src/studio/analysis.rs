@@ -331,17 +331,25 @@ fn measure_mix_window(
     Ok(report)
 }
 
-pub(super) fn listen_mix(wb:&Workbench, request:MixAnalysisRequest, path:&Path)->Result<(String,f64)> {
-    let song=&wb.project;
-    let (report,pcm)=measure_mix_range(wb,song,request,request.range(song)?,None)?;
-    let levels=report.audio;
+pub(super) fn write_listening_window(pcm: &Measurement, levels: &Levels, path: &Path) -> Result<f64> {
     // 预卷只预热音源和效果，不传给模型。
     let window=&pcm.pcm()[levels.start_frame*8..(levels.start_frame+levels.frames)*8];
     let peak=measurement::samples(window).map(f64::abs).fold(0.,f64::max);
     let gain=measurement::audition_gain(peak);
     let wav=measurement::audition(measurement::samples(window),levels.frames,gain);
     write_file(path,|f|Ok(f.write_all(&wav)?))?;
-    Ok((report.evidence.evidence_id,20.*gain.log10()))
+    Ok(20. * gain.log10())
+}
+
+pub(super) fn listen_mix(wb:&Workbench, song:&Song, request:MixAnalysisRequest, path:&Path)->Result<serde_json::Value> {
+    let (report,pcm)=measure_mix_range(wb,song,request,request.range(song)?,None)?;
+    let levels=report.audio;
+    let gain_db = write_listening_window(&pcm, &levels, path)?;
+    Ok(serde_json::json!({"mix":true,"source":report.source,"track":report.track,
+        "revision":report.revision,"first_bar":request.first_bar,"last_bar":request.last_bar,
+        "audio_start":report.start,"start":report.start,"end":report.end,
+        "audition_gain_db":gain_db,"evidence_id":report.evidence.evidence_id,
+        "projection_id":report.evidence.projection_id,"audio":levels}))
 }
 
 fn measure_mix_range(
@@ -1321,6 +1329,7 @@ pub struct Levels {
     pub(super) true_peak_dbtp: Option<f64>,
     pub(super) band_rms_dbfs: [Option<f64>; 3],
     band_cutoffs_hz: [u32; 2],
+    pub(super) waveform: serde_json::Value,
 }
 
 fn rendered_pcm(wav: &[u8]) -> Result<Range<usize>> {
@@ -1427,6 +1436,7 @@ fn measure_pcm(data: &[u8], source_id: &str, excerpt: &Excerpt) -> Result<Levels
         true_peak_dbtp: dbfs(true_peak(&samples, peak)),
         band_rms_dbfs: bands.rms(count),
         band_cutoffs_hz: BAND_CUTOFFS,
+        waveform: measurement::waveform(data),
     })
 }
 
@@ -1976,6 +1986,119 @@ mod audio_analysis_tests {
             }
         }
         fs::write(path, wav)?;
+        Ok(())
+    }
+
+    #[cfg(all(windows, barstride_local_verify))]
+    #[test]
+    fn listening_midi_limits_the_render_to_the_authorized_track_and_bar() -> Result<()> {
+        use super::super::{agent_tools::Sandbox, song::Change, workbench::HOSTED_ENGINE_TEST};
+        use serde_json::json;
+
+        let _engine = HOSTED_ENGINE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir_in(std::path::absolute(".barstride")?)?;
+        let mut wb = Workbench::open(dir.path().join("scope.bar"), true)?;
+        let timing = wb.project.timing();
+        let start = timing.before_bar(2);
+        let end = timing.before_bar(3);
+        let other = dir.path().join("other.wav");
+        write_wav(&other, 48_000, 1, 48_000, false)?;
+        wb.import_audio(None, start, &other)?;
+        let track = wb.project.apply(Change::AddTrack)?.unwrap();
+        let clip = wb.project.apply(Change::AddClip { track, start: 0, length: end })?.unwrap();
+        let scope = serde_json::from_value(json!({"track":track,"first_bar":2,"last_bar":2}))?;
+        let draft = Sandbox::from_candidate(&wb, Some(scope))?;
+        let path = dir.path().join("excerpt.wav");
+        let request = |bar| json!({"clip":clip,"first_bar":bar,"last_bar":bar});
+        assert!(draft.listen_excerpt(&wb, request(1), &path).is_err());
+        assert!(!path.exists());
+        let excerpt = draft.listen_excerpt(&wb, request(2), &path)?;
+        assert_eq!(excerpt["audio_start"], start);
+        let wav = fs::read(&path)?;
+        let frames = timing.frame(end, 48_000) - timing.frame(start, 48_000);
+        assert_eq!(wav.len(), 44 + 4 * frames as usize);
+        assert!(wav[44..].iter().all(|&b| b == 0));
+        let full = Sandbox::from_candidate(&wb, None)?;
+        let heard = full.listen_excerpt(&wb, request(2), &dir.path().join("full.wav"))?;
+        assert!(heard["audio"]["rms_dbfs"].is_number());
+        Ok(())
+    }
+
+    #[cfg(all(windows, barstride_local_verify))]
+    #[test]
+    fn original_listening_maps_stretched_and_reversed_frames_into_authorized_bars() -> Result<()> {
+        use super::super::{agent_tools::Sandbox, workbench::HOSTED_ENGINE_TEST};
+        use serde_json::json;
+
+        let _engine = HOSTED_ENGINE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir_in(std::path::absolute(".barstride")?)?;
+        let source = dir.path().join("voice.wav");
+        write_wav(&source, 48_000, 1, 192_000, false)?;
+        let mut wb = Workbench::open(dir.path().join("voice.bar"), true)?;
+        let id = wb.import_audio(None, 0, &source)?;
+        let length = wb.project.timing().before_bar(5);
+        wb.project.audio_clip_mut(id).unwrap().stretch_ticks = Some(length);
+        for (reverse, allowed, denied) in [(false, 1, 2), (true, 2, 1)] {
+            wb.project.audio_clip_mut(id).unwrap().tuning.reverse = reverse;
+            let scope = serde_json::from_value(json!({"first_bar":2,"last_bar":2}))?;
+            let sandbox = Sandbox::from_candidate(&wb, Some(scope))?;
+            let path = dir.path().join(format!("listen-{reverse}.wav"));
+            let args = |s: u32| json!({"audio_clip":id, "start_s":s, "end_s":s+1});
+            assert!(sandbox.listen_excerpt(&wb, args(denied), &path).is_err());
+            assert!(!path.exists());
+            let heard = sandbox.listen_excerpt(&wb, args(allowed), &path)?;
+            assert_eq!(heard["start"], wb.project.timing().before_bar(2));
+            assert_eq!(heard["end"], wb.project.timing().before_bar(3));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(windows, barstride_local_verify))]
+    #[test]
+    fn listening_binds_audio_solo_to_the_staged_tuning_and_only_remembers_original_master() -> Result<()> {
+        use super::super::{agent_tools::Sandbox, project_assets, workbench::HOSTED_ENGINE_TEST};
+        use serde_json::json;
+
+        let _engine = HOSTED_ENGINE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir_in(std::path::absolute(".barstride")?)?;
+        let source = dir.path().join("tone.wav");
+        write_wav(&source, 48_000, 1, 96_000, false)?;
+        let mut wb = Workbench::open(dir.path().join("tuning.bar"), true)?;
+        let clip = wb.import_audio(None, 0, &source)?;
+        let track = wb.project.audio_clip(clip).unwrap().0.id;
+        let mut draft = Sandbox::new(&wb.project, None, None, vec![], None);
+        let master = json!({"mix":true,"first_bar":1,"last_bar":1});
+        let mut solo = master.clone();
+        solo["track"] = track.into();
+        let before = draft.listen_excerpt(&wb, master.clone(), &dir.path().join("master.wav"))?;
+        let isolated = draft.listen_excerpt(&wb, solo.clone(), &dir.path().join("solo.wav"))?;
+        draft.dispatch(&wb, "propose_audio_stretch", json!({
+            "clip":clip,"beats":4,"semitones":3,"rationale":"同窗复听移调"
+        }))?;
+        solo["source"] = "candidate".into();
+        let plan = draft.dispatch(&wb, "plan_listening", json!({"source":"candidate","track":track}))?;
+        assert_eq!(plan["windows"][0], solo);
+        let path = dir.path().join("candidate.wav");
+        let after = draft.listen_excerpt(&wb, solo.clone(), &path)?;
+        assert_eq!(after["sha256"], project_assets::file_digest(&path)?.0);
+        assert_ne!(after["sha256"], isolated["sha256"]);
+        assert_ne!(after["projection_id"], isolated["projection_id"]);
+        assert!(after["audio"]["rms_dbfs"].is_number() && after["candidate_version"].is_string());
+        assert!(wb.candidate.is_none());
+        let mut memory = Sandbox::new(&wb.project, None, None, vec![], None);
+        let note = |e: &serde_json::Value| json!({"evidence_id":e["evidence_id"],"text":"长音"});
+        assert!(memory.remember_listening(&wb, &isolated, note(&isolated)).is_err());
+        let mut candidate = master;
+        candidate["source"] = "candidate".into();
+        let mix = draft.listen_excerpt(&wb, candidate, &dir.path().join("candidate-mix.wav"))?;
+        assert!(memory.remember_listening(&wb, &mix, note(&mix)).is_err());
+        memory.remember_listening(&wb, &before, note(&before))?;
+        let file = wb.path.with_extension("barstride-audio").join(&wb.project.audio_clip(clip).unwrap().1.file);
+        wb.engine.release_audio_file_paths(std::slice::from_ref(&file))?;
+        write_wav(&file, 48_000, 1, 96_000, true)?;
+        assert!(draft.listen_excerpt(&wb, solo, &dir.path().join("changed.wav")).is_err());
+        assert!(draft.dispatch(&wb, "analyze_mix", json!({"source":"candidate","track":track,
+            "first_bar":1,"last_bar":1})).is_err());
         Ok(())
     }
 

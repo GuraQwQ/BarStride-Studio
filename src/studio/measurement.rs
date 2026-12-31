@@ -60,6 +60,64 @@ impl Measurement {
     }
 }
 
+// 只测实际选区的未补偿渲染。跃变可能来自鼓点或辅音，返回时间供复听，不能直接判成爆音。
+pub(super) fn waveform(data: &[u8]) -> serde_json::Value {
+    const RATE: usize = 48_000;
+    const BLOCK: usize = RATE / 100;
+    let frames = data.len() / 8;
+    let mut sums = [0.0; 8];
+    let mut counts = [0usize; 8];
+    let mut previous = [0.0; 2];
+    let mut largest = (0.0, 0usize);
+    let mut power = Vec::with_capacity(frames.div_ceil(BLOCK));
+    for (block, pcm) in data.chunks(BLOCK * 8).enumerate() {
+        let mut energy = 0.0;
+        for (i, sample) in samples(pcm).enumerate() {
+            let frame = block * BLOCK + i / 2;
+            let channel = i % 2;
+            let jump = (sample - previous[channel]).abs();
+            if frame > 0 && jump > largest.0 { largest = (jump, frame); }
+            previous[channel] = sample;
+            let bin = frame * 8 / frames;
+            counts[bin] += 1;
+            sums[bin] += sample * sample;
+            energy += sample * sample;
+        }
+        power.push(energy / (pcm.len()/4) as f64);
+    }
+    let rms = std::array::from_fn::<_,8,_>(|i| {
+        (sums[i] > 0.).then(|| 10. * (sums[i] / counts[i] as f64).log10())
+    });
+    let mut gaps = Vec::new();
+    // 仅报告两端都有信号且连续至少 80 ms 的低电平段，最多八处。
+    let threshold = (power.iter().copied().fold(0.0_f64, f64::max) * 0.001).min(1e-5);
+    let mut last = None;
+    for (index, level) in power.iter().enumerate() {
+        if *level <= threshold { continue; }
+        if let Some(end) = last && index >= end+8 {
+            gaps.push([end as f64/100.,index as f64/100.]);
+            if gaps.len() == 8 { break; }
+        }
+        last = Some(index+1);
+    }
+    serde_json::json!({"max_step":largest.0, "max_step_s":largest.1 as f64 / RATE as f64,
+        "internal_gaps_s":gaps,"rms_8_dbfs":rms})
+}
+
+#[test]
+fn waveform_tracks_channels_gaps_and_silence() {
+    let pcm:Vec<_>=(0..9600).flat_map(|i| {
+        let level=if (960..2400).contains(&i) || (7200..8400).contains(&i) {0.5_f32} else {0.};
+        [level,-level].into_iter().flat_map(f32::to_le_bytes)
+    }).collect();
+    let v=waveform(&pcm);
+    assert_eq!(v["internal_gaps_s"],serde_json::json!([[0.05,0.15]]));
+    assert_eq!(v["max_step_s"],0.02);
+    assert_eq!(v["max_step"],0.5);
+    assert!(v["rms_8_dbfs"][4].is_null());
+    assert_eq!(waveform(&pcm[..800])["max_step"],0.0);
+}
+
 // 双方共用增益，保留电平差。超满刻度时留 1 dB 余量，极小信号抬到 -24 dBFS。
 pub(super) fn audition_gain(peak: f64) -> f64 {
     if peak > 1.0 {

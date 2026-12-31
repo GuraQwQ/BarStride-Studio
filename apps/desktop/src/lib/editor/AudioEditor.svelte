@@ -28,10 +28,13 @@
   let last = $state(0);
   let gain = $state(0);
   const analyzing=$derived(analysis?.state==='running'||analysis?.state==='cancelling');
+  const analyzedPiano = $derived(analysis?.clip === clip.id && analysis.piano);
+  let piano = $state(false);
+  $effect(() => { void key; piano = analyzedPiano; });
   const frame = (atTick: number) => atTick <= clip.start ? 0 : atTick >= clip.start+clip.length ? audio.sourceLength : Math.max(0, Math.min(audio.sourceLength,
     Math.round((millisecondsAt(atTick, timeline) - origin) * audio.sampleRate / 1000)));
   function longAnalysis(local: boolean) {
-    void onAct({kind:'analyze_long',clip:clip.id,redo:local ? [frame(start),frame(end)] : undefined});
+    void onAct({kind:'analyze_long',clip:clip.id,piano,redo:local ? region : undefined});
   }
   type Segment = NonNullable<NonNullable<Snapshot['longAnalysis']>['segments']>[number];
   const roles = {lead:'主奏',accompaniment:'伴奏声部',bass:'低音声部',drums:'鼓组'};
@@ -50,7 +53,7 @@
     if (!sourceKey || reviewing || corrections.length || !parts.length) return;
     void onAct({kind:'propose_batch',expected_revision:revision,expected_candidate:null,groups:[{
       tool:'propose_reconstruction',args:{clip:clip.id,expected_source:sourceKey,
-        region_frames:selectedSegment?.region_frames ?? [frame(start),frame(end)],
+        region_frames:region,
         parts:parts.map(role=>{
           const sustain=pedal && (role==='lead'||role==='accompaniment');
           return {role,performance:role!=='drums' && (expression||sustain)?{dynamics:expression,pedal:sustain}:undefined};
@@ -58,14 +61,15 @@
     }]});
   }
   type Risk = NonNullable<NonNullable<Snapshot['longAnalysis']>['risks']>[number];
-  let corrections = $state<NoteCorrection[]>([]);
+  let corrections = $state<{change:NoteCorrection; original?:Risk}[]>([]);
   let chosen = $state<Risk>();
   let drums = $state(false);
   let pitch = $state(60);
   let velocity = $state(90);
   let from = $state(0);
   let to = $state(0.25);
-  const sourceKey = $derived(analysis?.clip === clip.id && analysis.state === 'ready' ? analysis.source_id : undefined);
+  let initialEnd = $state(0);
+  const sourceKey = $derived(analysis?.clip === clip.id && analysis.state === 'ready' && analysis.piano === piano ? analysis.source_id : undefined);
   $effect(() => {
     void sourceKey; void key;
     selectedSegment = undefined;
@@ -80,31 +84,46 @@
   function listen(r: Risk) {
     if (!corrections.length) drums = r.drums;
     chosen = r;
-    pitch = r.pitch;
-    velocity = r.velocity;
-    from = r.start_s;
-    to = Math.min(r.end_s, frame(end) / audio.sampleRate);
+    const prior = corrections.find(c => c.change.index === r.index)?.change;
+    pitch = prior?.pitch ?? r.pitch;
+    velocity = prior?.velocity ?? r.velocity;
+    from = prior?.start_s ?? r.start_s;
+    const keyEnd = analyzedPiano && r.release_s != null && r.release_s > r.start_s && r.release_s <= r.end_s
+      ? r.release_s : r.end_s;
+    initialEnd = Math.min(keyEnd, region[1] / audio.sampleRate);
+    to = prior?.end_s ?? initialEnd;
     void onAct({kind:'preview_take',clip:clip.id,source_id:sourceKey,
       start:Math.max(clip.start,Math.floor(tickAtMilliseconds(origin+1000*r.start_s-200,timeline))),
       end:Math.min(clip.start+clip.length,Math.ceil(tickAtMilliseconds(origin+1000*r.end_s+200,timeline)))});
   }
   function addNote() {
     chosen = undefined;
-    from = frame(Math.max(start,Math.min(end-1,Math.round(tick)))) / audio.sampleRate;
-    to = Math.min(from+0.25,frame(end)/audio.sampleRate);
+    from = Math.max(region[0],frame(Math.max(start,Math.min(end-1,Math.round(tick))))) / audio.sampleRate;
+    to = Math.min(from+0.25,region[1]/audio.sampleRate);
   }
+  // 只传手改字段，避免把选区截断或估计松键当成手动改时值。
+  const edits = $derived.by(() => {
+    const change: NoteCorrection = {};
+    if (pitch !== chosen?.pitch) change.pitch = pitch;
+    if (velocity !== chosen?.velocity) change.velocity = velocity;
+    if (from !== chosen?.start_s) change.start_s = from;
+    if (!chosen || to !== initialEnd) change.end_s = to;
+    return change;
+  });
   function queue(remove: boolean) {
     const index = chosen?.index;
-    const next = remove ? {index,delete:true,start_s:chosen?.start_s} : {index,pitch,velocity,start_s:from,end_s:to};
-    corrections = [...corrections.filter(c => index == null || c.index !== index),next];
+    const change = remove ? {index,delete:true} : {index,...edits};
+    corrections = [...corrections.filter(c => index == null || c.change.index !== index),{change,original:chosen}];
     addNote();
   }
   async function stage() {
     if (!sourceKey || reviewing) return;
     if (await onAct({kind:'propose_batch',expected_revision:revision,expected_candidate:null,
-      groups:[{tool:'propose_audio_transcription',args:{clip:clip.id,backend:'dsp_long',
-        expected_source:sourceKey,region_frames:[frame(start),frame(end)],min_confidence:0,
-        role:drums?'drums':undefined,corrections:$state.snapshot(corrections)}}]})) corrections = [];
+      groups:[{tool:'propose_audio_transcription',args:{clip:clip.id,
+        expected_source:sourceKey,region_frames:region,min_confidence:0,
+        corrections:$state.snapshot(corrections.map(c => c.change)),...(analyzedPiano
+          ? {backend:'piano_long',performance:{pedal:true},align_to_beats:false}
+          : {backend:'dsp_long',role:drums?'drums':undefined})}}]})) corrections = [];
   }
   function showRisks(offset: number | null | undefined) {
     if (offset == null || analysis?.clip !== clip.id || !analysis.source_id) return;
@@ -128,16 +147,20 @@
   const at = (ms: number) => Math.min(100, Math.max(0, pos(tickAtMilliseconds(origin + ms, timeline) - clip.start)));
   const start = $derived(clip.start + first);
   const end = $derived(clip.start + last);
+  // 乐段边界可能落在两个 tick 之间，直接使用检测时的源帧。
+  const region = $derived<[number,number]>(selectedSegment?.region_frames ?? [frame(start),frame(end)]);
 
   const inside = (seconds:number) => {
     const onset = Math.round(seconds*audio.sampleRate);
-    return onset>=frame(start) && onset<frame(end);
+    return onset>=region[0] && onset<region[1];
   };
   const selectedInRange = $derived(!chosen || (chosen.drums===drums && inside(chosen.start_s)));
-  const outside = $derived(corrections.some(c => !inside(c.start_s!) || (c.end_s!=null && Math.round(c.end_s*audio.sampleRate)>frame(end))));
-  const valid = $derived(selectedInRange && Number.isInteger(pitch) && pitch>=0 && pitch<=127 && inside(from)
+  const outside = $derived(corrections.some(({change,original}) => (original && !inside(original.start_s))
+    || (change.start_s!=null && !inside(change.start_s))
+    || (change.end_s!=null && Math.round(change.end_s*audio.sampleRate)>region[1])));
+  const valid = $derived(selectedInRange && Object.keys(edits).length>0 && Number.isInteger(pitch) && pitch>=0 && pitch<=127 && inside(from)
     && Number.isInteger(velocity) && velocity>=1 && velocity<=127
-    && to>from && Math.round(to*audio.sampleRate)<=frame(end));
+    && to>from && Math.round(to*audio.sampleRate)<=region[1]);
   function reset() {
     selectedSegment = undefined;
     first = 0;
@@ -266,14 +289,16 @@
   <details>
     <summary>长曲分析与音符核对</summary>
     <div class="summary">
-      <button disabled={busy || analyzing || duration>1800000} onclick={()=>longAnalysis(false)}>分析整曲或继续</button>
-      <button disabled={busy || analyzing || !changed || duration>1800000} onclick={()=>longAnalysis(true)}>重新分析选区</button>
+      <label><input type="checkbox" bind:checked={piano} disabled={busy || analyzing || !!corrections.length}/>钢琴模型（含延音踏板，不量化）</label>
+      <button disabled={busy || analyzing || !!corrections.length || duration>1800000} onclick={()=>longAnalysis(false)}>分析整曲或继续</button>
+      <button disabled={busy || analyzing || !!corrections.length || !changed || duration>1800000} onclick={()=>longAnalysis(true)}>重新分析选区</button>
+      {#if corrections.length}<span>请先处理单轨修正</span>{/if}
       {#if analyzing}
         <span role="status">#{analysis?.clip} · {analysis?.done}/{analysis?.blocks}</span>
         <button disabled={analysis?.state==='cancelling'} onclick={()=>onAct({kind:'cancel_long'})}>取消分析</button>
       {/if}
     </div>
-    {#if analysis?.clip===clip.id && !analyzing}
+    {#if analysis?.clip===clip.id && !analyzing && analysis.piano===piano}
       {#if analysis.state==='ready'}
         {@const offset = analysis.risk_offset ?? 0}
         {@const count = analysis.risks?.length ?? 0}
@@ -297,14 +322,15 @@
               </button>
             {/each}
           </div>
+        {/if}
+        {#if analysis.segments?.length && !analysis.piano}
           <div class="summary">
             {#each Object.entries(roles) as [role,name]}
               <label><input type="checkbox" value={role} bind:group={parts} />{name}</label>
             {/each}
             <label><input type="checkbox" bind:checked={expression}/>推测表情</label>
               <label><input type="checkbox" bind:checked={pedal} disabled={!parts.includes('lead') && !parts.includes('accompaniment')}/>钢琴踏板</label>
-            <button disabled={busy || reviewing || !parts.length || !!corrections.length || frame(end)<=frame(start)} onclick={reconstruct}>{changed?'复刻选区多轨':'复刻整曲多轨'}</button>
-            {#if corrections.length}<span>请先处理单轨修正</span>{/if}
+            <button disabled={busy || reviewing || !parts.length || !!corrections.length || region[1]<=region[0]} onclick={reconstruct}>{changed?'复刻选区多轨':'复刻整曲多轨'}</button>
           </div>
         {/if}
         {#key offset}
@@ -316,11 +342,13 @@
           {/each}
         </div>
         {/key}
-        <details>
+        <details open={analysis.piano}>
           <summary>修订选区并生成 MIDI 候选</summary>
           <p>拖动波形两端的手柄选择范围。点击待核对的音符可修改或删除。补音位置从片段开头计时，候选仅包含选区内起音的音符。</p>
           <div class="summary">
-            <label><input type="checkbox" bind:checked={drums} onchange={addNote} disabled={!!corrections.length} />仅鼓组</label>
+            {#if !analysis.piano}
+              <label><input type="checkbox" bind:checked={drums} onchange={addNote} disabled={!!corrections.length} />仅鼓组</label>
+            {/if}
             <button disabled={busy} onclick={addNote}>在播放头处补音</button>
             {#if chosen}<span>#{chosen.index}</span>{/if}
             <label>MIDI <input type="number" min="0" max="127" bind:value={pitch} /></label>
@@ -334,7 +362,7 @@
             {/if}
             <label>起点（秒）<input type="number" step="0.01" min="0" bind:value={from} /></label>
             <label>终点（秒）<input type="number" step="0.01" min="0" bind:value={to} /></label>
-            {#if chosen?.release_s!=null && chosen.release_s>from && chosen.release_s<=frame(end)/audio.sampleRate}
+            {#if chosen?.release_s!=null && chosen.release_s>from && chosen.release_s<=region[1]/audio.sampleRate}
               {@const release=chosen.release_s}
               <button disabled={busy || to===release} onclick={()=>to=release}>采用松键时间 · {release.toFixed(3)} s</button>
             {/if}
@@ -342,14 +370,21 @@
             {#if chosen}<button disabled={busy || !selectedInRange || corrections.length>=128} onclick={()=>queue(true)}>记录删音</button>{/if}
           </div>
           <div class="risks">
-            {#each corrections as change,i}
+            {#each corrections as {change,original},i}
               <button title="撤销这条修订" onclick={()=>corrections=corrections.filter((_,j)=>i!==j)}>
-                {change.index==null?'补音':'#'+change.index} {change.delete?'删除':change.pitch+' · '+change.start_s?.toFixed(2)+' s'} ×
+                {change.index==null?'补音':'#'+change.index}
+                {#if change.delete}删除{:else}
+                  MIDI {change.pitch ?? original?.pitch} · {(change.start_s ?? original?.start_s)?.toFixed(3)} s
+                  {#if change.end_s!=null}– {change.end_s.toFixed(3)} s{/if}
+                  {#if change.velocity!=null} · 力度 {change.velocity}{/if}
+                {/if} ×
               </button>
             {/each}
           </div>
           {#if outside || !selectedInRange}<small role="alert">请核对选区范围和声部，或移除越界修订。</small>{/if}
-          <button disabled={busy || reviewing || outside || frame(end)<=frame(start)} onclick={stage}>生成选区转录候选</button>
+          <button disabled={busy || reviewing || outside || region[1]<=region[0]} onclick={stage}>
+            {analysis.piano ? (changed ? '生成选区钢琴候选' : '生成整曲钢琴候选') : '生成选区转录候选'}
+          </button>
         </details>
       {:else}<small>{analysis.error??(analysis.state==='stale'?'片段已修改，请重新分析':'转录已取消，已保留完成的分段')}</small>{/if}
     {/if}

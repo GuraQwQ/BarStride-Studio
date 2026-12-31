@@ -39,6 +39,8 @@ Rust、前端和 Agent 依赖的版本、许可声明及补充文本见 dependen
 
 Surge XT 通过应用内资源下载从 Surge Synth Team 的官方便携包独立安装。发行包不内嵌 Surge XT。
 
+本地分析模型由用户在资源页另行下载。Piano CRNN 使用 Qiuqiang Kong 发布的[钢琴转录权重](https://doi.org/10.5281/zenodo.4034264)（[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)）及 [stelee 的 ONNX 转换版](https://huggingface.co/stelee/piano-transcription-onnx/tree/24c14424609da2cc2c4b16d051365904327dd242)（模型卡标注 MIT）。完整来源及署名见同目录 `THIRD_PARTY_NOTICES.md` 与资源目录 `models/PianoCRNN.txt`、`models/PianoCRNN-MIT.txt`。
+
 素材来源修订与 SHA-256 见`../assets/instruments/sources.json`。各音色库保留原许可或来源说明。
 
 `sfizz` 1.2.3 采用 BSD-2-Clause，静态链接进音频引擎，使用内置解码器方案。`sfizz/` 附对应许可和署名，包括 Abseil、atomic_queue、filesystem、Cephes、SIMDe、st_audiofile、dr_libs、libaiff、WavPack、stb_vorbis、hiir、KISS FFT、Surge Tuning、pugixml、cpuid、spline，以及随源码保留的 Faust／STK 生成代码声明。

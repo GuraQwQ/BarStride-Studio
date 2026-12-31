@@ -17,7 +17,7 @@ use super::{
         analyze_section_harmony,
     },
     candidate::{Variation, indexed},
-    transcription::{Proposal as AudioProposal, Reconstruction},
+    transcription::{Proposal as AudioProposal, QueryJob, Reconstruction},
     candidate_lint,
     engine::PluginParameter,
     instrument::{self, InstrumentMacro},
@@ -28,6 +28,59 @@ use super::{
         PlannedVariant, VariationSelection, Workbench,
     },
 };
+
+// 曲线点使用源文件的绝对帧。区间外的点只参与边界插值。
+fn tuning_peak(clip: &super::song::AudioClip, timing: &super::song::TimeMap) -> (i32, u64) {
+    let base = 100 * clip.semitones + clip.tuning.cents;
+    let curve = &clip.tuning.curve;
+    let at = |f| {
+        let i = curve.partition_point(|&(frame, _)| frame < f);
+        match (i.checked_sub(1).and_then(|j| curve.get(j)), curve.get(i)) {
+            (Some(&(a, x)), Some(&(b, y))) =>
+                x + ((y - x) as f64 * (f - a) as f64 / (b - a) as f64).round() as i32,
+            (Some(&(_, x)), None) | (None, Some(&(_, x))) => x,
+            _ => 0,
+        }
+    };
+    let first = clip.loop_phase_frames;
+    let end = clip.start.saturating_add(clip.length(timing) as u32);
+    let limit = clip.playback_frame(end, timing).min(first + clip.frames).max(first + 1);
+    let source = |pos: u64| {
+        let f = pos % clip.frames;
+        clip.offset + if clip.tuning.reverse { clip.frames - 1 - f } else { f }
+    };
+    let mut peak = ((base + at(source(first))).abs(), first);
+    for pos in [limit - 1, clip.frames - 1, clip.frames] {
+        if (first..limit).contains(&pos) && (base + at(source(pos))).abs() > peak.0 {
+            peak = ((base + at(source(pos))).abs(), pos);
+        }
+    }
+    for &(frame, delta) in curve.iter() {
+        if !(clip.offset..clip.offset + clip.frames).contains(&frame) { continue; }
+        let relative = frame - clip.offset;
+        let mut pos = if clip.tuning.reverse { clip.frames - 1 - relative } else { relative };
+        if pos < first { pos += clip.frames; }
+        if pos < limit && (base + delta).abs() > peak.0 { peak = ((base + delta).abs(), pos); }
+    }
+    peak
+}
+
+#[test]
+fn tuning_peak_respects_trimmed_loops_and_bar_boundaries() {
+    let song = Song::empty();
+    let timing = song.timing();
+    let mut clip = super::song::AudioClip { frames:192000, source_frames:192000, sample_rate:48000,
+        stretch_ticks:Some(7680), ..Default::default() };
+    clip.tuning.curve = vec![(0,0),(95999,1200),(96000,0)].into();
+    let (peak, frame) = tuning_peak(&clip, &timing);
+    assert_eq!((peak, frame), (1200,95999));
+    assert_eq!(clip.tick_for_playback_frame(frame+1, &timing)-1,3839);
+    clip.loop_ticks = Some(1920);
+    clip.loop_phase_frames = 96000;
+    assert_eq!(tuning_peak(&clip, &timing), (0,96000));
+    clip.tuning.reverse = true;
+    assert_eq!(tuning_peak(&clip, &timing), (1200,96000));
+}
 
 #[path = "listening.rs"]
 mod listening;
@@ -483,20 +536,43 @@ impl Sandbox {
             "source": source, "revision": revision, "evidence_ref": reference}))
     }
 
-    fn mix_query(&self, wb: &Workbench, args: Value) -> Result<(&Song, MixAnalysisRequest)> {
-        let request: MixAnalysisRequest = read(args)?;
-        ensure(wb.project.revision == self.base.revision, "工程已修改，请重新发送分析请求")?;
-        let song = match request.source {
-            ExcerptSource::Original => &self.base,
-            ExcerptSource::Candidate => self.staged_song().ok_or("没有已暂存的候选")?,
-        };
-        Ok((song, request))
+    // 只核对本次调音涉及的来源轨。挑伸缩和移调幅度最大的字，给出可重放的短窗。
+    fn tuning_check(&self, clips: &[u32], reply: &mut Value) {
+        let timing = self.song.timing();
+        let mut best = None;
+        let end = self.anchor.as_ref().map_or(self.song.end(), |r| r.end.min(self.song.end()));
+        for &id in clips {
+            let Some((track, clip)) = self.song.audio_clip(id) else { continue; };
+            if clip.unprocessed() && clip.stretch_ticks.is_none() && clip.warp.is_empty() { continue; }
+            let ratio = clip.stretch_ticks.map_or(1., |cycle| {
+                let start = timing.frame(clip.start, clip.sample_rate);
+                (timing.frame(clip.start.saturating_add(cycle), clip.sample_rate) - start) as f64 / clip.frames as f64
+            });
+            let (peak, frame) = tuning_peak(clip, &timing);
+            let deviation = ratio.log2().abs() + peak as f64 / 1200.;
+            if best.is_some_and(|prior| deviation <= prior) { continue; }
+            // 峰值帧属于覆盖它的 tick，不能上取整到下一小节。
+            let tick = clip.tick_for_playback_frame(frame + 1, &timing).saturating_sub(1).max(clip.start);
+            let first = timing.bar_at(tick);
+            let mut last = first;
+            let start = timing.before_bar(first);
+            while last < first+3 && timing.before_bar(last+1) < end &&
+                timing.before_bar(last+2).min(self.song.end()) <= end &&
+                timing.seconds(timing.before_bar(last+2).min(end)) - timing.seconds(start) <= 8. {
+                last+=1;
+            }
+            let duration = timing.seconds(timing.before_bar(last+1).min(end)) - timing.seconds(start);
+            best = Some(deviation);
+            reply["tuning_check"] = json!({"track":track.id,"clip":clip.id,"stretch_ratio":ratio,
+                "peak_shift_cents":peak,"first_bar":first,"last_bar":last,"duration_s":duration});
+        }
     }
 
     pub(super) fn start_mix(&mut self, wb: &Workbench, name: &str, mut args: Value) -> Result<super::workbench::MixJob> {
         if name == "analyze_mix" {
-            let (song, request) = self.mix_query(wb, args)?;
-            return super::workbench::MixJob::start(wb, song.clone(), vec![request], None, None, Default::default());
+            let request = read(args)?;
+            let (song, _) = self.mix_projection(wb, request)?;
+            return super::workbench::MixJob::start(wb, song.into_owned(), vec![request], None, None, Default::default());
         }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -547,7 +623,7 @@ impl Sandbox {
     }
 
     pub(super) fn finish_mix(&mut self, wb: &Workbench, job: &super::workbench::MixJob, mut data: Value) -> Result<Value> {
-        if job.plan.tracks.is_empty() { return Ok(data); }
+        if job.plan.tracks.is_empty() { return Ok(self.with_calls_left(data)); }
         let rows = data["tracks"].as_array_mut().ok_or("缺少分轨测量")?;
         let count = job.plan.tracks.len();
         ensure(rows.len() == count, "分轨数不一致")?;
@@ -603,6 +679,26 @@ impl Sandbox {
         self.dispatch(workbench, name, args)
     }
 
+    pub(super) fn start_transcription(&mut self, wb: &Workbench, args: Value) -> Result<QueryJob> {
+        self.refresh_read_view(wb);
+        ensure(self.base.revision == wb.project.revision, "工程已变化，请重新读取")?;
+        QueryJob::start(wb, &self.song, read(args)?)
+    }
+
+    pub(super) fn poll_transcription(&self, wb: &Workbench, job: &QueryJob) -> Option<Result<Value>> {
+        if self.base.revision != wb.project.revision {
+            return Some(Err(super::tool_contract::fault("STALE_CONTEXT", "snapshot", "转录期间工程已变化，请重新分析")));
+        }
+        Some(job.poll(wb, &self.song)?.map(|reply| self.with_calls_left(reply)))
+    }
+
+    pub(super) fn with_calls_left(&self, mut reply: Value) -> Value {
+        if let Some(object) = reply.as_object_mut() {
+            object.insert("tool_calls_left".into(), json!(super::tool_contract::TOOL_CALLS.saturating_sub(self.calls)));
+        }
+        reply
+    }
+
     pub(super) fn dispatch(&mut self, workbench: &Workbench, name: &str, args: Value) -> Result<Value> {
         if name=="propose_music_script" {return self.propose_script(workbench,args);}
         if self.section.is_some()
@@ -630,9 +726,7 @@ impl Sandbox {
         }
         let before = (self.groups.len(), self.alternatives.len());
         let mut reply = self.execute(workbench, name, args)?;
-        if let Some(object) = reply.as_object_mut() {
-            object.insert("tool_calls_left".into(), json!(super::tool_contract::TOOL_CALLS.saturating_sub(self.calls)));
-        }
+        reply = self.with_calls_left(reply);
         if before != (self.groups.len(), self.alternatives.len()) {
             reply["lint"] = self.lint(workbench, false, None, None, None)
                 .unwrap_or_else(|error| json!({"unavailable":error.to_string()}));
@@ -950,7 +1044,12 @@ impl Sandbox {
                 let plan:AudioPlan = read(args)?;
                 let first=self.song.next_id;
                 let mut parts=Vec::new();
+                let mut changed = Vec::new();
                 for mut group in plan.compile(&self.song,workbench.group_limits.batch)? {
+                    changed.extend(group.changes.iter().filter_map(|c| match c {
+                        Change::SetAudioStretch {clip,..} | Change::SetAudioWarp {clip,..} => Some(*clip),
+                        _ => None,
+                    }));
                     let start=self.song.next_id;
                     if !parts.is_empty(){ group.depends_on.push(self.groups.len() as u32); }
                     let n=group.changes.len();
@@ -960,7 +1059,10 @@ impl Sandbox {
                 self.base.check_pitch_budget(&self.song)?;
                 let tracks:Vec<_>=self.song.tracks.iter().filter(|t|t.id>=first).map(|t|t.id).collect();
                 let clips:Vec<_>=self.song.tracks.iter().flat_map(|t|t.audio_clips.iter()).filter(|c|c.id>=first).map(|c|c.id).collect();
-                Ok(json!({"preview_only":true,"group":self.groups.len(),"review_groups":parts,"tracks":tracks,"clips":clips}))
+                let mut reply=json!({"preview_only":true,"group":self.groups.len(),"review_groups":parts,"tracks":tracks,"clips":clips});
+                changed.extend(clips);
+                self.tuning_check(&changed,&mut reply);
+                Ok(reply)
             }
             "propose_audio_stretch" => {
                 #[derive(Deserialize)]
@@ -979,9 +1081,11 @@ impl Sandbox {
                 let ticks = (beats * f64::from(crate::project::TICKS_PER_BEAT)).round();
                 ensure((1.0..=f64::from(timing.end_tick() - clip.start)).contains(&ticks), "拉伸超出时间轴")?;
                 self.check_span(clip.start, ticks as u32)?;
-                self.group(PlannedGroup { title: "音频片段跟速".into(), rationale: args.rationale,
+                let mut reply = self.group(PlannedGroup { title: "音频片段跟速".into(), rationale: args.rationale,
                     depends_on: Vec::new(), changes: vec![Change::SetAudioStretch { clip: args.clip, ticks: Some(ticks as u32),
-                        semitones: args.semitones, tuning: args.tuning }] })
+                        semitones: args.semitones, tuning: args.tuning }] })?;
+                self.tuning_check(&[args.clip], &mut reply);
+                Ok(reply)
             }
             "check_audio_hypotheses" => {
                 let check:super::transcription::Check=read(args)?;
@@ -1107,9 +1211,10 @@ impl Sandbox {
                 self.lint(workbench, args.measure_audio.unwrap_or(false), args.variant, args.first_bar, args.last_bar)
             }
             "analyze_mix" => {
-                let (song, request) = self.mix_query(workbench, args)?;
+                let request = read(args)?;
+                let (song, _) = self.mix_projection(workbench, request)?;
                 Ok(serde_json::to_value(measure_mix(
-                    workbench, song, request,
+                    workbench, &song, request,
                 )?)?)
             }
             "propose_studio_pass" => {

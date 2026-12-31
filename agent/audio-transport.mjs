@@ -1,6 +1,9 @@
 // 普通试听与匿名审查共用传输编码。格式选择不改变发送权限、端点和附件数量。
 export const audioTransports = ["wav", "typed-wav", "pcm16", "nested"];
 
+// Google 回执可能没有调用 ID，筛选时须保留同类工具没有附件的占位。
+export const isAudioTool = name => name === "listen_excerpt" || name === "propose_audio_plan" || name === "propose_audio_stretch";
+
 export function audioPart(data, encoding = "wav") {
   if (encoding === "nested") return { type: "input_audio", input_audio: { format: "wav", data } };
   if (encoding === "pcm16") {

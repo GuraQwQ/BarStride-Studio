@@ -232,7 +232,7 @@ async function scan(p, verify) {
     const info = inspect(f.dest, cache);
     if (info?.isFile() && !f.shared) {
       if (!f.runtime) owned++;
-      // 两个模型共用推理库，空间只归入已安装的第一项。
+      // 多个模型共用推理库，空间只归入已安装的第一项。
       if (!f.runtime || p === models.find(m => inspect(m.receipt))) used += info.size;
     }
     if (!info?.isFile() || info.size !== f.bytes || (verify && !await checked(f.dest, f.sha256))) missing.push(f);
