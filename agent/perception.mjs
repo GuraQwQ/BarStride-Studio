@@ -20,9 +20,9 @@ export function perception(binding, request, isolated, report) {
     /音\s*mad|鬼畜|人力调音|切字|倒放|音分|共振峰|调音曲线|切片重排|重排切片|vocal tun|pitch correct|formant|stutter|remix/i.test(request.prompt);
   const scope = review ? review.listen : request.clip || audioClips.length || request.project?.end > 0;
   const precision = request.precision ?? { kind: "general", minimum: "light" };
-  const blind = !binding.customProvider && (["responses", "chat-completions"].includes(protocol)
-    || ["google", "google-vertex"].includes(model.provider));
-  let available = Boolean(!isolated && scope && attachAudio && (!review || blind));
+  const openAI = !binding.customProvider && ["responses", "chat-completions"].includes(protocol);
+  const supportsPairs = openAI || (!binding.customProvider && ["google", "google-vertex"].includes(model.provider));
+  let available = Boolean(!isolated && scope && audioAuthorized === true && supported && attachAudio && (!review || supportsPairs));
   const delivered = new Set();
   let reason = isolated ? "isolated" : !audioAuthorized || (review && !review.listen) ? "disabled" : !scope ? "no_clip"
     : !available ? "unsupported" : profile.recommended === "light" ? "music_input" : "audio_input";
@@ -46,6 +46,9 @@ export function perception(binding, request, isolated, report) {
     audio_listening: available, audio_delivered: delivered.size > 0, delivered_calls: [...delivered],
   });
   const audioByCall = new Map();
+  // OpenAI 回执可能不带工具名，须保留所有工具的位置。其他适配器只接收音频工具。
+  const isResult = item => item.role === "toolResult" && (openAI || isAudioTool(item.toolName));
+  let historySize;
   function disable(why) {
     available = false;
     reason = why;
@@ -80,6 +83,7 @@ export function perception(binding, request, isolated, report) {
   publish();
   return {
     audioByCall,
+    supportsPairs,
     mono: protocol === "responses" && binding.audioTransport === "pcm16",
     off,
     get available() { return available; },
@@ -159,9 +163,12 @@ export function perception(binding, request, isolated, report) {
     get heardPair() { return [...audioByCall.keys()].some(id => delivered.has(id)); },
     guidance() {
       if (off) return guidance.off + (available ? "授权只允许直接听原声，未收到时须说明。" : "当前没有音频输入，不得声称听过。");
-      const instruction = available
-        ? "只在用户需要听感或听音比较时调用 listen_excerpt，主观评价须指明实际收到的音频版本。比较时对同一范围做原版与候选 A/B。"
-        : "当前仅有本地证据。涉及听感时说明依据和待试听项。";
+      let instruction = available
+        ? "需要听感或补听时调用 listen_excerpt，主观评价须指明实际收到的音频版本。比较前后变化时对同一范围做原版与候选 A/B。"
+        : "当前仅有本地证据。依据静态分析说明测量结果和待听范围，不得声称听过。";
+      if (available && request.mode === "edit" && !request.goal_action && audioClips.length) {
+        instruction += "调音暂存后默认自行听评 tuning_check 的候选独听和同窗总混，不重复请求已有附件。";
+      }
       if (editingAudio) return instruction + "这是原声剪辑任务，复用已有源帧、音高和 sha256。一个音源改变多个目标音只测一次，按 pitch 计算每次的半音和音分，不能把 0.01 半音直接取整丢掉。把全句多次 place 放在同一个 propose_audio_plan 内，先暂存，再核验 candidate。仅在确需转谱或多声部辨认时才查 analyze_transcription。";
       const direct = available && effective() === "light" ? "听辨录音或判断音色、风格和编曲听感时结合本地测量听原音短段。" : "";
       const task = precision.kind === "transcription" || precision.kind === "harmony"
@@ -176,21 +183,33 @@ export function perception(binding, request, isolated, report) {
       if (audioByCall.size && !await binding.audioAllowed().catch(() => false)) disable("permission_changed");
     },
     attach(payload, messages) {
-      if (!audioByCall.size) return [];
+      if (!audioByCall.size) {
+        if (available && !review) historySize ??= messages.filter(isResult).length;
+        return [];
+      }
       if (review) {
         const [id, parts] = audioByCall.entries().next().value;
         if (parts?.length === 2 && attachBlind(payload, protocol, parts, binding.audioTransport)) return [id];
         disable("unsupported");
         return [];
       }
-      // 历史回合可能复用调用 ID，旧回执仅保留其在协议中的位置。
-      const results = messages.filter(item => item.role === "toolResult" && isAudioTool(item.toolName));
-      const pending = new Map(audioByCall);
-      for (let i = results.length - 1; i >= 0; i--) {
-        const id = results[i].toolCallId;
+      // 调音独听和同窗总混共用一次模型工具回执，渲染与实际交付按各自的调用 ID 记账。
+      const pending = new Map();
+      for (const [id, part] of audioByCall) {
+        const anchor = part.toolCallId ?? id;
+        const solo = pending.get(anchor);
+        pending.set(anchor, solo ? { ...solo, mix:part } : part);
+      }
+      // 历史回合允许复用 ID。同一轮复用完整 ID 时不能把旧附件挂到后来的静态回执。
+      const results = messages.filter(isResult);
+      for (let i = results.length - 1; i >= (historySize ?? 0); i--) {
+        const { toolCallId: id, toolName } = results[i];
+        if (pending.has(id) && (!isAudioTool(toolName) ||
+            (historySize != null && results.slice(historySize, i).some(item => item.toolCallId === id)))) break;
         results[i] = pending.get(id);
         pending.delete(id);
       }
+      if (historySize) results.fill(undefined, 0, historySize);
       const attached = !pending.size && attachAudio(payload, results, binding.audioTransport);
       if (attached === false) disable("unsupported");
       return attached === true ? [...audioByCall.keys()] : [];
@@ -230,6 +249,9 @@ export function perception(binding, request, isolated, report) {
 
 function audioRejected(error) {
   const message = error?.errorMessage ?? "";
-  return error?.stopReason === "error" && !/\b(401|403|404|429|5\d\d)\b|timeout|timed out|abort/i.test(message)
-    && /\b(400|413|415)\b|audio|modality|音频|request_schema_invalid/i.test(message);
+  // 只识别状态码位置，错误正文中的 512 KiB 等大小限制不能当成 5xx。
+  const status = message.match(/(?:^\s*|\b(?:http|status|code|error)["\s:=(]+)([45]\d\d)\b/i)?.[1];
+  return error?.stopReason === "error" && !/timeout|timed out|abort/i.test(message)
+    && !/^(401|403|404|429|5\d\d)$/.test(status)
+    && (["400", "413", "415"].includes(status) || /audio|modality|音频|request_schema_invalid/i.test(message));
 }

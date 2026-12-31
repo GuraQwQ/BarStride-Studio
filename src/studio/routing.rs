@@ -314,6 +314,36 @@ impl Song {
         }
     }
 
+    // 只沿音频输出和发送回溯，独奏时保留的侧链检测信号不算伴奏。
+    pub(super) fn has_accompaniment(&self, track: u32, range: std::ops::Range<u32>) -> bool {
+        let active = self.routing();
+        let mut upstream = Links::new();
+        for channel in &self.tracks {
+            if active.outputs.contains(&channel.id) {
+                upstream.entry(channel.output_bus.unwrap_or(0)).or_default().push(channel.id);
+            }
+        }
+        for (source, bus) in active.sends {
+            upstream.entry(bus).or_default().push(source);
+        }
+        let heard = reachable(&upstream, &HashSet::from([0]));
+        let timing = self.timing();
+        self.tracks.iter().any(|t| {
+            t.id != track && heard.contains(&t.id) && (
+                t.audio_clips.iter().any(|c| c.start < range.end &&
+                    u64::from(c.start) + c.length(&timing) > u64::from(range.start))
+                || t.clips.iter().any(|c| {
+                    let p = self.pattern(c);
+                    c.start < range.end && c.start + p.length > range.start &&
+                    (!p.midi_chain.is_empty() || p.notes.iter().any(|n| {
+                        let at = c.start + n.start;
+                        at < range.end && at + n.length > range.start
+                    }))
+                })
+            )
+        })
+    }
+
     pub(super) fn routing_view(&self) -> Value {
         let active = self.routing();
         let mut edges = Vec::new();
@@ -382,6 +412,25 @@ impl super::workbench::Workbench {
 mod tests {
     use super::*;
     use super::super::song::{MidiControlPoint, TrackSend};
+
+    #[test]
+    fn tuning_uses_the_same_bars_and_tracks_as_the_mix() -> Result<()> {
+        let mut song = Song::empty();
+        let vocal = song.apply(Change::AddAudioTrack)?.unwrap();
+        let keys = song.apply(Change::AddTrack)?.unwrap();
+        song.add_midi_take(keys, 3840, 3840, vec![super::super::song::Note {
+            id:0, start:240, length:480, pitch:60, velocity:90,
+        }], vec![])?;
+        assert!(!song.has_accompaniment(vocal,0..4080));
+        assert!(song.has_accompaniment(vocal,4080..4560));
+        assert!(!song.has_accompaniment(vocal,4560..7680));
+        song.track_mut(keys)?.mix.muted = true;
+        assert!(!song.has_accompaniment(vocal,3840..7680));
+        song.track_mut(keys)?.mix.muted = false;
+        song.track_mut(vocal)?.mix.solo = true;
+        assert!(!song.has_accompaniment(vocal,3840..7680));
+        Ok(())
+    }
 
     #[test]
     fn mixer_keeps_dry_paths_and_maps_cc_only_inside_source() -> Result<()> {

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Restore overlapping piano pedals on separate tracks so a sustained voice can ring while another stops.
+- During tuning, audition the candidate vocal and backing by default with authorized audio input. Turning off model listening retains local measurements.
+
 - The source build saves projects in format 14. Keep an earlier backup for Alpha 5.
 - Preview a repair on the spectrogram, shape syllable timing and pitch, map slices from multiple samples and switch a section of a linked take across tempo changes.
 - Keep MIDI chords, arpeggios, groove and pitch changes editable. Link faders, route backing tracks to cue outputs and combine insert effects with parallel returns. Seven new built-in effects cover dynamics, convolution, stereo imaging, phase and mastering.

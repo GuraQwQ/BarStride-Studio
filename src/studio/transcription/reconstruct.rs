@@ -32,7 +32,7 @@ pub struct Performance {
 }
 
 impl Performance {
-    fn key_length(&self, length: u32, limit: u32) -> u32 {
+    pub(super) fn key_length(&self, length: u32, limit: u32) -> u32 {
         let gate = self.gate_percent.unwrap_or(100);
         if gate == 100 { return length; }
         let ticks = ((u64::from(length) * u64::from(gate) + 50) / 100) as u32;
@@ -123,30 +123,15 @@ impl Evidence {
         let timing = song.timing();
         let mut bends = BTreeMap::new();
         let mut tails = BTreeMap::new();
-        let mut measured = Vec::new();
-        if (style.bend || style.pedal)
+        let mut measured = if self.algorithm == PIANO_LONG && style.pedal {
+            pedals::windows(&notes, &self.holds(song, group, &notes))
+        } else { Vec::new() };
+        if (style.bend || (style.pedal && self.algorithm != PIANO_LONG))
             && let Some(clip) = group.humming.as_ref().and_then(|h| h.audio_source.as_ref())
         {
             let origin = (clip.clock_start(&timing) as f64 / timing.frame_units() as f64
                 + self.start_frame.saturating_sub(clip.offset) as f64) / self.sample_rate as f64;
             for event in &self.notes {
-                if self.algorithm == PIANO_LONG && style.pedal
-                    && let (Some(down), Some(up)) = (event.evidence["pedal_start_s"].as_f64(), event.evidence["pedal_end_s"].as_f64())
-                {
-                    let tick = |s: f64| timing.tick_at_seconds(origin+s).saturating_sub(group.clip_start);
-                    let (at, end) = (tick(event.start_s), tick(event.release().unwrap_or(event.end_s)));
-                    let first = notes.partition_point(|n| n.start < at);
-                    let limit = group.range().len() as u32;
-                    let length = end.min(limit).saturating_sub(at);
-                    let next = if style.gate_percent.unwrap_or(100) > 100 {
-                        notes[first..].iter().find(|n| n.start > at && n.pitch == event.pitch).map_or(limit, |n| n.start)
-                    } else { limit };
-                    let expected = style.key_length(length, next.saturating_sub(at));
-                    if length > 0 && notes[first..].iter().take_while(|n| n.start == at).any(|n| n.pitch == event.pitch && n.length == expected) {
-                        let to = tick(up).min(limit - 1);
-                        if tick(down) < to { measured.push((tick(down), to)); }
-                    }
-                }
                 if style.pedal && style.gate_percent.unwrap_or(100)==100 && let Some(release)=event.release() {
                     let tick=|s:f64| timing.tick_at_seconds(origin+s).saturating_sub(group.clip_start);
                     tails.insert((tick(event.start_s),event.pitch,tick(release)),tick(event.sounding_end()));
@@ -397,7 +382,7 @@ impl Reconstruction {
                 reused: run.reused,
                 computed: 0,
             };
-            let mut group = Proposal {
+            let group = Proposal {
                 window,
                 backend: Some(if piano { "piano_long" } else { "dsp_long" }.into()),
                 instrument,
@@ -409,8 +394,10 @@ impl Reconstruction {
                 ..Default::default()
             }
             .build_cached(wb, song, Some(data))?;
-            group.id = groups.len() as u32 + 1;
-            groups.push(group);
+            for mut part in pedals::split(song, group)? {
+                part.id = groups.len() as u32 + 1;
+                groups.push(part);
+            }
         }
         ensure(!groups.is_empty(), "选段中没有符合条件的起音")?;
         wb.group_limits.check(&groups, 0, [0, 0])?;

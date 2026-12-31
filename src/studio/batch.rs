@@ -264,17 +264,10 @@ impl BatchRequest {
 
 impl Sandbox {
     pub(in crate::studio) fn from_candidate(workbench: &Workbench, scope: Option<BatchScope>) -> Result<Self> {
-        let mut sandbox = Sandbox::new(&workbench.project, None, None, Vec::new(), None);
-        if let Some(candidate) = &workbench.candidate {
-            let (created, preview) = workbench.project_candidate(candidate);
-            sandbox.song = preview?;
-            sandbox.groups = candidate.groups.clone();
-            for (group, status) in sandbox.groups.iter_mut().zip(created) {
-                if let Some(h) = &mut group.humming {
-                    h.projected_clip = status.ok().flatten().map(|(_, id)| id);
-                }
-            }
-        }
+        let mut sandbox = match &workbench.candidate {
+            Some(candidate) => Self::from_review(workbench, candidate)?,
+            None => Self::new(&workbench.project, None, None, Vec::new(), None),
+        };
 
         let prior = sandbox.groups.iter().find_map(|g| g.write_scope.as_ref());
         let scope = scope
@@ -358,7 +351,7 @@ impl Sandbox {
         let previous = self.groups.len();
         let mut reply = self.execute(workbench, tool, args)?;
         ensure(
-            self.groups.len() == previous + 1 || matches!(tool, "propose_audio_plan" | "propose_reconstruction" | "propose_section_arrangement" | "propose_performance") && self.groups.len() > previous,
+            self.groups.len() == previous + 1 || matches!(tool, "propose_audio_plan" | "propose_reconstruction" | "propose_audio_transcription" | "propose_section_arrangement" | "propose_performance") && self.groups.len() > previous,
             "提案工具产生的候选组数无效",
         )?;
         if tool=="propose_performance"{
@@ -379,9 +372,15 @@ impl Sandbox {
             reply["depends_on"]=reply["review_groups"][0]["depends_on"].clone();
             return Ok(reply);
         }
-        if tool == "propose_reconstruction" {
-            for item in &mut self.groups[previous..] {
-                item.depends_on = dependencies.clone();
+        if matches!(tool, "propose_reconstruction" | "propose_audio_transcription")
+            && let Some(rows) = reply["review_groups"].as_array_mut() {
+            for (item,row) in self.groups[previous..].iter_mut().zip(rows) {
+                item.depends_on.extend_from_slice(&dependencies);
+                item.depends_on.sort_unstable();
+                item.depends_on.dedup();
+                row["depends_on"] = json!(item.depends_on);
+                row["range"] = json!(item.range());
+                row["created_ids"] = json!(item.created_ids());
             }
         }
         let group = &mut self.groups[previous];
@@ -450,7 +449,7 @@ fn resolve_ids(value: &mut Value, replies: &[Value], dependencies: &mut Vec<u32>
             }
             .and_then(Value::as_u64)
             .ok_or_else(|| format!("找不到临时引用 {reference}"))?;
-            let owner = prior["review_groups"].as_array().and_then(|rows|rows.iter()
+            let owner = prior["review_groups"].as_array().filter(|_| field != "group").and_then(|rows|rows.iter()
                 .find(|row|row["created_ids"].as_array().is_some_and(|items|items.iter().any(|v|v.as_u64()==Some(id)))));
             dependencies.push(owner.unwrap_or(prior)["group"].as_u64().ok_or("缺少候选组编号")? as u32);
             *value = json!(id);
@@ -527,6 +526,42 @@ mod tests {
         ] {
             let mut bad = json!({"$ref":reference});
             assert!(resolve_ids(&mut bad, &replies, &mut dependencies).is_err());
+        }
+        Ok(())
+    }
+
+    #[cfg(barstride_local_verify)]
+    #[test]
+    fn toggled_piano_tracks_keep_their_actual_owner_on_append() -> Result<()> {
+        use crate::studio::{candidate::CandidateGroup, song::Note, workbench::HOSTED_ENGINE_TEST};
+        let _engine=HOSTED_ENGINE_TEST.lock().unwrap_or_else(|e|e.into_inner());
+        let folder=tempfile::tempdir_in(std::path::absolute(".barstride")?)?;
+        let mut bench=Workbench::open(folder.path().join("分轨.bar"),true)?;
+        let mut song=bench.project.clone();
+        let mut groups=vec![];
+        for pitch in [48,72] {
+            let group=CandidateGroup::humming(&song,None,0,1920,vec![
+                Note{id:0,pitch,start:0,length:960,velocity:80}]);
+            Workbench::append_built_group(&mut song,&mut groups,group)?;
+        }
+        bench.stage_batch(Candidate{groups})?;
+        bench.toggle_group(1,false)?;
+        let preview = Sandbox::from_candidate(&bench, None)?;
+        assert_eq!(bench.candidate_version_id()?, Some(bench.version_for_candidate(
+            &Candidate { groups: preview.groups })?));
+        let track=bench.candidate_preview(bench.candidate.as_ref().unwrap())?.tracks.last().unwrap().id;
+        let request:BatchRequest=serde_json::from_value(json!({
+            "expected_revision":bench.project.revision,"expected_candidate":bench.candidate_version_id()?,
+            "groups":[{"tool":"propose_mix_adjust","args":{"track":track,"muted":true}}]
+        }))?;
+        let result=request.stage(&mut bench)?;
+        assert_eq!(result["groups"][0]["depends_on"],json!([2]));
+        let saved = serde_json::to_vec(&bench.candidate)?;
+        bench.candidate = serde_json::from_slice(&saved)?;
+        let restored = bench.candidate_preview(bench.candidate.as_ref().unwrap())?;
+        assert!(restored.tracks.iter().find(|t|t.id==track).unwrap().mix.muted);
+        if bench.toggle_group(1,true).is_ok() && let Ok(projection)=bench.candidate_preview(bench.candidate.as_ref().unwrap()){
+            assert!(!projection.tracks.iter().find(|t|t.id==track).unwrap().mix.muted);
         }
         Ok(())
     }

@@ -2,7 +2,9 @@
 pub(super) mod compare;
 mod neural;
 mod calibration;
+mod decay;
 mod piano;
+mod pedals;
 pub(crate) use neural::available as model_availability;
 mod pitch;
 pub(crate) mod stems;
@@ -1087,6 +1089,10 @@ fn align_lead(notes: &mut [DetectedNote], x: &Input) {
     }
 }
 impl Proposal {
+    pub(crate) fn groups(self, wb: &Workbench, song: &Song) -> Result<Vec<CandidateGroup>> {
+        pedals::split(song, self.build(wb, song)?)
+    }
+
     pub(crate) fn build(self, wb: &Workbench, song: &Song) -> Result<CandidateGroup> {
         self.build_cached(wb,song,None)
     }
@@ -1438,6 +1444,7 @@ impl Window {
         let file = project.with_extension("barstride-audio").join(&clip.file);
         let mut start = 0u64;
         let mut left = 0u64;
+        let decay = (piano && budget.is_some()).then(|| decay::Decay::new(clip.sample_rate));
         let mut pending = Vec::new();
         let mut paused = false;
         // 每次续做顺序读一遍，保留相邻块重叠区，避免逐块从文件头解码。
@@ -1488,7 +1495,8 @@ impl Window {
                             }
                             serde_json::from_slice::<Vec<DetectedNote>>(body).ok()
                         });
-                        let block = if let Some(hit) = cached {
+                        let mut save = cached.is_none();
+                        let mut block = if let Some(hit) = cached {
                             run.reused += 1;
                             hit
                         } else {
@@ -1515,19 +1523,28 @@ impl Window {
                                     .unzip();
                                 pitch::analyze(&mid, &side, sr)
                             };
+                            run.computed += 1;
+                            notes
+                        };
+                        if let Some(decay)=&decay {
+                            for note in &mut block {
+                                if let Some(job)=job {job.check()?;}
+                                save |= decay.observe(note,pcm,channels);
+                            }
+                        }
+                        if save {
                             if let Some(job)=job {job.check()?;}
                             std::fs::create_dir_all(&cache)?;
-                            let bytes = serde_json::to_vec(&notes)?;
+                            let bytes = serde_json::to_vec(&block)?;
                             write_file(&path, |out| {
                                 out.write_all(&checksum(&bytes))?;
                                 out.write_all(&bytes)?;
                                 Ok(())
                             })?;
-                            run.computed += 1;
-                            serde_json::from_slice(&bytes)?
-                        };
+                            block=serde_json::from_slice(&bytes)?;
+                        }
                         if piano {
-                            piano::stitch(&mut run.notes, block, left as f64 / rate as f64, start as f64 / rate as f64);
+                            piano::stitch(&mut run.notes, block, left as f64/rate as f64, start as f64/rate as f64);
                         } else {
                             windows::stitch(&mut run.notes, block, left as f64 / rate as f64, start as f64 / rate as f64);
                         }
@@ -1553,6 +1570,7 @@ impl Window {
         run.notes
             .sort_by(|a, b| a.start_s.total_cmp(&b.start_s).then(a.pitch.cmp(&b.pitch)));
         if piano { piano::release(&mut run.notes); }
+        if let Some(decay)=decay { decay.verify(&mut run.notes); }
         pitch::connect_voices(&mut run.notes);
         Ok(run)
     }

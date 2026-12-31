@@ -121,12 +121,17 @@ pub struct CandidateGroup {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     allocated: Option<Range<u32>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    bound_ids: Vec<(u32, u32)>,
+    bound_ids: Vec<BoundId>,
+    #[serde(skip)]
+    projected_allocation: Option<Range<u32>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) read_evidence: Vec<ReadEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) tone: Option<Box<super::tone::Evidence>>,
 }
+
+#[derive(Clone, Serialize, Deserialize)]
+struct BoundId(u32, u32, #[serde(default, skip_serializing_if = "Option::is_none")] Option<Range<u32>>);
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct HummingTarget {
@@ -270,6 +275,24 @@ impl Candidate {
 }
 
 impl CandidateGroup {
+    // 只读预览不能改变候选版本。重新分配的范围只记录在引用它的新编辑里。
+    pub(super) fn bind_projection(&mut self, range: Range<u32>, clip: u32) {
+        if self.allocated.is_some() || self.humming.is_some() {
+            self.projected_allocation = (self.allocated.as_ref() != Some(&range)).then_some(range);
+        }
+        if let Some(target) = &mut self.humming {
+            target.projected_clip = self.enabled.then_some(clip);
+        }
+    }
+
+    fn allocation(&self) -> Option<&Range<u32>> {
+        self.projected_allocation.as_ref().or(self.allocated.as_ref())
+    }
+
+    pub(super) fn created_ids(&self) -> Vec<u32> {
+        self.allocation().cloned().unwrap_or_default().collect()
+    }
+
     pub(super) fn charge(&mut self, input:[usize;2]) {
         let actual=self.cost();
         self.batch_cost=Some([input[0].max(actual[0]),input[1].max(actual[1])]);
@@ -385,7 +408,7 @@ impl CandidateGroup {
             scope: 0..length, before: Vec::new(), before_expression:Default::default(), clip_start: start, clip_length: length,
             timing: (song.time_sig_num, song.time_sig_den), timing_points: song.timing_points.clone(), changes: Vec::new(),
             humming: Some(HummingTarget { projected_clip: None, track: target, micros_per_quarter: song.timing().micros_per_quarter, audio_source: None, transcription: None }), dependency: None, section: None, section_pedal: None, arrangement_progression: None,
-            transition_target: None, variation: None, staged_section_target: false, staged_notes: Vec::new(), allocated: None, bound_ids: Vec::new(), read_evidence: Vec::new(), tone: None,
+            transition_target: None, variation: None, staged_section_target: false, staged_notes: Vec::new(), allocated: None, projected_allocation: None, bound_ids: Vec::new(), read_evidence: Vec::new(), tone: None,
         }
     }
 
@@ -427,7 +450,7 @@ impl CandidateGroup {
             transition_target: None,
             variation: None,
             staged_section_target: false,
-            staged_notes: Vec::new(), allocated: None, bound_ids: Vec::new(),
+            staged_notes: Vec::new(), allocated: None, projected_allocation: None, bound_ids: Vec::new(),
             read_evidence: Vec::new(), tone: None,
         }
     }
@@ -971,7 +994,7 @@ impl ClipContext {
             transition_target: None,
             variation: None,
             staged_section_target: false,
-            staged_notes: Vec::new(), allocated: None, bound_ids: Vec::new(),
+            staged_notes: Vec::new(), allocated: None, projected_allocation: None, bound_ids: Vec::new(),
             read_evidence: Vec::new(), tone: None,
         }
     }
@@ -1176,7 +1199,7 @@ impl Workbench {
                 transition_target: None,
                 variation: None,
                 staged_section_target: false,
-                staged_notes: Vec::new(), allocated: None, bound_ids: Vec::new(),
+                staged_notes: Vec::new(), allocated: None, projected_allocation: None, bound_ids: Vec::new(),
                 read_evidence: Vec::new(), tone: None,
             }
         };
@@ -1222,10 +1245,10 @@ impl Workbench {
             "候选组只能依赖前面的组",
         )?;
         // 数字 ID 可能被重排后的另一声部复用。记录真实分配组，不能仅检查同名轨道或推子。
-        if !group.staged_section_target && groups.iter().any(|g|g.allocated.is_some()) {
+        if !group.staged_section_target && groups.iter().any(|g|g.allocation().is_some()) {
             for id in group.referenced_objects(song) {
-                if let Some(owner) = groups.iter().rev().find(|g|g.enabled && g.allocated.as_ref().is_some_and(|r|r.contains(&id))) {
-                    group.bound_ids.push((owner.id,id));
+                if let Some(owner) = groups.iter().rev().find(|g|g.enabled && g.allocation().is_some_and(|r|r.contains(&id))) {
+                    group.bound_ids.push(BoundId(owner.id, id, owner.projected_allocation.clone()));
                     if !group.depends_on.contains(&owner.id) {group.depends_on.push(owner.id);}
                 }
             }
@@ -1293,9 +1316,10 @@ impl Workbench {
             .iter()
             .map(|group| {
                 let source = group;
-                if group.enabled && group.bound_ids.iter().any(|(owner,id)| {
-                    !allocations.get(owner).is_some_and(|r|r.contains(id)
-                        && candidate.groups.iter().find(|g|g.id==*owner).and_then(|g|g.allocated.as_ref())==Some(r))
+                if group.enabled && group.bound_ids.iter().any(|BoundId(owner,id,projected)| {
+                    let expected = projected.as_ref().or_else(|| candidate.groups.iter()
+                        .find(|g|g.id==*owner).and_then(|g|g.allocated.as_ref()));
+                    !allocations.get(owner).is_some_and(|r|r.contains(id) && expected==Some(r))
                 }) {
                     return Err("候选轨道或片段的创建步骤已变化，请重新核对关联改动".into());
                 }

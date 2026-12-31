@@ -290,6 +290,7 @@
     <summary>长曲分析与音符核对</summary>
     <div class="summary">
       <label><input type="checkbox" bind:checked={piano} disabled={busy || analyzing || !!corrections.length}/>钢琴模型（含延音踏板，不量化）</label>
+      {#if piano}<span>踏板冲突的声部会分到独立琴轨。</span>{/if}
       <button disabled={busy || analyzing || !!corrections.length || duration>1800000} onclick={()=>longAnalysis(false)}>分析整曲或继续</button>
       <button disabled={busy || analyzing || !!corrections.length || !changed || duration>1800000} onclick={()=>longAnalysis(true)}>重新分析选区</button>
       {#if corrections.length}<span>请先处理单轨修正</span>{/if}

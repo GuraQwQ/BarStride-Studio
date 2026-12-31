@@ -22,7 +22,7 @@ For a timbre judgment, audition the source. For a note ID or start time, inspect
 
 With assistance active, an ordinary pitch or stretch proposal can trigger a short check on the candidate track. Local measurements include the largest sample step and its time, eight RMS levels and internal quiet intervals. These locate possible cuts or missing consonants. They cannot establish what words are audible.
 
-When the connection allows audio and the model supports it, the Agent can hear the candidate excerpt. Compare the same bars in the full mix and listen for changes in consonants, breath and vowel transitions. A mono attachment cannot establish stereo width. Only delivered excerpts of the committed master are eligible for listening memory. Anonymous comparisons stay separate.
+With permission and audio input support, the Agent defaults to listening to the tuned track. If other tracks feed the mix during those bars, it checks the same passage with the backing as well. Turning off model listening keeps local waveform and level analysis active. Switching assistance to Off disables the automatic check. Compare the same bars in the full mix and listen for changes in consonants, breath and vowel transitions. A mono attachment cannot establish stereo width. Only delivered excerpts of the committed master are eligible for listening memory. Anonymous comparisons stay separate.
 
 ## Compare models
 

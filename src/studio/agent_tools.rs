@@ -324,8 +324,16 @@ impl Sandbox {
 
     pub(super) fn from_review(wb:&Workbench,candidate:&Candidate)->Result<Self>{
         let mut sandbox=Self::new(&wb.project,None,None,vec![],None);
-        sandbox.song=wb.candidate_preview(candidate)?;
-        sandbox.groups=candidate.groups.clone();
+        sandbox.groups = candidate.groups.clone();
+        let (_, preview) = wb.trace_projection(candidate, |id,clip,_,range| {
+            if let Some(group) = sandbox.groups.iter_mut().find(|g|g.id==id) {
+                group.bind_projection(range,clip);
+            }
+        });
+        sandbox.song = preview?;
+        for group in sandbox.groups.iter_mut().filter(|g| !g.enabled) {
+            if let Some(target) = &mut group.humming { target.projected_clip = None; }
+        }
         Ok(sandbox)
     }
 
@@ -540,6 +548,7 @@ impl Sandbox {
     fn tuning_check(&self, clips: &[u32], reply: &mut Value) {
         let timing = self.song.timing();
         let mut best = None;
+        let mut strongest = f64::NEG_INFINITY;
         let end = self.anchor.as_ref().map_or(self.song.end(), |r| r.end.min(self.song.end()));
         for &id in clips {
             let Some((track, clip)) = self.song.audio_clip(id) else { continue; };
@@ -550,7 +559,8 @@ impl Sandbox {
             });
             let (peak, frame) = tuning_peak(clip, &timing);
             let deviation = ratio.log2().abs() + peak as f64 / 1200.;
-            if best.is_some_and(|prior| deviation <= prior) { continue; }
+            if deviation <= strongest { continue; }
+            strongest = deviation;
             // 峰值帧属于覆盖它的 tick，不能上取整到下一小节。
             let tick = clip.tick_for_playback_frame(frame + 1, &timing).saturating_sub(1).max(clip.start);
             let first = timing.bar_at(tick);
@@ -562,9 +572,16 @@ impl Sandbox {
                 last+=1;
             }
             let duration = timing.seconds(timing.before_bar(last+1).min(end)) - timing.seconds(start);
-            best = Some(deviation);
-            reply["tuning_check"] = json!({"track":track.id,"clip":clip.id,"stretch_ratio":ratio,
-                "peak_shift_cents":peak,"first_bar":first,"last_bar":last,"duration_s":duration});
+            best = Some((track.id, clip.id, ratio, peak, first, last, duration));
+        }
+        if let Some((track, clip, ratio, peak, first, last, duration)) = best {
+            let window = timing.bars(first,last);
+            let master_allowed = self.write_scope.as_ref().is_none_or(|s|
+                s.track.is_none() && s.clip.is_none() && s.notes.is_empty());
+            let has_accompaniment = master_allowed && self.song.has_accompaniment(track, window.start..window.end.min(end));
+            reply["tuning_check"] = json!({"track":track,"clip":clip,"stretch_ratio":ratio,
+                "peak_shift_cents":peak,"first_bar":first,"last_bar":last,"duration_s":duration,
+                "has_accompaniment":has_accompaniment});
         }
     }
 
@@ -1127,46 +1144,49 @@ impl Sandbox {
                 let request:super::transcription::Verify=read(args)?;
                 request.compare(workbench,&Candidate{groups:self.groups.clone()})
             }
-            "propose_reconstruction" => {
+            "propose_reconstruction" | "propose_audio_transcription" => {
                 ensure(self.clip.is_none() && self.selected_notes.is_empty() && self.alternatives.is_empty(), "请选全曲或音频所在时间范围")?;
-                let request:Reconstruction=read(args)?;
+                let reconstruction = name == "propose_reconstruction";
+                let groups = if reconstruction {
+                    read::<Reconstruction>(args)?.build(workbench, &self.song)?.groups
+                } else {
+                    read::<AudioProposal>(args)?.groups(workbench, &self.song)?
+                };
                 let mut rows = Vec::new();
-                for group in request.build(workbench,&self.song)?.groups {
-                    self.check_span(group.clip_start,group.range().len() as u32)?;
-                    let mut row=super::transcription::summary(&group);
-                    let start=self.song.next_id;
-                    Workbench::append_built_group(&mut self.song,&mut self.groups,group)?;
-                    let track=self.song.tracks.iter().find(|t|t.id>=start).ok_or("复刻轨缺失")?;
-                    row["track"]=json!(track.id);
-                    row["clip"]=json!(track.clips[0].id);
-                    row["group"]=json!(self.groups.len());
+                let mut total = 0;
+                for group in groups {
+                    self.check_span(group.clip_start, group.range().len() as u32)?;
+                    total += group.edits.len();
+                    let mut row = super::transcription::summary(&group);
+                    let start = self.song.next_id;
+                    Workbench::append_built_group(&mut self.song, &mut self.groups, group)?;
+                    let (track, clip) = self.song.tracks.iter().find_map(|track| track.clips.iter()
+                        .find(|clip| clip.id >= start).map(|clip| (track,clip))).ok_or("转录片段缺失")?;
+                    let controls = &self.song.pattern(clip).midi_controls;
+                    row["track"] = json!(track.id);
+                    row["clip"] = json!(clip.id);
+                    row["group"] = json!(self.groups.len());
+                    row["control_points"] = json!(controls.len());
+                    row["pedal_points"] = json!(controls.iter().filter(|e|e.controller==super::song::MidiController::Cc(64)).count());
+                    if row["performance"]["bend"] == true && !controls.iter().any(|e|e.controller==super::song::MidiController::PitchBend) {
+                        row["bend_skipped"] = json!("无可用的稳定单音偏移证据，未生成弯音");
+                    }
+                    row["instrument"] = json!(super::instrument::track_profile(track).map(|p| p.id));
                     rows.push(row);
                 }
-                Ok(json!({"preview_only":true,"track":rows[0]["track"],"clip":rows[0]["clip"],
-                    "group":rows[0]["group"],"review_groups":rows}))
-            }
-            "propose_audio_transcription" => {
-                ensure(self.clip.is_none() && self.selected_notes.is_empty() && self.alternatives.is_empty(), "请选全曲或音频所在时间范围")?;
-                let request:super::transcription::Proposal=read(args)?;
-                let group=request.build(workbench,&self.song)?;
-                self.check_span(group.clip_start,group.range().len() as u32)?;
-                let mut report=super::transcription::summary(&group);
-                let start_id=self.song.next_id;
-                Workbench::append_built_group(&mut self.song,&mut self.groups,group)?;
-                if let Some((track,clip))=self.song.tracks.iter().find_map(|track| track.clips.iter().find(|c|c.id>=start_id).map(|c|(track.id,c.id))) {
-                    report["clip"]=json!(clip);
-                    report["track"]=json!(track);
-                    let (_, take) = self.song.clip(clip).ok_or("转录片段缺失")?;
-                    let controls = &self.song.pattern(take).midi_controls;
-                    report["control_points"] = json!(controls.len());
-                    if report["performance"]["bend"] == true && !controls.iter().any(|e| e.controller == super::song::MidiController::PitchBend) {
-                        report["bend_skipped"] = json!("无可用的稳定单音偏移证据，未生成弯音");
-                    }
-                    report["instrument"]=json!(self.song.tracks.iter().find(|t|t.id==track).and_then(super::instrument::track_profile).map(|p|p.id));
+                let mut reply = rows.first().ok_or("缺少转录声部")?.clone();
+                if reconstruction {
+                    reply = json!({"track":reply["track"],"clip":reply["clip"],"group":reply["group"]});
                 }
-                report["group"]=json!(self.groups.len());
-                report["preview_only"]=json!(true);
-                Ok(report)
+                if reconstruction || rows.len()>1 {
+                    reply["transcribed_notes"] = json!(total);
+                    for key in ["control_points","pedal_points"] {
+                        reply[key] = json!(rows.iter().filter_map(|row| row[key].as_u64()).sum::<u64>());
+                    }
+                    reply["review_groups"] = Value::Array(rows);
+                }
+                reply["preview_only"] = json!(true);
+                Ok(reply)
             }
             "propose_project_memory" => {
                 #[derive(Deserialize)]

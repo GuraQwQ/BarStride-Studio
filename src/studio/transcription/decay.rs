@@ -1,0 +1,248 @@
+//! 用原录音复核踏板遮蔽下的估计延音。只检查踏板，不改音高、起音或松键时刻。
+use super::DetectedNote;
+const PROFILE: &str = "_decay_v1";
+
+const WINDOW: f64 = 0.065;
+const STEP: f64 = 0.035;
+const FIRST: f64 = 0.090;
+const PROBES: usize = 32;
+
+pub(super) struct Decay {
+    rate: f64,
+    hann: Vec<f64>,
+}
+
+impl Decay {
+    pub(super) fn new(rate: u32) -> Self {
+        let width = (rate as f64 * WINDOW).round() as usize;
+        let hann = (0..width)
+            .map(|i| {
+                let phase = std::f64::consts::TAU * i as f64 / (width - 1) as f64;
+                0.5 - 0.5 * phase.cos()
+            })
+            .collect();
+        Self {
+            rate: rate as f64,
+            hann,
+        }
+    }
+
+    // Goertzel 逐声道估算基频和前三个泛音，左右反相时仍保留各声道能量。
+    fn energy(
+        &self,
+        pcm: &[f32],
+        channels: usize,
+        start: usize,
+        coefficients: &[f64],
+    ) -> Option<f64> {
+        let data = pcm.get(start * channels..(start + self.hann.len()) * channels)?;
+        let mut total = 0.;
+        for channel in 0..channels {
+            let mut a = [0.; 4];
+            let mut b = [0.; 4];
+            for (frame, w) in data.chunks_exact(channels).zip(&self.hann) {
+                let x = frame[channel] as f64 * w;
+                for (i, &c) in coefficients.iter().enumerate() {
+                    let next = x + c * a[i] - b[i];
+                    b[i] = a[i];
+                    a[i] = next;
+                }
+            }
+            for (i, &c) in coefficients.iter().enumerate() {
+                total += (a[i] * a[i] + b[i] * b[i] - c * a[i] * b[i]).max(0.);
+            }
+        }
+        Some(total)
+    }
+
+    // 缓存有效窗数、弱信号掩码和连续响窗相对起音的终点，续算和翻页时沿用。
+    pub(super) fn observe(&self, n: &mut DetectedNote, pcm: &[f32], channels: usize) -> bool {
+        if n.evidence["calibrated"] == true
+            || n.end_s - n.start_s < 0.22
+            || n.evidence["carry_in"] == true
+            || n.evidence[PROFILE][2].is_f64()
+        {
+            return false;
+        }
+        n.evidence[PROFILE] = serde_json::json!(self.profile(n, pcm, channels));
+        true
+    }
+
+    fn profile(&self, n: &DetectedNote, pcm: &[f32], channels: usize) -> (usize, u32, f64) {
+        let f = 440. * 2f64.powf((n.pitch as f64 - 69.) / 12.);
+        let count = ((self.rate * 0.48 / f) as usize).min(4);
+        if count == 0 {
+            return (0, 0, 0.);
+        }
+        let coeff: [f64; 4] = std::array::from_fn(|i| {
+            2. * (std::f64::consts::TAU * f * (i + 1) as f64 / self.rate).cos()
+        });
+        let at = |t: f64| {
+            self.energy(
+                pcm,
+                channels,
+                ((n.start_s + t) * self.rate).round() as usize,
+                &coeff[..count],
+            )
+        };
+        let (Some(x), Some(y), Some(z)) = (at(0.020), at(0.055), at(FIRST)) else {
+            return (0, 0, 0.);
+        };
+        let reference = x.min(y).max(x.max(y).min(z));
+        if reference <= 1e-8 {
+            return (0, 0, 0.);
+        }
+        let mut mask = 0;
+        let mut len = 0;
+        for i in 0..PROBES {
+            let t = FIRST + STEP * i as f64;
+            if t + WINDOW > n.end_s - n.start_s {
+                break;
+            }
+            let Some(energy) = at(t) else {
+                break;
+            };
+            if energy < 0.005 * reference {
+                mask |= 1 << i;
+            }
+            len += 1;
+        }
+        // 只在估计声尾后连续保持在起音能量的 1/16 以上时，才考虑接到同键重击。
+        let ringing = (0..6)
+            .take_while(|&i| {
+                at(n.end_s - n.start_s + STEP * i as f64)
+                    .is_some_and(|energy| energy * 16. >= reference)
+            })
+            .count();
+        // 拼接可把同一个音的尾点向后移，响窗只证明原始录音里实际测量的位置。
+        let until = if ringing >= 2 {
+            n.end_s - n.start_s + WINDOW + STEP * (ringing - 1) as f64
+        } else {
+            0.
+        };
+        (len, mask, until)
+    }
+
+    pub(super) fn verify(self, notes: &mut [DetectedNote]) {
+        let mut next = [None::<f64>; 128];
+        for n in notes.iter_mut().rev() {
+            let successor = next[n.pitch as usize].take();
+            let Some(profile) = n
+                .evidence
+                .as_object_mut()
+                .and_then(|fields| fields.remove(PROFILE))
+            else {
+                continue;
+            };
+            let (Some(off), Some(len), Some(mask)) =
+                (n.release(), profile[0].as_u64(), profile[1].as_u64())
+            else {
+                continue;
+            };
+            let mut count = 0;
+            let mut weak = 0;
+            for i in 0..(len as usize).min(PROBES) {
+                let time = n.start_s + FIRST + STEP * i as f64;
+                if time + WINDOW <= n.end_s && (0.05..0.225).contains(&(time - off)) {
+                    count += 1;
+                    // 多数窗口比起音稳定段低约 23 dB 才否决延音，单一低谷不作结论。
+                    if mask & (1 << i) != 0 {
+                        weak += 1;
+                    }
+                }
+            }
+            if count >= 2 && weak * 2 > count {
+                if let Some(fields) = n.evidence.as_object_mut() {
+                    fields.remove("pedal_start_s");
+                    fields.remove("pedal_end_s");
+                    fields.insert("damped_after_release".into(), true.into());
+                }
+                continue;
+            }
+            if !n.evidence["pedal_end_s"].is_number() {
+                continue;
+            }
+            next[n.pitch as usize] = Some(n.start_s);
+            if n.evidence["release_basis"] == "repeat"
+                && let Some(at) = successor
+                && at - n.end_s >= WINDOW + STEP
+                && profile[2]
+                    .as_f64()
+                    .is_some_and(|until| at - n.start_s <= until + STEP)
+            {
+                n.evidence["ring_until_s"] = serde_json::json!(at);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn restrike_needs_continuous_energy_and_a_pedalled_successor() {
+        for (until, wet, end, expected) in [
+            (0., true, 0.3, None),
+            (0.4, true, 0.3, None),
+            (0.575, false, 0.3, None),
+            (0.575, true, 0.3, Some(0.5)),
+            (0.575, true, 0.8, None),
+        ] {
+            let note = |start: f64| DetectedNote {
+                pitch: 60,
+                start_s: start,
+                end_s: start + 0.3,
+                velocity: 90,
+                confidence: 0.9,
+                role: "lead".into(),
+                instrument: "piano".into(),
+                alternatives: vec![],
+                evidence: serde_json::json!({"release_basis":"repeat","release_s":start+0.15,
+                    "pedal_end_s":start+0.3, (PROFILE):[5,0,until]}),
+            };
+            let mut notes = [note(0.), note(end + 0.2)];
+            notes[0].end_s = end;
+            if !wet {
+                notes[1].evidence["pedal_end_s"] = serde_json::Value::Null;
+            }
+            Decay::new(16000).verify(&mut notes);
+            assert_eq!(notes[0].evidence["ring_until_s"].as_f64(), expected);
+            assert_eq!(notes[0].release(), Some(0.15));
+            assert_eq!(notes[0].end_s, end);
+        }
+    }
+
+    #[test]
+    fn stereo_decay_can_veto_a_tail_without_changing_the_key() {
+        for sustained in [false, true] {
+            let mut note = DetectedNote {
+                pitch: 69,
+                start_s: 0.,
+                end_s: 0.7,
+                velocity: 92,
+                confidence: 0.8,
+                role: "lead".into(),
+                instrument: "piano".into(),
+                alternatives: vec![],
+                evidence: serde_json::json!({"pedal_start_s":0.1,"pedal_end_s":0.7,"release_s":0.2}),
+            };
+            let pcm: Vec<_> = (0..16000)
+                .flat_map(|i| {
+                    let x = if !sustained && i >= 3500 {
+                        0.
+                    } else {
+                        (std::f32::consts::TAU * 440. * i as f32 / 16000.).sin()
+                    };
+                    [x, -x]
+                })
+                .collect();
+            let decay = Decay::new(16000);
+            note.evidence[PROFILE] = serde_json::json!([5, 0, 6]);
+            assert!(decay.observe(&mut note, &pcm, 2));
+            assert!(!decay.observe(&mut note, &pcm, 2));
+            decay.verify(std::slice::from_mut(&mut note));
+            assert_eq!(note.release(), Some(0.2));
+            assert_eq!(note.evidence["pedal_end_s"].is_number(), sustained);
+        }
+    }
+}

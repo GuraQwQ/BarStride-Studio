@@ -17,9 +17,9 @@ function attachAudio(model, payload, audioResults) {
       if (!isAudioTool(result?.name)) continue;
       const audio = audioResults[index++];
       if (!audio) continue;
-      const inline = { inlineData: { mimeType: audio.mimeType, data: audio.data } };
-      if (native) (result.parts ??= []).push(inline);
-      else attachments.push({ text: result.response.output }, inline);
+      const inline = [audio, audio.mix].filter(Boolean).map(({ mimeType, data }) => ({ inlineData: { mimeType, data } }));
+      if (native) (result.parts ??= []).push(...inline);
+      else attachments.push({ text: result.response.output }, ...inline);
     }
     if (attachments.length) contents.push({ role: "user", parts: attachments });
   }

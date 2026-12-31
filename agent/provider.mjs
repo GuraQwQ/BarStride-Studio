@@ -6,7 +6,7 @@ import { createModels } from "@earendil-works/pi-ai";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import { registerLazyOAuthFlows } from "@earendil-works/pi-ai/lazy-oauth";
 import { ConfigError, connectionFields, credentialStore, protectedCredential, readConnections, updateConnections } from "./connections.mjs";
-import { attachBlind, attachmentLevel } from "./audio-transport.mjs";
+import { attachBlind } from "./audio-transport.mjs";
 import { observeUsage } from "./conversation.mjs";
 
 export { ConfigError };
@@ -189,16 +189,15 @@ async function testAudio(binding, signal, sample) {
   if (!binding.audioAuthorized) return { ...result, status: "disabled" };
   if (!binding.attachAudio || binding.customProvider) return { ...result, status: "unsupported" };
   const { wav, answer } = sample ?? calibration();
-  const level = attachmentLevel(wav, "calibration");
-  const content = `仅在实际收到音频时按先后写出四个音的高低排名，1 最低，4 最高。只答四位数字。未收到只答 NONE。本地提示：每秒一个音，峰值 ${level.peak.toFixed(2)}，RMS ${level.rms.toFixed(2)}，电平无法确定音高。`;
+  const content = "请听音频中的四次纯音，逐秒判断音高次序。按频率由低到高编号为 1 至 4，按播放顺序只输出这四位数字。没有音频时只输出 NONE，不要猜。";
   for (const listen of [false, true]) {
     if (!await binding.audioAllowed()) return { ...result, status: "permission_changed" };
     const context = { messages: [{ role: "user", content, timestamp: Date.now() }] };
     const measurement = observeUsage(model, context, "connection_test", value => result.requests.push(value));
     const timeout = AbortSignal.timeout(30000);
     const request = models.completeSimple(model, context, {
-      ...options, signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-      maxTokens: Math.min(model.maxTokens, 512), timeoutMs: 30000, maxRetries: 0,
+      ...options, reasoning: binding.thinking, signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      maxTokens: Math.min(model.maxTokens, model.reasoning ? 2048 : 512), timeoutMs: 30000, maxRetries: 0,
       onProviderStreamEvent: measurement.onProviderStreamEvent,
       onPayload: async payload => {
         const body = await configurePayload?.(payload) ?? payload;
@@ -340,12 +339,12 @@ export async function manageConnection(operation, interaction) {
     }
     case "test": {
       if (!config) throw new ConfigError("未找到模型连接。");
-      const { models, model, options, configurePayload } = await loadModel({ connection: config.id, model: operation.model, signal });
+      const { models, model, options, configurePayload, thinking } = await loadModel({ connection: config.id, model: operation.model, signal });
       const context = { messages: [{ role: "user", content: "Reply OK.", timestamp: Date.now() }] };
       let usage;
       const measurement = observeUsage(model, context, "connection_test", value => { usage = value; });
       const reply = await models.completeSimple(model, context, {
-        ...options, signal, maxTokens: Math.min(model.maxTokens, 48), timeoutMs: 20000, maxRetries: 0,
+        ...options, signal, reasoning: thinking, maxTokens: Math.min(model.maxTokens, model.reasoning ? 1024 : 48), timeoutMs: 20000, maxRetries: 0,
         onPayload: configurePayload, onProviderStreamEvent: measurement.onProviderStreamEvent,
       });
       measurement.finish(reply);

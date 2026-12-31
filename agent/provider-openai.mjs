@@ -72,25 +72,19 @@ function attachChat(payload, results) {
 function attachBatch(items, results, responses, encoding) {
   // Pi 以 call_id|item_id 保存 Responses 调用，线上回执只带 call_id。
   const isResult = item => responses ? item?.type === "function_call_output" : item?.role === "tool";
-  const byIndex = new Map();
-  for (const audio of results.filter(Boolean)) {
-    const id = responses ? audio.toolCallId.split("|", 1)[0] : audio.toolCallId;
-    const index = items.findLastIndex(item => isResult(item) && (responses ? item.call_id : item.tool_call_id) === id);
-    if (index < 0) return false;
-    byIndex.set(index, audio);
-  }
-  if (!byIndex.size) return false;
+  // 不同调用可能复用 call_id，按回执顺序一一核对，错位时整批不发送。
+  let position = 0;
   const messages = [];
   let parts = [];
   for (const [index, message] of items.entries()) {
     messages.push(message);
-    const audio = byIndex.get(index);
+    const audio = isResult(message) ? results[position++] : undefined;
     if (audio) {
-      if (responses) {
-        parts.push({ type: "input_text", text: message.output }, audioPart(audio.data, encoding));
-      } else {
-        parts.push({ type: "text", text: message.content },
-          { type: "input_audio", input_audio: { data: audio.data, format: "wav" } });
+      const id = responses ? audio.toolCallId.split("|", 1)[0] : audio.toolCallId;
+      if ((responses ? message.call_id : message.tool_call_id) !== id) return false;
+      parts.push(responses ? { type: "input_text", text: message.output } : { type: "text", text: message.content });
+      for (const { data } of [audio, audio.mix].filter(Boolean)) {
+        parts.push(responses ? audioPart(data, encoding) : { type: "input_audio", input_audio: { data, format: "wav" } });
       }
     }
     // 同一次工具调用批次的回执必须先全部返回。
@@ -99,6 +93,7 @@ function attachBatch(items, results, responses, encoding) {
       parts = [];
     }
   }
+  if (position !== results.length || messages.length === items.length) return false;
   items.splice(0, items.length, ...messages);
   return true;
 }

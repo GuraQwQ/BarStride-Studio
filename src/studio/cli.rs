@@ -23,7 +23,8 @@ barstride --project <工程.bar> [--attach] [--candidate-only] [--safe-plugins]
 plan_listening {first_bar?,last_bar?,bars?,source?,track?} 按段落、速度与时长返回 windows 和 next_bar。每页至多四窗。
 listen_excerpt 的 mix:true 使用全曲小节，source 选 original 或 candidate，可传来源轨 track 独听，附件不含预卷。
 混音回执包含 WAV 的 sha256、projection_id、candidate_version 和 audio.waveform。不得用波形代替听感。
-内置制作 Agent 暂存移调或伸缩后可通过 tuning_check 自动复核候选短窗。音频附件受模型听音授权和本轮额度限制。
+内置制作 Agent 暂存移调或伸缩后默认通过 tuning_check 复听候选短窗。has_accompaniment 为真时追加同窗总混 mix。
+听音需启用 audioListening、支持音频输入且本轮额度足够，未开启或不可用时回退本地静态分析。关闭辅助则不自动复核。
 只有内置制作 Agent 能用 propose_listening_memory {evidence_id,text} 将本轮已送达的正式混音听辨建议放进候选。关闭记忆后不会提出新记忆。
 listen_excerpt 指定 mix:true、clip 或 audio_clip 之一，须已开启听音并显式传 audio_input:true。仅生成本地临时文件，不自动上传。
 个人音色：list_personal_presets（search、instrument、style、pitch、favorite、phrase、clip 与 start_s/end_s、offset、limit）
@@ -159,6 +160,7 @@ listen_excerpt 指定 mix:true、clip 或 audio_clip 之一，须已开启听音
       inspect_song 及 inspect_routing 的输出边提供 automated_targets。dispatch.revert_candidate_region（clip、start、end、if_review）按正式工程 tick 半开区间恢复普通 MIDI 首稿起音。
       dispatch.revert_transcription_region（group、start、end）在修订稿按工程 tick 半开区间还原首稿起音，传 if_review 校验版本。纯复刻独听时 start_candidate_preview 仅输出新轨。
       guide 的 crosscheck[].against_mix 含一一配对计数、未配对起音与同时八度层，均需复听。
+      钢琴长曲新轨的 performance.pedal=true 会将冲突的踏板分到独立 MIDI 轨，按 review_groups 核对各轨的 group、track、clip、pedal_points，批量回执另含 created_ids。顶层 track、clip 指向首轨，transcribed_notes 为总音数。
       propose_batch 支持 propose_audio_transcription，新轨可选 performance（gate_percent、velocity_percent、pedal、bend、dynamics），按声部指定 role、expected_source 和 corrections，dsp_long 和 piano_long 可传 region_frames 相对起止帧，修订秒数仍相对整个片段。默认复音。按 voice_id 暂存时传同窗 expected_source。新轨可选已安装的内置 instrument，旋律与伴奏默认试奏原声钢琴。已有 track 保留音源。
       compare_transcription（clip 原音频、first_bar、last_bar、可选 track/source/measure_tracks/expected_candidate/render_budget。预算 1–10 次，参考同窗命中可只渲染 1 次，查看 reference_reused。逐段比较任意 MIDI，默认优先重扒疑点小节，recheck=false 可关闭。看 bars[].accent_gaps、impact_gaps 与 voices[].octave_layers，按 local_recheck 修订后传 retest 复测）
       match_timbre（clip、start_s/end_s、可选 stem、family、profiles、surge_search、optimize。family=piano 只试原声钢琴，或选 list_instruments 的 category。family 与 profiles/surge_search 互斥。核对 coverage，省略 clip 标定音色。实际 MIDI 试奏用 track、first_bar、last_bar 和 family、profiles 或 sample_key 替代秒数。optimize 支持内置宏、采样包络和 Surge XT，optimization.groups 需完整暂存并原样传入每组 tone_evidence，可选 source、expected_candidate。实际乐句有效交集 0.4–12 秒。render_budget 为 1–54，coverage.comparison 与 near_tie 提示对照不足及近似并列）

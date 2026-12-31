@@ -217,6 +217,15 @@
               </select>
             </label>
           {/if}
+          <small class="tuning-review">
+            {#if !form.audioListening}
+              调音后仅做本地静态分析，不发送音频。
+            {:else if form.input?.length && !form.input.includes('audio')}
+              当前输入能力不含音频，调音后使用本地静态分析。
+            {:else}
+              调音后默认听评候选人声，有伴奏时加听同一段总混。模型不可用时改做静态分析。
+            {/if}
+          </small>
         </fieldset>
       </div>
     </details>
@@ -345,6 +354,7 @@
   summary { cursor: pointer; }
   .checks { display: flex; gap: 5px 12px; flex-wrap: wrap; border: 1px solid var(--line); border-radius: 5px; }
   .checks label { color: var(--ink); }
+  .tuning-review { flex-basis: 100%; color: var(--subtle); line-height: 1.5; }
   .discovered { list-style: none; margin: 0; padding: 0; max-height: 180px; width: 100%; overflow-y: auto; }
   .discovered li { display: flex; align-items: center; justify-content: space-between; gap: 8px; border-top: 1px solid var(--line); padding: 5px 2px; }
   .discovered li div, p, .remove span { overflow-wrap: anywhere; }
