@@ -15,6 +15,30 @@ use super::analysis::content_id;
 pub(super) const MAX_WAV_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const PAD_KEYS: std::ops::RangeInclusive<u8> = 36..=51;
 
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SampleSlice {
+    #[schemars(range(min=36,max=51))]
+    pub key: u8,
+    #[schemars(range(min=2,max=16))]
+    pub count: u8,
+    #[serde(default)]
+    pub transient: bool,
+    #[schemars(length(max=17))]
+    pub boundaries: Option<Vec<u64>>,
+    #[schemars(length(max=16))]
+    pub keys: Option<Vec<u8>>,
+}
+
+#[derive(Serialize)]
+pub(super) struct SliceMapping {
+    pub key: u8,
+    pub keys: Vec<u8>,
+    pub cuts: Vec<u64>,
+    #[serde(skip)]
+    pub rate: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DrumPad {
     pub file: String,
@@ -107,6 +131,23 @@ impl SampleSettings {
 }
 
 impl DrumPad {
+    pub(super) fn replace_source(&mut self, file: &str, name: &str, frames: u64) -> Result<()> {
+        if self.frames > 0 {
+            let scale = |n: u64| ((u128::from(n) * u128::from(frames) + u128::from(self.frames / 2))
+                / u128::from(self.frames)) as u64;
+            let s = &mut self.settings;
+            s.start_frame = scale(s.start_frame);
+            s.end_frame = s.end_frame.map(scale);
+            s.loop_crossfade_frames = scale(s.loop_crossfade_frames.into()).try_into()?;
+            s.validate(frames)?;
+        }
+        self.file = file.into();
+        self.name = name.into();
+        self.frames = frames;
+        self.source_digest = None;
+        Ok(())
+    }
+
     pub(super) fn is_valid(&self) -> bool {
         super::project_assets::managed_audio_entry(&self.file)
             && self.source_digest.as_ref().is_none_or(|hash|hash.len()==64 && hash.bytes().all(|v|v.is_ascii_hexdigit()))

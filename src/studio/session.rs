@@ -51,7 +51,7 @@ pub enum Action {
     WriteAutomation {track:u32,target:super::song::ParamTarget,mode:super::automation_write::Mode,value:i32,#[serde(default)] release:bool},
     FinishAutomation { #[serde(default)] cancel:bool, track:Option<u32>, target:Option<super::song::ParamTarget> },
     Arrange { edit: super::arrangement_edit::Edit },
-    SwitchTake { group:u32, output:u32, stamp:String, index:usize, clip:u32, #[serde(default)] fork:bool },
+    SwitchTake { group:u32, output:u32, stamp:String, index:usize, clip:u32, start:Option<u32>, end:Option<u32>, #[serde(default)] fork:bool },
     CompTakes { segments: Vec<TakeSegment>, track: Option<u32>, stamp:Option<String>, #[serde(default)] linked: bool },
     PreviewTake { clip: u32, start: u32, end: u32, source_id: Option<String> },
     RemapCc { clip: u32, from: MidiController, to: MidiController },
@@ -59,6 +59,7 @@ pub enum Action {
     AddTrack,
     AddInstrumentTrack { profile:String },
     AddBus,
+    LinkFaders { tracks: Vec<u32>, enabled: bool },
     MixerEdit { edit: super::routing::MixerEdit },
     AddAudioTrack,
     ImportMidi { path: PathBuf, start: u32 },
@@ -67,13 +68,20 @@ pub enum Action {
     PageLongRisks { clip: u32, source_id: String, offset: usize },
     CancelLong,
     SeparateAudio { clip: u32 },
+    SetMidiChain { clip: u32, revision: u32, chain: Vec<super::midi_chain::Stage> },
+    RepairAudio {
+        clip: u32, revision: u32, expected_source: String, spec: super::repair::Repair,
+        #[serde(skip)]
+        prepared: Option<Box<super::repair_clip::PreparedRepair>>,
+    },
     RetryPluginStartup,
     SkipIsolatedPlugin {track:u32,slot:u32},
     RestorePlugin { track: u32, slot: u32, #[serde(default)] isolate:bool },
     BounceTrack { track: u32, #[serde(default)] spec: RenderSpec },
     CancelSeparation,
-    SetDrumPad { track: u32, key: u8, path: Option<PathBuf> },
+    SetDrumPad { track: u32, key: u8, path: Option<PathBuf>, #[serde(default)] replace_source: bool },
     SliceSample { track: u32, key: u8, count: u8, #[serde(default)] transient: bool, boundaries: Option<Vec<u64>>, midi_start: Option<u32> },
+    SliceSamples { track: u32, #[schemars(length(min=1,max=8))] slices: Vec<super::drum_pads::SampleSlice>, midi_start: Option<u32> },
     PreviewSlice { track: u32, key: u8, from: u64, to: u64 },
     ConfigureSample { track: u32, key: u8, settings: super::drum_pads::SampleSettings },
     CloneTrack { track: u32 },
@@ -887,7 +895,9 @@ impl StudioSession {
     }
 
     pub fn analyze_harmony(&self, clip: u32, start: u32, end: Option<u32>) -> Result<Value> {
-        let context = self.inspect_clip(clip, start, end,Default::default())?;
+        let context = ClipContext::performed(&self.workbench.project, clip)?;
+        ensure(start < end.unwrap_or(context.length) && end.unwrap_or(context.length) <= context.length,
+            "查询范围超出当前 MIDI 片段")?;
         Ok(serde_json::to_value(super::music::analyze(
             &context.notes,
             start..end.unwrap_or(context.length),
@@ -1033,7 +1043,7 @@ impl StudioSession {
             ensure(offset == 0 && limit.is_none(), "分页读取请指定 group")?;
             None
         };
-        let (_, mut report) = super::candidate_review::inspect_page(&self.workbench,page)?;
+        let (_, mut report) = super::candidate_review::inspect_page(&self.workbench,page,false)?;
         if page.is_some() {
             report["edit_page"]=report["groups"][0].take();
             report.as_object_mut().unwrap().remove("groups");
@@ -1286,7 +1296,7 @@ impl StudioSession {
 
     pub fn set_drum_pad_bytes(&mut self, track: u32, key: u8, name: &str, wav: &[u8]) -> Result<()> {
         ensure(self.workbench.recording.is_none() && !self.workbench.stretch_processing(), "请先结束录音或音频拉伸")?;
-        self.workbench.set_drum_pad(track, key, Some((name, wav)))
+        self.workbench.set_drum_pad(track, key, Some((name, wav)), false)
     }
 
     pub(super) fn check_review(&self, expected: Option<&str>) -> Result<()> {
@@ -1365,7 +1375,7 @@ impl StudioSession {
         {
             return self.workbench.stop_recording();
         }
-        ensure(self.workbench.recording.is_none(), "请先停止录音")?;
+        ensure(self.workbench.recording.is_none() || matches!(action,Action::SetTrackInputs{..}), "请先停止录音")?;
         ensure(!self.workbench.stretch_processing() || matches!(action, Action::Play { .. } | Action::Stop | Action::Seek { .. }), "请等待音频拉伸完成")?;
         if self.conversations.goal_busy() {
             ensure(!matches!(action,
@@ -1539,6 +1549,12 @@ impl StudioSession {
                 }
                 Command::Edit(Change::Batch{changes})
             }
+            Action::LinkFaders { tracks, enabled } => {
+                let mut pending = workbench.project.clone();
+                pending.set_fader_link(tracks, enabled)?;
+                workbench.commit(pending, History::New("调整推子联动组".into()), false)?;
+                return Ok(None);
+            }
             Action::MixerEdit { edit } => Command::Edit(Change::Batch { changes: workbench.project.mixer_changes(edit)? }),
             Action::AddBus => Command::Edit(Change::AddBus),
             Action::AddAudioTrack => Command::Edit(Change::AddAudioTrack),
@@ -1552,6 +1568,21 @@ impl StudioSession {
                 self.long_analysis.start(workbench,clip,redo)?;
                 return Ok(None)
             }
+            Action::SetMidiChain { clip, revision, chain } => {
+                ensure(workbench.project.revision == revision, "工程已修改，请重新打开 MIDI 处理链")?;
+                let (owner, source) = workbench.project.clip(clip).ok_or("请选择 MIDI 片段")?;
+                ensure(owner.frozen.is_none(), "请先解冻轨道")?;
+                if workbench.project.pattern(source).midi_chain != chain {
+                    let mut pending = workbench.project.clone();
+                    pending.editable_pattern(clip)?.midi_chain = chain;
+                    workbench.commit(pending, History::New("调整 MIDI 处理链".into()), false)?;
+                }
+                return Ok(Some(clip));
+            }
+            Action::RepairAudio { clip, revision, expected_source, spec, prepared } => {
+                workbench.repair_audio(clip, revision, expected_source, spec, prepared)?;
+                return Ok(Some(clip));
+            }
             Action::SeparateAudio { clip } => {
                 ensure(!self.long_analysis.running(),"请先结束长曲分析")?;
                 ensure(!self.conversations.busy() && !self.conversations.goal_busy() && workbench.candidate.is_none()
@@ -1564,10 +1595,12 @@ impl StudioSession {
                 return workbench.import_audio(track, start, &path).map(Some);
             }
             Action::SliceSample { track, key, count, transient, boundaries, midi_start } =>
-                return workbench.slice_sample(track, key, count, transient, boundaries, midi_start),
+                return workbench.slice_samples(track, vec![super::drum_pads::SampleSlice { key, count, transient, boundaries, keys:None }], midi_start),
+            Action::SliceSamples { track, slices, midi_start } =>
+                return workbench.slice_samples(track, slices, midi_start),
             Action::PreviewSlice { .. } | Action::RestorePlugin { .. } | Action::SkipIsolatedPlugin {..} => unreachable!(),
             Action::ConfigureSample { track, key, settings } => return workbench.configure_sample(track, key, settings).map(|()| None),
-            Action::SetDrumPad { track, key, path } => {
+            Action::SetDrumPad { track, key, path, replace_source } => {
                 if let Some(path) = path {
                     let bound = super::drum_pads::MAX_WAV_BYTES as u64;
                     let metadata = fs::metadata(&path)?;
@@ -1576,9 +1609,9 @@ impl StudioSession {
                     let mut wav = Vec::with_capacity(metadata.len() as usize);
                     fs::File::open(&path)?.take(bound + 1).read_to_end(&mut wav)?;
                     let name = path.file_name().map(|name| name.to_string_lossy()).ok_or("请提供 WAV 采样文件名")?;
-                    workbench.set_drum_pad(track, key, Some((&name, &wav)))?;
+                    workbench.set_drum_pad(track, key, Some((&name, &wav)), replace_source)?;
                 } else {
-                    workbench.set_drum_pad(track, key, None)?;
+                    workbench.set_drum_pad(track, key, None, replace_source)?;
                 }
                 return Ok(None);
             }
@@ -1689,25 +1722,16 @@ impl StudioSession {
                 return workbench.finish_target(cancel,track,target).map(|()|None);
             }
             Action::Arrange { edit } => return workbench.arrange(edit),
-            Action::SwitchTake{group,output,stamp,index,clip,fork}=>{
-                let layout=&workbench.project.layout;
-                let row=layout.comps.iter().find(|c|c.group==group && c.track==output && c.stamp==stamp)
-                    .ok_or("选段计划已更新，请重新选择")?;
-                let mut segments=row.segments.clone();
-                let old=segments.get_mut(index).ok_or("未找到目标选段")?;
-                let source=layout.takes.iter().find(|l|l.clip==old.clip).ok_or("目标没有录音归属")?;
-                ensure(clip!=old.clip && layout.takes.iter().any(|l|l.clip==clip && l.batch==source.batch && l.source==source.source),
-                    "请从同批同输入选择另一遍")?;
-                old.clip=clip;
-                let linked=layout.comps.iter().filter(|c|c.group==group).count()>1;
-                return workbench.comp_takes(segments,(!fork).then_some(group),linked).map(Some)
+            Action::SwitchTake{group,output,stamp,index,clip,start,end,fork}=>{
+                let (segments,linked)=super::arrangement_edit::switch_take(&workbench.project,group,output,&stamp,index,clip,(start,end))?;
+                return workbench.comp_takes(segments,Some(group),linked,fork).map(Some)
             }
             Action::CompTakes { segments, track, linked, stamp } => {
                 if let Some(id)=track {
                     ensure(workbench.project.layout.comps.iter().any(|c|c.track==id && c.group==id && Some(&c.stamp)==stamp.as_ref()),
                         "合成版本已变化，请重新加载当前选段")?;
                 }
-                return workbench.comp_takes(segments,track,linked).map(Some)
+                return workbench.comp_takes(segments,track,linked,false).map(Some)
             }
             Action::PreviewTake {clip,start,end,..} => return workbench.preview_take(clip,start,end).map(|()|None),
             Action::RemapCc { clip, from, to } => return workbench.remap_cc(clip, from, to).map(|()|None),
@@ -1931,7 +1955,7 @@ impl StudioSession {
             Action::SetNoteExpression{clip,note,expression}=>Command::Edit(Change::SetNoteExpression{clip,note,expression}),
             Action::SetMidiControls { clip, controller, points } =>
                 Command::Edit(Change::SetMidiControls { clip, controller, points }),
-            Action::Mix { track, mix } => Command::Edit(Change::Mix { track, mix }),
+            Action::Mix { track, mix } => Command::Edit(workbench.project.fader_change(track, mix)?),
             Action::Plugin {
                 track,
                 instrument,

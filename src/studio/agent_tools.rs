@@ -755,15 +755,22 @@ impl Sandbox {
                 let mut unique = std::collections::BTreeSet::new();
                 ensure(input.macros.iter().all(|value| unique.insert(value.id)), "同一个宏只能设置一次")?;
                 let key = input.instrument.trim();
-                if let Some(slice) = input.slice {
+                if input.slice.is_some() || input.slices.is_some() {
                     ensure(key=="builtin:drums/custom" && input.sample.is_none() && !input.auto_map && input.macros.is_empty(),
                         "请单独切分已有自定义采样轨的鼓垫")?;
+                    let batch = input.slices.is_some();
+                    ensure(!batch || input.slice.is_none(), "请在 slice 和 slices 中选择一种切片方式")?;
                     let mut target = track.clone();
-                    let (cuts,_) = sequencer::slice_pads(workbench,&mut target,slice.key,slice.count,slice.transient,slice.boundaries)?;
+                    let slices = input.slices.unwrap_or_else(|| input.slice.into_iter().collect());
+                    let mapped = sequencer::slice_pads(workbench, &mut target, slices)?;
                     let mut reply = self.note_group("切片到采样矩阵", input.rationale,
                         vec![Change::LoadPads { track: input.track, pads: target.drum_pads.into_iter().collect() }],input.depends_on)?;
-                    reply["cuts"] = json!(cuts);
-                    reply["keys"] = json!((slice.key..slice.key+cuts.len() as u8-1).collect::<Vec<_>>());
+                    if batch {
+                        reply["slices"] = json!(mapped);
+                    } else {
+                        reply["cuts"] = json!(mapped[0].cuts);
+                        reply["keys"] = json!(mapped[0].keys);
+                    }
                     return Ok(reply);
                 }
                 if input.auto_map {
@@ -885,7 +892,7 @@ impl Sandbox {
             }
             "analyze_harmony_and_scale" => {
                 let args: ReadNotes = read(args)?;
-                let clip = self.context(args.clip)?;
+                let clip = ClipContext::performed(&self.song, args.clip.or(self.clip).ok_or("请指定 MIDI 片段")?)?;
                 let range = bars(&clip, args.first_bar, args.last_bar)?;
                 let bars = (clip.bar_of_offset(range.start)..=clip.bar_of_offset(range.end - 1))
                     .filter_map(|bar| clip.bars(bar, bar));
@@ -1452,12 +1459,14 @@ impl Sandbox {
                         self.check_mix_track(*track)?;
                         Some(ReadEvidence::mapped_cc(&self.song,*clip,*cc)?)
                     }
-                    MixerEdit::Trim{tracks,..}|MixerEdit::Parallel{tracks,..}=>{
+                    MixerEdit::Trim{tracks,..}|MixerEdit::Rack{tracks,..}|MixerEdit::Parallel{tracks,..}=>{
                         for &id in tracks {self.check_mix_track(id)?;}
                         None
                     }
                 };
+                let rack = matches!(edit, MixerEdit::Rack { .. });
                 let changes=self.song.mixer_changes(edit)?;
+                let changes = if rack { vec![Change::Batch { changes }] } else { changes };
                 let result=self.note_group("调音台联动",String::new(),changes,Vec::new())?;
                 if let Some(evidence)=evidence {self.groups.last_mut().ok_or("未建立 CC 映射候选")?.read_evidence.push(evidence);}
                 Ok(result)
@@ -2364,7 +2373,9 @@ struct Performance {
 struct InstrumentChoice {
     #[serde(rename = "tone_evidence")] _tone_evidence: Option<String>,
     sample:Option<SampleEdit>,
-    slice:Option<SampleSlice>,
+    slice:Option<super::drum_pads::SampleSlice>,
+    #[schemars(length(max=8))]
+    slices:Option<Vec<super::drum_pads::SampleSlice>>,
     #[serde(default)] auto_map:bool,
     track: u32,
     instrument: String,
@@ -2390,14 +2401,6 @@ struct MidiCc {
 struct SidechainProposal {
     track: u32, effect_id: u32, source: u32, port: Option<u32>,
     #[serde(default)] depends_on: Vec<u32>,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct SampleSlice {
-    key:u8,
-    count:u8,
-    #[serde(default)] transient:bool,
-    boundaries:Option<Vec<u64>>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]

@@ -28,6 +28,8 @@
 #include <map>
 #include <set>
 #include <span>
+#include <string_view>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -166,7 +168,8 @@ enum class BuiltinInstrument : std::uint32_t { synth, drumKit, brightLead, elect
     grainVeil, airPad, filterRise, chordStab, liquidKeys, downSweep,
     grand, fmKeys, ensemble, spiccato, celli, harp, flute, horn, marimba, circuitKit, driveKit, pulseKit,
     cleanGuitar, driveGuitar, latelyBass, wurlitzer, foundKit, shakerKit };
-enum class BuiltinEffect : std::uint32_t { none, lowPass, compressor, equaliser, reverb, highPass, delay, chorus, limiter, saturation, dynamicEq };
+enum class BuiltinEffect : std::uint32_t { none, lowPass, compressor, equaliser, reverb, highPass, delay, chorus, limiter, saturation, dynamicEq,
+    multibandCompressor, deEsser, transientShaper, convolution, stereoImager, phaseAlign, mastering };
 
 struct EffectView
 {
@@ -396,6 +399,15 @@ class DeviceBehaviour final : public te::EngineBehaviour
 public:
     explicit DeviceBehaviour(std::uint32_t threads) : hostedThreads(threads) {}
     std::vector<te::WaveDeviceDescription> routedInputs;
+
+    te::EditLimits getEditLimits() override
+    {
+        auto limits = te::EngineBehaviour::getEditLimits();
+        // 主输出插件、轨道内置插件、总线发送和耳返也占用插槽。
+        limits.maxNumMasterPlugins = 64 + 1;
+        limits.maxPluginsOnTrack = limits.maxNumTracks + 128;
+        return limits;
+    }
 
     bool isDescriptionOfWaveDevicesSupported() override { return true; }
     void describeWaveDevices(std::vector<te::WaveDeviceDescription>& devices, juce::AudioIODevice& device, bool input) override
@@ -676,6 +688,104 @@ private:
     float rate = 48000, envelope = 0, fast = 0, slow = 0;
 };
 
+#include "processing.inc"
+
+class StudioProcessor : public te::Plugin
+{
+public:
+    StudioProcessor(te::PluginCreationInfo info, std::span<const processing::Field> params)
+        : Plugin(info), fields(params)
+    {
+        for (const auto& field : fields)
+        {
+            auto param = addParam(field.id, field.name, {field.low, field.high},
+                [field](float v) -> juce::String {
+                    if (field.toggle) return v >= 0.5f ? "On" : "Off";
+                    if (std::string_view(field.id) == "space")
+                        return juce::String(v, 2) + (v == 0 ? " Room" : v == 1 ? " Plate" : v == 2 ? " Hall" : "");
+                    return juce::String(v, 2) + " " + field.unit;
+                },
+                [](const juce::String& text) { return text == "On" ? 1.0f : text.getFloatValue(); });
+            param->setParameter(field.initial, juce::dontSendNotification);
+            values.push_back(param);
+        }
+    }
+    ~StudioProcessor() override { notifyListenersOfDeletion(); }
+    juce::String getSelectableDescription() override { return getName(); }
+    void deinitialise() override {}
+    std::span<const processing::Field> fields;
+    std::vector<te::AutomatableParameter::Ptr> values;
+    bool bypassed = false;
+};
+
+template<typename Processor>
+class StudioEffect : public StudioProcessor
+{
+public:
+    explicit StudioEffect(te::PluginCreationInfo info) : StudioProcessor(info, Processor::fields) {}
+    juce::String getName() const override { return Processor::name; }
+    double getTailLength() const override { return Processor::tail; }
+    double getLatencySeconds() override { return dsp.latency / static_cast<double>(dsp.rate); }
+    void initialise(const te::PluginInitialisationInfo& info) override
+    {
+        dsp.rate = static_cast<float>(info.sampleRate);
+        capacity = std::max(1, info.blockSizeSamples);
+        dsp.prepare({info.sampleRate, static_cast<juce::uint32>(capacity), 2});
+        for (auto& v : smooth) v.reset(info.sampleRate, 0.005);
+        wet.reset(info.sampleRate, 0.005);
+        reset();
+    }
+    void reset() override
+    {
+        dsp.reset();
+        firstBlock = true;
+    }
+    void applyToBuffer(const te::PluginRenderContext& context) override
+    {
+        auto* buffer = context.destBuffer;
+        if (!buffer || !buffer->getNumChannels() || context.bufferNumSamples <= 0) return;
+        const juce::ScopedNoDenormals guard;
+        const auto target = [&](auto& ramp, float value) {
+            if (firstBlock) ramp.setCurrentAndTargetValue(value);
+            else ramp.setTargetValue(value);
+        };
+        target(wet, bypassed ? 0.0f : 1.0f);
+        for (size_t i = 0; i < fields.size(); ++i)
+        {
+            const auto v = values[i]->getCurrentValue();
+            target(smooth[i], fields[i].toggle ? float(v >= 0.5f) : v);
+        }
+        firstBlock = false;
+        const bool stereo = buffer->getNumChannels() >= 2;
+        for (int offset = 0; offset < context.bufferNumSamples; offset += capacity)
+        {
+            const int start = context.bufferStartSample + offset;
+            const int count = std::min(capacity, context.bufferNumSamples - offset);
+            auto* left = buffer->getWritePointer(0, start);
+            auto* right = stereo ? buffer->getWritePointer(1, start) : left;
+            if constexpr (std::is_same_v<Processor, processing::Convolution>)
+                dsp.convolve(left, right, count);
+            for (int i = 0; i < count; ++i)
+            {
+                float p[std::size(Processor::fields)];
+                for (size_t j = 0; j < std::size(p); ++j) p[j] = smooth[j].getNextValue();
+                if constexpr (std::is_same_v<Processor, processing::Stereo>)
+                    if (!stereo) p[3] = 0;
+                processing::Frame dry{left[i], right[i]};
+                const auto y = dsp.process(dry, p);
+                const auto mix = wet.getNextValue();
+                left[i] = std::lerp(dry[0], y[0], mix);
+                if (stereo) right[i] = std::lerp(dry[1], y[1], mix);
+            }
+        }
+    }
+private:
+    Processor dsp;
+    int capacity = 1;
+    bool firstBlock = true;
+    juce::SmoothedValue<float> smooth[std::size(Processor::fields)], wet;
+};
+
 struct PluginSlot
 {
     te::Plugin::Ptr plugin;
@@ -718,6 +828,8 @@ struct PluginSlot
         constexpr const char* reverbIds[] = { "room size", "damping", "wet level", "dry level", "width" };
         constexpr const char* delayIds[] = { "time", "feedback", "mix proportion" };
         constexpr const char* chorusIds[] = { "rate", "depth", "width", "mix" };
+        if (auto* fx = dynamic_cast<StudioProcessor*>(plugin.get()); fx && index < fx->values.size())
+            return fx->values[index];
         if (builtinEffect == BuiltinEffect::dynamicEq && index < std::size(StudioDynamicEQ::ids))
             return plugin->getAutomatableParameterByID(StudioDynamicEQ::ids[index]);
         if (builtinEffect == BuiltinEffect::saturation && index < 2)
@@ -838,6 +950,7 @@ struct RuntimeTrack
     std::array<std::uint32_t, 6> macros{50, 50, 0, 0, 50, 50};
     std::unordered_map<std::uint32_t, PluginSlot> effects;
     te::Plugin::Ptr auxReturn;
+    te::Plugin::Ptr cueSend;
     std::unordered_map<std::uint32_t, te::Plugin::Ptr> sends;
     std::unordered_map<std::uint32_t, RuntimeClip> clips;
     std::unordered_map<std::uint32_t, te::WaveAudioClip::Ptr> audioClips;
@@ -1485,7 +1598,7 @@ public:
     juce::String getPluginType() override { return xmlTypeName; }
     void applyToBuffer(const te::PluginRenderContext& context) override
     {
-        if constexpr (type == BuiltinEffect::dynamicEq)
+        if constexpr (type == BuiltinEffect::dynamicEq || std::is_base_of_v<StudioProcessor, Effect>)
         {
             this->bypassed = bypass->getCurrentValue() >= 0.5f;
             Effect::applyToBuffer(context);
@@ -1670,6 +1783,8 @@ te::Plugin::Ptr createPlugin(te::Edit& edit, const juce::File& factory, const ju
                 return edit.getPluginCache().createNewPlugin(Bypassable<StudioDynamicEQ, BuiltinEffect::dynamicEq>::xmlTypeName, {});
             if (effect == BuiltinEffect::limiter)
                 return edit.getPluginCache().createNewPlugin(Bypassable<StudioLimiter, BuiltinEffect::limiter>::xmlTypeName, {});
+            if (effect >= BuiltinEffect::multibandCompressor && effect <= BuiltinEffect::mastering)
+                return edit.getPluginCache().createNewPlugin("barstride_fx_" + juce::String(static_cast<int>(effect)), {});
             return {};
         }
         if (builtin == BuiltinInstrument::drumKit)
@@ -1974,6 +2089,7 @@ struct ProjectEdit
                 if (slot.plugin)
                     ++effectPosition;
             positionSends(SendTap::preFader);
+            if (runtime.cueSend) position(runtime.cueSend.get());
             position(runtime.fader);
             positionSends(SendTap::postFader);
             // Tracktion 在整条插件链末尾取侧链，在此之后才执行 TrackMute。
@@ -2974,6 +3090,13 @@ struct Session
         engine.getPluginManager().createBuiltInType<Bypassable<StudioSaturation, BuiltinEffect::saturation>>();
         engine.getPluginManager().createBuiltInType<Bypassable<StudioDynamicEQ, BuiltinEffect::dynamicEq>>();
         engine.getPluginManager().createBuiltInType<Bypassable<StudioLimiter, BuiltinEffect::limiter>>();
+        engine.getPluginManager().createBuiltInType<Bypassable<StudioEffect<processing::Multiband>, BuiltinEffect::multibandCompressor>>();
+        engine.getPluginManager().createBuiltInType<Bypassable<StudioEffect<processing::DeEsser>, BuiltinEffect::deEsser>>();
+        engine.getPluginManager().createBuiltInType<Bypassable<StudioEffect<processing::Transient>, BuiltinEffect::transientShaper>>();
+        engine.getPluginManager().createBuiltInType<Bypassable<StudioEffect<processing::Convolution>, BuiltinEffect::convolution>>();
+        engine.getPluginManager().createBuiltInType<Bypassable<StudioEffect<processing::Stereo>, BuiltinEffect::stereoImager>>();
+        engine.getPluginManager().createBuiltInType<Bypassable<StudioEffect<processing::Phase>, BuiltinEffect::phaseAlign>>();
+        engine.getPluginManager().createBuiltInType<Bypassable<StudioEffect<processing::Mastering>, BuiltinEffect::mastering>>();
         engine.getPluginManager().createBuiltInType<StudioMasterOutput>();
         engine.getPluginManager().createBuiltInType<slot_bridge::Insert>();
         project = std::make_unique<ProjectEdit>(engine, juce::File(juce::String(instruments)), true);
@@ -3151,9 +3274,13 @@ struct Session
             applyLoop();
             return;
         }
-        for (auto& cue : cueTracks)
+        for (auto& [_, cue] : cueTracks)
             cue->edit.deleteTrack(cue.get());
         cueTracks.clear();
+        for (auto* graph : {project.get(), otherEdit.get()})
+            if (graph)
+                for (auto& [_, track] : graph->tracks)
+                    if (track.cueSend) std::exchange(track.cueSend, {})->deleteFromParent();
         auto& inputs = static_cast<DeviceBehaviour&>(engine.getEngineBehaviour()).routedInputs;
         if (!inputs.empty())
         {
@@ -3206,7 +3333,8 @@ struct Session
     int calibrationFrames = 0;
     int initialXruns = -1, lastXruns = -1;
     int initialOverloads = -1, lastOverloads = -1;
-    std::vector<te::AudioTrack::Ptr> cueTracks;
+    // 输入所属轨、伴奏源轨（0 为直监听）、设备输出对。
+    std::map<std::tuple<std::uint32_t,std::uint32_t,std::uint32_t>, te::AudioTrack::Ptr> cueTracks;
     std::optional<int> midiScanInterval;
     struct WaveformScan
     {
@@ -3811,6 +3939,18 @@ struct CueRoute
 {
     std::uint32_t output;
     std::int32_t db, pan;
+    bool validLevel() const { return pan >= -100 && pan <= 100 && db >= -960 && db <= 60; }
+    void apply(te::VolumeAndPanPlugin& fader) const
+    {
+        fader.setVolumeDb(static_cast<float>(db) * 0.1f);
+        fader.setPan(static_cast<float>(pan) / 100.0f);
+    }
+};
+
+struct PlaybackCue
+{
+    std::uint32_t track;
+    CueRoute cue;
 };
 
 struct InputRoute
@@ -3819,7 +3959,44 @@ struct InputRoute
     CueRoute primary;
     const CueRoute* cues;
     size_t count;
+    const PlaybackCue* playback;
+    size_t playbackCount;
+    bool listening() const { return monitor == 2 || (monitor == 1 && armed); }
+    bool eachCue(const auto& visit) const
+    {
+        for (const auto& p : std::span(playback, playbackCount))
+            if (!visit(p.cue, p.track)) return false;
+        if (!listening()) return true;
+        if (primary.output != UINT32_MAX && !visit(primary, 0)) return false;
+        for (const auto& c : std::span(cues, count))
+            if (!visit(c, 0)) return false;
+        return true;
+    }
 };
+
+// 在工作台线程调整已接通的推子，不重扫设备、重建音频图或打断写盘。
+extern "C" __declspec(dllexport) std::uint32_t ma_set_cue_levels(Session* session, const InputRoute* routes, size_t size) noexcept
+{
+    try
+    {
+        if (size > maxChannelCount) return 0;
+        std::map<te::VolumeAndPanPlugin*, CueRoute> levels;
+        for (const auto& r : std::span(routes, size))
+        {
+            if (r.count > 31 || r.playbackCount > session->cueTracks.size()) return 0;
+            if (!r.eachCue([&](CueRoute c, std::uint32_t source) {
+                auto it = session->cueTracks.find({r.track, source, c.output});
+                if (it == session->cueTracks.end() || !c.validLevel()) return false;
+                auto* fader = it->second->getVolumePlugin();
+                return fader && levels.emplace(fader, c).second;
+            })) return 0;
+        }
+        if (levels.size() != session->cueTracks.size()) return 0;
+        for (auto [fader, cue] : levels) cue.apply(*fader);
+        return 1;
+    }
+    catch (...) { return 0; }
+}
 
 static void disconnectInputs(Session& session)
 {
@@ -3859,7 +4036,7 @@ static juce::File recordingFolder(const wchar_t* folder)
 }
 
 // 仅在用户显式设置监听或开始录音时连接输入。回放、离线渲染不读取设备路由。
-extern "C" __declspec(dllexport) std::uint32_t ma_input_routes_v4(Session* session, const InputRoute* routes,
+extern "C" __declspec(dllexport) std::uint32_t ma_input_routes_v5(Session* session, const InputRoute* routes,
     std::size_t size, const wchar_t* folder, std::uint32_t start, std::uint32_t countIn, std::uint32_t loopEnd) noexcept
 {
     try
@@ -3895,18 +4072,24 @@ extern "C" __declspec(dllexport) std::uint32_t ma_input_routes_v4(Session* sessi
         const std::span<const InputRoute> plan(routes, size);
         auto& inputs = static_cast<DeviceBehaviour&>(session->engine.getEngineBehaviour()).routedInputs;
         std::unordered_set<std::uint32_t> targets;
+        std::set<std::pair<std::uint32_t, std::uint32_t>> playback;
+        const auto validPair = [&](CueRoute cue) {
+            return cue.output >= 2 && cue.output < outputs && cue.output + 1 < outputs && cue.output % 2 == 0
+                && cue.validLevel();
+        };
         for (const auto& r : plan)
         {
             if (!session->findTrack(r.track) || !targets.insert(r.track).second || r.channel >= count
                 || r.stereo > 1 || (r.stereo && (r.channel % 2 || r.channel + 1 >= count))
                 || r.monitor > 2 || r.armed > 1) return 2;
             std::unordered_set<unsigned> used;
-            const auto valid = [&](CueRoute cue) {
-                return cue.output >= 2 && cue.output < outputs && !(cue.output % 2) && cue.output + 1 < outputs
-                    && cue.pan >= -100 && cue.pan <= 100 && cue.db >= -960 && cue.db <= 60 && used.insert(cue.output).second;
-            };
+            const auto valid = [&](CueRoute cue) { return validPair(cue) && used.insert(cue.output).second; };
             if (r.count > 31 || (r.primary.output != UINT32_MAX && !valid(r.primary))
                 || !std::ranges::all_of(std::span(r.cues, r.count), valid)) return 6;
+            if (r.playbackCount > session->project->tracks.size() * 31) return 6;
+            for (const auto& source : std::span(r.playback, r.playbackCount))
+                if (!session->findTrack(source.track) || !validPair(source.cue)
+                    || !playback.emplace(source.track, source.cue.output).second) return 6;
             const int channel = static_cast<int>(r.channel);
             inputs.emplace_back("BarStride Input " + juce::String(r.track), channel, r.stereo ? channel + 1 : -1, true);
         }
@@ -3922,12 +4105,11 @@ extern "C" __declspec(dllexport) std::uint32_t ma_input_routes_v4(Session* sessi
             auto* wave = devices.getWaveInDevice(static_cast<int>(i));
             if (!wave || wave->getName() != inputs[i].name || wave->getChannels() != inputs[i].channels) return 2;
             const bool capture = folder && r.armed;
-            const bool listen = r.monitor == 2 || (r.monitor == 1 && r.armed);
+            const bool listen = r.listening();
             wave->setMonitorMode(listen ? te::InputDevice::MonitorMode::on : te::InputDevice::MonitorMode::off);
-            if (!capture && !listen) continue;
             auto id = session->findTrack(r.track)->track->itemID;
             std::vector<te::EditItemID> ears;
-            auto addCue = [&](CueRoute c) -> bool
+            auto addCue = [&](CueRoute c, std::uint32_t sourceId) -> bool
             {
                 // 临时监听轨只进耳返。写盘仍取输入原声，正式工程按 owner 接收录音。
                 auto* output = devices.getWaveOutDevice(static_cast<int>(c.output / 2));
@@ -3935,25 +4117,41 @@ extern "C" __declspec(dllexport) std::uint32_t ma_input_routes_v4(Session* sessi
                     || output->getChannels().size() != 2 || output->getChannels().front().indexInDevice != static_cast<int>(c.output)) return false;
                 auto cue = edit.insertNewAudioTrack(te::TrackInsertPoint::getEndOfTracks(edit), nullptr);
                 if (!cue) return false;
-                session->cueTracks.push_back(cue);
+                session->cueTracks[{r.track, sourceId, c.output}] = cue;
                 cue->getOutput().setOutputToDeviceID(output->getDeviceID());
                 if (cue->getOutput().getOutputDevice(false) != output || !cue->getVolumePlugin()) return false;
-                cue->getVolumePlugin()->setVolumeDb(static_cast<float>(c.db) * 0.1f);
-                cue->getVolumePlugin()->setPan(static_cast<float>(c.pan) / 100.0f);
-                ears.push_back(cue->itemID);
+                c.apply(*cue->getVolumePlugin());
+                if (!sourceId)
+                {
+                    if (c.output == r.primary.output) id = cue->itemID;
+                    else ears.push_back(cue->itemID);
+                    return true;
+                }
+                // 同一伴奏只取一次效果后、推子前的信号，各耳返单独调音量和声像。
+                auto* source = session->findTrack(sourceId);
+                if (!source->cueSend)
+                {
+                    auto send = edit.getPluginCache().createNewPlugin(te::AuxSendPlugin::xmlTypeName, {});
+                    auto* aux = dynamic_cast<te::AuxSendPlugin*>(send.get());
+                    if (!aux) return false;
+                    aux->busNumber = session->engine.getEngineBehaviour().getEditLimits().maxNumTracks
+                        + static_cast<int>(session->cueTracks.size());
+                    aux->setGainDb(0);
+                    auto& chain = source->track->pluginList;
+                    chain.insertPlugin(send, chain.indexOf(source->fader), nullptr);
+                    if (chain.indexOf(send.get()) < 0) return false;
+                    source->cueSend = send;
+                }
+                auto receive = edit.getPluginCache().createNewPlugin(te::AuxReturnPlugin::xmlTypeName, {});
+                auto* aux = dynamic_cast<te::AuxReturnPlugin*>(receive.get());
+                if (!aux) return false;
+                aux->busNumber = static_cast<te::AuxSendPlugin&>(*source->cueSend).getBusNumber();
+                cue->pluginList.insertPlugin(receive, 0, nullptr);
+                if (cue->pluginList.indexOf(receive.get()) < 0) return false;
                 return true;
             };
-            if (listen)
-            {
-                if (r.primary.output != UINT32_MAX)
-                {
-                    if (!addCue(r.primary)) return 6;
-                    id = ears.back();
-                    ears.clear();
-                }
-                for (auto cue : std::span(r.cues, r.count))
-                    if (!addCue(cue)) return 6;
-            }
+            if (!r.eachCue(addCue)) return 6;
+            if (!capture && !listen) continue;
             te::InputDeviceInstance* input = nullptr;
             for (auto* candidate : edit.getAllInputDevices())
                 if (&candidate->getInputDevice() == wave) input = candidate;
@@ -5157,6 +5355,17 @@ static juce::Array<juce::var> pluginParameterValues(const PluginSlot& slot)
         item->setProperty("start_display", parameter->valueToString(parameter->valueRange.start));
         item->setProperty("end_display", parameter->valueToString(parameter->valueRange.end));
         item->setProperty("automatable", true);
+        if (auto* fx = dynamic_cast<StudioProcessor*>(slot.plugin.get()))
+        {
+            const auto& field = fx->fields[index];
+            item->setProperty("unit", field.unit);
+            item->setProperty("default_value", static_cast<double>(parameter->valueRange.convertTo0to1(field.initial)));
+            if (field.toggle)
+            {
+                item->setProperty("steps", 2);
+                item->setProperty("choices", juce::Array<juce::var>{"Off", "On"});
+            }
+        }
         if (slot.builtinEffect == BuiltinEffect::compressor)
         {
             constexpr const char* units[] = { "dB", "ratio", "ms", "ms", "dB", "dB" };

@@ -15,6 +15,7 @@
   let cueDb = $state(0);
   let cuePan = $state(0);
   let ears = $state<NonNullable<TrackInput['cues']>>([]);
+  let playback = $state<NonNullable<TrackInput['playback']>>([]);
   const outs=$derived(snapshot.audioDevices?.active?.output_channels ?? []);
   const pairs=$derived(Array.from({length:Math.max(0,Math.floor(outs.length/2)-1)},(_,i)=>2+i*2));
   const cueOutput = $derived(monitor !== 'off' && cue ? cue : null);
@@ -25,7 +26,35 @@
   const freePair=$derived(pairs.find(out=>out!==cue && !ears.some(e=>e.output===out)));
   const inputs = $derived(snapshot.trackInputs);
   const route = $derived(inputs.find(r => r.track === track));
-  const key = $derived(JSON.stringify([track, route]));
+  const sources = $derived(snapshot.project.tracks);
+  const otherPlayback = $derived(inputs.filter(r=>r.track!==track).flatMap(r=>r.playback ?? []));
+  const liveSources = $derived.by(()=>{
+    const live=new Set(inputs.filter(r=>r.track!==track && !r.cue_output
+      && (r.monitor==='in' || (r.monitor==='auto' && r.armed))).map(r=>r.track));
+    if (!cueOutput && (monitor==='in' || (monitor==='auto' && armed))) live.add(track);
+    for (const id of live) {
+      const t=sources.find(t=>t.id===id);
+      if (t?.outputBus) live.add(t.outputBus);
+      for (const send of t?.sends??[]) live.add(send.bus);
+    }
+    return live;
+  });
+  function assigned(source:number,output:number,index=-1) {
+    return liveSources.has(source) || otherPlayback.some(e=>e.track===source && e.output===output)
+      || playback.some((e,i)=>i!==index && e.track===source && e.output===output);
+  }
+  const freePlayback = $derived.by(()=>{
+    for (const output of pairs) {
+      const source=sources.find(t=>t.id!==track && !assigned(t.id,output))
+        ?? sources.find(t=>!assigned(t.id,output));
+      if (source) return {track:source.id,output,db:-12,pan:0};
+    }
+  });
+  const invalidPlayback = $derived(playback.some((e,i)=>!pairs.includes(e.output)
+    || !sources.some(t=>t.id===e.track) || assigned(e.track,e.output,i)
+    || !Number.isFinite(e.db) || e.db < -96 || e.db > 6 || !Number.isInteger(e.pan) || Math.abs(e.pan)>100));
+  const recording = $derived(snapshot.recording != null);
+  const key = $derived(JSON.stringify([track, route, recording]));
   $effect(() => {
     void key;
     untrack(() => {
@@ -37,11 +66,13 @@
       cueDb=(route?.cue_db ?? 0)/10;
       cuePan=route?.cue_pan ?? 0;
       ears=(route?.cues ?? []).map(e=>({...e,db:e.db/10}));
+      playback=(route?.playback ?? []).map(e=>({...e,db:e.db/10}));
     });
   });
   const armedCount = $derived(inputs.filter(r=>r.armed).length);
   const loop = $derived(snapshot.loop);
-  const blocked = $derived(busy || snapshot.recordingPending || snapshot.recording != null || !!snapshot.exportJob?.running);
+  const unavailable = $derived(busy || snapshot.recordingPending || !!snapshot.exportJob?.running);
+  const blocked = $derived(unavailable || recording);
   const clips = $derived(snapshot.project.tracks.filter(t=>t.kind==='audio' && !t.frozen).flatMap(t=>
     t.clips.filter(c=>c.audio && !c.audio.stretchBeats && !c.audio.loopEnd && !c.audio.processed)
       .map(c=>({id:c.id,start:c.start,end:c.start+c.length,label:(t.name || '音频轨')+' · #'+c.id}))));
@@ -78,10 +109,13 @@
     void onAct({kind:'preview_take',...part});
   }
   function apply(remove=false) {
-    const plan = inputs.filter(r=>r.track!==track);
-    if (!remove) plan.push({track, channel:channel-1, stereo, armed, monitor, cue_output:cueOutput,
+    const plan = inputs.slice();
+    const index = inputs.findIndex(r=>r.track===track);
+    if (remove) plan.splice(index,1);
+    else plan[index<0 ? plan.length : index] = {track, channel:channel-1, stereo, armed, monitor, cue_output:cueOutput,
       cue_db:cueOutput ? Math.round(cueDb*10) : 0, cue_pan:cueOutput ? cuePan : 0,
-      cues:monitor==='off'?[]:ears.map(e=>({...e,db:Math.round(e.db*10)}))});
+      cues:monitor==='off'?[]:ears.map(e=>({...e,db:Math.round(e.db*10)})),
+      playback:playback.map(e=>({...e,db:Math.round(e.db*10)}))};
     void onAct({kind:'set_track_inputs', inputs:plan});
   }
   function capture(looping:boolean) {
@@ -91,15 +125,15 @@
 
 <details class="record-panel" bind:open={expanded}>
   <summary>录音输入与选段 · {armedCount} 轨待命</summary>
-  <fieldset disabled={blocked}>
-    <label>输入序号<input type="number" min="1" max="64" step={stereo ? 2 : 1} bind:value={channel}/></label>
-    <label><input type="checkbox" bind:checked={stereo}/>立体声对</label>
-    <label><input type="checkbox" bind:checked={armed}/>待命</label>
-    <label>软件监听<select bind:value={monitor}>
+  <fieldset disabled={unavailable || (recording && !route)}>
+    <label>输入序号<input disabled={recording} type="number" min="1" max="64" step={stereo ? 2 : 1} bind:value={channel}/></label>
+    <label><input disabled={recording} type="checkbox" bind:checked={stereo}/>立体声对</label>
+    <label><input disabled={recording} type="checkbox" bind:checked={armed}/>待命</label>
+    <label>软件监听<select disabled={recording} bind:value={monitor}>
       <option value="off">关闭</option><option value="auto">待命时</option><option value="in">常开</option>
     </select></label>
     {#if monitor!=='off'}
-      <label>输入直监听输出<select bind:value={cue}>
+      <label>输入直监听输出<select disabled={recording} bind:value={cue}>
         <option value={0}>跟随主混音</option>
         {#each pairs as out}<option value={out} disabled={ears.some(e=>e.output===out)}>独立返听 · {outs[out]+1} + {outs[out+1]+1}</option>{/each}
       </select></label>
@@ -108,26 +142,54 @@
       {:else if !pairs.length}<small>在音频设置中启用至少两对输出，可独立监听输入。</small>{/if}
       {#each ears as ear,i}
         <div>
-          <label>另送耳返<select bind:value={ear.output}>
+          <label>另送耳返<select disabled={recording} bind:value={ear.output}>
             {#each pairs as out}<option value={out} disabled={cue===out || ears.some((e,j)=>j!==i && e.output===out)}>{outs[out]+1} + {outs[out+1]+1}</option>{/each}
           </select></label>
           <label>增益 dB<input type="number" step="0.1" min="-96" max="6" bind:value={ear.db}/></label>
           <label>声像<input type="number" step="1" min="-100" max="100" bind:value={ear.pan}/></label>
-          <button type="button" onclick={()=>ears.splice(i,1)}>移除耳返</button>
+          <button type="button" disabled={recording} onclick={()=>ears.splice(i,1)}>移除耳返</button>
         </div>
       {/each}
-      {#if freePair!==undefined}
+      {#if !recording && freePair!==undefined}
         <button type="button" onclick={()=>{if(freePair!==undefined) ears.push({output:freePair,db:-12,pan:0});}}>＋ 另送耳返</button>
       {/if}
       {#if invalidCue}<small role="alert">请检查输出对、耳返增益与声像。</small>{/if}
     {/if}
-    <button disabled={!Number.isInteger(channel)||channel<1||channel>64||invalidCue||(stereo&&channel%2===0)} onclick={()=>apply()}>应用到当前轨</button>
-    {#if route}<button onclick={()=>apply(true)}>断开当前轨</button>{/if}
-    {#if inputs.length}<button onclick={()=>void onAct({kind:'set_track_inputs',inputs:[]})}>全部断开</button>{/if}
+    {#if pairs.length || playback.length}
+      <fieldset class="backing">
+        <legend>耳返伴奏</legend>
+        {#each playback as part,i}
+          <div>
+            <label>伴奏源轨<select disabled={recording} bind:value={part.track}>
+              {#each sources as item (item.id)}
+                <option value={item.id} disabled={assigned(item.id,part.output,i)}>#{item.id} {item.name}</option>
+              {/each}
+            </select></label>
+            <label>耳返输出<select disabled={recording} bind:value={part.output}>
+              {#each pairs as out}
+                <option value={out} disabled={assigned(part.track,out,i)}>{outs[out]+1} + {outs[out+1]+1}</option>
+              {/each}
+            </select></label>
+            <label>增益 dB<input type="number" step="0.1" min="-96" max="6" bind:value={part.db}/></label>
+            <label>声像<input type="number" step="1" min="-100" max="100" bind:value={part.pan}/></label>
+            <button type="button" disabled={recording} onclick={()=>playback.splice(i,1)}>移除伴奏</button>
+          </div>
+        {/each}
+        {#if !recording && freePlayback}
+          <button type="button" onclick={()=>{if(freePlayback) playback.push({...freePlayback});}}>＋ 伴奏送耳返</button>
+        {/if}
+        <small>从效果后、推子前取声。每对耳机单独调节，不写入录音。关闭输入监听仍可听伴奏。</small>
+        {#if invalidPlayback}<small role="alert">请检查伴奏源轨、输出对、增益和声像。每个源轨只能送到同一对耳机一次。</small>{/if}
+      </fieldset>
+    {/if}
+    <button disabled={!Number.isInteger(channel)||channel<1||channel>64||invalidCue||invalidPlayback||(stereo&&channel%2===0)} onclick={()=>apply()}>{recording?'应用耳返增益和声像':'应用到当前轨'}</button>
+    {#if !recording && route}<button onclick={()=>apply(true)}>断开当前轨</button>{/if}
+    {#if !recording && inputs.length}<button onclick={()=>void onAct({kind:'set_track_inputs',inputs:[]})}>全部断开</button>{/if}
     <small>按设备设置中已启用通道的顺序编号。耳机监听可避免扬声器回授。切换设备前请断开录音路由。</small>
     {#each inputs as r}
       <span>#{r.track} · 输入 {r.channel+1}{r.stereo ? ' + '+(r.channel+2) : ''} · {r.armed ? '待命' : '未待命'} · {r.monitor} {r.cue_output ? ' · '+((outs[r.cue_output]??r.cue_output)+1)+' + '+((outs[r.cue_output+1]??(r.cue_output+1))+1)+' · '+(r.cue_db??0)/10+' dB':''}</span>
       {#each r.cues ?? [] as ear}<span>另送 {(outs[ear.output]??ear.output)+1} + {(outs[ear.output+1]??(ear.output+1))+1} · {ear.db/10} dB · 声像 {ear.pan}</span>{/each}
+      {#each r.playback ?? [] as e}<span>伴奏 #{e.track} → {(outs[e.output]??e.output)+1} + {(outs[e.output+1]??(e.output+1))+1} · {e.db/10} dB · 声像 {e.pan}</span>{/each}
     {/each}
   </fieldset>
   <fieldset disabled={blocked || !armedCount}>
@@ -212,6 +274,7 @@
   summary { cursor: pointer; font-weight: 600; }
   fieldset, label, div { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
   fieldset { border: 0; margin: 6px 0; padding: 5px 0; }
+  .backing { flex-basis: 100%; min-width: 0; border-top: 1px solid var(--line); }
   small, div { flex-basis: 100%; color: var(--subtle); }
   input[type=number] { width: 90px; }
   select { max-width: 100%; }

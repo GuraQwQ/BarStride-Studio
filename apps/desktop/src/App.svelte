@@ -1431,7 +1431,7 @@
 
 {#if snapshot}
   {#key snapshot.project.path}
-    <VideoReference bind:this={videoReference} {timeline} tracks={candidateMix ? candidate?.previewTracks ?? [] : projectTracks} active={activeClip?.audio?activeClip.id:undefined}
+    <VideoReference bind:this={videoReference} project={snapshot.project.path} {timeline} tracks={candidateMix ? candidate?.previewTracks ?? [] : projectTracks} active={activeClip?.audio?activeClip.id:undefined}
       tick={transport.tick} playing={transport.playing} busy={busy||recording}
       seek={tick=>{if(snapshot && tick<=snapshot.project.timelineEnd)void act({kind:'seek',tick})}}/>
   {/key}
@@ -1720,7 +1720,7 @@
           {@render audioMonitor()}
         {:else if mixMaster}
           {#key auditionMode}
-            <Mixer source={mixSwitch} {originalGains} bind:bank={channelBank} plugins={snapshot.plugins} pluginInfo={snapshot.pluginInfo} tracks={mixTracks} peaks={trackPeaks} trackId={mixTrack?.id ?? null} {transport} masterEffects={mixMaster.masterEffects}
+            <Mixer source={mixSwitch} faderLinks={snapshot.project.faderLinks} {originalGains} bind:bank={channelBank} plugins={snapshot.plugins} pluginInfo={snapshot.pluginInfo} tracks={mixTracks} peaks={trackPeaks} trackId={mixTrack?.id ?? null} {transport} masterEffects={mixMaster.masterEffects}
           masterMixAutomation={mixMaster.masterMixAutomation} masterDb={mixMaster.masterDb} parameters={candidateMix ? null : snapshot.pluginParameters} busy={busy || recording || mixLocked} onAct={mixAction} onMixPreview={previewMix} onSelect={selectMixTrack} onInspect={inspectMixTrack} />
           {/key}
         {:else}

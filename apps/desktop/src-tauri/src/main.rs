@@ -20,6 +20,7 @@ struct Desktop {
     project: PathBuf,
     opening: Option<OpeningSession>,
     opened: Option<StudioSession>,
+    repair: std::sync::Weak<()>,
     recent: projects::RecentProjects,
     window: window_state::WindowState,
 }
@@ -148,6 +149,7 @@ fn studio_choose_project(window: tauri::WebviewWindow, create: bool) -> Result<O
 #[tauri::command]
 fn studio_switch_project(path: PathBuf, create: bool, save_changes: Option<bool>) -> Result<Value, String> {
     with_desktop(|desktop| {
+        if desktop.repair.upgrade().is_some() { return Err("音频修复尚未完成".into()); }
         if desktop.opening.is_some() {return Err("请等待当前工程打开".into());}
         if let Some(opened) = &mut desktop.opened {
             if !create && std::fs::canonicalize(&path).is_ok_and(|target| target == opened.project_file()) {
@@ -266,6 +268,11 @@ fn studio_choose_video() -> Result<Option<String>,String> {
 }
 
 #[tauri::command]
+fn studio_video_timeline(project: std::path::PathBuf, timeline: Option<barstride_studio::studio::video::Timeline>) -> Result<Value,String> {
+    with_session(|s| s.video_timeline(&project, timeline).map_err(|e| e.to_string()))
+}
+
+#[tauri::command]
 async fn studio_video_index(video:std::path::PathBuf) -> Result<Value,String> {
     tauri::async_runtime::spawn_blocking(move || barstride_studio::studio::video::index(&video)
         .map_err(|e|e.to_string())).await.map_err(|e|e.to_string())?
@@ -319,6 +326,43 @@ async fn studio_voice_guide(app:tauri::AppHandle, clip:Option<u32>, pad:Option<(
 }
 
 #[tauri::command]
+async fn studio_repair_audio(app: tauri::AppHandle, query: barstride_studio::studio::repair_clip::RepairQuery) -> Result<Value,String> {
+    let (tx,rx) = std::sync::mpsc::sync_channel(1);
+    app.run_on_main_thread(move || {
+        let _ = tx.send(with_session(|session| session.repair_source(query).map_err(|e| e.to_string())));
+    }).map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        rx.recv().map_err(|_| "工作台已关闭".to_string())??.preview().map_err(|e| e.to_string())
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn studio_commit_repair(app: tauri::AppHandle, action: Action, review_id: Option<String>, pattern_base: Option<u64>, sent_ms: Option<u64>) -> Result<Value, String> {
+    let (tx,rx) = std::sync::mpsc::sync_channel(1);
+    app.run_on_main_thread(move || {
+        let _ = tx.send(with_desktop(|desktop| {
+            if desktop.repair.upgrade().is_some() { return Err("音频修复尚未完成".into()); }
+            let session = desktop.opened.as_ref().ok_or("工程尚未完成加载")?;
+            let source = session.repair_edit_source(action).map_err(|e| e.to_string())?;
+            let guard = std::sync::Arc::new(());
+            desktop.repair = std::sync::Arc::downgrade(&guard);
+            Ok((source, guard))
+        }));
+    }).map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let (source, guard) = rx.recv().map_err(|_| "工作台已关闭".to_string())??;
+        let prepared = source.prepare_edit().map_err(|e| e.to_string())?;
+        let (tx,rx) = std::sync::mpsc::sync_channel(1);
+        app.run_on_main_thread(move || {
+            let reply = studio_dispatch(prepared, review_id, pattern_base, sent_ms);
+            drop(guard);
+            let _ = tx.send(reply);
+        }).map_err(|e| e.to_string())?;
+        rx.recv().map_err(|_| "工作台已关闭".to_string())?
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn studio_audio_waveform(clip: u32) -> Result<Value, String> {
     with_session(|session| {
         session
@@ -338,6 +382,9 @@ fn studio_effect_parameters(track: u32) -> Result<Value, String> {
 
 #[tauri::command]
 fn studio_dispatch(action: Action, review_id: Option<String>, pattern_base: Option<u64>, sent_ms: Option<u64>) -> Result<Value, String> {
+    if matches!(action, Action::RepairAudio { prepared: None, .. }) {
+        return Err("音频修复请使用 studio_commit_repair".into());
+    }
     let received=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|v|v.as_millis() as u64);
     let queued_ms=received.zip(sent_ms).and_then(|(now,sent)|now.checked_sub(sent));
     with_session(|session| {
@@ -518,6 +565,7 @@ fn confirm_close(app: &tauri::AppHandle) -> bool {
         // 原生对话框有自己的消息循环，重复关闭不能再弹第二个。
         let Ok(mut state)=slot.try_borrow_mut() else {return false};
         let Some(desktop)=state.as_mut() else {return true};
+        if desktop.repair.upgrade().is_some() { return false; }
         let Some(session)=desktop.opened.as_mut() else {return true};
         match session.request_close(|| match ask(
             "工程有未保存的修改。关闭前要保存吗？\n\n是：保存并关闭\n否：放弃未保存修改并关闭\n取消：继续编辑",
@@ -558,7 +606,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .setup(move |app| {
             SESSION.with(|slot| *slot.borrow_mut() = Some(Desktop {
                 app: app.handle().clone(), bridge: None,
-                data, project, opening: None, opened: None, recent, window: saved_window,
+                data, project, opening: None, opened: None, repair: Default::default(), recent, window: saved_window,
             }));
             let config = &app.config().app.windows[0];
             let min_logical = (config.min_width.unwrap_or(800.0), config.min_height.unwrap_or(560.0));
@@ -592,10 +640,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             studio_transport,
             studio_analyze_section_harmony,
             studio_audio_waveform,
+            studio_repair_audio,
+            studio_commit_repair,
             studio_choose_video,
             studio_choose_library,
             studio_media_library,
             studio_video_index,
+            studio_video_timeline,
             studio_video_audio,
             studio_mux_video,
             studio_time_map,

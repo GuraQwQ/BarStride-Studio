@@ -32,7 +32,7 @@ Press **Ctrl+,** and choose **English** in the first language menu. Select **Res
 
 ## From composition to delivery
 
-The source build adds a step grid, MIDI transforms, recorded vocal melismas, cross-track range edits, parallel returns, independent cue mixes, isolated automation, local media previews, video cuts and a render queue. Customize shortcuts, toolbar actions and side panel placement. [See the workflow guide](docs/cli.md#step-patterns-and-edits).
+The [source build](docs/cli.md#editing-and-mixing-in-the-source-build) supports spectral repairs, syllable tuning, editable MIDI chains, linked faders, seven additional effects, multi-source video editing, a step grid, MIDI transforms, recorded vocal melismas, cross-track range edits, parallel returns, independent cue mixes, isolated automation, local media previews, video cuts and a render queue. Customize shortcuts, toolbar actions and side panel placement. [See the workflow guide](docs/cli.md#step-patterns-and-edits).
 
 In the source build, reuse reviewed phrases, align recorded syllables to a guide and rework a passage in a staged candidate. [See the CLI workflow](docs/cli.md#lead-sheets-continuous-vocals-and-local-review) for vocal production and optional local video delivery.
 
@@ -91,7 +91,7 @@ Start with upright piano, finger bass, classical guitar and acoustic drums. Use 
 
 **Before upgrading or sharing**
 
-- Alpha 5 saves format 13. Alpha 4 saves format 12. Back up the project, conversation and media folder before upgrading if you need to return to an older build.
+- The source build saves format 14. Alpha 5 saves format 13. Alpha 4 saves format 12. Back up the project, conversation and media folder before upgrading if you need to return to an older build.
 - Voice assignments and transcribed pitches are estimates. Check overlaps and octaves against the source.
 - Scanning runs separately. Playback still hosts plug-ins in process. Hardware coverage remains limited.
 - The preview is unsigned. Automatic updates are unavailable.

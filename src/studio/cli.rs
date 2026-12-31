@@ -130,14 +130,19 @@ listen_excerpt 指定 mix:true、clip 或 audio_clip 之一，须已开启听音
     dispatch.start_render_queue {revision,review_id?,entries:[{path,spec,stems}]} 指定 1–32 项绝对新路径。给 review_id 导出待审试听。分轨可用 spec.stem_tracks 选择轨道，启动前检查各项 WAV 容量，切换复刻独听会停止后续项。清单含 transcription_solo 与 mix_tracks。查看 export.queue，cancel_export 取消当前队列并保留已写入文件。
     pause_render_queue 保留队列。重开或中断后在紧凑快照读取 render_queue_recovery，用 resume_render_queue {id,review_id?} 显式复核并继续。候选须恢复原版本并用当前 review_id。discard_render_queue {id} 仅放弃队列记录。
     search_audio 可传 guide_clip、guide_offset，phrase 项可用 phoneme、vowel_frame、note_count（引导连音 1–16 个）或 melisma:[[相对tick,MIDI]]。
-    video_index {video} 提取相对首帧 timestamps_us。inspect_video_audio {audio,duration_us,video_start_tick?} 用成片时长预查 source_status、mix_revision 和 padding_seconds。
-    mux_video {video,audio,path,video_start_tick?,fingerprint?,cuts?,audio_check?} 可附上完整预查回执，传入索引的 fingerprint 复查视频，用全曲 WAV 和视频封装新 MP4，设置 BARSTRIDE_VIDEO_TOOLS 指向本地 FFmpeg 目录。cuts 为 1–64 个 {from_frame,to_frame} 半开帧段，按序重排。
+    phrase 字项还可传 consonant_ms、slide_cents、slide_ms、vibrato_cents、vibrato_hz、protect_breath。place.warp 以源绝对帧与相对 tick 配对。
+    preview_repair {clip,revision,start_frame,end_frame,spec?,expected_source?} 取片段内原声帧和频谱，至多 10 秒。试修传原声 source 作为 expected_source。
+    dispatch.repair_audio {clip,revision,expected_source,spec} 新建素材。spec 含 mode、start_frame、end_frame、low_hz、high_hz、strength（大于 0 至 1）。
+    mode 选 declick、dehum50、dehum60、denoise、declip、spectral。帧从零起，含首不含末。
+    video_timeline 读取本地工程镜头表。写入传 timeline:{cuts:[{file,fingerprint,from_frame,to_frame}],anchor?}，file 只用文件名，anchor 为音频片段 ID。
+    video_index {video} 提取 first_pts_us、container_start_us 及相对首帧 timestamps_us。inspect_video_audio {audio,duration_us,video_start_tick?} 用成片时长预查 source_status、mix_revision 和 padding_seconds。
+    mux_video {video,audio,path,video_start_tick?,fingerprint?,cuts?,audio_check?} 可附上完整预查回执，传入索引的 fingerprint 复查视频，用全曲 WAV 和视频封装新 MP4，设置 BARSTRIDE_VIDEO_TOOLS 指向本地 FFmpeg 目录。cuts 为 1–64 个 {from_frame,to_frame,video?,fingerprint?} 半开帧段，附加视频须有指纹，按序重排。
       inspect_routing（source 为 original 或 candidate，查询主链、Bus、发送与侧链）
       inspect_plugin_parameters 可附 source:"candidate" 查询待审音色参数。改预设会重设原乐器参数与自动化。
       list_surge_patches(query:{search?,offset?,limit?}) 查询已安装的 Surge XT，选 patches 中的 ID 传 preview_instrument.profile_id 或 propose_track_instrument.instrument。
       list_instruments（出厂音色、sourceBank、timbreTags、drumMap 及已扫描的 VST3 乐器）。选音先对比不同音源的主奏、鼓和低音，用 preview_instrument 试听。
 分析：analyze_harmony（clip、start、end）、analyze_excerpt（clip、first_bar、last_bar、source，可选 measure_audio）
-      analyze_section_harmony（section；读取段落 MIDI，提供逐小节和弦建议）
+      analyze_section_harmony（section；读取段落 MIDI，提供逐小节和弦建议）。两项和声查询均以 MIDI 处理链生效后的音符为准。
       find_motif（clip、start、end、section；源片段内的半开 tick 范围，在指定段落查找动机）
       analyze_transcription（clip、可选 start_s/end_s、follow_at_s 指定主线锚点、prompt 自动按任务取证、focus 选 full/notes/guide/spectrum/rhythm/summary、
       guide 限原声 16 秒，每页 1–128，可选 crosscheck 数组（mix 或分轨名，最多 3 个），各来源独立分页，按 columns 解释 events。
@@ -161,7 +166,7 @@ listen_excerpt 指定 mix:true、clip 或 audio_clip 之一，须已开启听音
       verify_transcription（group、可选 expected_candidate、reference_clip。无 MIDI 参考时仅计检测一致性）
       analyze_mix（first_bar、last_bar，可选 track、source、path、expected_projection、expected_candidate）
       桌面连接在后台测量，等待期间可手调，STALE_CONTEXT 时刷新后重测。独立非受限模式可写 path，output 可选 audition（默认 PCM16）或 measurement（Float32）。
-      inspect_candidate（组摘要最多列 16 个编辑。tone_evidence 为原试奏依据，需同时核对 enabled、fresh 和 projectable。传 group、offset、limit 1–256 分页读取 edit_page.edits）
+      inspect_candidate（details 列出完整操作明细，音符编辑摘要最多列 16 项。tone_evidence 为原试奏依据，需同时核对 enabled、fresh 和 projectable。传 group、offset、limit 1–256 分页读取 edit_page.edits）
 渲染：render_excerpt（clip、first_bar、last_bar、path、source 可选 original 或 candidate）
       preview_instrument（path；profile_id 或 vst3_path 二选一，独立渲染试奏 WAV）
 导出：export_midi（path 为绝对 .mid 或 .midi 路径；标准 MIDI Format 1，可选 overwrite）
@@ -184,8 +189,13 @@ listen_excerpt 指定 mix:true、clip 或 audio_clip 之一，须已开启听音
   propose_batch 的 propose_step_grid 传 title、clip、grid:{step,swing,seed,rows:[{pitch,cycle,cells:[{at,velocity,probability,repeat,shift,gate}]}]}。
   step 60–3840 tick，每行 cycle 为 1–64，at 从零起，概率和门长用百分数，repeat 为 1–8。read_clip_notes 返回 step_grid。区间切分保留原始步号与手改。propose_track_instrument 可给 slice:{key,count,transient?,boundaries?}。
   propose_midi_transform 可传 ids，新增 arpeggio、strum、chop、retrigger、grace、flam、groove、reverse、crescendo。切音 2–32 份，chop 沿原时间分割表情，retrigger 每段重放表情。每次最多 2048 项实际改动。groove 提供偏移数组。
+  dispatch.set_midi_chain {clip,revision,chain} 设置最多 8 步播放与导出处理，空数组清除。快照 midiChain 不改变源音符。
+  每步可选 bypass，kind 为 chord（intervals）、arpeggio（step、gate、order=up|down|up_down）、groove（step、offsets、strength）或 transpose（semitones）。
+  dispatch.link_faders {tracks,enabled} 联动或解除音量推子。快照 project.faderLinks 列出联动组。
   dispatch.arrange 的 edit.op=range，传 tracks、start、end、mode（split、erase、insert、ripple_delete、duplicate）。全曲 tick 含开始不含结束。Agent 使用 propose_range_edit 的 edit，不传 op。
-  dispatch.mixer_edit 的 edit.kind=parallel（tracks、effects、name、db、tap）、trim（tracks、db）、map_cc（clip、cc、track、target、min、max）。Agent 使用 propose_mixer_edit 直接传 edit 内容。
+  dispatch.mixer_edit 的 edit.kind=rack（tracks、serial、parallel 数组，分支含 effects、name、db、tap）、parallel（tracks、effects、name、db、tap）、trim（tracks、db）、map_cc（clip、cc、track、target、min、max）。Agent 使用 propose_mixer_edit 直接传 edit 内容。
+  slice_samples（track、slices、可选 midi_start）。每项含 key、count，可选 transient、boundaries、keys 目标键数组。候选 propose_track_instrument 也可传 slices。
+  set_drum_pad 传 track、key、path、replace_source:true 同步替换该轨同源样本并换算切点。
   slice_sample（track、key、count 2–16、transient 默认 false 等分，true 按瞬态至多 count 片；从原键占用相邻空垫）
     可传 boundaries 完整绝对帧边界且 transient=false，midi_start 同步生成原节奏 MIDI。preview_slice（track、key、from、to）试听源帧。
   set_audio_warp（clip、markers 为 [源绝对帧,片段内 tick] 对的数组，[] 清空）。在单周期设置最多 128 点，可随后循环、拆分和裁剪。音频计划 edit.warp 同义。
@@ -208,11 +218,12 @@ listen_excerpt 指定 mix:true、clip 或 audio_clip 之一，须已开启听音
   agent_control.operation.op=project_quota(tasks?,tokens?,reset?)，工程对话共用，在任务启动前检查。留空为不限，reset 清零已用计数
   write_automations（updates）同 tick 写入 1–64 个不同目标，沿用 write_automation 参数，整体一次撤销。
   finish_automation（可选 track、target 限定，cancel? 取消），非循环正式播放时写入；calibrate_input（config、residual_frames，偏晚为正）
+  每个输入可设 playback:[{track,output,db,pan}]，按已启用输出通道对送出推子前伴奏，output 从 2 起取偶数，db 单位 0.1 dB。
   set_track_inputs（inputs 全量替换，每轨 track、channel 从 0 起按已启用通道计、stereo、armed、monitor=off|auto|in，空数组断开）
   最多 64 路输入和单路或 32 对输出。各轨可共享输入。cue_output 为启用输出对起始索引 2、4 等，cue_db 为 −960 到 60 的 0.1 dB 整数，cue_pan 为 −100 到 100。另用 cues:[{output,db,pan}] 指定附加独立返听对，同一输入只录一份原声。
   record_armed（start、end?、looping?，循环需 end 且至少两秒），stop_recording 同组提交
   comp_takes（segments 为 2–128 个 {clip,start,end}，绝对 tick，交叠淡化。linked? 多麦联动，track? 重选原合成组时必传 stamp）
-  switch_take（group、output、index、stamp、clip，原合成组内替换一段。fork:true 从原录音另建合成轨，保留当前手改）
+  switch_take（group、output、index、stamp、clip，原合成组内替换一段，可成对传绝对 tick start、end 替换局部。fork:true 从原录音另建合成轨，保留当前手改）
   preview_take（clip、start、end，试听原声）
   start_humming、transcribe_humming、audition_humming（group?）、edit_humming_candidate、revert_transcription_region
   inspect_transcription_note（group、note、listen?，使用预览音符 ID，候选快照 noteReview 返回源帧、频谱峰和前两秒单音估计）
@@ -251,7 +262,7 @@ listen_excerpt 指定 mix:true、clip 或 audio_clip 之一，须已开启听音
   set_track_instrument（track、builtin、可选 preset）。snapshot.instrumentProfiles 列出已安装音色。
   snapshot.project.tracks[].resourcePack 标识所需选装包，缺失时可在桌面资源下载中补齐。
   set_instrument_macro（track、macro、value；macro 为 brightness、body、dynamics、space，合成器另有 attack、release，value 为 0–100）。
-  add_effect 的内置效果含 low_pass、high_pass、compressor、equaliser、reverb、delay、chorus、limiter。
+  add_effect 的内置效果含 low_pass、high_pass、compressor、equaliser、reverb、delay、chorus、limiter、dynamic_eq、multiband_compressor、de_esser、transient_shaper、convolution、stereo_imager、phase_align、mastering。
   add_effect、move_effect、remove_effect、get_plugin_parameters 和 set_plugin_parameter 使用 track:0 管理主输出内置及 VST3 效果。
   scan_plugins 后从快照 plugins 的效果器条目 读取 path 和 class_uid，候选调用 propose_effect_chain 的 add_vst3。
   close_plugin_ui、save_plugin_state、get_plugin_parameters、set_plugin_parameter、set_automation

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The source build saves projects in format 14. Keep an earlier backup for Alpha 5.
+- Preview a repair on the spectrogram, shape syllable timing and pitch, map slices from multiple samples and switch a section of a linked take across tempo changes.
+- Keep MIDI chords, arpeggios, groove and pitch changes editable. Link faders, route backing tracks to cue outputs and combine insert effects with parallel returns. Seven new built-in effects cover dynamics, convolution, stereo imaging, phase and mastering.
+- Recheck polyphonic transcription with the updated detector. Save and relink video cuts from different sources, including files with nonzero start times.
+
 - Keep the selected track available while dense arrangements and distant mixer controls load in stages. Windows uses software rasterization for the desktop and its 2D canvases while retaining GPU compositing. Performance depends on the WebView2 runtime and graphics driver.
 - Save engine preferences in the background, retry temporary write failures and preserve unreadable settings files. If the file was locked at startup, release the lock and reopen the project before changing preferences.
 

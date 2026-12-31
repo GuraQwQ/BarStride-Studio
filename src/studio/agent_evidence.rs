@@ -123,6 +123,8 @@ pub(super) struct ClipRead {
     locked: bool,
     range: Range<u32>,
     pub(super) notes: Vec<Note>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    midi_chain: Vec<super::midi_chain::Stage>,
     #[serde(default,skip_serializing_if="std::collections::BTreeMap::is_empty")]
     expression: std::collections::BTreeMap<u32,super::mpe::Expression>,
 }
@@ -140,6 +142,7 @@ impl ClipRead {
             timing: (song.time_sig_num, song.time_sig_den),
             timing_points: song.timing_points.clone(),
             locked: song.clip_agent_locked(id),
+            midi_chain: pattern.midi_chain.clone(),
             expression:overlapping(&pattern.notes,&range).filter_map(|n|Some((n.id,pattern.expression.get(&n.id)?.clone()))).collect(),
             notes: overlapping(&pattern.notes, &range).collect(),
             range,
@@ -155,6 +158,9 @@ impl ClipRead {
             return Err(format!("片段 #{id} 的保护状态已变化，请重新读取片段").into());
         }
         let pattern = song.pattern(clip);
+        if self.midi_chain != pattern.midi_chain {
+            return Err(format!("片段 #{id} 的 MIDI 处理链已变化，请重新读取片段").into());
+        }
         if (
             self.track,
             self.pattern,

@@ -7,6 +7,11 @@
     busy: boolean; onAct: (action: StudioAction) => void | Promise<boolean>;
   } = $props();
   const semantics: Record<string, string> = {
+    low_freq:'低段分频', high_freq:'高段分频', low_threshold:'低频阈值', mid_threshold:'中频阈值', high_threshold:'高频阈值',
+    low_ratio:'低段压缩比', mid_ratio:'中段压缩比', high_ratio:'高段压缩比', makeup:'补偿', listen:'单听', reduction:'最大衰减',
+    sustain:'延音', speed:'速度', output:'输出', space:'空间', pre_delay:'预延迟', mid_gain:'中置增益', side_gain:'侧向增益',
+    balance:'平衡', bass_mono:'低频单声道', left_delay:'左延迟', right_delay:'右延迟', invert_left:'左反相', invert_right:'右反相',
+    input:'输入', output_release:'限峰释放',
     frequency: '截止频率', threshold: '压缩阈值', ratio: '压缩比', attack: '启动时间', release: '释放时间',
     'output gain': '输出增益', 'input gain': '输入增益', ceiling: '峰值上限', time: '延迟时间',
     feedback: '回授量', 'mix proportion': '干湿比例', 'room size': '房间大小', damping: '高频阻尼',
@@ -17,7 +22,16 @@
     'Mid freq 2': '中频 2 · 频率', 'Mid gain 2': '中频 2 · 增益', 'Mid Q 2': '中频 2 · Q',
     'High-pass freq': '高频 · 频率', 'High-pass gain': '高频 · 增益', 'High-pass Q': '高频 · Q',
   };
-  const label = $derived(parameters.profile.source === 'builtin' && item.role ? semantics[item.role] ?? item.name : item.name);
+  const label = $derived.by(() => {
+    const fx = parameters.profile.builtin;
+    if (!fx || !item.role) return item.name;
+    if (fx === 'transient_shaper' && item.role === 'attack') return '瞬态增益';
+    if (fx === 'de_esser') {
+      if (item.role === 'threshold') return '齿音阈值';
+      if (item.role === 'frequency') return '齿音频率';
+    }
+    return semantics[item.role] ?? item.name;
+  });
   let preview = $state<number>();
   let cancelled = false;
   const ratio = $derived(preview ?? item.value);

@@ -49,6 +49,8 @@ struct InputRoute {
     primary: super::devices::Cue,
     cues: *const super::devices::Cue,
     count: usize,
+    playback: *const super::devices::PlaybackCue,
+    playback_count: usize,
 }
 type InputRoutes = unsafe extern "C" fn(Handle, *const InputRoute, usize, *const u16, u32, u32, u32) -> u32;
 type RecordStart = unsafe extern "C" fn(Handle, u32, f64, u32, *const u16) -> u32;
@@ -675,7 +677,7 @@ impl Engine {
             let difference = *library.get(b"ma_set_difference")?;
             let play = *library.get(b"ma_play")?;
             let record_start = *library.get(b"ma_record_start")?;
-            let input_routes = *library.get(b"ma_input_routes_v4")?;
+            let input_routes = *library.get(b"ma_input_routes_v5")?;
             let slot_release = *library.get(b"ma_slot_release")?;
             let record_stop = *library.get(b"ma_finish_recording")?;
             let midi_inputs = *library.get(b"ma_midi_inputs")?;
@@ -1164,6 +1166,8 @@ impl Engine {
     }
 
     fn with_tracks_until<T>(&self, song:&Song, project_end:u32, call:impl FnOnce(&[TrackView], ProjectClock)->T)->Result<T> {
+        let midi = super::midi_chain::project(song)?;
+        let song = midi.as_ref();
         let mut available = song.available_assets(&self.asset_folder);
         // 仅移除播放副本中的类标识。原生层在枚举插件前检查空 UID，保留缺件占位。
         if self.safe_mode() {
@@ -1433,12 +1437,25 @@ impl Engine {
         native_response(unsafe { (self.prepare_capture)(self.handle.as_ptr(), frames) }, "无法登记本次录音")
     }
 
-    pub(super) fn route_inputs(&self, routes: &[super::devices::TrackInput], start: Option<u32>, count_in: bool, loop_end: u32) -> Result<()> {
-        let rows: Vec<_> = routes.iter().map(|r| InputRoute {
+    fn input_rows(routes: &[super::devices::TrackInput]) -> Vec<InputRoute> {
+        routes.iter().map(|r| InputRoute {
             source: [r.track, r.channel, r.stereo.into(), r.armed.into(), r.monitor as u32],
             primary: super::devices::Cue { output: r.cue_output.unwrap_or(u32::MAX), db: r.cue_db, pan: r.cue_pan },
             cues: r.cues.as_ptr(), count: r.cues.len(),
-        }).collect();
+            playback: r.playback.as_ptr(), playback_count: r.playback.len(),
+        }).collect()
+    }
+
+    pub(super) fn set_cue_levels(&self, routes: &[super::devices::TrackInput]) -> Result<()> {
+        let rows = Self::input_rows(routes);
+        unsafe {
+            let update = self._dll.get::<unsafe extern "C" fn(Handle, *const InputRoute, usize)->u32>(b"ma_set_cue_levels")?;
+            ensure(update(self.handle.as_ptr(), rows.as_ptr(), rows.len()) == 1, "耳返路由已变化，请停止录音后重新接通")
+        }
+    }
+
+    pub(super) fn route_inputs(&self, routes: &[super::devices::TrackInput], start: Option<u32>, count_in: bool, loop_end: u32) -> Result<()> {
+        let rows = Self::input_rows(routes);
         if start.is_some() { std::fs::create_dir_all(&self.asset_folder)?; }
         let folder = wide(&self.asset_folder);
         match unsafe { (self.input_routes)(self.handle.as_ptr(), rows.as_ptr(), rows.len(),
@@ -1448,7 +1465,7 @@ impl Engine {
             3 => Err("录音输入尚未接入播放图".into()),
             4 => Err("录音目标正在使用，无法重新绑定".into()),
             5 => Err("录音走带未启动，请检查待命和录音目录".into()),
-            6 => Err("独立返听不可用，请检查启用的输出对与监听增益".into()),
+            6 => Err("独立返听不可用，请检查伴奏轨、启用的输出对与监听增益".into()),
             _ => Err("无法建立录音输入，请核对录音目录与设备状态".into())
         }
     }

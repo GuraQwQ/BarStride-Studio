@@ -1,6 +1,6 @@
 //! 全轨时间编辑按原工程的半开区间投影，所有对象共用同一份切分表。
 use super::super::song::{
-    AutomationCurve, AutomationPoint, MidiControlEvent, MidiController, ParamTarget, Song, TimeMap,
+    AudioClip, AutomationCurve, AutomationPoint, MidiControlEvent, MidiController, ParamTarget, Song, TimeMap,
     TimingPoint,
 };
 use crate::project::{Result, ensure};
@@ -29,6 +29,33 @@ impl Span {
     fn overlap(&self, start: u32, end: u32) -> Option<Range<u32>> {
         let r = start.max(self.source.start)..end.min(self.source.end);
         (!r.is_empty()).then_some(r)
+    }
+
+    fn audio_tick(&self, tick: u32, map: &TimeMap, shift: i128) -> u32 {
+        if self.at == self.source.start || shift == 0 {
+            self.map(tick)
+        } else {
+            let clock = map.clock_units(i128::from(tick) * 600, 1) + shift;
+            let (units, divisor) = map.tick_units(clock, 1);
+            ((units + 300 * divisor) / (600 * divisor)) as u32
+        }
+    }
+
+    fn move_audio(&self, clip: &mut AudioClip, map: &TimeMap, shift: i128) -> Result<()> {
+        if self.at == self.source.start || shift == 0 {
+            clip.start = self.map(clip.start);
+            return Ok(());
+        }
+        ensure(clip.stretch_ticks.is_none() && clip.loop_ticks.is_none(),
+            "跨变速移动循环或拉伸音频请使用全轨小节重排")?;
+        let rate = clip.sample_rate;
+        let clock = clip.clock_start(map) + shift * i128::from(rate);
+        let (units, divisor) = map.tick_units(clock.max(0), rate);
+        clip.start = self.audio_tick(clip.start, map, shift);
+        let remainder = (units + divisor / 2) / divisor - i128::from(clip.start) * 600 * i128::from(rate);
+        ensure(remainder.abs() < 3000 * i128::from(crate::project::TICKS_PER_BEAT), "移动后无法无损表示录音起点，请调整区间")?;
+        clip.start_remainder = remainder as i32;
+        Ok(())
     }
 }
 
@@ -315,8 +342,9 @@ impl RangeEdit {
             ensure(t.frozen.is_none() && !t.clips.iter().any(|c|song.clip_agent_locked(c.id))
                 && !t.audio_clips.iter().any(|c|song.clip_agent_locked(c.id)),"请排除冻结或受保护的轨道")?;
             if matches!(self.mode,Insert|RippleDelete|Duplicate)
-                && map.points.iter().any(|p|p.tick>a) && !t.audio_clips.is_empty() {
-                return Err("跨变速点移动录音请使用全轨小节重排".into());
+                && map.points.iter().any(|p|p.tick>a) && !t.audio_clips.is_empty()
+                && (!t.automation.is_empty() || !t.mix_automation.is_empty() || !t.detached_automation.is_empty()) {
+                return Err("带自动化的录音跨变速移动请使用全轨小节重排".into());
             }
         }
         let mut spans=Vec::new();
@@ -353,6 +381,11 @@ impl RangeEdit {
 
 fn project_tracks(song:&mut Song,map:TimeMap,spans:Vec<Span>,mut seen:HashSet<u32>,
     scope:Option<(&HashSet<u32>,&Song,RangeMode)>)->Result<BTreeMap<u32,u32>> {
+    // 复制的副本和其后的原录音必须平移同一段实际时长，不能分别套用目的地的速度。
+    let shift = spans.iter().find(|s| scope.is_some() && s.at != s.source.start
+        && map.points.iter().any(|p| p.tick > s.at.min(s.source.start)))
+        .map_or(0, |s| map.clock_units(i128::from(s.at) * 600, 1)
+            - map.clock_units(i128::from(s.source.start) * 600, 1));
     let mut pieces=BTreeMap::new();
     let mut locks = Vec::new();
     let mut copies = BTreeMap::new();
@@ -412,6 +445,7 @@ fn project_tracks(song:&mut Song,map:TimeMap,spans:Vec<Span>,mut seen:HashSet<u3
                     if let Some(binding)=&mut p.step_grid {
                         binding.slice(r.clone(),&remap,&pattern)?;
                     }
+                    crate::studio::midi_chain::preserve_slice(&pattern, &mut p, r.clone())?;
                     p.midi_controls.retain(|e| r.contains(&e.tick));
                     for e in &mut p.midi_controls {
                         e.tick -= r.start;
@@ -452,7 +486,7 @@ fn project_tracks(song:&mut Song,map:TimeMap,spans:Vec<Span>,mut seen:HashSet<u3
                 }
                 out.trim(part.start, part.end, &map)?;
                 out.id = id(song, &mut seen, s, clip.id)?;
-                out.start = s.map(out.start);
+                s.move_audio(&mut out, &map, shift)?;
                 if linked && scope.is_some(){
                     pieces.insert((clip.id,s.at),out.id);
                 }
@@ -572,7 +606,7 @@ fn project_tracks(song:&mut Song,map:TimeMap,spans:Vec<Span>,mut seen:HashSet<u3
         }
     }
     if let Some((tracks,before,_))=scope {
-        remap_ranges(before,song,tracks,&spans,&pieces)?;
+        remap_ranges(before,song,tracks,&spans,&pieces,shift)?;
     } else {
     for l in &mut song.master_automation {
         curve(&map, &spans, &mut l.points, false)?;
@@ -599,7 +633,7 @@ fn project_tracks(song:&mut Song,map:TimeMap,spans:Vec<Span>,mut seen:HashSet<u3
 
 // 来源和合成轨采用同一张切分表。跨越切点的录音分层按原批次和目标区段重新关联。
 fn remap_ranges(before:&Song,song:&mut Song,tracks:&HashSet<u32>,spans:&[Span],
-    pieces:&BTreeMap<(u32,u32),u32>)->Result<()> {
+    pieces:&BTreeMap<(u32,u32),u32>,shift:i128)->Result<()> {
     use super::{check_comp,comp_stamp,TakeSegment};
     use sha2::{Sha256,Digest};
     let selected=|clip|before.audio_clip(clip).is_some_and(|(t,_)|tracks.contains(&t.id));
@@ -624,6 +658,7 @@ fn remap_ranges(before:&Song,song:&mut Song,tracks:&HashSet<u32>,spans:&[Span],
     }
     song.layout.takes=layers;
     let mut groups=BTreeMap::new();
+    let map=before.timing();
     for (i,plan) in before.layout.comps.iter().enumerate() {
         let hit=tracks.contains(&plan.track);
         ensure(*groups.entry(plan.group).or_insert(hit)==hit && plan.segments.iter().all(|seg|selected(seg.clip)==hit),
@@ -636,7 +671,7 @@ fn remap_ranges(before:&Song,song:&mut Song,tracks:&HashSet<u32>,spans:&[Span],
             for seg in &plan.segments {
                 if let Some(r)=span.overlap(seg.start,seg.end) {
                     let clip=*pieces.get(&(seg.clip,span.at)).ok_or("选遍分段缺少录音来源")?;
-                    sections.push(TakeSegment{clip,start:span.map(r.start),end:span.map(r.end)});
+                    sections.push(TakeSegment{clip,start:span.audio_tick(r.start,&map,shift),end:span.audio_tick(r.end,&map,shift)});
                 }
             }
         }

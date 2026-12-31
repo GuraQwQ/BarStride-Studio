@@ -75,10 +75,46 @@
   let poolClip = $state<number|LibraryImport>();
   let mediaPoolOpen = $state(false);
   let layers = $state<number>();
+  type TakeSwap = Extract<StudioAction,{kind:'switch_take'}>;
+  type TakeDrag = {action:TakeSwap; pointer:number; x:number; left:number; width:number; a:number; b:number; from:number; to:number};
+  let takeDrag = $state<TakeDrag>();
+  const takes = $derived(new Map(project.layout.takes.map(t=>[t.clip,t])));
+  const takeRows = $derived.by(()=>{
+    if(layers==null) return [];
+    return project.layout.comps.map(comp=>({
+      comp,
+      voices:project.layout.comps.filter(c=>c.group===comp.group).length,
+      parts:comp.segments.map((s,index)=>({s,index,take:takes.get(s.clip)}))
+        .filter(item=>item.take?.source===layers)
+    })).filter(row=>row.parts.length);
+  });
+  function takeTick(d:TakeDrag, x:number) {
+    return d.a+Math.round(clamp((x-d.left)/d.width,0,1)*(d.b-d.a));
+  }
+  function startSwap(event:PointerEvent, action:TakeSwap, a:number, b:number) {
+    if (busy || mixLocked || !event.isPrimary || event.button!==0 || display.ratio!==window.devicePixelRatio) return;
+    const button=event.currentTarget as HTMLButtonElement;
+    const {left,width}=button.getBoundingClientRect();
+    if(!width) return;
+    button.setPointerCapture(event.pointerId);
+    const d={action,pointer:event.pointerId,x:event.clientX,left,width,a,b,from:a,to:a};
+    d.from=d.to=takeTick(d,event.clientX);
+    takeDrag=d;
+  }
+  function finishSwap(event:PointerEvent) {
+    const d=takeDrag;
+    if(!d || d.pointer!==event.pointerId) return;
+    takeDrag=undefined;
+    const rect=(event.currentTarget as HTMLButtonElement).getBoundingClientRect();
+    if (busy || mixLocked || display.ratio!==window.devicePixelRatio || rect.left!==d.left || rect.width!==d.width) return;
+    const to=takeTick(d,event.clientX);
+    if (Math.abs(d.x-event.clientX)<3) void onAct(d.action);
+    else if (d.from!==to) void onAct({...d.action, start:Math.min(d.from,to), end:Math.max(d.from,to)});
+  }
   let volumePreview = $state<Record<number, number>>({});
   const byClip = $derived(new Map(tracks.flatMap(t=>t.clips.map(c=>[c.id,c] as const))));
   const projectPath = $derived(project.path);
-  $effect(()=>{ void projectPath; picked=[]; layers=undefined; poolClip=undefined; volumePreview={}; });
+  $effect(()=>{ void projectPath; picked=[]; layers=undefined; takeDrag=undefined; poolClip=undefined; volumePreview={}; });
   function dropMedia(event:DragEvent, track:Track) {
     if (display.ratio !== window.devicePixelRatio || !poolClip || track.kind!=='audio'||track.frozen||busy || event.dataTransfer?.getData('text/x-barstride-clip')!==(typeof poolClip==='number'?String(poolClip):poolClip.library.media_id)) return;
     event.preventDefault();
@@ -1331,28 +1367,53 @@
               {@const c=byClip.get(layer.clip)}
               {#if c?.audio}
                 <div class="track-head">
-                  <span>Take {layer.pass} · #{c.id}</span>
-                  {#each project.layout.comps as comp (comp.track)}
-                    {#each comp.segments as s,i}
-                      {#if tick>=s.start && tick<s.end && s.clip!==c.id && project.layout.takes.some(l=>l.clip===s.clip && l.batch===layer.batch && l.source===layer.source)}
-                        <button disabled={busy || c.start>s.start || c.start+c.length<s.end}
-                          onclick={()=>onAct({kind:'switch_take',group:comp.group,output:comp.track,stamp:comp.stamp,index:i,clip:c.id})}
-                          title="替换播放头所在选段，联动轨道一起换遍">替换 #{comp.track} · {i+1}</button>
-                        <button disabled={busy || c.start>s.start || c.start+c.length<s.end}
-                          onclick={()=>onAct({kind:'switch_take',group:comp.group,output:comp.track,stamp:comp.stamp,index:i,clip:c.id,fork:true})}
-                          title="从原录音重新合成，保留现有轨道和手改">另建换遍轨 · #{comp.track} · {i+1}</button>
+                  <span>第 {layer.pass} 遍 · #{c.id}</span>
+                  {#if takeRows.length}<small>波形独听 · 下方点按换遍，拖动局部换遍</small>{/if}
+                  {#each takeRows as {comp,parts} (comp.track)}
+                    {#each parts as {s,index,take} (index)}
+                      {#if tick>=s.start && tick<s.end && s.clip!==c.id && take?.batch===layer.batch}
+                        <button disabled={busy||mixLocked||c.start>s.start||c.start+c.length<s.end}
+                          onclick={()=>onAct({kind:'switch_take',group:comp.group,output:comp.track,stamp:comp.stamp,index,clip:c.id,fork:true})}
+                          title="从原录音重新合成，保留现有轨道和手改">另建换遍轨 · #{comp.track} · {index+1}</button>
                       {/if}
                     {/each}
                   {/each}
                 </div>
                 <div class="take-row">
-                  <button class="clip" aria-label={'试听录音 #'+c.id} disabled={busy}
+                  <button class="clip take-preview" aria-label={'试听录音 #'+c.id} disabled={busy}
                     style:left={c.start/ticks*100+'%'} style:width={c.length/ticks*100+'%'}
                     onclick={()=>onAct({kind:'preview_take',clip:c.id,start:c.start,end:c.start+c.length})}>
                     {#key JSON.stringify([c.start,c.audio,tempoKey])}
                       <ClipWaveform clipId={c.id} audio={c.audio} {timeline} width={c.length*tickWidth} sourceStart={c.start} start={c.start} length={c.length}/>
                     {/key}
                   </button>
+                  {#each takeRows as {comp,parts,voices} (comp.track)}
+                    {#if parts.some(p=>p.take?.batch===layer.batch)}
+                      <div class="take-strip">
+                        {#each parts as {s,index,take} (index)}
+                          {#if take?.batch===layer.batch}
+                            {@const selected=s.clip===c.id}
+                            {@const action={kind:'switch_take' as const,group:comp.group,output:comp.track,stamp:comp.stamp,index,clip:c.id}}
+                            {@const label=(selected?'已用':'切换至')+'第 '+layer.pass+' 遍 · 合成轨 #'+comp.track+' 第 '+(index+1)+' 段'+(voices>1?' · '+voices+' 麦联动':'')}
+                            <button class:used={selected} disabled={busy||mixLocked||selected||c.start>s.start||c.start+c.length<s.end}
+                              style:left={s.start/ticks*100+'%'} style:width={(s.end-s.start)/ticks*100+'%'}
+                              title={label+' · 拖选局部替换，按住 Alt 另建轨'} aria-label={label}
+                              onpointerdown={e=>startSwap(e,{...action,fork:e.altKey},s.start,s.end)}
+                              onpointermove={e=>{if(takeDrag?.pointer===e.pointerId)takeDrag.to=takeTick(takeDrag,e.clientX)}}
+                              onpointercancel={()=>takeDrag=undefined} onlostpointercapture={()=>takeDrag=undefined}
+                              onpointerup={finishSwap} onkeydown={e=>{if(e.key==='Escape')takeDrag=undefined}}
+                              onclick={e=>{if(e.detail===0)void onAct({...action,fork:e.altKey})}}>
+                              {selected?'已用':'换遍'} #{comp.track} · {index+1}{voices>1?' · '+voices+' 麦':''}
+                              {#if takeDrag && takeDrag.action.output===comp.track && takeDrag.action.index===index && takeDrag.action.clip===c.id}
+                                <i style:left={(Math.min(takeDrag.from,takeDrag.to)-s.start)/(s.end-s.start)*100+'%'}
+                                  style:width={Math.abs(takeDrag.to-takeDrag.from)/(s.end-s.start)*100+'%'}></i>
+                              {/if}
+                            </button>
+                          {/if}
+                        {/each}
+                      </div>
+                    {/if}
+                  {/each}
                 </div>
               {/if}
             {/each}
@@ -1442,7 +1503,12 @@
 </section>
 
 <style>
-  .take-row {position:relative;min-height:42px;background:var(--panel)}
+  .take-row {position:relative;padding:44px 0 3px;background:var(--panel)}
+  .take-row .take-preview {height:36px;bottom:auto;cursor:pointer}
+  .take-strip {position:relative;height:22px}
+  .take-strip button {position:absolute;overflow:hidden;white-space:nowrap;min-height:20px;min-width:1px;height:20px;padding:0;border-inline:0;cursor:crosshair;touch-action:none;font-size:11px}
+  .take-strip button.used {color:var(--brand-text);background:var(--selection);opacity:1;cursor:default}
+  .take-strip i {position:absolute;inset-block:0;background:var(--brand);opacity:.35;pointer-events:none}
   .ruler button.named-mark { z-index: 3; max-width: 160px; overflow:hidden; white-space: nowrap; color:var(--brand-text); background:var(--panel); }
   .arrangement { display: flex; flex-direction: column; height: 100%; min-width: 0; min-height: 0; overflow: hidden; }
   .arrangement-tools, .add-clip-popover, label { display: flex; align-items: center; gap: 6px; }

@@ -70,10 +70,7 @@ fn layout(notes: &[DetectedNote], sr: u64, end: u64) -> Vec<Value> {
         for n in part {
             *roles.entry(n.role.as_str()).or_insert(0usize) += 1;
             *instruments.entry(n.instrument.as_str()).or_insert(0usize) += 1;
-            if n.confidence < 0.6
-                || n.evidence["alternative_voice"].is_number()
-                || n.evidence["drum_overlap"] == true
-            {
+            if n.review_reason().is_some() {
                 risks += 1;
             }
             if n.role == "drums" {

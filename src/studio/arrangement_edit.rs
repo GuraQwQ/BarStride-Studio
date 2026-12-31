@@ -13,7 +13,7 @@ use super::{
 };
 use crate::project::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -715,6 +715,88 @@ impl Workbench {
     }
 }
 
+pub(super) fn switch_take(
+    song: &Song, group: u32, output: u32, stamp: &str, index: usize, clip: u32,
+    bounds: (Option<u32>, Option<u32>),
+) -> Result<(Vec<TakeSegment>, bool)> {
+    let layout = &song.layout;
+    let row = layout.comps.iter().find(|c| c.group == group && c.track == output && c.stamp == stamp)
+        .ok_or("选段计划已更新，请重新选择")?;
+    let old = row.segments.get(index).ok_or("未找到目标选段")?;
+    let source = layout.takes.iter().find(|l| l.clip == old.clip).ok_or("目标没有录音归属")?;
+    ensure(clip != old.clip && layout.takes.iter().any(|l|
+        l.clip == clip && l.batch == source.batch && l.source == source.source),
+        "请从同批同输入选择另一遍")?;
+    let (start, end) = match bounds {
+        (None, None) => (old.start, old.end),
+        (Some(a), Some(b)) if old.start <= a && a < b && b <= old.end => (a, b),
+        _ => return Err("局部换遍请同时指定目标选段内的起点与终点".into()),
+    };
+    ensure((start == old.start || index == 0 || row.segments[index - 1].end <= start)
+        && (end == old.end || row.segments.get(index + 1).is_none_or(|next| next.start >= end)),
+        "换遍切点穿过已有淡化，请保留完整接缝")?;
+    let mut segments = row.segments[..index].to_vec();
+    let map = song.timing();
+    // 两侧淡化均落在指定范围内，各至多 5 毫秒，按各自位置的速度反算。
+    let seconds = (map.seconds(end) - map.seconds(start)) / 4.0;
+    let fade = seconds.min(0.005);
+    if start > old.start {
+        let last = map.tick_at_seconds(map.seconds(start) + fade).min(end - 1);
+        segments.push(TakeSegment { end: last, ..old.clone() });
+    }
+    segments.push(TakeSegment { clip, start, end });
+    if end < old.end {
+        let first = map.tick_at_seconds(map.seconds(end) - fade).max(start + 1);
+        segments.push(TakeSegment { start: first, ..old.clone() });
+    }
+    segments.extend_from_slice(&row.segments[index + 1..]);
+    Ok((segments, layout.comps.iter().filter(|c| c.group == group).count() > 1))
+}
+
+// 切开或复制录音时各区段有独立批次，同步换遍须逐段查找同批、同遍的麦克风。
+pub(super) fn linked_rows(song: &Song, segments: &[TakeSegment], track: Option<u32>) -> Result<Vec<Vec<TakeSegment>>> {
+    let layout = &song.layout;
+    let layer = |id| layout.takes.iter().find(|l| l.clip == id).ok_or("同步选段需要多轨录音来源");
+    let base = layer(segments[0].clip)?;
+    let inputs = |batch: &str| layout.takes.iter().filter(|l| l.batch == batch).map(|l| l.source).collect::<BTreeSet<_>>();
+    let sources = inputs(&base.batch);
+    ensure(sources.len() > 1, "此批录音没有其他输入")?;
+    let mut order: Vec<_> = sources.iter().copied().collect();
+    if let Some(group) = track {
+        let mut prior = Vec::new();
+        for row in layout.comps.iter().filter(|c| c.group == group) {
+            prior.push(layer(row.segments[0].clip)?.source);
+            let batches = row.segments.iter().map(|s| layer(s.clip).map(|l| &l.batch)).collect::<std::result::Result<HashSet<_>, _>>()?;
+            ensure(segments.iter().all(|s| layer(s.clip).is_ok_and(|l| batches.contains(&l.batch))),
+                "联动录音批次已变化，请另建新轨")?;
+        }
+        ensure(prior.len() == order.len() && prior.iter().copied().collect::<BTreeSet<_>>() == sources,
+            "联动来源轨已变化，请另建新轨")?;
+        order = prior;
+    }
+    let mut rows = vec![Vec::with_capacity(segments.len()); order.len()];
+    for part in segments {
+        let l = layer(part.clip)?;
+        ensure(l.source == base.source && inputs(&l.batch) == sources, "各段须选同一输入且对应同一组麦克风")?;
+        let reference = song.audio_clip(l.clip).ok_or("录音来源已移除")?.1;
+        for (row, source) in rows.iter_mut().zip(&order) {
+            let paired = layout.takes.iter().find(|t| t.source == *source && t.batch == l.batch && t.pass == l.pass)
+                .and_then(|t| song.audio_clip(t.clip)).ok_or("同步录音缺少对应遍次")?.1;
+            ensure(reference.aligned_with(paired) && reference.loop_ticks == paired.loop_ticks,
+                "同遍录音已经错位，请先对齐或分开选段")?;
+            row.push(TakeSegment { clip: paired.id, ..part.clone() });
+        }
+    }
+    Ok(rows)
+}
+
+pub(super) fn same_comp_gaps(before: &[TakeSegment], after: &[TakeSegment]) -> bool {
+    fn gaps(segments: &[TakeSegment]) -> impl Iterator<Item=(u32,u32)> + '_ {
+        segments.windows(2).filter(|w| w[0].end < w[1].start).map(|w| (w[0].end, w[1].start))
+    }
+    gaps(before).eq(gaps(after))
+}
+
 // 重新按当前时间图裁切并生成交叉淡化，防止只更新签名而认可已过期的帧边界。
 fn check_comp(song: &Song, plan: &Comp) -> Result<()> {
     let output = song.tracks.iter().find(|t| t.id == plan.track).ok_or("未找到合成轨")?;
@@ -962,6 +1044,28 @@ fn linked_bars_keep_comp_frames() -> Result<()> {
         song.layout.comps.push(Comp { track, group: *group.get_or_insert(track), segments, stamp });
     }
     song.validate()?;
+    let primary = &song.layout.comps[0];
+    let replace = |stamp, a, b| switch_take(&song, primary.group, primary.track, stamp, 0,
+        primary.segments[1].clip, (a, b));
+    assert!(replace("stale", None, None).is_err());
+    assert!(replace(&primary.stamp, Some(7600), None).is_err());
+    assert!(replace(&primary.stamp, Some(7600), Some(7740)).is_err());
+    let (parts, linked) = replace(&primary.stamp, Some(7650), Some(7692))?;
+    assert!(linked);
+    assert_eq!((parts.len(),parts[1].start,parts[1].end), (4,7650,7692));
+    assert!(parts[0].end > parts[1].start && parts[2].start < parts[1].end);
+    let rows = linked_rows(&song, &parts, Some(primary.group))?;
+    let mut rebuilt = song.clone();
+    for (row, plan) in rows.iter().zip(&song.layout.comps) {
+        rebuilt.track_mut(plan.track)?.audio_clips.clear();
+        song.comp_clips(row, |c| rebuilt.apply(c).map(Option::unwrap_or_default), plan.track)?;
+    }
+    let clips = |track: u32| &rebuilt.tracks.iter().find(|t|t.id == track).unwrap().audio_clips;
+    let first = clips(primary.track);
+    let second = clips(song.layout.comps[1].track);
+    assert!(first.iter().zip(second).all(|(a,b)| a.aligned_with(b)
+        && a.fade_in_ms == b.fade_in_ms && a.fade_out_ms == b.fade_out_ms));
+    assert_eq!(first[1].frames, 30 * 25 + 12 * 30);
     let edit = |before: &Song, action, first, last, dest| -> Result<Song> {
         let mut draft = before.clone();
         let copies = bar_edit::edit(&mut draft, action, first, last, dest)?;
@@ -971,19 +1075,13 @@ fn linked_bars_keep_comp_frames() -> Result<()> {
     };
     for mode in [RangeMode::Split,RangeMode::Erase,RangeMode::Insert,RangeMode::RippleDelete,RangeMode::Duplicate] {
         let mut sliced=song.clone();
-        sliced.timing_points=Default::default();
-        for plan in &song.layout.comps {
-            let ids=sliced.track_mut(plan.track)?.audio_clips.iter().map(|c|c.id).collect::<Vec<_>>();
-            sliced.track_mut(plan.track)?.audio_clips.clear();
-            let snap=sliced.clone();
-            snap.comp_clips(&plan.segments,|change|sliced.apply(change).map(Option::unwrap_or_default),plan.track)?;
-            for (c,id) in sliced.track_mut(plan.track)?.audio_clips.iter_mut().zip(ids){c.id=id;}
-            let stamp=comp_stamp(&sliced,plan.track,&plan.segments)?;
-            sliced.layout.comps.iter_mut().find(|c|c.track==plan.track).unwrap().stamp=stamp;
-        }
         let tracks=sliced.tracks.iter().map(|t|t.id).collect();
         RangeEdit{start:5000,end:5300,mode,tracks}.apply(&mut sliced).map_err(|e|format!("{mode:?} {e}"))?;
         for plan in &sliced.layout.comps {check_comp(&sliced,plan)?;}
+        let comp = &sliced.layout.comps[0];
+        let rows = linked_rows(&sliced,&comp.segments,Some(comp.group))?;
+        assert_eq!(rows[1],sliced.layout.comps[1].segments);
+        assert!(same_comp_gaps(&comp.segments,&rows[1]));
     }
     let inserted = edit(&song, Insert, 1, 1, None)?;
     assert_eq!(inserted.layout.comps[0].segments[0].start, 7700);

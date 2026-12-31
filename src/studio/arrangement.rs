@@ -21,6 +21,7 @@ struct HarmonyBar {
 }
 
 pub(super) fn analyze_section_harmony(song: &Song, id: u32) -> Result<serde_json::Value> {
+    let song = &*super::midi_chain::project(song)?;
     let section = song.section(id)?;
     let timing = song.timing();
     let section_ticks = section.ticks(song);

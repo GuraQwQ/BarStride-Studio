@@ -92,6 +92,15 @@ impl AssetRef {
         asset
     }
 
+    pub(crate) fn repaired_audio(clip: &AudioClip, channels: u16, hash: String, bytes: u64) -> Self {
+        let mut asset = Self::audio(clip, Kind::Audio);
+        asset.channels = Some(channels);
+        asset.sha256 = Some(hash);
+        asset.bytes = Some(bytes);
+        asset.status = Status::Ready;
+        asset
+    }
+
     pub(crate) fn hold_for_render(&self, folder: &Path, files: &mut Vec<File>) -> Result<()> {
         let mut retain = |path: &Path| -> Result<(String, u64)> {
             ensure(fs::symlink_metadata(path)?.is_file(), "请选择普通素材文件")?;

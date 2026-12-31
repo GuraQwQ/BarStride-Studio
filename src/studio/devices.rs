@@ -21,6 +21,16 @@ pub struct Cue {
     pub pan: i32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlaybackCue {
+    pub track: u32,
+    pub output: u32,
+    pub db: i32,
+    pub pan: i32,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TrackInput {
     pub track: u32,
@@ -39,6 +49,17 @@ pub struct TrackInput {
     pub cue_pan: i32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cues: Vec<Cue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub playback: Vec<PlaybackCue>,
+}
+
+impl TrackInput {
+    pub(super) fn same_routing(&self, other: &Self) -> bool {
+        (self.track,self.channel,self.stereo,self.armed,self.monitor,self.cue_output)
+            == (other.track,other.channel,other.stereo,other.armed,other.monitor,other.cue_output)
+            && self.cues.iter().map(|c| c.output).eq(other.cues.iter().map(|c| c.output))
+            && self.playback.iter().map(|c| (c.track,c.output)).eq(other.playback.iter().map(|c| (c.track,c.output)))
+    }
 }
 
 #[repr(u32)]
@@ -264,6 +285,69 @@ impl DeviceControl {
         self.cache.replace(Some(report.clone()));
         Ok(report)
     }
+}
+
+#[cfg(all(test, barstride_local_verify))]
+#[test]
+fn virtual_playback_cues_mix_pre_fader_and_keep_capture_dry() -> Result<()> {
+    use super::{song::{Change, Mix}, workbench::{Command, Workbench, HOSTED_ENGINE_TEST}};
+    let _engine = HOSTED_ENGINE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let temp = tempfile::tempdir_in(std::path::absolute(".barstride")?)?;
+    let path = temp.path().join("伴奏耳返.bar");
+    let mut wb = Workbench::open(path.clone(), true)?;
+    wb.count_in = false;
+    let source = wb.dispatch(Command::Edit(Change::AddAudioTrack))?.unwrap();
+    let track = wb.dispatch(Command::Edit(Change::AddAudioTrack))?.unwrap();
+    wb.set_inputs(vec![TrackInput { track:source, channel:1, armed:true, ..Default::default() }])?;
+    wb.record_armed(0, None, false)?;
+    for _ in 0..192 { wb.engine.test_cue_block(); }
+    wb.stop_recording()?;
+    let a = PlaybackCue { track:source, output:2, db:-60, pan:-100 };
+    let b = PlaybackCue { output:4, db:-120, pan:100, ..a };
+    let mic = TrackInput { track, armed:true, monitor:Monitor::In, cue_output:Some(2), cue_pan:100,
+        playback:vec![a,b], ..Default::default() };
+    wb.set_inputs(vec![mic.clone()])?;
+    for invalid in [a, PlaybackCue{track:u32::MAX,..b}, PlaybackCue{output:0,..b},
+        PlaybackCue{output:6,..b}, PlaybackCue{db:61,..b}, PlaybackCue{pan:101,..b}] {
+        assert!(wb.set_inputs(vec![TrackInput{playback:vec![a,invalid],..mic.clone()}]).is_err());
+        assert_eq!(wb.inputs,[mic.clone()]);
+    }
+    wb.dispatch(Command::Edit(Change::Mix { track:source, mix:Mix {db:-60,..Default::default()} }))?;
+    wb.record_armed(0,None,false)?;
+    let mut levels = [0.0f32;6];
+    let mut adjusted = [0.0f32;6];
+    for i in 0..128 {
+        if i == 64 {
+            assert!(wb.set_inputs(vec![]).is_err());
+            assert!(wb.set_inputs(vec![TrackInput{channel:1,..mic.clone()}]).is_err());
+            assert!(wb.set_inputs(vec![TrackInput{playback:vec![a],..mic.clone()}]).is_err());
+            assert_eq!(wb.inputs,[mic.clone()]);
+            wb.set_inputs(vec![TrackInput{cue_db:-60, playback:vec![a,PlaybackCue{pan:-100,..b}],..mic.clone()}])?;
+            assert_eq!(wb.engine.status().recording,1);
+        }
+        let block = wb.engine.test_cue_block();
+        if i % 64 > 32 {
+            let target = if i < 64 { &mut levels } else { &mut adjusted };
+            for (level,rms) in target.iter_mut().zip(block) { *level=level.max(rms); }
+        }
+    }
+    wb.stop_recording()?;
+    eprintln!("伴奏和直监听 RMS {levels:?}，录音中调整后 {adjusted:?}");
+    assert!(levels[0]<0.001 && levels[1]<0.001 && levels[2]>0.01 && levels[3]>0.01
+        && levels[4]<0.001 && levels[5]>0.005 && (1.8..2.2).contains(&(levels[2]/levels[5])));
+    assert!((1.8..2.2).contains(&(levels[3]/adjusted[3])) && adjusted[4]>0.005 && adjusted[5]<0.001);
+    let clip=&wb.project.tracks[1].audio_clips[0];
+    assert_eq!(clip.frames,128*256);
+    let mut samples=vec![];
+    super::reference_audio::read_audio_frames(&path.with_extension("barstride-audio").join(&clip.file),clip.offset,clip.frames,
+        |x,_,channels| {assert_eq!(channels,1); samples.extend_from_slice(x); Ok(())})?;
+    for (n,x) in samples.iter().enumerate() {
+        let expected=0.35*(std::f32::consts::TAU*750.*(n%256) as f32/48000.).sin();
+        assert!((x-expected).abs()<0.0001, "原声录制混入返听，帧 {n}");
+    }
+    wb.dispatch(Command::Edit(Change::DeleteTrack{track:source}))?;
+    assert!(wb.inputs[0].playback.is_empty());
+    wb.set_inputs(vec![])
 }
 
 #[cfg(all(test, barstride_local_verify))]

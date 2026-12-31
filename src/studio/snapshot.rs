@@ -422,6 +422,7 @@ impl StudioSession {
         snapshot["autosaving"]=json!(workbench.autosaving());
         snapshot["saveError"]=json!(workbench.save_error);
         snapshot["project"]["layout"] = serde_json::to_value(&song.layout).expect("编排数据可序列化");
+        snapshot["project"]["faderLinks"] = json!(song.fader_links);
         snapshot["trackInputs"] = json!(workbench.inputs);
         snapshot["longAnalysis"]=self.long_analysis.status(workbench);
         snapshot["probe"]=self.probe.status.clone();
@@ -452,6 +453,7 @@ fn track_views(song: &Song, peaks: &[TrackPeak], mut table: Option<&mut DesktopP
             let pattern = patterns[&clip.pattern];
             let mut item = json!({ "id": clip.id, "start": clip.start, "length": pattern.length,
                 "sharedPattern": references[&clip.pattern] > 1, "agentLocked": song.clip_agent_locked(clip.id) });
+            if !pattern.midi_chain.is_empty() { item["midiChain"] = json!(pattern.midi_chain); }
             if let Some(table) = &mut table {
                 item["patternKey"] = Value::String(table.register(pattern));
             } else {
@@ -499,7 +501,7 @@ fn track_views(song: &Song, peaks: &[TrackPeak], mut table: Option<&mut DesktopP
 #[test]
 fn bs_19_patterns_resync_on_missed_reply_and_project_switch() {
     let original = Arc::new(Pattern {
-        id: 3, length: 960, notes: vec![], step_grid: None, midi_controls: vec![], expression:Default::default(),
+        id: 3, length: 960, notes: vec![], step_grid: None, midi_chain: vec![], midi_controls: vec![], expression:Default::default(),
     });
     let mut edited = original.clone();
     Arc::make_mut(&mut edited).notes.push(super::song::Note {

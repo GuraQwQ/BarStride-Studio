@@ -669,14 +669,17 @@ fn stage_tone(wb: &mut Workbench, request: serde_json::Value) -> Result<()> {
 #[ignore = "需要同版本引擎"]
 fn bs_14_legacy_drum_pad_uses_verified_frames() -> Result<()> {
     let (_dir, mut wb) = project()?;
-    let (reference, track, _) = measured_phrase(&mut wb, true)?;
+    let (reference, track, clip) = measured_phrase(&mut wb, true)?;
+    let pattern = wb.project.editable_pattern(clip)?;
+    pattern.notes[0].pitch = 37;
+    pattern.midi_chain = serde_json::from_str(r#"[{"kind":"transpose","semitones":-1}]"#)?;
     let samples = (0..24000).flat_map(|i| {
         let x = 0.4 * (i as f64 * std::f64::consts::TAU * 330. / 48000.).sin();
         [x, x]
     });
     let wav = analysis::wave(samples, 24000, None);
     for key in [36, 37] {
-        wb.set_drum_pad(track, key, Some(("鼓.wav", &wav)))?;
+        wb.set_drum_pad(track, key, Some(("鼓.wav", &wav)), false)?;
     }
     let mut pad = wb.project.tracks[1].drum_pads[&36].clone();
     pad.frames = 23;
@@ -699,6 +702,7 @@ fn bs_14_legacy_drum_pad_uses_verified_frames() -> Result<()> {
 #[test]
 #[ignore = "需要同版本引擎"]
 fn bs_16_trial_rechecks_final_projection() -> Result<()> {
+    use crate::studio::agent_evidence::{ClipRead, ReadEvidence};
     use crate::studio::song::MidiControlPoint;
     let (_dir, mut wb) = project()?;
     let (reference, track, clip) = measured_phrase(&mut wb, false)?;
@@ -718,6 +722,15 @@ fn bs_16_trial_rechecks_final_projection() -> Result<()> {
         "last_bar":1,"profiles":["builtin:synth/bright_lead"],"optimize":true}),
     )?;
     let measured = wb.candidate.clone().unwrap();
+    let read = ReadEvidence::Clip(ClipRead::capture(&wb.project, clip, 0..BAR)?);
+    let mut draft = wb.project.clone();
+    draft.editable_pattern(clip)?.midi_chain = serde_json::from_str(r#"[{"kind":"transpose","semitones":12}]"#)?;
+    wb.commit(draft, History::New("调整 MIDI 处理链".into()), false)?;
+    assert!(read.check(&wb.project).is_err());
+    assert!(wb.candidate_preview(&measured).is_err());
+    wb.dispatch(Command::Undo)?;
+    read.check(&wb.project)?;
+    wb.candidate_preview(&measured)?;
     let other = wb.dispatch(Command::Edit(Change::AddTrack))?.unwrap();
     proposal(
         &mut wb,

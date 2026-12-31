@@ -11,9 +11,10 @@
   import Icon from '../ui/Icon.svelte';
   import PeakMeter from './PeakMeter.svelte';
   import { hint } from '../ui/hint.svelte';
-  import type { SendTap } from '../studio';
+  import type { SendTap, ReturnChain } from '../studio';
 
-  let { source, originalGains, bank = $bindable({density:'normal',first:null,offset:0,track:null}), tracks, trackId, transport, masterEffects, masterMixAutomation = [], masterDb, parameters, plugins, pluginInfo, peaks, busy, onAct, onMixPreview, onInspect, onSelect }: {
+  let { source, originalGains, faderLinks, bank = $bindable({density:'normal',first:null,offset:0,track:null}), tracks, trackId, transport, masterEffects, masterMixAutomation = [], masterDb, parameters, plugins, pluginInfo, peaks, busy, onAct, onMixPreview, onInspect, onSelect }: {
+    faderLinks:number[][];
     bank?: {density:'compact'|'normal'|'expanded'; first:number|null; offset:number; track:number|null};
     source: import('svelte').Snippet;
     originalGains: Map<number,number> | null;
@@ -86,6 +87,13 @@
   let tools: HTMLDialogElement;
   let linked = $state<number[]>([]);
   let trim = $state(-1);
+  let serial = $state<BuiltinEffect[]>([]);
+  let returns = $state<ReturnChain[]>([]);
+  const occupied = $derived(new Set(faderLinks.flat()));
+  const existing = $derived(faderLinks.find(g => g.length === linked.length && g.every(id=>linked.includes(id))));
+  async function link(enabled:boolean){
+    if(await onAct({kind:'link_faders',tracks:[...linked],enabled})) tools.close();
+  }
   let busName = $state('并行效果');
   let tap = $state<SendTap>('post_fader');
   let sendDb = $state(-12);
@@ -282,7 +290,7 @@
     <div class="track-actions">
       <button type="button" disabled={!active || busy} aria-haspopup="dialog"
         use:hint={{title:'调音台联动',detail:'多轨增益、并行效果链与 MIDI 控制器映射'}}
-        onclick={() => {linked = active ? [active.id] : []; ccTarget = 'pan'; ccSource = ''; ccOpen = false; tools.showModal();}}>联动</button>
+        onclick={() => {linked = active ? [...(faderLinks.find(g => g.includes(active.id)) ?? [active.id])] : []; ccTarget = 'pan'; ccSource = ''; ccOpen = false; tools.showModal();}}>联动</button>
       <div class="seg-group" role="group" aria-label="通道宽度">
         <button type="button" aria-pressed={density === 'compact'} onclick={() => bank.density = 'compact'}>紧凑</button>
         <button type="button" aria-pressed={density === 'normal'} onclick={() => bank.density = 'normal'}>标准</button>
@@ -331,7 +339,7 @@
             <button type="button" class="channel-select-btn" aria-label={name} use:hint={{title:name, detail:'选择通道并查看混音状态'}} aria-pressed={track.id === trackId}
               onclick={() => onSelect?.(track.id)}>
               <span class="channel-no mono">{String(index+1).padStart(2,'0')}</span>
-              <span class="channel-name">{name}</span>
+              <span class="channel-name">{#if occupied.has(track.id)}<span title="推子已联动">↔ </span>{/if}{name}</span>
               <span class="kind-tag mono">{track.kind === 'bus' ? 'BUS' : track.kind === 'audio' ? 'AUD' : 'MID'}</span>
             </button>
           </div>
@@ -664,8 +672,16 @@
     <div class="link-tracks">
       {#each tracks as t (t.id)}
         <label><input type="checkbox" value={t.id} bind:group={linked} disabled={linked.length>=64 && !linked.includes(t.id)}/>
-          {t.name || '#'+t.id} · {t.mix.db} dB{t.mixAutomation.some(l=>l.target.kind==='volume')?' · 自动化':''}</label>
+          {#if occupied.has(t.id)}↔ {/if}{t.name || '#'+t.id} · {t.mix.db} dB{t.mixAutomation.some(l=>l.target.kind==='volume')?' · 自动化':''}</label>
       {/each}
+    </div>
+    <div class="link-row">
+      {#if existing}
+        <button type="button" onclick={()=>link(false)}>解除推子联动</button>
+      {:else}
+        <button type="button" disabled={linked.length<2 || linked.some(id=>occupied.has(id))} onclick={()=>link(true)}>建立推子联动组</button>
+      {/if}
+      <small>手动推子按相同分贝量联动，写入自动化前请解除联动。</small>
     </div>
     <div class="link-row">
       <label>相对增益 <input type="number" min="-66" max="66" step="1" bind:value={trim}/> dB</label>
@@ -675,7 +691,7 @@
     </div>
   </fieldset>
   <fieldset disabled={busy}>
-    <legend>并行效果链</legend>
+    <legend>串并联效果组合</legend>
     <div class="link-row">
       <label>总线名称 <input maxlength="64" bind:value={busName}/></label>
       <select aria-label="并行发送位置" bind:value={tap}>
@@ -693,10 +709,33 @@
       <button type="button" disabled={chain.length>=8} onclick={()=>chain.push('equaliser')}>＋ 效果</button>
     </div>
     <div class="link-row">
+      <button type="button" onclick={()=>serial=[...chain]}>设为串联插入</button>
+      <button type="button" disabled={returns.length>=4 || !busName.trim() || !Number.isInteger(sendDb) || sendDb < -60 || sendDb > 6}
+        onclick={()=>returns.push({name:busName,db:sendDb,tap,effects:[...chain]})}>加入并联返回</button>
+    </div>
+    {#if serial.length || returns.length}
+      {#if serial.length}
+        <div class="link-row"><b>串联</b>{serial.map(k=>builtinEffects[k]).join(' → ')}
+          <button type="button" onclick={()=>serial=[]}>移除串联</button>
+        </div>
+      {/if}
+      {#each returns as branch,i}
+        <div class="link-row"><b>{branch.name}</b>{branch.db} dB · {branch.effects.map(k=>builtinEffects[k]).join(' → ')}
+          <button type="button" onclick={()=>returns.splice(i,1)}>移除返回</button>
+        </div>
+      {/each}
+      <button type="button" disabled={!linked.length} onclick={async()=>{
+        if(await onAct({kind:'mixer_edit',edit:{kind:'rack',tracks:[...linked],serial:[...serial],parallel:$state.snapshot(returns)}})){
+          serial=[];returns=[];tools.close();
+        }
+      }}>应用串并联组合</button>
+    {:else}
+    <div class="link-row">
       <small>保留每轨原输出，按顺序处理发送信号。可在新总线上调整返回电平。</small>
       <button type="button" disabled={!linked.length || !busName.trim() || !Number.isInteger(sendDb) || sendDb < -60 || sendDb > 6}
         onclick={()=>applyMixer({kind:'parallel',tracks:linked,effects:chain,name:busName,db:sendDb,tap})}>创建并行总线</button>
     </div>
+    {/if}
   </fieldset>
   {#if active}
     <details bind:open={ccOpen}>

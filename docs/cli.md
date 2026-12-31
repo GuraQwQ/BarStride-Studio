@@ -1,5 +1,31 @@
 # JSONL CLI
 
+## Editing and mixing in the source build
+
+Back up the project, conversation and media before using this build. Saving writes format 14. Keep a format 13 copy for Alpha 5.
+
+### Audio and vocals
+
+Use `preview_repair` with `clip`, `revision`, `start_frame` and `end_frame`. Frame ranges are relative to the original clip and exclude the end. Select at most 10 seconds and 960,000 frames. The result includes `levels`, a base64 WAV and a `source` identifier. For a comparison, pass that identifier as `expected_source` and add `spec` with a range inside the preview, `mode`, `low_hz`, `high_hz` and `strength` above zero through 1. Choose `declick`, `dehum50`, `dehum60`, `denoise`, `declip` or `spectral`. Use `dispatch.repair_audio` with the same clip, revision, expected source and spec. A successful repair creates a new recording. Undo restores the previous reference.
+
+In `search_audio.phrase`, refine a syllable with `phoneme`, an absolute `vowel_frame`, `consonant_ms`, `slide_cents`, `slide_ms`, `vibrato_cents`, `vibrato_hz` and `protect_breath`. Check `phrase.syllables` and audition the proposed operations. For a single placement with a length, `warp` pairs absolute source frames with ticks relative to the placement.
+
+Use `dispatch.slice_samples` with `track` and up to eight `slices` requests. Each takes `key`, `count` (2–16) and optional `transient`, `boundaries` or destination `keys` (36–51). Include one `midi_start` to write the original rhythm. The Agent can propose `slices` in `propose_track_instrument`. To replace all pads using the same sample on this track and rescale their boundaries, pass `track`, `key`, `path` and `replace_source:true` to `dispatch.set_drum_pad`.
+
+### Performance and routing
+
+Send up to eight stages to `dispatch.set_midi_chain`. The clip snapshot exposes `midiChain`. Clip and section harmony analysis uses the processed performance. The overview from `inspect_candidate` lists all available operation details, including each return and send. Source notes stay editable. A range cut that would change the arpeggio or groove is rejected. Split at a rest or temporarily bypass the affected stages. The processing applies to transport playback, rendering and MIDI export. Set `bypass:true` per stage or clear the chain with `[]`. Intervals and transposition use semitones, steps and offsets use ticks, and gate and strength are percentages. The other arpeggio orders are `up` and `down`. Use the current revision and clip ID in place of the example values.
+
+```json
+{"op":"dispatch","action":{"kind":"set_midi_chain","clip":2,"revision":7,"chain":[{"kind":"chord","intervals":[4,7]},{"kind":"arpeggio","step":240,"gate":80,"order":"up_down"},{"kind":"groove","step":240,"offsets":[0,40],"strength":50},{"kind":"transpose","semitones":2}]}}
+```
+
+- In `dispatch.switch_take`, give both `start` and `end` in absolute ticks to replace a subrange. Keep the current `group`, `output`, `index` and `stamp` and select a source `clip`. Linked microphones share cuts across tempo changes.
+- Give each input in `dispatch.set_track_inputs` an optional `playback` array of backing sends with `track`, `output`, `db` and `pan`. Use even output indices from 2, tenths of a dB and pan from −100 to 100. Sends follow inserts and precede the track fader. Keep the same routing while recording. A backing feed cannot include a live input monitored through the main mix, even through a bus. Use a dedicated monitor output.
+- Use `dispatch.link_faders` with `tracks` and `enabled` for relative moves. Check `project.faderLinks`. Remove volume automation before linking. For `dispatch.mixer_edit`, set `edit.kind` to `rack`, supply `tracks`, up to eight `serial` effects and up to four `parallel` returns with `name`, `effects`, `db` and `tap`. Agent proposals use `propose_mixer_edit`.
+- Insert `multiband_compressor`, `de_esser`, `transient_shaper`, `convolution`, `stereo_imager`, `phase_align` or `mastering` with `add_effect`. Convolution supplies room, plate and hall responses. The mastering ceiling limits sample peaks. Check true peaks separately after export.
+- Read `video_timeline` without arguments or send `timeline` with `cuts` and optional audio clip ID `anchor`. Each cut stores `file` (filename only), `fingerprint`, `from_frame` and `to_frame`. Keep the local `.barstride-video` folder beside the project and relink the original files by fingerprint on reopen.
+
 ## Passage listening, collaboration and recovery
 
 Call `agent_tool` with `name:"plan_listening"` and optional `first_bar`, `last_bar` and `bars` (1–16, default 4). Windows follow section boundaries and the 30-second limit including pre-roll. Use `next_bar` to continue after a page of up to four windows. The plan itself sends no audio. With explicit audio authorization, use `listen_excerpt` with `mix:true` and both bar numbers to hear the committed mix. External callers must also supply `audio_input:true` and receive a temporary WAV without pre-roll.
@@ -44,7 +70,7 @@ Use 1–8 active source tracks and 1–3 windows with inclusive bar numbers. Cho
 
 - `browse_media` lists registered banks. The most recently scanned directory index is reused until a change notification. A scan allows up to 200,000 entries. The value of `analysis.source_key_origin` is `input`, `filename` or `unknown`. The audio analysis estimates tempo. Use a bank or a one-off local directory with query, offset and limit. Pass an item ID as `media_id` to analyze it. Optional `source_key`, `source_bpm` and `tick` control the sync suggestion. `import_audio` can bind its source with `library:{bank,media_id}`. The desktop rechecks this binding. `match_media_timing` takes just the source metadata and a project tick. It returns a speed ratio and a key shift, using relative keys across major/minor.
 - `search_audio` accepts `guide_clip` and `guide_offset`. For one syllable across adjacent notes set `note_count` from 1 to 16. Or specify `melisma` as pairs of relative tick and MIDI pitch. Use `phoneme` and an absolute source `vowel_frame` to refine pronunciation and preserve the onset. Each target segment requires at least three voiced points. Review the voiced region and any issues.
-- `video_index` includes `duration_us`. Optional `cuts` in `mux_video` selects 1–64 ordered source ranges with inclusive `from_frame` and exclusive `to_frame`. Cuts can repeat. Edited output uses H.264 and AAC and reports `edited_frames`. Without cuts the video stream is copied. The soundtrack comes from the selected WAV starting at the project offset.
+- `video_index` includes `duration_us`. Optional `cuts` in `mux_video` selects 1–64 ordered source ranges with inclusive `from_frame` and exclusive `to_frame`. Cuts can repeat. Supply both `video` and `fingerprint` on each cut from another source. Edited output uses H.264 and AAC and reports `edited_frames`. Without cuts the video stream is copied. The soundtrack comes from the selected WAV starting at the project offset.
 - `plan_render_queue` takes bar windows and optional tracks and render spec. It returns proposed entries with relative names and writes no files. For local output, use `dispatch.start_render_queue` with revision and 1–32 entries containing absolute path, stems flag and spec. Set `spec.stem_tracks` to restrict stem IDs. A stem entry produces a directory including the mix. A file entry writes WAV or FLAC. Add `review_id` for candidate previews only. New destinations must be unique. The queue checks the RIFF size limit for every WAV before starting, including fixed tails. Automatic tails are checked again when resolved. A change to transcription solo stops the next preview. Check `transcription_solo`, `mix_tracks` and `routing` in each manifest. Watch `export.queue` for completed and failed paths. `cancel_export` stops pending work and preserves completed output.
 
 ## Lead sheets, continuous vocals and local review
@@ -63,7 +89,7 @@ For direct editing, set `fit_notes:true` beside `phrase` in `search_audio` to sh
 
 ## Variable frame rate and video export
 
-Set `BARSTRIDE_VIDEO_TOOLS` to the absolute local folder containing your own ffprobe.exe and ffmpeg.exe. Call `video_index` with an absolute `video` path. It returns `timestamps_us` in display order and a content `fingerprint`. Pass one timestamp to `time_map` as `video_time_us` with the optional `video_start_tick`. Omit `video_frame` for this lookup. Indexing requires strictly increasing timestamps, zero container and first-frame origins, and at most 200,000 frames.
+Set `BARSTRIDE_VIDEO_TOOLS` to the absolute local folder containing your own ffprobe.exe and ffmpeg.exe. Call `video_index` with an absolute `video` path. It returns `timestamps_us` in display order and a content `fingerprint`. Pass one timestamp to `time_map` as `video_time_us` with the optional `video_start_tick`. Omit `video_frame` for this lookup. Indexing accepts up to 200,000 strictly increasing frame times. Use the timeline relative to the first frame. The original offsets are available as `first_pts_us` and `container_start_us`.
 
 For an audio preflight, call `inspect_video_audio` with `audio`, optional `video_start_tick` and the final `duration_us` from the index or the sum of the selected frame ranges. Check `padding_seconds`, `audio_offset_seconds`, `project_revision`, `mix_revision` and `source_status`. The latter identifies a matching project snapshot (`current`), a different version (`different`), a preview (`candidate`), a stem or partial mix (`partial`), a file that differs from the manifest (`changed`) or an unverified source (`unknown`). This compares the WAV digest and the project projection. External files and live plugin state require separate checks. Pass the complete result as `audio_check` to recheck the source and duration at export.
 
@@ -215,7 +241,7 @@ Omit `--instrument` for the four-part workflow. For a solo recording, pass the i
 
 ## Polyphony and voice assignment
 
-The default `dsp` detector, `polyphonic-v10`, searches up to MIDI 108 subject to source sample rate. Leads may enter high registers. Weak attacks and short decays can be misidentified. Glockenspiel and similar instruments may sound an octave from their written pitch. Slow attacks may lag key presses. Check isolated stems or the original passage first. `verify_transcription` scores the actual reference MIDI pitches and onsets.
+The default `dsp` detector, `polyphonic-v12`, searches up to MIDI 108 subject to source sample rate. Leads may enter high registers. Weak attacks and short decays can be misidentified. Glockenspiel and similar instruments may sound an octave from their written pitch. Slow attacks may lag key presses. Check isolated stems or the original passage first. `verify_transcription` scores the actual reference MIDI pitches and onsets.
 
 Single-window and `dsp_long` source IDs change with the detector version. Long recordings recompute older blocks. Analyze again after upgrading and use `source_id`, `voice_id` and event indices from the same run.
 
@@ -338,7 +364,7 @@ In Arrange, open **Organize** to select multiple tracks and clips. Manage audio 
 
 - `folder` creates or joins a named folder. An empty name removes membership without changing routing. Use `fold` with folder `id` and `collapsed`. `reorder` preserves relative order and appends when `before` is empty. `rename` takes `tracks` and `prefix` and numbers tracks in project order. `shift` moves clips together. For stretch jobs poll `stretchProcessing` and `stretchError`.
 - `marker` accepts optional `end`. Use `remove_marker` with `id`. The full `project.layout` and compact `layout` include `folders`, `markers`, `takes` and `comps`. Newly created folder and marker IDs appear in `created`. Folders control visibility. Configure buses separately.
-- Saves write format 13 for the project and history. Format 12 projects retain their earlier edits. Format 10 retains arrangement and recording assignments. Formats 8 and 9 start with empty layout metadata while retaining clips and history. Read-only projects embedded in older proposals keep their original version. Back up project, session and media before upgrading.
+- Saves write format 14 for the project and history. Format 12 and 13 projects retain their earlier edits. Format 10 retains arrangement and recording assignments. Formats 8 and 9 start with empty layout metadata while retaining clips and history. Read-only projects embedded in older proposals keep their original version. Back up project, session and media before upgrading.
 
 ### Recover recordings and revise comps
 
@@ -358,7 +384,7 @@ In Arrange, open **Organize** to select multiple tracks and clips. Manage audio 
 
 ## Audio production and plug-in recovery
 
-Format 9 introduced local warp markers. Current saves use format 13.
+Format 9 introduced local warp markers. Current saves use format 14.
 
 These `dispatch` actions require a user workbench. Restricted Agents can stage changes through authorized tools. Poll snapshots for asynchronous work. A successful start only confirms that the job was accepted.
 

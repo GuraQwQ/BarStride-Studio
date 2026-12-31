@@ -11,6 +11,8 @@ use super::song::{
 };
 
 pub(super) fn export(song: &Song, path: &Path, overwrite: bool) -> Result<()> {
+    let midi = super::midi_chain::project(song)?;
+    let song = midi.as_ref();
     ensure(
         path.is_absolute()
             && path.extension().is_some_and(|extension| {

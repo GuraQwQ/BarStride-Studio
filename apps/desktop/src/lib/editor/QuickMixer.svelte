@@ -49,10 +49,21 @@
     limiter: ['ceiling', 'release'],
     saturation: ['drive', 'mix'],
     dynamic_eq: ['center', 'threshold', 'reduction', 'transient', 'width'],
+    multiband_compressor: ['low_threshold', 'mid_threshold', 'high_threshold', 'makeup', 'mix'],
+    de_esser: ['frequency', 'threshold', 'reduction', 'listen'],
+    transient_shaper: ['attack', 'sustain', 'speed', 'output'],
+    convolution: ['space', 'pre_delay', 'damping', 'mix'],
+    stereo_imager: ['width', 'mid_gain', 'side_gain', 'balance', 'bass_mono'],
+    phase_align: ['left_delay', 'right_delay', 'invert_left', 'invert_right'],
+    mastering: ['input', 'threshold', 'ratio', 'ceiling', 'output_release'],
   };
 
   const SHORT_PARAM_LABELS: Record<string, string> = {
-    center: '中心频率', reduction: '衰减量', transient: '瞬态', frequency: '截止频', threshold: '阈值', ratio: '压缩比', attack: '启动', release: '释放',
+    center: '中心频率',
+    low_threshold:'低频阈值', mid_threshold:'中频阈值', high_threshold:'高频阈值', makeup:'补偿', listen:'单听',
+    sustain:'延音', speed:'速度', output:'输出', space:'空间', pre_delay:'预延迟', mid_gain:'中置增益', side_gain:'侧向增益',
+    balance:'平衡', bass_mono:'低频单声道', left_delay:'左延迟', right_delay:'右延迟', invert_left:'左反相', invert_right:'右反相',
+    input:'输入', output_release:'限峰释放', reduction: '衰减量', transient: '瞬态', frequency: '截止频', threshold: '阈值', ratio: '压缩比', attack: '启动', release: '释放',
     'output gain': '输出', 'input gain': '输入', ceiling: '上限', time: '延迟', feedback: '回授',
     'mix proportion': '干湿', 'room size': '空间', damping: '阻尼', 'wet level': '湿声',
     'dry level': '干声', width: '宽度', rate: '速率', depth: '深度', mix: '干湿', drive: '驱动',
@@ -120,8 +131,10 @@
     return writable.slice(0, 3);
   }
 
-  function paramShortLabel(item: PluginParameter): string {
+  function paramShortLabel(item: PluginParameter, effect:TrackEffect): string {
     const key = item.role || item.parameter_id || '';
+    if (effect.type==='builtin' && effect.effect==='transient_shaper' && key==='attack') return t('瞬态增益');
+    if (effect.type==='builtin' && effect.effect==='de_esser' && key==='frequency') return t('齿音频率');
     if (key && SHORT_PARAM_LABELS[key]) return t(SHORT_PARAM_LABELS[key]);
     return item.name.length > 7 ? item.name.slice(0, 7) : item.name;
   }
@@ -576,7 +589,7 @@
                       {@const maxVal = bipolar ? item.physical_max! : 1}
                       {@const curVal = bipolar ? minVal + item.value * (maxVal - minVal) : item.value}
                       {@const stepVal = item.steps && item.steps > 1 ? (maxVal - minVal) / (item.steps - 1) : bipolar ? 0.1 : 0.005}
-                      {@const shortName = paramShortLabel(item)}
+                      {@const shortName = paramShortLabel(item, effect)}
                       <div class="fx-knob-wrap">
                         <Knob
                           label={shortName}

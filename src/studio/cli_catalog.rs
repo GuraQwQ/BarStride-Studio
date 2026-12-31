@@ -78,7 +78,7 @@ fn schema(command: &str) -> Result<Value> {
 
 fn access(command: &str) -> &'static str {
     match command {
-        "authorize_music_script" | "run_music_script" | "cancel_music_script" => "workbench",
+        "video_timeline" | "authorize_music_script" | "run_music_script" | "cancel_music_script" => "workbench",
         "dispatch.replay_music_script" | "dispatch.cancel_script_replay" => "workbench",
         "propose_studio_pass" | "propose_music_script" | "dispatch.stage_script_replay" => "candidate",
         "review_personal_preset" | "dispatch.deliver_goal" | "dispatch.accept" => "user_confirmation",
@@ -280,13 +280,15 @@ fn contract(name: &str, access: &str) -> Value {
         "match_timbre" => vec!["phrase","render_budget","coverage","matches","personal","optimization","cache_hits","skipped","context_id"],
         "compare_transcription" => vec!["summary","voices","bars","repair_windows","local_recheck","reference_reused","render_budget","retest","context_id"],
         "analyze_transcription" => vec!["source","algorithm","context_id"],
+        "preview_repair" => vec!["source","columns","rows","levels","maxHz","frames","wav","changed"],
         "match_media_timing" => vec!["target_bpm","target_key","tempo_ratio","semitones"],
         "dispatch.start_render_queue" | "dispatch.resume_render_queue" | "dispatch.pause_render_queue"
         | "dispatch.discard_render_queue" => vec!["export","render_queue_recovery","revision"],
         "plan_render_queue" => vec!["revision","entries","written"],
         "browse_media" => vec!["banks","items","total","next_offset","analysis"],
         "inspect_video_audio" => vec!["video_start_tick","duration_us","audio","sha256","seconds","audio_offset_seconds","padding_seconds","project_revision","mix_revision","source_status","projection_id"],
-        "video_index" => vec!["file","bytes","frames","timestamps_us","fingerprint","duration_us"],
+        "video_timeline" => vec!["cuts","anchor"],
+        "video_index" => vec!["file","bytes","frames","timestamps_us","fingerprint","duration_us","first_pts_us","container_start_us"],
         "mux_video" => vec!["path","bytes","audio_offset_seconds","video_codec","audio_codec","cuts","edited_frames"],
         "measure_render" => vec!["delivery","comparison","stem_balance","mono_power_ratio","stereo_correlation","active_400ms_lufs","algorithm","sample_rate","channels","frames","integrated_lufs",
             "true_peak_dbtp","peak_dbfs","rms_dbfs","clipped_samples","full_scale_samples"],

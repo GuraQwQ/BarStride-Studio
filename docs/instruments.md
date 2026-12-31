@@ -57,4 +57,4 @@ Inspect `list_instruments` and `list_surge_patches` to discover usable IDs on th
 
 In the source build, use **Map samples by root** in the custom pad rack. Set a root manually for noisy or unpitched samples. For other pads the mapper checks the first two seconds of the trimmed source and corrects the tuning in cents. One edit assigns key ranges within each matching velocity layer and rotates pads with the same root. Undo restores the previous mapping. Manual sample settings specify the loop crossfade in source frames. Leave random pitch and level at zero for repeatable comparisons. Confirm a personal preset separately before reusing a sample bank in another project.
 
-Projects saved with these controls use format 13. Back up a format 12 project before opening it in a newer build.
+Use the [batch slicer](cli.md#audio-and-vocals) to map slices to specific keys, write the rhythm to MIDI or replace matching samples on one track. The source build saves format 14. Back up older projects before opening them.

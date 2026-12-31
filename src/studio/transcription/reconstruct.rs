@@ -118,12 +118,18 @@ impl Evidence {
         let mut pedal_until = 0;
         let timing = song.timing();
         let mut bends = BTreeMap::new();
-        if style.bend
+        let mut tails = BTreeMap::new();
+        if (style.bend || style.pedal)
             && let Some(clip) = group.humming.as_ref().and_then(|h| h.audio_source.as_ref())
         {
             let origin = (clip.clock_start(&timing) as f64 / timing.frame_units() as f64
                 + self.start_frame.saturating_sub(clip.offset) as f64) / self.sample_rate as f64;
             for event in &self.notes {
+                if style.pedal && style.gate_percent.unwrap_or(100)==100 && let Some(release)=event.release() {
+                    let tick=|s:f64| timing.tick_at_seconds(origin+s).saturating_sub(group.clip_start);
+                    tails.insert((tick(event.start_s),event.pitch,tick(release)),tick(event.sounding_end()));
+                }
+                if !style.bend {continue;}
                 let Some(hz) = event.evidence["frequency_hz"].as_f64() else {
                     continue;
                 };
@@ -164,9 +170,11 @@ impl Evidence {
                 let count = notes[i..].partition_point(|p| group.clip_start + p.start <= limit);
                 let keys = &notes[i..i+count];
                 let next_start = notes.get(i+count).map_or(group.range().len() as u32, |p|p.start);
-                if keys.iter().any(|p| p.pitch != n.pitch && p.start < n.start + n.length) && next_start > n.start + 2 {
+                // 仅起音、音高和松键都仍匹配的音符沿用原声余响。手改时长后不再补回旧音尾。
+                let tail=keys.iter().filter_map(|p|tails.get(&(p.start,p.pitch,p.start+p.length))).copied().max();
+                if (tail.is_some() || keys.iter().any(|p| p.pitch != n.pitch && p.start < n.start + n.length)) && next_start > n.start + 2 {
                     let release = keys.iter().map(|p| p.start + p.length).max().unwrap();
-                    pedal_until = (release + crate::project::TICKS_PER_BEAT / 4).min(next_start - 1);
+                    pedal_until = tail.unwrap_or(release + crate::project::TICKS_PER_BEAT / 4).min(next_start - 1);
                     result.push(Event {tick:n.start + 1, controller:Control::Cc(64), value:127});
                     result.push(Event {tick:pedal_until, controller:Control::Cc(64), value:0});
                 }
@@ -206,6 +214,35 @@ impl Evidence {
         }
         result
     }
+}
+
+#[test]
+fn measured_pedal_tail_follows_source_but_not_manual_lengths() {
+    let song=Song::empty();
+    let key=Note { id:1, pitch:67, velocity:80, start:240, length:480 };
+    let mut group=CandidateGroup::humming(&song,None,1440,1920,vec![key]);
+    group.humming.as_mut().unwrap().audio_source=Some(AudioClip {
+        start:960, sample_rate:48000, offset:2400, frames:60000, source_frames:62400, ..Default::default()
+    });
+    let mut evidence=Evidence {
+        bpm_tenths:1200, source_id:"test".into(), algorithm:ALGORITHM.into(), start_frame:14400, end_frame:62400,
+        sample_rate:48000, role:None, region_frames:None, voice_id:None, new_track_sound:None,
+        performance:Some(Performance {pedal:true,..Default::default()}),
+        notes:vec![DetectedNote {
+            start_s:0.125, end_s:0.625, pitch:67, velocity:80, confidence:0.95,
+            role:"lead".into(), instrument:"piano".into(), alternatives:vec![],
+            evidence:json!({"release_s":0.375}),
+        }],
+    };
+    let controls=evidence.controls(&song,&group);
+    assert_eq!(controls.iter().map(|e|(e.tick,e.value)).collect::<Vec<_>>(),[(241,127),(1200,0)]);
+    assert!(controls.iter().all(|e|e.controller==Control::Cc(64)));
+    let event=&mut evidence.notes[0];
+    event.evidence["raw_seconds"]=json!([0.14, event.end_s]);
+    event.end_s=0.375;
+    assert_eq!(evidence.controls(&song,&group),controls);
+    group.edits[0].after.length+=1;
+    assert!(evidence.controls(&song,&group).is_empty());
 }
 
 impl Reconstruction {
@@ -289,7 +326,7 @@ impl Reconstruction {
             let instrument = lane
                 .instrument
                 .clone()
-                .or_else(|| suggested.map(str::to_owned));
+                .or_else(|| suggested.filter(|_|!lane.performance.as_ref().is_some_and(|p|p.pedal)).map(str::to_owned));
             let data = LongRun {
                 notes: selected,
                 id: run.id.clone(),

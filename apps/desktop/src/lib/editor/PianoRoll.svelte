@@ -15,6 +15,7 @@
   import type { LoopRange } from './timeline-ruler';
   import { compareControlPoints, curveRatio, curveShapes, describeControlValue, drawSegment, midiControllerIds, midiControllers, replaceControlPoint, takeControlPoints, type Brush } from './midi-controls';
   import NoteExpression from './NoteExpression.svelte';
+  import MidiChain from './MidiChain.svelte';
   import SequenceEditor from './SequenceEditor.svelte';
   import Icon from '../ui/Icon.svelte';
   import { hint } from '../ui/hint.svelte';
@@ -106,6 +107,7 @@
   let switchPitch = $state(24);
   let destination = $state(74);
   let expressionOpen = $state(false);
+  let chainOpen = $state(false);
   let sequence = $state<'steps' | 'transform'>();
   function perform(style: Extract<StudioAction, {kind:'perform_notes'}>['style']) {
     if (!clip || !selectedNotes.length || !canEditNotes) return;
@@ -1231,6 +1233,7 @@
             {#if noteMenuOpen}
               <div class="view-popover note-actions" role="group" aria-label="音符编辑操作">
                 {#if revision != null}
+                  <button type="button" disabled={!canVary || !canEditNotes} onclick={() => {chainOpen=true;noteMenuOpen=false;}}>MIDI 处理链{#if clip?.midiChain?.length} · {clip.midiChain.length}{/if}</button>
                   <button type="button" disabled={!canVary || !canEditNotes} onclick={() => {sequence='steps';noteMenuOpen=false;}}>步进网格与变体</button>
                   <button type="button" disabled={!canVary || !canEditNotes || !selectedNotes.length}
                     onclick={() => {sequence='transform';noteMenuOpen=false;}}>高级 MIDI 变换</button>
@@ -1431,6 +1434,9 @@
 {#if expressionOpen}
   <NoteExpression {clip} notes={selectedNotes} disabled={readOnly || !canEditNotes || !canEditControls || trackId == null}
     {onEdit} onClose={() => expressionOpen = false} />
+{/if}
+{#if chainOpen && clip && revision != null}
+  <MidiChain {clip} {revision} disabled={readOnly || !canVary || !canEditNotes} {onEdit} onClose={() => chainOpen=false}/>
 {/if}
 {#if sequence && clip && revision != null}
   <SequenceEditor {clip} {revision} mode={sequence} notes={selectedNotes} {drumKeys} track={tracks.find(t => t.id === trackId)}

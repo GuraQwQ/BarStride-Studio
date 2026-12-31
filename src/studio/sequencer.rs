@@ -275,16 +275,8 @@ impl StepGrid {
 pub(in crate::studio) fn slice_pads(
     wb: &Workbench,
     target: &mut Track,
-    key: u8,
-    count: u8,
-    transient: bool,
-    boundaries: Option<Vec<u64>>,
-) -> Result<(Vec<u64>, u32)> {
-    use crate::studio::drum_pads::{PAD_KEYS, cuts};
-    ensure(
-        PAD_KEYS.contains(&key) && count >= 2 && count <= 52 - key,
-        "从当前鼓垫起需有 2–16 个连续位置",
-    )?;
+    slices: Vec<crate::studio::drum_pads::SampleSlice>,
+) -> Result<Vec<crate::studio::drum_pads::SliceMapping>> {
     ensure(
         target.kind == TrackKind::Midi
             && target.builtin_instrument == BuiltinInstrument::CustomDrums
@@ -293,6 +285,25 @@ pub(in crate::studio) fn slice_pads(
             && target.frozen.is_none(),
         "请选择未冻结的自定义鼓垫轨",
     )?;
+    let mut sources = BTreeSet::new();
+    ensure((1..=8).contains(&slices.len()) && slices.iter().all(|s|
+        target.drum_pads.contains_key(&s.key) && sources.insert(s.key)),
+        "请选择 1–8 个不重复的已载入鼓垫")?;
+    slices.into_iter().map(|s| slice_pad(wb, target, s)).collect()
+}
+
+fn slice_pad(
+    wb: &Workbench,
+    target: &mut Track,
+    slice: crate::studio::drum_pads::SampleSlice,
+) -> Result<crate::studio::drum_pads::SliceMapping> {
+    use crate::studio::drum_pads::{PAD_KEYS, SampleSlice, SliceMapping, cuts};
+    let SampleSlice {key, count, transient, boundaries, keys} = slice;
+    ensure(PAD_KEYS.contains(&key) && (2..=16).contains(&count), "源键应为 MIDI 36–51，每份采样切 2–16 片")?;
+    let mut keys = keys.unwrap_or_else(|| (key..key+count).collect());
+    let mut seen = BTreeSet::new();
+    ensure(keys.len() == usize::from(count) && keys.iter().all(|k| PAD_KEYS.contains(k) && seen.insert(*k)),
+        "请按片数指定不重复的 MIDI 36–51 鼓垫键号")?;
     let mut pad = target.drum_pads.get(&key).ok_or("请先载入采样")?.clone();
     let path = wb.path.with_extension("barstride-audio").join(&pad.file);
     let (rate, frames) = wb.sample_info(&pad)?;
@@ -316,11 +327,10 @@ pub(in crate::studio) fn slice_pads(
     } else {
         cuts(&path, rate, &pad, count, transient)?
     };
-    ensure(
-        (key + 1..key + boundaries.len() as u8 - 1).all(|k| !target.drum_pads.contains_key(&k)),
-        "目标鼓垫已使用，请预留相邻空位",
-    )?;
-    for (i, pair) in boundaries.windows(2).enumerate() {
+    keys.truncate(boundaries.len()-1);
+    ensure(keys.iter().all(|k| *k == key || !target.drum_pads.contains_key(k)),
+        "目标鼓垫已使用，请保留原键或分配空位")?;
+    for (&dest, pair) in keys.iter().zip(boundaries.windows(2)) {
         let mut slice = pad.clone();
         let s = &mut slice.settings;
         s.start_frame = pair[0];
@@ -331,9 +341,9 @@ pub(in crate::studio) fn slice_pads(
             .loop_crossfade_frames
             .min(((pair[1] - pair[0] - 1) / 2) as u32);
         s.root = None;
-        target.drum_pads.insert(key + i as u8, slice);
+        target.drum_pads.insert(dest, slice);
     }
-    Ok((boundaries, rate))
+    Ok(SliceMapping {key, cuts:boundaries, keys, rate})
 }
 
 pub(in crate::studio) fn transform(
@@ -537,6 +547,62 @@ mod tests {
 
     #[cfg(barstride_local_verify)]
     #[test]
+    fn batch_slice_maps_keys_and_replaces_only_the_source() -> Result<()> {
+        use crate::studio::{analysis::wave, session::BatchRequest, song::TimingPoint, workbench::{Command, HOSTED_ENGINE_TEST}};
+        let _engine = HOSTED_ENGINE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let folder = tempfile::tempdir_in(std::path::absolute(".barstride")?)?;
+        let mut wb = Workbench::open(folder.path().join("批量切片.bar"), true)?;
+        let track = wb.project.add_track(BuiltinInstrument::CustomDrums)?;
+        let wav = |n:usize,value| wave(std::iter::repeat_n(value, n*2), n, None);
+        for key in [36,37] {
+            wb.set_drum_pad(track, key, Some(("同名.wav", &wav(24000,0.1))), false)?;
+        }
+        wb.dispatch(Command::Edit(Change::SetTimingPoints(vec![TimingPoint {
+            tick:960,micros_per_quarter:1_000_000,time_sig_num:4,time_sig_den:4,
+        }])))?;
+        let before = wb.project.clone();
+        let slices = serde_json::json!([
+            {"key":36,"count":2,"keys":[51,36]},
+            {"key":37,"count":2,"keys":[37,40],"boundaries":[0,6000,24000]}
+        ]);
+        let mut conflict = slices.clone();
+        conflict[1]["keys"][1] = 51.into();
+        assert!(wb.slice_samples(track,serde_json::from_value(conflict)?,Some(0)).is_err());
+        assert_eq!(wb.project,before);
+        wb.slice_samples(track,serde_json::from_value(slices.clone())?,Some(0))?;
+        let notes = &wb.project.patterns.last().unwrap().notes;
+        assert_eq!(notes.iter().map(|n|(n.pitch,n.start,n.length)).collect::<Vec<_>>(),
+            [(51,0,480),(36,480,480),(37,960,120),(40,1080,360)]);
+        let mapped = wb.project.clone();
+        assert_eq!(mapped.revision,before.revision+1);
+        assert!(wb.set_drum_pad(track,36,Some(("太短.wav",&wav(2,0.1))),true).is_err());
+        assert_eq!(wb.project,mapped);
+        wb.set_drum_pad(track,36,Some(("换样.wav",&wav(48000,0.2))),true)?;
+        let pads = &wb.project.tracks[0].drum_pads;
+        assert_eq!(pads[&51].file,pads[&36].file);
+        assert_ne!(pads[&36].file,mapped.tracks[0].drum_pads[&36].file);
+        assert_eq!(pads[&51].settings.end_frame,Some(24000));
+        assert_eq!(pads[&36].settings.start_frame,24000);
+        assert_eq!(pads[&37],mapped.tracks[0].drum_pads[&37]);
+        assert_eq!(wb.project.patterns,mapped.patterns);
+        wb.dispatch(Command::Undo)?;
+        assert_eq!(wb.project.tracks,mapped.tracks);
+        wb.dispatch(Command::Undo)?;
+        assert_eq!(wb.project.tracks,before.tracks);
+        let request:BatchRequest = serde_json::from_value(serde_json::json!({
+            "expected_revision":wb.project.revision,"expected_candidate":null,
+            "groups":[{"tool":"propose_track_instrument","args":{"track":track,
+                "instrument":"builtin:drums/custom","slices":slices}}]
+        }))?;
+        request.stage(&mut wb)?;
+        let preview = wb.candidate_preview(wb.candidate.as_ref().unwrap())?;
+        assert_eq!(preview.tracks[0].drum_pads,mapped.tracks[0].drum_pads);
+        assert_eq!(wb.project.tracks,before.tracks);
+        Ok(())
+    }
+
+    #[cfg(barstride_local_verify)]
+    #[test]
     fn slices_bind_local_wav_in_direct_and_candidate_edits() -> Result<()> {
         use crate::studio::{analysis::wave, session::BatchRequest, workbench::HOSTED_ENGINE_TEST};
         let _engine = HOSTED_ENGINE_TEST.lock().unwrap_or_else(|e| e.into_inner());
@@ -545,9 +611,9 @@ mod tests {
         let track = wb.project.add_track(BuiltinInstrument::CustomDrums)?;
         let wav = |value| wave(std::iter::repeat_n(value, 9600), 4800, None);
         for key in [36, 38] {
-            wb.set_drum_pad(track, key, Some(("鼓.wav", &wav(0.1))))?;
+            wb.set_drum_pad(track, key, Some(("鼓.wav", &wav(0.1))), false)?;
         }
-        wb.slice_sample(track, 36, 2, false, None, None)?;
+        wb.slice_samples(track, serde_json::from_str(r#"[{"key":36,"count":2}]"#)?, None)?;
         assert!(wb.project.tracks[0].drum_pads[&37].source_digest.is_some());
         let request: BatchRequest = serde_json::from_value(serde_json::json!({
             "expected_revision":wb.project.revision,"expected_candidate":null,

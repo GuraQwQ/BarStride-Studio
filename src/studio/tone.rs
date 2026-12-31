@@ -278,6 +278,8 @@ fn preset_version(wb: &Workbench, id: &str) -> Result<String> {
 
 // 只绑定进入干声试奏的事件和音源，不绑定轨名、颜色、工程修订和无关混音。
 fn projection(song: &Song, track: u32, audio_start: u32, end: u32) -> Result<String> {
+    let midi = super::midi_chain::project(song)?;
+    let song = midi.as_ref();
     let t = song
         .tracks
         .iter()
@@ -486,8 +488,9 @@ fn trial(wb: &Workbench, q: &mut Query, draft: Option<&Song>) -> Result<Option<T
     }
 
     let mut pitches = vec![];
-    for c in &song.tracks[0].clips {
-        for n in &song.pattern(c).notes {
+    let midi = super::midi_chain::project(&song)?;
+    for c in &midi.tracks[0].clips {
+        for n in &midi.pattern(c).notes {
             let start = c.start + n.start;
             if start < window.end && start + n.length > window.start {
                 if let Some(key) = q.sample_key {

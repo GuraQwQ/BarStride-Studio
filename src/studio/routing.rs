@@ -24,22 +24,78 @@ pub struct Sidechain {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReturnChain {
+    name: String,
+    tap: SendTap,
+    db: i32,
+    effects: Vec<BuiltinEffect>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MixerEdit {
+    Rack { tracks: Vec<u32>, serial: Vec<BuiltinEffect>, parallel: Vec<ReturnChain> },
     Parallel { tracks: Vec<u32>, effects: Vec<BuiltinEffect>, name: String, db: i32, tap: SendTap },
     Trim { tracks: Vec<u32>, db: i32 },
     MapCc { clip: u32, cc: u8, track: u32, target: ParamTarget, min: u32, max: u32 },
 }
 
 impl Song {
+    // 仅手工推子手势扩展联动范围，模型和自动化始终只写显式选定的目标。
+    pub(super) fn fader_change(&self, track: u32, mix: super::song::Mix) -> Result<Change> {
+        let one = Change::Mix { track, mix };
+        let Some(group) = self.fader_links.iter().find(|g| g.contains(&track)) else { return Ok(one); };
+        let source = self.tracks.iter().find(|t|t.id==track).ok_or("通道已删除")?;
+        ensure((-60..=6).contains(&mix.db), "无效的音量")?;
+        let db = mix.db - source.mix.db;
+        if db == 0 { return Ok(one); }
+        let mut changes = self.mixer_changes(MixerEdit::Trim { tracks: group.clone(), db })?;
+        // 保留同次操作中对源通道声像、独奏和静音的修改。
+        changes.push(one);
+        Ok(Change::Batch { changes })
+    }
+
+    pub(super) fn set_fader_link(&mut self, mut tracks:Vec<u32>, enabled:bool) -> Result<()> {
+        ensure(!tracks.is_empty() && tracks.len() <= 64, "请选择需要联动的推子")?;
+        tracks.sort_unstable();
+        if enabled {
+            ensure(tracks.len()>=2 && tracks.iter().all(|id| self.tracks.iter().any(|t| t.id==*id
+                && !t.mix_automation.iter().any(|a|a.target==ParamTarget::Volume))), "请选择至少两条没有音量自动化的通道")?;
+            self.fader_links.push(tracks);
+        } else {
+            let index = self.fader_links.iter().position(|g| *g==tracks).ok_or("请按原分组解除推子联动")?;
+            self.fader_links.remove(index);
+        }
+        Ok(())
+    }
+
     pub(super) fn mixer_changes(&self, edit: MixerEdit) -> Result<Vec<Change>> {
         let channel = |id| self.tracks.iter().find(|t| t.id == id).ok_or("调音台通道已删除");
-        if let MixerEdit::Parallel { tracks, .. } | MixerEdit::Trim { tracks, .. } = &edit {
+        if let MixerEdit::Rack { tracks, .. } | MixerEdit::Parallel { tracks, .. } | MixerEdit::Trim { tracks, .. } = &edit {
             ensure((1..=64).contains(&tracks.len()) && tracks.iter().collect::<HashSet<_>>().len() == tracks.len(),
                 "请选择 1 到 64 个不重复的通道")?;
         }
         let mut changes = Vec::new();
         match edit {
+            MixerEdit::Rack { tracks, serial, parallel } => {
+                ensure(serial.len() <= 8 && parallel.len() <= 4 && !(serial.is_empty() && parallel.is_empty()),
+                    "请配置 1 至 8 个串联效果或最多 4 条并联返回")?;
+                let mut draft = self.clone();
+                for &track in &tracks {
+                    ensure(channel(track)?.frozen.is_none(), "请先解冻来源通道")?;
+                    for &effect in &serial {
+                        let add = Change::AddEffect { track, source: EffectSource::Builtin { effect } };
+                        draft.apply(add.clone())?;
+                        changes.push(add);
+                    }
+                }
+                for ReturnChain { name, effects, db, tap } in parallel {
+                    let branch = draft.mixer_changes(MixerEdit::Parallel { tracks: tracks.clone(), effects, db, name, tap })?;
+                    for change in &branch { draft.apply(change.clone())?; }
+                    changes.extend(branch);
+                }
+            }
             MixerEdit::Parallel { tracks, effects, name, db, tap } => {
                 ensure((1..=8).contains(&effects.len()) && !name.trim().is_empty(), "并行总线需要名称和 1 到 8 个效果器")?;
                 ensure((-60..=6).contains(&db), "发送电平须在 -60 到 +6 dB 范围内")?;
@@ -148,6 +204,19 @@ impl Song {
             .chain(t.sends.iter().map(|s| s.bus)).map(move |bus| (t.id, bus)))
     }
 
+    pub(super) fn check_playback_cues(&self, routes: &[super::devices::TrackInput]) -> Result<()> {
+        use super::devices::Monitor;
+        if routes.iter().all(|r| r.playback.is_empty()) { return Ok(()); }
+        let live: HashSet<_> = routes.iter().filter(|r| r.cue_output.is_none()
+            && (r.monitor == Monitor::In || (r.monitor == Monitor::Auto && r.armed))).map(|r| r.track).collect();
+        if live.is_empty() { return Ok(()); }
+        let mut links = Links::new();
+        for (from, to) in self.audio_routes() { links.entry(from).or_default().push(to); }
+        let sources = reachable(&links, &live);
+        ensure(routes.iter().flat_map(|r| &r.playback).all(|cue| !sources.contains(&cue.track)),
+            "当前伴奏源包含主混音直监听，请改选伴奏轨或将监听送至独立输出")
+    }
+
     fn graph(&self) -> Links {
         let mut graph = Links::new();
         for (from, to) in self.audio_routes().chain(self.trigger_routes().map(|(from, to, ..)| (from, to))) {
@@ -163,11 +232,19 @@ impl Song {
     }
 
     pub(super) fn validate_routing(&self) -> Result<()> {
+        let mut members = HashSet::new();
+        for group in &self.fader_links {
+            ensure((2..=64).contains(&group.len()) && group.windows(2).all(|p|p[0]<p[1])
+                && group.iter().all(|id| members.insert(*id) && self.tracks.iter().any(|t|t.id==*id)),
+                "推子联动包含已删除或重复分组的通道")?;
+        }
         let mut inputs: BTreeMap<_, usize> = self.tracks.iter().map(|t| (t.id, 0)).collect();
         ensure(!inputs.contains_key(&0) && inputs.len() == self.tracks.len(), "轨道标识无效或重复")?;
         let buses: HashSet<_> = self.tracks.iter().filter(|t| t.kind == TrackKind::Bus).map(|t| t.id).collect();
         for track in &self.tracks {
             let mut targets = HashSet::new();
+            ensure(!members.contains(&track.id) || !track.mix_automation.iter().any(|a| a.target == ParamTarget::Volume),
+                "请先解除推子联动再写入音量自动化")?;
             ensure(track.output_bus.is_none_or(|bus| buses.contains(&bus)), "未找到输出 Bus")?;
             ensure(track.sends.iter().all(|s| buses.contains(&s.bus)
                 && targets.insert(s.bus) && (-60..=6).contains(&s.db)), "无效的轨道发送")?;
@@ -336,7 +413,30 @@ mod tests {
         assert_eq!(points.iter().map(|p| (p.tick, p.value)).collect::<Vec<_>>(),
             [(0,500000),(480,1000000),(600,0),(1440,500000)]);
         assert!(song.mixer_changes(map()).is_err());
+        song.set_fader_link(vec![a, b], true)?;
+        let volume = song.mixer_changes(MixerEdit::MapCc {
+            clip, cc:1, track:b, target:ParamTarget::Volume, min:0, max:PARAMETER_SCALE,
+        })?;
+        assert!(song.apply(Change::Batch { changes:volume }).is_err());
         song.validate()
+    }
+
+    #[test]
+    fn cue_backing_excludes_live_input_through_buses() -> Result<()> {
+        use super::super::devices::{TrackInput, Monitor, PlaybackCue};
+        let mut song = Song::empty();
+        let a = song.apply(Change::AddAudioTrack)?.unwrap();
+        let b = song.apply(Change::AddBus)?.unwrap();
+        let c = song.apply(Change::AddBus)?.unwrap();
+        let mut route: TrackInput = serde_json::from_value(serde_json::json!({"track":a,"channel":0}))?;
+        route.monitor = Monitor::In;
+        route.playback.push(PlaybackCue { track:c, output:2, db:0, pan:0 });
+        song.check_playback_cues(&[route.clone()])?;
+        song.apply(Change::SetTrackOutput { track:a, bus:Some(b) })?;
+        song.apply(Change::SetTrackSend { track:b, bus:c, db:Some(-12), tap:None })?;
+        assert!(song.check_playback_cues(&[route.clone()]).is_err());
+        route.cue_output = Some(2);
+        song.check_playback_cues(&[route])
     }
 
     fn compressor(song: &mut Song, track: u32) -> Result<u32> {

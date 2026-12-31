@@ -111,6 +111,7 @@ struct StretchEdit {
     history: History,
     base_revision: u32,
     job: super::engine::StretchPreparation,
+    repair: Option<super::repair_clip::RepairFile>,
 }
 
 // 同一次采集始终作为一个恢复单元，旧日志的单轨记录读入后也走同一条提交路径。
@@ -687,10 +688,18 @@ impl Workbench {
         self.stretch_error = None;
         pending.validate()?;
         if let Some(job) = self.engine.begin_prepare_stretch(&pending)? {
-            self.stretch_edit = Some(StretchEdit { base_revision: self.project.revision, pending, history, job });
+            self.stretch_edit = Some(StretchEdit { base_revision: self.project.revision, pending, history, job, repair: None });
             return Ok(());
         }
         self.commit(pending, history, false)
+    }
+
+    pub(super) fn retain_repair(&mut self, mut file: super::repair_clip::RepairFile) {
+        if let Some(edit) = &mut self.stretch_edit {
+            edit.repair = Some(file);
+        } else {
+            file.keep();
+        }
     }
 
     pub(super) fn poll_stretch(&mut self) -> Result<()> {
@@ -698,7 +707,9 @@ impl Workbench {
         let edit = self.stretch_edit.take().expect("拉伸任务存在");
         result?;
         ensure(self.project.revision == edit.base_revision, "工程已修改，请重新应用音频拉伸")?;
-        self.commit(edit.pending, edit.history, false)
+        self.commit(edit.pending, edit.history, false)?;
+        if let Some(mut file) = edit.repair { file.keep(); }
+        Ok(())
     }
 
     pub(super) fn prepare_commit(&self,pending:&mut Song,new_edit:bool)->Result<()>{
@@ -710,6 +721,7 @@ impl Workbench {
         pending.revision = self.project.revision.checked_add(1).ok_or("修订号已用尽")?;
         pending.next_id = pending.next_id.max(self.project.next_id);
         pending.validate_against(Some(&self.project))?;
+        pending.check_playback_cues(&self.inputs)?;
         AssetScan::new(&self.engine, &self.path).update(pending, false);
         Ok(())
     }
@@ -753,6 +765,12 @@ impl Workbench {
         let prior_revision=prior.revision;
         let previous_inputs = self.inputs.len();
         self.inputs.retain(|r| self.project.tracks.iter().any(|t| t.id == r.track && t.kind == TrackKind::Audio && t.frozen.is_none()));
+        let mut reroute = previous_inputs != self.inputs.len();
+        for r in &mut self.inputs {
+            let before = r.playback.len();
+            r.playback.retain(|cue| self.project.tracks.iter().any(|t| t.id == cue.track));
+            reroute |= before != r.playback.len();
+        }
         if prior.timing() != self.project.timing() {
             let end = self.project.timing().end_tick();
             self.playback_anchor = self.playback_anchor.min(f64::from(end));
@@ -796,7 +814,7 @@ impl Workbench {
         } else if !midi_only || self.engine.status().playing!=0 {
             let _ = self.sync_committed();
         }
-        if previous_inputs != self.inputs.len() { self.resume_inputs(); }
+        if reroute { self.resume_inputs(); }
         Ok(())
     }
 
@@ -815,6 +833,7 @@ impl Workbench {
     }
 
     fn project_for_playback(&self, song: &Song) -> Result<()> {
+        song.check_playback_cues(&self.inputs)?;
         self.engine.set_project(song)?;
         self.engine.set_metronome(self.metronome)?;
         self.refresh_loop()
@@ -904,7 +923,7 @@ impl Workbench {
             return Ok(());
         }
         let mut song = self.project.clone();
-        song.apply(Change::Mix { track, mix })?;
+        song.apply(self.project.fader_change(track, mix)?)?;
         song.validate()?;
         self.preview_active.set(true);
         self.engine.set_project(&song)
@@ -1443,6 +1462,7 @@ impl Workbench {
     }
 
     fn play_audition(&mut self, preview: &Song, audition: Audition, synced: bool, paused: bool) -> Result<()> {
+        preview.check_playback_cues(&self.inputs)?;
         self.difference.background();
         let status = self.engine.status();
         let start = f64::from(audition.range.start);
@@ -1725,42 +1745,15 @@ impl Workbench {
         self.audition_audio(audio,start..end,None,false)
     }
 
-    pub(super) fn comp_takes(&mut self, segments: Vec<super::session::TakeSegment>, track: Option<u32>, linked:bool) -> Result<u32> {
+    pub(super) fn comp_takes(&mut self, segments: Vec<super::session::TakeSegment>, track: Option<u32>, linked:bool, fork:bool) -> Result<u32> {
         use super::arrangement_edit::{Comp,comp_stamp};
         ensure((2..=128).contains(&segments.len()), "合成录音需要 2–128 段")?;
         let layout=&self.project.layout;
-        let mut rows=vec![segments.clone()];
-        if linked {
-            let layer=|id|layout.takes.iter().find(|l|l.clip==id).ok_or("同步选段仅支持同批多轨录音");
-            let base=layer(segments[0].clip)?;
-            let sources:BTreeSet<_>=layout.takes.iter().filter(|l|l.batch==base.batch).map(|l|l.source).collect();
-            ensure(sources.len()>1,"此批录音没有其他输入")?;
-            rows.clear();
-            for source in sources {
-                let mut row=segments.clone();
-                for part in &mut row {
-                    let l=layer(part.clip)?;
-                    ensure(l.source==base.source && l.batch==base.batch,"请从同一输入的各遍选段")?;
-                    let reference=self.project.audio_clip(part.clip).ok_or("录音来源已移除")?.1;
-                    part.clip=layout.takes.iter().find(|t|t.source==source && t.batch==base.batch && t.pass==l.pass)
-                        .ok_or("同步录音缺少对应遍次")?.clip;
-                    let paired=self.project.audio_clip(part.clip).ok_or("录音来源已移除")?.1;
-                    ensure(reference.aligned_with(paired) && reference.loop_ticks==paired.loop_ticks,"同遍录音已经错位，请先对齐或分开选段")?;
-                }
-                rows.push(row);
-            }
-            if let Some(group)=track {
-                for prior in layout.comps.iter().filter(|c|c.group==group) {
-                    let was=layer(prior.segments[0].clip)?;
-                    ensure(was.batch==base.batch && rows.iter().any(|r|layer(r[0].clip).is_ok_and(|next|next.source==was.source)),
-                        "联动来源轨或批次已变化，请另建新轨")?;
-                }
-                rows.sort_by_key(|row|layout.comps.iter().filter(|c|c.group==group)
-                    .position(|c|layer(c.segments[0].clip).ok().map(|l|l.source)==layer(row[0].clip).ok().map(|l|l.source)));
-            }
-        }
+        let rows=if linked {
+            super::arrangement_edit::linked_rows(&self.project,&segments,track)?
+        } else {vec![segments]};
         let previous:Vec<_>=layout.comps.iter().filter(|c|Some(c.group)==track).collect();
-        if track.is_some() {
+        if track.is_some() && !fork {
             ensure(previous.len()==rows.len(),"合成轨已变化，请按原有联动方式重选")?;
             for old in &previous {
                 ensure(comp_stamp(&self.project,old.track,&old.segments)?==old.stamp,"合成轨或来源已手改，请另建新轨")?;
@@ -1777,10 +1770,12 @@ impl Workbench {
             }
         }
         let mut draft=self.project.clone();
-        let mut group=track;
+        let mut group=track.filter(|_| !fork);
         let mut first_linked=None;
         for (i,row) in rows.into_iter().enumerate() {
-            let output=if let Some(c)=previous.get(i) {
+            // 另建轨沿用原计划的空白，不覆盖原轨或复用其片段 ID。
+            let replace=previous.get(i).filter(|_| !fork);
+            let output=if let Some(c)=replace {
                 ensure(!row.iter().any(|s| self.project.audio_clip(s.clip).is_some_and(|(t,_)|previous.iter().any(|p|p.track==t.id))),"不能用合成轨覆盖自身")?;
                 let target=draft.track_mut(c.track)?;
                 ensure(target.frozen.is_none(),"请先解冻合成轨")?;
@@ -1798,7 +1793,8 @@ impl Workbench {
                 out.mix.db=0;
                 id
             };
-            self.place_comp(&mut draft,output,&row)?;
+            let allow_gap=previous.get(i).is_some_and(|old|super::arrangement_edit::same_comp_gaps(&old.segments,&row));
+            self.place_comp(&mut draft,output,&row,allow_gap)?;
             if linked && let Some(primary)=first_linked.replace(output) {
                 let clips=|id|draft.tracks.iter().find(|t|t.id==id).map(|t|t.audio_clips.as_slice());
                 let first=clips(primary).ok_or("主选段已移除")?;
@@ -1808,10 +1804,11 @@ impl Workbench {
                     "联动选段的源帧或接缝已错位，请核对录音边界")?;
             }
             // 同一选段且淡化和采样边界都不变时，保留未触及片段的身份。
-            if let Some(old) = previous.get(i) {
+            if let Some(old) = replace {
                 let originals = &self.project.tracks.iter().find(|t|t.id==output).ok_or("原合成轨已移除")?.audio_clips;
-                for (k, (placed, original)) in draft.track_mut(output)?.audio_clips.iter_mut().zip(originals).enumerate() {
-                    if row.get(k)==old.segments.get(k) {
+                for (segment, placed) in row.iter().zip(&mut draft.track_mut(output)?.audio_clips) {
+                    if let Some(k)=old.segments.iter().position(|s|s==segment) {
+                        let original=&originals[k];
                         let mut kept = placed.clone();
                         kept.id = original.id;
                         if kept == *original { placed.id = original.id; }
@@ -1826,8 +1823,8 @@ impl Workbench {
         Ok(group.unwrap())
     }
 
-    fn place_comp(&self, draft:&mut Song, track:u32, segments:&[super::session::TakeSegment])->Result<()> {
-        self.project.comp_clips(segments, |change|draft.apply(change).map(|v|v.unwrap_or_default()), track)?;
+    fn place_comp(&self, draft:&mut Song, track:u32, segments:&[super::session::TakeSegment], allow_gap:bool)->Result<()> {
+        self.project.replay_comp(segments, |change|draft.apply(change).map(|v|v.unwrap_or_default()), track,allow_gap)?;
         let mut isolated = draft.clone();
         isolated.tracks.retain(|t|t.id == track);
         isolated.tracks[0].mix.muted = false;
@@ -1895,21 +1892,37 @@ impl Workbench {
     }
 
     pub(super) fn set_inputs(&mut self, routes: Vec<super::devices::TrackInput>) -> Result<()> {
-        ensure(self.recording.is_none() && !self.recording_pending(), "请先结束录音")?;
+        ensure(!self.recording_pending(), "请先处理录音保存")?;
         let mut tracks = HashSet::new();
         ensure(routes.len()<=64,"最多配置 64 条录音轨")?;
+        let mut playback = HashSet::new();
         for r in &routes {
             ensure(tracks.insert(r.track) && self.project.tracks.iter().any(|t| t.id == r.track
                 && t.kind == TrackKind::Audio && t.frozen.is_none()), "请选择不重复的未冻结音频轨")?;
             ensure(r.channel < 64 && (!r.stereo || r.channel % 2 == 0),
                 "输入索引范围 0–63，立体声从第 1、3、5 等输入开始")?;
             let mut outputs = HashSet::new();
-            let mut valid_output = |out: u32| (2..=62).contains(&out) && out % 2 == 0 && outputs.insert(out);
+            let valid_pair = |out: u32| (2..=62).contains(&out) && out % 2 == 0;
+            let mut valid_output = |out: u32| valid_pair(out) && outputs.insert(out);
             let valid_level = |db: i32, pan: i32| (-960..=60).contains(&db) && (-100..=100).contains(&pan);
             ensure(r.cue_output.is_none_or(&mut valid_output) && valid_level(r.cue_db, r.cue_pan)
                 && r.cues.iter().all(|c| valid_output(c.output) && valid_level(c.db, c.pan)),
                 "独立返听请选主输出以外且不重复的立体声对，增益为 -96 至 +6 dB，声像为 -100 至 100")?;
+            for cue in &r.playback {
+                ensure(self.project.tracks.iter().any(|t| t.id == cue.track) && valid_pair(cue.output)
+                    && playback.insert((cue.track, cue.output)) && valid_level(cue.db, cue.pan),
+                    "耳返伴奏源轨须存在，同一源轨与输出对不能重复，增益为 -96 至 +6 dB，声像为 -100 至 100")?;
+            }
         }
+        self.project.check_playback_cues(&routes)?;
+        if !routes.is_empty() && routes.len() == self.inputs.len()
+            && routes.iter().zip(&self.inputs).all(|(a,b)| a.same_routing(b))
+        {
+            self.engine.set_cue_levels(&routes)?;
+            self.inputs = routes;
+            return Ok(());
+        }
+        ensure(self.recording.is_none(), "录音中只能调整现有耳返的增益和声像")?;
         self.stop(None)?;
         if !routes.is_empty() && self.playback_revision != Some(self.project.revision) { self.sync_committed()?; }
         if let Err(e) = self.engine.route_inputs(&routes, None, false, 0) {
@@ -2697,11 +2710,13 @@ impl Workbench {
         track: u32,
         key: u8,
         source: Option<(&str, &[u8])>,
+        replace_source: bool,
     ) -> Result<()> {
         use std::io::Write;
         use super::{drum_pads::{DrumPad, MAX_WAV_BYTES, PAD_KEYS}, song::BuiltinInstrument};
 
         ensure(PAD_KEYS.contains(&key), "鼓垫音高超出 MIDI 36–51")?;
+        ensure(!replace_source || source.is_some(), "替换同源切片需要选择 WAV 文件")?;
         let mut pending = self.project.clone();
         let target = pending.track_mut(track)?;
         ensure(target.kind == TrackKind::Midi && target.builtin_instrument == BuiltinInstrument::CustomDrums
@@ -2720,7 +2735,15 @@ impl Workbench {
             let path = staged.path().with_extension("wav");
             let file = path.file_name().and_then(|part| part.to_str()).ok_or("无法建立鼓垫素材路径")?.to_owned();
             ensure(frames >= 2, "采样至少需要两帧")?;
-            target.drum_pads.insert(key, DrumPad { file, source_digest:None, name: name.chars().take(96).collect(), frames, settings: Default::default() });
+            let name: String = name.chars().take(96).collect();
+            if replace_source {
+                let original = target.drum_pads.get(&key).ok_or("请先载入采样")?.file.clone();
+                for pad in target.drum_pads.values_mut().filter(|p| p.file == original) {
+                    pad.replace_source(&file, &name, frames)?;
+                }
+            } else {
+                target.drum_pads.insert(key, DrumPad { file, source_digest:None, name, frames, settings: Default::default() });
+            }
             drop(staged.persist_noclobber(&path)?);
             asset = Some(path);
         } else if target.drum_pads.remove(&key).is_none() {
@@ -2766,26 +2789,29 @@ impl Workbench {
         self.audition_audio(audio, 0..length, None, false)
     }
 
-    pub(super) fn slice_sample(&mut self, track: u32, key: u8, count: u8, transient: bool, boundaries: Option<Vec<u64>>, midi_start: Option<u32>) -> Result<Option<u32>> {
+    pub(super) fn slice_samples(&mut self, track: u32, slices: Vec<super::drum_pads::SampleSlice>, midi_start: Option<u32>) -> Result<Option<u32>> {
         let mut pending = self.project.clone();
-        let target = pending.tracks.iter_mut().find(|t| t.id == track).ok_or("未找到轨道")?;
-        let (cuts,rate)=super::agent_tools::sequencer::slice_pads(self,target,key,count,transient,boundaries)?;
-        let pad=&target.drum_pads[&key];
-        let velocity = 100u32.clamp(pad.settings.low_velocity.into(), pad.settings.high_velocity.into());
+        let mapped = super::agent_tools::sequencer::slice_pads(self, pending.track_mut(track)?, slices)?;
         let mut created = None;
         if let Some(start) = midi_start {
             let timing = pending.timing();
             ensure(start < timing.end_tick(), "切片起点超出工程")?;
-            let origin = timing.seconds(start);
+            let mut origin = timing.seconds(start);
             let mut notes = Vec::new();
             let mut elapsed = 0;
-            for (i, &frame) in cuts.iter().skip(1).enumerate() {
-                let end = origin + (frame - cuts[0]) as f64 / f64::from(rate);
-                ensure(end <= timing.seconds(timing.end_tick()), "切片超出时间轴")?;
-                let next = timing.tick_at_seconds(end).saturating_sub(start);
-                ensure(next > elapsed, "切片过短，无法按当前速度生成独立 MIDI 音符")?;
-                notes.push(Note { id: 0, pitch: u32::from(key) + i as u32, start: elapsed, length: next - elapsed, velocity });
-                elapsed = next;
+            let pads = &pending.track_mut(track)?.drum_pads;
+            for source in mapped {
+                // 始终从原始秒数换算，避免逐片取整后在变速点累积误差。
+                for (&key, frames) in source.keys.iter().zip(source.cuts.windows(2)) {
+                    let pad = &pads[&key].settings;
+                    let velocity = 100u32.clamp(pad.low_velocity.into(), pad.high_velocity.into());
+                    origin += (frames[1] - frames[0]) as f64 / f64::from(source.rate);
+                    ensure(origin <= timing.seconds(timing.end_tick()), "切片超出时间轴")?;
+                    let next = timing.tick_at_seconds(origin).saturating_sub(start);
+                    ensure(next > elapsed, "切片过短，无法按当前速度生成独立 MIDI 音符")?;
+                    notes.push(Note { id:0, pitch:u32::from(key), start:elapsed, length:next-elapsed, velocity });
+                    elapsed = next;
+                }
             }
             created = Some(pending.add_midi_take(track, start, elapsed, notes, vec![])?);
         }
@@ -3347,7 +3373,8 @@ mod recording_tests {
         std::fs::write(&wav,audio(0.1))?;
         wb.project.apply(Change::AddAudioClip{track,clip:AudioClip{file:"import-abcdefghijkl.wav".into(),
             frames:4800,source_frames:4800,sample_rate:48000,..Default::default()}})?;
-        wb.refresh_assets()?;
+        // 只建立素材证据，避免播放图的异步读盘与测试的原位替换争用。
+        AssetScan::new(&wb.engine, &wb.path).update(&mut wb.project, true);
         let mut mix=wb.project.tracks[0].mix;
         mix.db-=12;
         let mut group=Workbench::build_group(&wb.project,PlannedGroup{title:"校准".into(),rationale:String::new(),
@@ -3675,15 +3702,33 @@ mod recording_tests {
         let mut slices=vec![TakeSegment{clip:take(1),start:0,end:1800},TakeSegment{clip:take(2),start:1720,end:3500}];
         let shifted=wb.project.layout.takes.iter().find(|l|l.source!=source && l.pass==2).unwrap().clip;
         wb.dispatch(Command::Edit(Change::MoveClip{clip:shifted,start:120}))?;
-        assert!(wb.comp_takes(slices.clone(),None,true).is_err());
+        assert!(wb.comp_takes(slices.clone(),None,true,false).is_err());
         wb.dispatch(Command::Undo)?;
-        let out=wb.comp_takes(slices.clone(),None,true)?;
+        let out=wb.comp_takes(slices.clone(),None,true,false)?;
         assert_eq!(wb.project.layout.comps.len(),2);
         slices[0].clip=slices[1].clip;
-        wb.comp_takes(slices,Some(out),true)?;
+        wb.comp_takes(slices,Some(out),true,false)?;
         assert_eq!(wb.project.layout.comps.len(),2);
         wb.dispatch(Command::Undo)?;
         assert_eq!(wb.project.layout.comps.len(),2);
+        use crate::studio::arrangement_edit::{Edit,RangeEdit,RangeMode,switch_take};
+        let tracks=wb.project.tracks.iter().map(|t|t.id).collect();
+        wb.arrange(Edit::Range{edit:RangeEdit{tracks,start:480,end:960,mode:RangeMode::Erase}})?;
+        let original=wb.project.layout.comps.clone();
+        let layer=wb.project.layout.takes.iter().find(|l|l.clip==original[0].segments[0].clip).unwrap();
+        let alternate=wb.project.layout.takes.iter().find(|l|l.source==layer.source && l.batch==layer.batch && l.pass==2).unwrap();
+        let (parts,linked)=switch_take(&wb.project,out,out,&original[0].stamp,0,alternate.clip,(Some(100),Some(300)))?;
+        assert!(wb.comp_takes(parts.clone(),None,linked,false).is_err());
+        let fork=wb.comp_takes(parts,Some(out),linked,true)?;
+        assert_ne!(fork,out);
+        assert_eq!(&wb.project.layout.comps[..2],original.as_slice());
+        assert_eq!(wb.project.layout.comps.len(),4);
+        for plan in &wb.project.layout.comps[2..] {
+            assert_eq!(plan.group,fork);
+            assert!(plan.segments.windows(2).any(|s|s[0].end==480 && s[1].start==960));
+        }
+        wb.dispatch(Command::Undo)?;
+        wb.dispatch(Command::Undo)?;
         wb.save()?;
         drop(wb);
         let mut wb=Workbench::open(path.clone(),true)?;

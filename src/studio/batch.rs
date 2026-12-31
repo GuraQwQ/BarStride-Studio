@@ -492,7 +492,7 @@ mod tests {
             if *name=="propose_mixer_edit" {
                 let variants=args["oneOf"].as_array().unwrap();
                 assert_eq!(variants.iter().map(|v|v["properties"]["kind"]["enum"][0].as_str().unwrap())
-                    .collect::<Vec<_>>(),["parallel","trim","map_cc"]);
+                    .collect::<Vec<_>>(),["rack","parallel","trim","map_cc"]);
             } else {
                 assert!(args["properties"].is_object(), "{name}");
             }

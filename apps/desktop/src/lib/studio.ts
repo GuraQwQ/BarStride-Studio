@@ -23,16 +23,16 @@ export type AudioTuning = {
   curve: [number, number][];
 };
 
-type PhraseNote = {label:string;phoneme?:string;vowel_frame?:number;melisma?:[number,number][];note_count?:number;pitch?:number;start:number;length:number;from_frame?:number};
+type PhraseNote = {label:string;phoneme?:string;vowel_frame?:number;consonant_ms?:number;slide_cents?:number;slide_ms?:number;vibrato_cents?:number;vibrato_hz?:number;protect_breath?:boolean;melisma?:[number,number][];note_count?:number;pitch?:number;start:number;length:number;from_frame?:number};
 type SlicePlacement = {
   kind:'place';clip:number;start:number;from_frame:number;to_frame:number;
-  slices?:number;cuts?:number[];fade_in_ms:number;fade_out_ms:number;
+  slices?:number;cuts?:number[];warp?:[number,number][];fade_in_ms:number;fade_out_ms:number;
   steps?:{slice:number;at:number;length:number;reverse:boolean}[];
   label?:string;length?:number;semitones?:number;tuning?:Partial<AudioTuning>;sha256?:string;
 };
 export type VoiceGuide = {
   phrase?: {
-    syllables: {label:string;voiced_start:number|null;voiced_end:number|null;from_frame:number;to_frame:number;root:number|null;review_boundary:boolean;issue:string|null}[];
+    syllables: {label:string;vowel_frame:number;consonant_ms:number;protected_ms:number;voiced_start:number|null;voiced_end:number|null;from_frame:number;to_frame:number;root:number|null;review_boundary:boolean;issue:string|null}[];
     operations:SlicePlacement[]|null;
   };
   from: number; to: number; sample_rate: number; points: [number, number | null, number][];
@@ -42,9 +42,17 @@ export type VoiceGuide = {
 
 export type RangeEdit = {tracks:number[]; start:number; end:number; mode:'split'|'erase'|'insert'|'ripple_delete'|'duplicate'};
 export interface StepCell { at:number; velocity:number; probability:number; repeat:number; shift:number; gate:number }
+export type SampleSlice = {key:number;count:number;transient?:boolean;boundaries?:number[];keys?:number[]};
+export type MidiStage = { bypass: boolean } & (
+  | {kind:'chord';intervals:number[]}
+  | {kind:'arpeggio';step:number;gate:number;order:'up'|'down'|'up_down'}
+  | {kind:'groove';step:number;offsets:number[];strength:number}
+  | {kind:'transpose';semitones:number}
+);
 export interface StepGrid { step:number; swing:number; seed:number; rows:{ pitch:number; cycle:number; cells:StepCell[] }[] }
 export interface Clip {
   stepGrid?:StepGrid|null;
+  midiChain?:MidiStage[];
   patternKey?: string;
   id: number;
   start: number;
@@ -57,6 +65,9 @@ export interface Clip {
   audio?: { label?: string; tuning: AudioTuning; processed: boolean; sourceOffset: number; sourceLength: number; warpPhase:number; warp: [number,number][]; file: string; sampleRate: number; offset: number; frames: number; startShiftTicks: number; clockStart: string; clockEnd: string; clockHz: string; fadeInMs: number; fadeOutMs: number; gainDb: number; loopEnd: number | null; loopTicks: number; stretchBeats?: number | null; semitones?: number; sourceBpm?: number | null };
 }
 
+export type RepairSpec = { mode: 'declick'|'dehum50'|'dehum60'|'denoise'|'declip'|'spectral'; start_frame: number; end_frame: number; low_hz: number; high_hz: number; strength: number };
+export type RepairQuery = { clip: number; revision: number; start_frame: number; end_frame: number; spec?: RepairSpec; expected_source?: string };
+export type RepairView = { source: string; columns: number; rows: number; levels: number[]; maxHz: number; frames: number; wav: string; changed: number };
 export interface AudioWaveform {
   spanOffset?: number;
   framesPerPeak: number;
@@ -72,9 +83,12 @@ export interface Mix {
 
 export const builtinEffects = {
   low_pass: '内置低通', high_pass: '内置高通', compressor: '内置压缩器', equaliser: '内置四段均衡器',
-  reverb: '内置混响', delay: '内置延迟', chorus: '内置合唱', limiter: '内置限制器', saturation: '内置饱和', dynamic_eq: '动态均衡与去齿音',
+  reverb: '内置混响', delay: '内置延迟', chorus: '内置合唱', limiter: '内置限制器', saturation: '内置饱和', dynamic_eq: '动态均衡',
+  multiband_compressor: '多段压缩', de_esser: '去齿音', transient_shaper: '瞬态塑形', convolution: '卷积混响',
+  stereo_imager: '立体声与 M/S', phase_align: '相位对齐', mastering: '母带处理',
 } as const;
 export type BuiltinEffect = keyof typeof builtinEffects;
+export type ReturnChain = {name:string;effects:BuiltinEffect[];db:number;tap:SendTap};
 export type EffectSource = { type: 'builtin'; effect: BuiltinEffect } | { type: 'vst3'; path: string; class_uid?: string };
 type Sidechain = { source: number; port: number };
 export type SendTap = 'pre_fx' | 'pre_fader' | 'post_fader';
@@ -375,7 +389,7 @@ export type RenderSpec = {
 };
 
 type PatternData = Pick<Clip, 'notes' | 'midiControls' | 'expression' | 'stepGrid'> & {packed?:number[]};
-export type TrackInput = {track:number; channel:number; stereo:boolean; armed:boolean; monitor:'off'|'auto'|'in'; cue_output?:number|null; cue_db?:number; cue_pan?:number;cues?:{output:number;db:number;pan:number}[]};
+export type TrackInput = {track:number; channel:number; stereo:boolean; armed:boolean; monitor:'off'|'auto'|'in'; cue_output?:number|null; cue_db?:number; cue_pan?:number;cues?:{output:number;db:number;pan:number}[];playback?:{track:number;output:number;db:number;pan:number}[]};
 export type TakeSegment = {clip:number; start:number; end:number};
 export type Layout = {
   tags?:Record<string,string[]>;
@@ -412,7 +426,7 @@ export interface Snapshot {
   separation?: { state: 'running'; clip: number; frames: number; completed: number }
     | { state: 'ready'; clip: number; revision: number; bus: number; tracks: {stem: string; track: number; clip: number}[] }
     | { state: 'cancelled'; clip: number } | { state: 'failed'; clip: number; error: string } | null;
-  longAnalysis: {segments?: {segment:number;region_frames:[number,number];start_s:number;end_s:number;index_range:[number,number];roles:Record<string,number>;risks:number;key:string|null;tempo:{bpm:number|null};repeat_of:number|null}[];state:string;clip:number;done?:number;blocks?:number;total?:number;computed?:number;reused?:number;error?:string;source_id?:string;risk_count?:number;risk_offset?:number;previous_offset?:number|null;next_offset?:number|null;risks?:{index:number;pitch:number;drums:boolean;start_s:number;end_s:number;voice:number|null;confidence:number;reason:"voice"|"drum_overlap"|"confidence"}[]}|null;
+  longAnalysis: {segments?: {segment:number;region_frames:[number,number];start_s:number;end_s:number;index_range:[number,number];roles:Record<string,number>;risks:number;key:string|null;tempo:{bpm:number|null};repeat_of:number|null}[];state:string;clip:number;done?:number;blocks?:number;total?:number;computed?:number;reused?:number;error?:string;source_id?:string;risk_count?:number;risk_offset?:number;previous_offset?:number|null;next_offset?:number|null;risks?:{index:number;pitch:number;drums:boolean;start_s:number;end_s:number;voice:number|null;confidence:number;velocity:number;release_s:number|null;alternatives:number[];reason:"voice"|"drum_overlap"|"confidence"|"octave"|"release"}[]}|null;
   portablePlugins:boolean;
   preflight: {review_id?:string;revision:number; ready:boolean; frozen_tracks:number[];rebuild_frozen:boolean;stem_count:number;
     issues:{name:string; track?:number;slot?:number;history:boolean;blocking:boolean;unfreeze?:boolean;action:string;pack?:string}[];
@@ -426,7 +440,7 @@ export interface Snapshot {
   hummingError: string | null;
   metronome: { enabled: boolean; countIn: boolean };
   midiInputs: { id: string; name: string }[];
-  project: { layout:Layout; name: string; path: string; revision: number; tracks: Track[]; end: number; timelineEnd: number; autosave: boolean; keySignature: string; sections: Section[]; memory: string[]; memoryEnabled: boolean; memorySources: (string | null)[]; creativeRules: CreativeRule[]; masterDb: number; masterEffects: TrackEffect[]; masterAutomation: Track['automation']; masterMixAutomation: Track['mixAutomation']; masterDetachedAutomation: Track['detachedAutomation']; automationClips: AutomationClip[]; dirty?: boolean } & Timeline;
+  project: { layout:Layout; faderLinks:number[][]; name: string; path: string; revision: number; tracks: Track[]; end: number; timelineEnd: number; autosave: boolean; keySignature: string; sections: Section[]; memory: string[]; memoryEnabled: boolean; memorySources: (string | null)[]; creativeRules: CreativeRule[]; masterDb: number; masterEffects: TrackEffect[]; masterAutomation: Track['automation']; masterMixAutomation: Track['mixAutomation']; masterDetachedAutomation: Track['detachedAutomation']; automationClips: AutomationClip[]; dirty?: boolean } & Timeline;
   transport: Transport;
   saving:boolean;
   autosaving:boolean;
@@ -449,7 +463,7 @@ export interface Snapshot {
   pluginInfo: PluginInfo[];
   scanFailures: string[];
   pluginParameters: { track: number; instrument: boolean; effectId: number | null;
-    profile: { profile_id: string; source: 'builtin' | 'user' | 'host' | 'unavailable'; warning: string | null; version: string | null };
+    profile: { profile_id: string; builtin?: BuiltinEffect | null; source: 'builtin' | 'user' | 'host' | 'unavailable'; warning: string | null; version: string | null };
     items: {
     role?: string; curve?: 'linear' | 'log' | 'gain_db' | 'reciprocal'; choices?: string[];
     index: number; name: string; value: number; writable: boolean; display?: string; parameter_id?: string; unit?: string;
@@ -527,7 +541,7 @@ export type NoteOperation =
 
 export type StudioAction =
   | { kind: 'propose_batch'; keep_first?:boolean; expected_revision: number; expected_candidate: string | null; groups: ({tool:'propose_range_edit';args:{title:string;edit:RangeEdit}} | {tool:'propose_track_and_clip';args:{operation:'duplicate_clip';title:string;clip:number}} | {tool:'propose_step_grid';args:{title:string;clip:number|{$ref:string};grid:StepGrid}} | {tool:'propose_midi_transform';args:{title:string;clip:number;kind:string;amount:number;ids:number[];groove?:number[]}} | { tool: 'propose_track_instrument'; args: { track: number; instrument: string } } |
-    {tool:'propose_reconstruction';args:{clip:number;expected_source:string;region_frames:[number,number];parts:{role:string;performance?:{dynamics:boolean}}[]}} |
+    {tool:'propose_reconstruction';args:{clip:number;expected_source:string;region_frames:[number,number];parts:{role:string;performance?:{dynamics:boolean;pedal?:boolean}}[]}} |
     {tool:'propose_audio_transcription';args:{clip:number;backend:'dsp_long';region_frames:[number,number];expected_source:string;min_confidence:number;role?:'drums';corrections:NoteCorrection[]}})[] }
   | {kind:'preflight_export';spec:RenderSpec;stems:boolean}
   | {kind:'start_candidate_preview';path:string;stems?:boolean;revision:number;review_id:string;spec:RenderSpec}
@@ -542,9 +556,10 @@ export type StudioAction =
   | {kind:'cancel_probe'|'retry_capture'|'cancel_long'}
   | {kind:'analyze_long';clip:number;redo?:[number,number]}
   | {kind:'page_long_risks';clip:number;source_id:string;offset:number}
-  | {kind:'switch_take';group:number;output:number;stamp:string;index:number;clip:number;fork?:boolean}
+  | {kind:'switch_take';group:number;output:number;stamp:string;index:number;clip:number;fork?:boolean;start?:number;end?:number}
   | { kind: 'add_bus' }
-  | { kind:'mixer_edit'; edit:{kind:'parallel'; tracks:number[]; effects:BuiltinEffect[]; name:string; db:number; tap:SendTap} | {kind:'trim'; tracks:number[]; db:number} | {kind:'map_cc'; clip:number; cc:number; track:number; target:MixAutomationTarget; min:number; max:number} }
+  | { kind:'link_faders'; tracks:number[]; enabled:boolean }
+  | { kind:'mixer_edit'; edit:{kind:'rack';tracks:number[];serial:BuiltinEffect[];parallel:ReturnChain[]} | {kind:'parallel'; tracks:number[]; effects:BuiltinEffect[]; name:string; db:number; tap:SendTap} | {kind:'trim'; tracks:number[]; db:number} | {kind:'map_cc'; clip:number; cc:number; track:number; target:MixAutomationTarget; min:number; max:number} }
   | { kind: 'add_audio_track' | 'stop_recording' }
   | { kind:'set_track_inputs'; inputs:TrackInput[] }
   | { kind:'record_armed'; start:number; end?:number; looping?:boolean }
@@ -578,10 +593,13 @@ export type StudioAction =
   | { kind: 'start_recording'; track: number; start: number; midiDevice?: string; mpe?:boolean }
   | { kind: 'set_metronome'; enabled: boolean; countIn?: boolean }
   | { kind: 'import_midi'; path: string; start: number }
+  | { kind: 'slice_samples'; track: number; slices: SampleSlice[]; midi_start?: number }
+  | { kind: 'set_midi_chain'; clip: number; revision: number; chain: MidiStage[] }
+  | { kind: 'repair_audio'; clip: number; revision: number; expected_source: string; spec: RepairSpec }
   | { kind: 'separate_audio'; clip: number }
   | { kind: 'cancel_separation' }
   | { kind: 'import_audio'; path: string; track?: number; start: number; library?: LibraryImport['library'] }
-  | { kind: 'set_drum_pad'; track: number; key: number; path: string | null }
+  | { kind: 'set_drum_pad'; track: number; key: number; path: string | null; replace_source?: boolean }
   | { kind: 'slice_sample'; track: number; key: number; count: number; transient: boolean; boundaries?: number[]; midi_start?: number }
   | { kind: 'preview_slice'; track: number; key: number; from: number; to: number }
   | { kind: 'configure_sample'; track: number; key: number; settings: SampleSettings }
@@ -778,21 +796,24 @@ export const studio = {
   chooseVideo: () => invoke<string|null>('studio_choose_video'),
   mediaLibrary:(request:Record<string,unknown>)=>invoke<import('./editor/mediaLibrary').Library>('studio_media_library',{request}),
   chooseLibrary:(remove?:string)=>invoke<string|null>('studio_choose_library',{remove}),
-  videoIndex: (video:string) => invoke<{file:string;bytes:number;timestamps_us:number[];duration_us:number;fingerprint:string}>('studio_video_index',{video}),
+  videoTimeline: (project:string,timeline?:object) => invoke<{cuts:{from_frame:number;to_frame:number;fingerprint:string;file:string}[];anchor?:number}>('studio_video_timeline',{project,timeline}),
+  videoIndex: (video:string) => invoke<{file:string;bytes:number;timestamps_us:number[];duration_us:number;fingerprint:string;first_pts_us:number;container_start_us:number}>('studio_video_index',{video}),
   videoAudio: (audio:string,start:number,durationUs:number)=>invoke<{audio:string;seconds:number;audio_offset_seconds:number;padding_seconds:number;project_revision:number;mix_revision:number|null;source_status:'current'|'different'|'unknown'|'partial'|'changed'|'candidate'}>('studio_video_audio',{audio,start,durationUs}),
-  muxVideo: (video:string,audio:string,start:number,fingerprint:string,audioCheck:object,cuts?:{from_frame:number;to_frame:number}[]) => invoke<{path:string}>('studio_mux_video',{video,audio,start,fingerprint,cuts,audioCheck}),
+  muxVideo: (video:string,audio:string,start:number,fingerprint:string,audioCheck:object,cuts?:{from_frame:number;to_frame:number;video?:string;fingerprint?:string}[]) => invoke<{path:string}>('studio_mux_video',{video,audio,start,fingerprint,cuts,audioCheck}),
   videoTime: (video_frame:number,fps:number,video_start_tick:number,video_time_us?:number) =>
     invoke<{tick:number}>('studio_time_map',{input:video_time_us==null?{video_frame,fps,video_start_tick}:{video_start_tick,video_time_us}}),
   voiceGuides:(clip?:number,offset?:number)=>invoke<{clip:number;name:string;notes:{start:number;length:number;pitch:number}[]}[]>('studio_voice_guides',{clip,offset}),
   voiceGuide: (request: {clip?: number; pad?: [number, number]; from: number; to: number; rendered: boolean; phrase?:PhraseNote[]}) =>
     invoke<VoiceGuide>('studio_voice_guide', request),
+  repairAudio: (query: RepairQuery) => invoke<RepairView>('studio_repair_audio', { query }),
   audioWaveform: (clip: number) => invoke<AudioWaveform | null>('studio_audio_waveform', { clip }),
   effectParameters: (track: number) => invoke<Record<string, NonNullable<Snapshot['pluginParameters']>>>('studio_effect_parameters', { track }),
   analyzeSectionHarmony: (section: number) => invoke<SectionHarmony>('studio_analyze_section_harmony', { section }),
   activity: () => invoke<{revision:number; playback_revision:number|null;sync_error:string|null; saved_revision:number; save_error:string|null; autosaving:boolean; saving:boolean; active_thread:string; team:Conversation['team']}>('studio_activity'),
   transport: () => invoke<Transport>('studio_transport'),
   dispatch: async (action: StudioAction, reviewId?: string | null, previous?: Snapshot | null) => {
-    const reply = await invoke<{ snapshot: Snapshot; created: number | null }>('studio_dispatch', {
+    const command = action.kind === 'repair_audio' ? 'studio_commit_repair' : 'studio_dispatch';
+    const reply = await invoke<{ snapshot: Snapshot; created: number | null }>(command, {
       action, sentMs: Date.now(), reviewId: reviewId ?? null, patternBase: previous?.patternTable?.token ?? 0,
     });
     return { ...reply, snapshot: await resolveSnapshot(reply.snapshot, previous) };

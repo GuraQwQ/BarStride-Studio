@@ -530,7 +530,7 @@ impl CandidateGroup {
                 SectionClip::Existing(_) => (),
             }
         }
-        self.changes
+        review_changes(&self.changes)
             .iter()
             .filter_map(|change| match change {
                 Change::AddTrack => Some("新增 MIDI 轨道".into()),
@@ -886,6 +886,10 @@ pub struct ClipContext {
 }
 
 impl ClipContext {
+    pub(super) fn performed(project: &Song, id: u32) -> Result<Self> {
+        Self::capture(super::midi_chain::project(project)?.as_ref(), id)
+    }
+
     pub fn capture(project: &Song, id: u32) -> Result<Self> {
         let (track, clip) = project.clip(id).ok_or("选中的 MIDI 片段已移除")?;
         let pattern = project.pattern(clip);
@@ -1008,6 +1012,10 @@ impl ClipContext {
     }
 }
 
+fn review_changes(changes: &[Change]) -> &[Change] {
+    if let [Change::Batch { changes }] = changes { changes } else { changes }
+}
+
 // 轨道、路由和自动化只读取轨道状态及乐句边界。保留片段引用、时间图、锁和路由，
 // 让影响范围与重基检查继续使用同一份依据。其他命令默认保留完整内容。
 fn project_base(song: &Song, changes: &[Change]) -> Arc<Song> {
@@ -1028,7 +1036,7 @@ fn project_base(song: &Song, changes: &[Change]) -> Arc<Song> {
     if changes.iter().all(track_only) {
         for pattern in &mut base.patterns {
             *pattern = std::sync::Arc::new(super::song::Pattern {
-                id: pattern.id, length: pattern.length, notes: Vec::new(), step_grid: None, midi_controls: Vec::new(), expression:Default::default(),
+                id: pattern.id, length: pattern.length, notes: Vec::new(), step_grid: None, midi_chain: vec![], midi_controls: Vec::new(), expression:Default::default(),
             });
         }
     }
@@ -1105,7 +1113,7 @@ impl Workbench {
         } else {
             let (mut track, mut clip, mut clip_start, mut clip_length) = (0, 0, 0, 0);
             let mut scope = None;
-            match plan.changes.first() {
+            match review_changes(&plan.changes).first() {
                 Some(Change::SetStepGrid { clip: id, .. }) => {
                     let target = ClipContext::capture(song, *id)?;
                     (track, clip, clip_start, clip_length) = (target.track, *id, target.start, target.length);

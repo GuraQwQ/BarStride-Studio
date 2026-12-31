@@ -14,6 +14,27 @@ pub(crate) struct DetectedNote {
     pub evidence: Value,
 }
 
+impl DetectedNote {
+    pub(super) fn sounding_end(&self) -> f64 {
+        // 对拍会把 end_s 收至松键或下一个起音，踏板仍需原声的余响终点。
+        self.evidence["raw_seconds"][1].as_f64().unwrap_or(self.end_s)
+    }
+
+    pub(super) fn release(&self) -> Option<f64> {
+        self.evidence["release_s"].as_f64()
+            .filter(|&t| t>=self.start_s+0.04 && t<=self.end_s && t<=self.sounding_end()-0.04)
+    }
+
+    pub(super) fn review_reason(&self) -> Option<&'static str> {
+        if self.evidence["alternative_voice"].is_number() { Some("voice") }
+        else if self.evidence["drum_overlap"]==true { Some("drum_overlap") }
+        else if self.role!="drums" && self.alternatives.iter().any(|p|p.abs_diff(self.pitch)==12) { Some("octave") }
+        else if self.release().is_some() { Some("release") }
+        else if self.confidence<0.6 { Some("confidence") }
+        else { None }
+    }
+}
+
 const PERIOD: f64 = 0.02;
 const PITCHES: usize = 109; // 钢琴最高音 C8
 const UPPER_OCTAVE: usize = 97;
@@ -31,6 +52,7 @@ struct Tone {
     lead: f32,
     overtones: f32,
     brightness: f32,
+    pan: f32,
     series: u8,
     harmonic_parent: u8,
 }
@@ -155,6 +177,13 @@ fn spectrum(
                 })
                 .sum::<f32>();
             let base = power[0] + 0.48 * power[1] + 0.22 * power[2];
+            // 从已打包的正负频点还原左右声道，避免为每个音另做频谱分析。
+            let k=(tone.hz/bin).round() as usize;
+            let (a,b)=(buf[k],buf[(n-k)%n].conj());
+            let mid=a+b;
+            let side=Complex32::new((a-b).im,(b-a).re);
+            let (left,right)=((mid-side).norm(),(mid+side).norm());
+            tone.pan=(right-left)/(left+right).max(1e-8);
             tone.level = h[0];
             tone.series = series as u8;
             tone.brightness = (h[1] + h[2]) / (h[0] + h[1] + h[2]);
@@ -291,15 +320,18 @@ fn emit(
     {
         return;
     }
-    // 同时起音的高八度只有单一弱峰且持续锁定低音的二次谐波时，避免再造一个伴奏音。
-    if role == "accompaniment" && p >= FIRST + 12 && t.partials <= 2
-        && (start < 3 || frames[start-3][p-12].amplitude < frames[start+1][p-12].amplitude * 0.5) {
-        let locked = span.iter().filter(|f| {
-            let low = f[p - 12];
-            low.partials >= 3 && low.level > f[p].level * 2.
-                && f[p].level > 0. && (f[p].hz / (2. * low.hz) - 1.).abs() < 0.005
-        }).count();
-        if locked * 4 >= count * 3 {return;}
+    // 同起音且长期锁定低音倍频的孤立弱峰，不重复记作上方伴奏。
+    if role == "accompaniment" && t.partials <= 2 {
+        for (offset,multiple) in [(12,2.),(24,4.)] {
+            if p<FIRST+offset || start>=3 && frames[start-3][p-offset].amplitude>=frames[start+1][p-offset].amplitude*0.5 {continue;}
+            let locked = span.iter().filter(|f| {
+                let low = f[p-offset];
+                low.partials >= if offset==12 {3} else {4} && low.level > f[p].level * 2.
+                    && f[p].level > 0.
+                    && (f[p].hz / (multiple * low.hz) - 1.).abs() < 0.005
+            }).count();
+            if locked * 4 >= count * 3 {return;}
+        }
     }
     // 平滑窗被其他声部打断后，仍在衰减的尾音不应投影为新的音头。
     if start >= 6
@@ -391,27 +423,23 @@ fn emit(
     };
     let mut alternatives = Vec::new();
     for q in [p - 12, p + 12] {
-        if q < PITCHES && span.iter().filter(|f| f[q].level > t.level * 0.6).count() * 2 >= count {
+        // 立体声钢琴的泛音也可能偏向另一侧。声像分歧只提示复听，不据此新增音符。
+        if q < PITCHES && span.iter().filter(|f| f[q].level > t.level * 0.6
+            || (f[p].pan-f[q].pan).abs()>0.45 && f[q].level>t.level*0.25).count() * 2 >= count {
             alternatives.push(q as u32);
         }
     }
-    // 余响仍有基频时，以高次谐波持续衰减的位置作为可选的松键估计。
-    let release = if role == "lead" && span.len() >= 10 {
-        let energy = |frames: &[Frame]| {
-            frames.iter().map(|f| f[p].overtones).sum::<f32>() / frames.len() as f32
-        };
-        let body = energy(&span[2..span.len() * 2 / 3]);
-        let low = body * 0.48;
-        (span.len() * 2 / 3..span.len() - 1)
-            .find(|&i| {
-                energy(&span[i..]) < low
-                    && energy(&span[i..i + 2]) < low
-                    && energy(&span[i - 3..i]) >= low
-            })
-            .map(|i| (start + i) as f64 * PERIOD)
-    } else {
-        None
-    };
+    // 基频仍有余响、高次谐波相对基频突然衰减，才推测松键。整体自然衰减不截短音符。
+    let release = span.windows(11).enumerate().filter_map(|(i,w)| {
+        let energy=|a:&[Frame]| a.iter().fold((0.,0.),|(base,high),f|
+            (base+f[p].level,high+f[p].overtones));
+        let (a,b)=energy(&w[..4]);
+        let (c,d)=energy(&w[6..10]);
+        (a>t.level && c>a*0.25 && b>a*0.12 && d<b*0.35 && d*a<b*c*0.35)
+            .then_some((i+5,b-d))
+    }).max_by(|a,b|a.1.total_cmp(&b.1)).map(|(i,_)|(start+i) as f64 * PERIOD);
+    let pan = span.iter().map(|f| f[p].pan*f[p].level).sum::<f32>()
+        / span.iter().map(|f|f[p].level).sum::<f32>().max(1e-8);
     notes.push(DetectedNote {
         start_s: start as f64 * PERIOD,
         end_s: (end as f64 * PERIOD).min(duration),
@@ -422,7 +450,7 @@ fn emit(
         instrument: instrument.into(),
         alternatives,
         evidence: json!({"release_s":release,"frequency_hz":t.hz,"peak_dbfs":20.*t.level.log10(),
-            "partials":t.partials,"upper_salience":upper,"brightness":t.brightness,
+            "partials":t.partials,"upper_salience":upper,"brightness":t.brightness,"fundamental_pan":(pan*1000.).round()/1000.,
             "frames":count,"decay_db":decay_db,"harmonic_series":harmonic,"spread_cents":spread,
             "instrument_alternatives":others,"instrument_basis":basis,"instrument_risk":risk,
             "instrument_confidence":confidence*if risk.is_some(){0.3}else{0.65}}),
@@ -471,12 +499,13 @@ fn percussion(
         let high = floor(top / 2..top);
         let middle = floor(12..(top / 2).min(58));
         let low = (stereo_power(&buf, 1) + stereo_power(&buf, 2)).sqrt();
-        bands.push([low, middle, high]);
+        let pitched = (3..12).map(|k|stereo_power(&buf,k)).fold(0f32,f32::max).sqrt();
+        bands.push([low, middle, high, pitched]);
     }
     let first = notes.len();
     let mut next = [0; 3];
     let mut kicks = Vec::new();
-    for (i, &[low, middle, high]) in bands.iter().enumerate() {
+    for (i, &[low, middle, high, pitched]) in bands.iter().enumerate() {
         let after = &bands[i + 1..(i + 9).min(frames)];
         if after.len() < 2 {
             break;
@@ -505,10 +534,11 @@ fn percussion(
             let v = bands[i][band];
             let floor = baseline(band);
             let rising_hat = band == 2 && i > 0 && high > bands[i - 1][2] * 1.7;
+            let isolated_hat = rising_hat && high>floor*6. && high>middle*1.5;
             if i < next[band]
                 || v < 1e-5
                 || v < floor * if rising_hat { 1.4 } else { 1.9 }
-                || (band != 0 && v < min_noise)
+                || (band != 0 && v < min_noise && !isolated_hat)
                 || v < after[0][band]
                 || (i > 0 && v <= bands[i - 1][band])
                 || (i < 2 && v < after[1][band] * 2.)
@@ -523,6 +553,7 @@ fn percussion(
                         .any(|x| x[2] > (low * 0.0007).max(1e-5));
                     let release = if attack { 0.72 } else { 0.52 };
                     if after.len() < 5
+                        || low < pitched * 0.045
                         || low < middle * 12.
                         || low < high * 6.
                         || after[3..].iter().all(|x| x[0] > low * release)
@@ -920,9 +951,8 @@ pub(super) fn connect_voices(notes: &mut [DetectedNote]) {
     let upper = |n: &DetectedNote| n.evidence["upper_salience"].as_f64().unwrap_or_default();
     let duration = |n: &DetectedNote| (n.end_s - n.start_s).max(PERIOD);
     let position = |n: &DetectedNote| n.evidence["fundamental_pan"].as_f64();
-    // 分离后的高声部是旋律角色。交叉时，同一音源可能暂时成为伴奏。
-    let stereo_lines = notes.iter().any(|n| n.evidence["upper_line"] == true)
-        && [-1., 1.].into_iter().all(|side| {
+    // 交叉时同一音源可能暂时成为伴奏。两侧均有连续证据才让声像主导接线。
+    let stereo_lines = [-1., 1.].into_iter().all(|side| {
             notes.iter().filter_map(position).filter(|p| p * side > 0.15).take(2).count() == 2
         });
     let mut voices: Vec<Voice> = Vec::new();
@@ -1379,6 +1409,79 @@ mod tests {
             .collect();
         let notes = analyze(&samples, &[], 12000);
         assert_eq!(notes.iter().map(|n| n.pitch).collect::<Vec<_>>(), [59]);
+    }
+
+    #[test]
+    fn stereo_crossing_keeps_voices_and_octave_conflicts_need_review() {
+        let mut mid=vec![0.;12000];
+        let mut side=mid.clone();
+        for (beat,(left,right)) in [(65,74),(68,71),(71,68),(74,65)].into_iter().enumerate() {
+            for i in beat*3000..beat*3000+2440 {
+                let fade=(i%3000).min(2440-i%3000).min(125) as f32/125.;
+                let tone=|p| 0.25*fade*(frequency(p)*std::f32::consts::TAU*i as f32/12000.).sin();
+                mid[i]=tone(left)+tone(right);
+                side[i]=0.7*(tone(right)-tone(left));
+            }
+        }
+        let notes=analyze(&mid,&side,12000);
+        assert_eq!(notes.len(),8,"{notes:?}");
+        for (voice,line) in [(1,[65,68,71,74]),(2,[74,71,68,65])] {
+            let pitches:Vec<_>=notes.iter().filter(|n|n.evidence["voice"]==voice).map(|n|n.pitch).collect();
+            assert_eq!(pitches,line);
+        }
+        for p in [55,63] {
+            let mid=chord_audio(&[(p,0.4),(p+12,0.18)]);
+            let side=chord_audio(&[(p,-0.32),(p+12,0.144)]);
+            // 同声像单一倍频没有独立起音，不应补出八度。
+            assert_eq!(analyze(&mid,&[],12000).len(),1);
+            let stereo=analyze(&mid,&side,12000);
+            assert_eq!(stereo.len(),1);
+            assert_eq!(stereo[0].pitch,p as u32);
+            assert_eq!(stereo[0].review_reason(),Some("octave"));
+            assert!(stereo[0].alternatives.contains(&(p as u32+12)));
+        }
+    }
+
+    #[test]
+    fn weak_high_transients_above_sustained_bass() {
+        for gain in [0.,0.001,0.003,0.009] {
+            let mut mix=chord_audio(&[(40,0.6),(64,0.14)]);
+            let mut seed=413_u32;
+            for at in [2400,7200] {
+                let mut prev=0.;
+                for sample in &mut mix[at..at+120] {
+                    seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let noise=seed as i32 as f32/i32::MAX as f32;
+                    *sample+=gain*(noise-prev);
+                    prev=noise;
+                }
+            }
+            let hits:Vec<_>=analyze(&mix,&[],12000).into_iter().filter(|n|n.role=="drums")
+                .map(|n|(n.pitch,n.start_s)).collect();
+            if gain==0. {assert!(hits.is_empty());} else {assert_eq!(hits,[(42,0.2),(42,0.6)]);}
+        }
+    }
+
+    #[test]
+    fn key_release_tracks_harmonic_drop_not_volume() {
+        for damp in [true,false] {
+            let mut mix=chord_audio(&[(59,0.16),(67,0.16)]);
+            for (i,s) in mix.iter_mut().enumerate() {
+                let t=i as f32/12000.;
+                let tail=if damp && t>=0.34 {0.016} else {1.};
+                for p in [59,67] {
+                    let phase=frequency(p)*std::f32::consts::TAU*i as f32/12000.;
+                    *s+=tail*(0.07*(phase*3.).sin()+0.06*(phase*4.).sin()+0.04*(phase*5.).sin());
+                }
+                *s*=(-1.5*t).exp();
+            }
+            let notes=analyze(&mix,&[],12000);
+            assert_eq!(notes.iter().map(|n|n.pitch).collect::<Vec<_>>(),[59,67]);
+            for n in notes {
+                if damp {assert!((n.release().unwrap()-0.34).abs()<=PERIOD);}
+                else {assert!(n.release().is_none());}
+            }
+        }
     }
 
     #[test]

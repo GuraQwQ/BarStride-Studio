@@ -35,10 +35,10 @@ impl ReviewTarget {
 }
 
 pub(super) fn inspect(workbench: &Workbench) -> Result<(ReviewTarget, Value)> {
-    inspect_page(workbench, None)
+    inspect_page(workbench, None, true)
 }
 
-pub(super) fn inspect_page(workbench: &Workbench, page: Option<(u32,usize,usize)>) -> Result<(ReviewTarget, Value)> {
+pub(super) fn inspect_page(workbench: &Workbench, page: Option<(u32,usize,usize)>, summary: bool) -> Result<(ReviewTarget, Value)> {
     let target = ReviewTarget::current(workbench)?;
     let candidate = workbench.candidate.as_ref().ok_or("没有可复核的候选")?;
     // 在后续分组改音或删音之前，按真实分配顺序保存本组新增音符的标识。
@@ -85,8 +85,10 @@ pub(super) fn inspect_page(workbench: &Workbench, page: Option<(u32,usize,usize)
         let edit_count = group.edits.iter().filter(|edit| edit.before.is_some() && !edit.deleted).count();
         let mixes = group.mixes();
         let mut details = group.details();
-        if group.calibration_windows.is_empty() {
+        if summary && group.calibration_windows.is_empty() && details.len() > 8 {
+            let omitted = details.len() - 8;
             details.truncate(8);
+            details.push(format!("另有 {omitted} 项，完整明细见候选检查"));
         }
         let mut row = json!({
             "id":group.id, "title":group.title, "impact":group.impact(project, status.as_ref().ok().copied().flatten().filter(|_| preview.is_ok())), "enabled":group.enabled, "fresh":status.is_ok(),

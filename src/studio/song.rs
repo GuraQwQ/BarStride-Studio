@@ -18,7 +18,7 @@ pub use super::time_map::TIMELINE_END;
 pub const PARAMETER_SCALE: u32 = 1_000_000;
 // 乐谱内容版本参与既有协作、候选和素材证据。磁盘封装升级不应使同一首作品失效。
 const SCHEMA: u32 = 11;
-const FILE_SCHEMA:u32=13;
+const FILE_SCHEMA:u32=14;
 
 #[repr(C)]
 #[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +184,13 @@ pub enum BuiltinEffect {
     Limiter = 8,
     Saturation = 9,
     DynamicEq = 10,
+    MultibandCompressor = 11,
+    DeEsser = 12,
+    TransientShaper = 13,
+    Convolution = 14,
+    StereoImager = 15,
+    PhaseAlign = 16,
+    Mastering = 17,
 }
 
 impl BuiltinEffect {
@@ -199,6 +206,13 @@ impl BuiltinEffect {
             Self::Limiter => "限制器",
             Self::Saturation => "饱和",
             Self::DynamicEq => "动态均衡",
+            Self::MultibandCompressor => "多段压缩",
+            Self::DeEsser => "去齿音",
+            Self::TransientShaper => "瞬态塑形",
+            Self::Convolution => "卷积混响",
+            Self::StereoImager => "立体声与 M/S",
+            Self::PhaseAlign => "相位对齐",
+            Self::Mastering => "母带处理",
         }
     }
 }
@@ -234,6 +248,11 @@ fn supports_effect_parameter(effects: &[TrackEffect], effect_id: Option<u32>, in
                 BuiltinEffect::Chorus => 4,
                 BuiltinEffect::Limiter | BuiltinEffect::Saturation => 2,
                 BuiltinEffect::DynamicEq => 8,
+                BuiltinEffect::MultibandCompressor => 12,
+                BuiltinEffect::DeEsser => 6,
+                BuiltinEffect::TransientShaper | BuiltinEffect::Convolution | BuiltinEffect::PhaseAlign => 4,
+                BuiltinEffect::StereoImager => 5,
+                BuiltinEffect::Mastering => 7,
             },
         }
     })
@@ -870,6 +889,8 @@ pub struct Pattern {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_grid: Option<super::agent_tools::sequencer::GridBinding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub midi_chain: Vec<super::midi_chain::Stage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub midi_controls: Vec<MidiControlEvent>,
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
     pub expression:BTreeMap<u32,super::mpe::Expression>,
@@ -935,6 +956,8 @@ pub struct Song {
     schema: u32,
     #[serde(default, skip_serializing_if="super::arrangement_edit::Layout::is_empty")]
     pub(super) layout: super::arrangement_edit::Layout,
+    #[serde(default, skip_serializing_if="Vec::is_empty")]
+    pub(super) fader_links: Vec<Vec<u32>>,
     #[serde(default)]
     pub(super) assets: Vec<super::project_assets::AssetRef>,
     pub revision: u32,
@@ -1383,6 +1406,7 @@ impl Song {
         Self {
             schema: SCHEMA,
             layout: Default::default(),
+            fader_links: Vec::new(),
             assets: Vec::new(),
             revision: 0,
             next_id: 1,
@@ -1723,7 +1747,7 @@ impl Song {
         })
     }
 
-    fn audio_clip_mut(&mut self, id: u32) -> Option<&mut AudioClip> {
+    pub(super) fn audio_clip_mut(&mut self, id: u32) -> Option<&mut AudioClip> {
         self.tracks
             .iter_mut()
             .flat_map(|track| &mut track.audio_clips)
@@ -1947,7 +1971,7 @@ impl Song {
         let mut seen = std::collections::HashSet::new();
         controls.retain(|e| e.controller.ordered() || seen.insert((e.tick, e.controller)));
         controls.reverse();
-        self.patterns.push(Arc::new(Pattern { id: pattern, length, notes, step_grid: None, midi_controls: controls, expression:Default::default() }));
+        self.patterns.push(Arc::new(Pattern { id: pattern, length, notes, step_grid: None, midi_chain:vec![], midi_controls: controls, expression:Default::default() }));
         self.track_mut(track)?.clips.push(Clip { id: clip, start, pattern });
         Ok(clip)
     }
@@ -2197,6 +2221,10 @@ impl Song {
                     .ok_or("未找到目标轨道")?;
                 let removed = self.tracks.remove(index);
                 self.layout.remove_track(track);
+                self.fader_links.retain_mut(|ids| {
+                    ids.retain(|&id| id != track);
+                    ids.len() >= 2
+                });
                 for clip in removed.audio_clips {
                     self.layout.remove_clip(clip.id);
                     self.agent_locked_clips.remove(&clip.id);
@@ -2253,6 +2281,7 @@ impl Song {
                     length,
                     notes: Vec::new(),
                     step_grid: None,
+                    midi_chain: Vec::new(),
                     midi_controls: Vec::new(),
                     expression: Default::default(),
                 }));
@@ -3006,6 +3035,11 @@ impl Song {
                 super::music::parse_progression(chords)?;
             }
         }
+        if let std::borrow::Cow::Owned(rendered) = super::midi_chain::project(self)? {
+            for track in &rendered.tracks {
+                if super::mpe::enabled(&rendered, track) { super::mpe::messages(&rendered, track, false)?; }
+            }
+        }
         Ok(())
     }
 }
@@ -3020,7 +3054,7 @@ impl TimingChange {
 
 pub(super) fn migrate_song(data: &mut serde_json::Value) -> Result<()> {
     migrate_snapshot_fields(data)?;
-    if matches!(data["schema"].as_u64(), Some(8..=10 | 12)) || data["schema"]==FILE_SCHEMA {
+    if matches!(data["schema"].as_u64(), Some(8..=10 | 12 | 13)) || data["schema"]==FILE_SCHEMA {
         // 新字段默认空，不根据旧轨名推断录音归属。
         data["schema"] = serde_json::json!(SCHEMA);
     }

@@ -4,6 +4,7 @@
   import { beatPosition, millisecondsAt, tickAtMilliseconds, type AudioWaveform, type NoteCorrection, type Snapshot, type Clip, type StudioAction, type Timeline } from '../studio';
   import { untrack } from 'svelte';
   import ClipWaveform from './ClipWaveform.svelte';
+  import AudioRepair from './AudioRepair.svelte';
   import VoiceEditor from './VoiceEditor.svelte';
 
   let { picked, clip, analysis, revision, reviewing, timeline, tick, busy, fadeInMs = $bindable(), fadeOutMs = $bindable(), onAct }: {
@@ -36,6 +37,7 @@
   const roles = {lead:'主奏',accompaniment:'伴奏声部',bass:'低音声部',drums:'鼓组'};
   let parts = $state<string[]>(Object.keys(roles));
   let expression = $state(false);
+  let pedal = $state(false);
   let selectedSegment = $state<Segment>();
   function chooseSegment(row:Segment) {
     const local = (s:number) => Math.round(tickAtMilliseconds(origin+1000*s,timeline))-clip.start;
@@ -49,7 +51,10 @@
     void onAct({kind:'propose_batch',expected_revision:revision,expected_candidate:null,groups:[{
       tool:'propose_reconstruction',args:{clip:clip.id,expected_source:sourceKey,
         region_frames:selectedSegment?.region_frames ?? [frame(start),frame(end)],
-        parts:parts.map(role=>({role,performance:expression && role!=='drums'?{dynamics:true}:undefined}))}
+        parts:parts.map(role=>{
+          const sustain=pedal && (role==='lead'||role==='accompaniment');
+          return {role,performance:role!=='drums' && (expression||sustain)?{dynamics:expression,pedal:sustain}:undefined};
+        })}
     }]});
   }
   type Risk = NonNullable<NonNullable<Snapshot['longAnalysis']>['risks']>[number];
@@ -57,6 +62,7 @@
   let chosen = $state<Risk>();
   let drums = $state(false);
   let pitch = $state(60);
+  let velocity = $state(90);
   let from = $state(0);
   let to = $state(0.25);
   const sourceKey = $derived(analysis?.clip === clip.id && analysis.state === 'ready' ? analysis.source_id : undefined);
@@ -66,6 +72,7 @@
     chosen = undefined;
     drums = false;
     pitch = 60;
+    velocity = 90;
     from = 0;
     to = untrack(() => Math.min(0.25, audio.sourceLength / audio.sampleRate));
     corrections = [];
@@ -74,6 +81,7 @@
     if (!corrections.length) drums = r.drums;
     chosen = r;
     pitch = r.pitch;
+    velocity = r.velocity;
     from = r.start_s;
     to = Math.min(r.end_s, frame(end) / audio.sampleRate);
     void onAct({kind:'preview_take',clip:clip.id,source_id:sourceKey,
@@ -87,7 +95,7 @@
   }
   function queue(remove: boolean) {
     const index = chosen?.index;
-    const next = remove ? {index,delete:true,start_s:chosen?.start_s} : {index,pitch,start_s:from,end_s:to};
+    const next = remove ? {index,delete:true,start_s:chosen?.start_s} : {index,pitch,velocity,start_s:from,end_s:to};
     corrections = [...corrections.filter(c => index == null || c.index !== index),next];
     addNote();
   }
@@ -102,7 +110,7 @@
     if (offset == null || analysis?.clip !== clip.id || !analysis.source_id) return;
     void onAct({kind:'page_long_risks', clip:clip.id, source_id:analysis.source_id, offset});
   }
-  const reasons = {voice:'声部歧义', drum_overlap:'鼓声重叠', confidence:'低置信度'};
+  const reasons = {voice:'声部歧义', drum_overlap:'鼓声重叠', confidence:'低置信度', octave:'八度待核对', release:'松键待核对'};
   let markAttacks = $state(true);
   let pitchOpen = $state(false);
   const audio = $derived(clip.audio!);
@@ -128,6 +136,7 @@
   const selectedInRange = $derived(!chosen || (chosen.drums===drums && inside(chosen.start_s)));
   const outside = $derived(corrections.some(c => !inside(c.start_s!) || (c.end_s!=null && Math.round(c.end_s*audio.sampleRate)>frame(end))));
   const valid = $derived(selectedInRange && Number.isInteger(pitch) && pitch>=0 && pitch<=127 && inside(from)
+    && Number.isInteger(velocity) && velocity>=1 && velocity<=127
     && to>from && Math.round(to*audio.sampleRate)<=frame(end));
   function reset() {
     selectedSegment = undefined;
@@ -214,6 +223,10 @@
   <button disabled={busy || dirty || !Number.isFinite(gain)} onclick={() => onAct({kind:'arrange',edit:{op:'region_gain',clip:clip.id,start,end,gain_db:gain}})}>应用增益</button>
   <button disabled={busy || dirty} onclick={() => onAct({kind:'arrange',edit:{op:'region_gain', clip:clip.id,start,end,gain_db:-100}})}>选区静音</button>
   <button disabled={busy || dirty || Math.max(3,audio.fadeInMs)+Math.max(3,audio.fadeOutMs)>duration} onclick={()=>onAct({kind:'set_audio_clip_fades',clip:clip.id,fade_in_ms:Math.max(3,audio.fadeInMs),fade_out_ms:Math.max(3,audio.fadeOutMs)})}>边缘去爆音</button>
+  {#key key}
+    <AudioRepair clip={clip.id} {audio} {revision} busy={busy || dirty} {onAct}
+      first={raw ? frame(start) : 0} last={raw ? frame(end) : audio.sourceLength}/>
+  {/key}
   <button disabled={busy || dirty || !attacks.length} onclick={() => {
     const offsets = attacks.map(x => Math.round(x * clip.length / 100)).filter(x => x > 0 && x < clip.length);
     const cut = offsets.reduce((a,b) => Math.abs(b-cursor)<Math.abs(a-cursor) ? b : a, offsets[0]);
@@ -289,6 +302,7 @@
               <label><input type="checkbox" value={role} bind:group={parts} />{name}</label>
             {/each}
             <label><input type="checkbox" bind:checked={expression}/>推测表情</label>
+              <label><input type="checkbox" bind:checked={pedal} disabled={!parts.includes('lead') && !parts.includes('accompaniment')}/>钢琴踏板</label>
             <button disabled={busy || reviewing || !parts.length || !!corrections.length || frame(end)<=frame(start)} onclick={reconstruct}>{changed?'复刻选区多轨':'复刻整曲多轨'}</button>
             {#if corrections.length}<span>请先处理单轨修正</span>{/if}
           </div>
@@ -310,8 +324,20 @@
             <button disabled={busy} onclick={addNote}>在播放头处补音</button>
             {#if chosen}<span>#{chosen.index}</span>{/if}
             <label>MIDI <input type="number" min="0" max="127" bind:value={pitch} /></label>
+            <label>力度<input type="number" min="1" max="127" bind:value={velocity} /></label>
+            {#if chosen && !chosen.drums}
+              {#each chosen.alternatives.filter(p=>Math.abs(chosen!.pitch-p)===12) as alternative}
+                <button disabled={busy || pitch===alternative} onclick={()=>pitch=alternative}>
+                  {alternative<chosen.pitch?'低八度':'高八度'} · {alternative}
+                </button>
+              {/each}
+            {/if}
             <label>起点（秒）<input type="number" step="0.01" min="0" bind:value={from} /></label>
             <label>终点（秒）<input type="number" step="0.01" min="0" bind:value={to} /></label>
+            {#if chosen?.release_s!=null && chosen.release_s>from && chosen.release_s<=frame(end)/audio.sampleRate}
+              {@const release=chosen.release_s}
+              <button disabled={busy || to===release} onclick={()=>to=release}>采用松键时间 · {release.toFixed(3)} s</button>
+            {/if}
             <button disabled={busy || !valid || corrections.length>=128} onclick={()=>queue(false)}>{chosen?'记录改音':'记录补音'}</button>
             {#if chosen}<button disabled={busy || !selectedInRange || corrections.length>=128} onclick={()=>queue(true)}>记录删音</button>{/if}
           </div>

@@ -57,6 +57,7 @@ enum Operation {
         repeat: Option<u16>,
         interval: Option<u32>,
         length: Option<u32>,
+        warp: Option<Vec<(u64, u32)>>,
         semitones: Option<i32>,
         tuning: Option<super::song::AudioTuning>,
         gain_db: Option<f64>,
@@ -397,6 +398,7 @@ impl AudioPlan {
                         repeat,
                         interval,
                         length,
+                        warp,
                         semitones,
                         tuning,
                         gain_db,
@@ -406,6 +408,12 @@ impl AudioPlan {
                         sha256,
                     } => {
                         let (owner, src) = source(*clip)?;
+                        if let Some(markers) = warp {
+                            ensure((1..=128).contains(&markers.len()) && length.is_some()
+                                && cuts.is_none() && slices.is_none() && steps.is_none()
+                                && repeat.is_none() && interval.is_none() && src.loop_ticks.is_none(),
+                                "带锚点的放置须指定时长及 1–128 个锚点，不可同时切片、重复或循环")?;
+                        }
                         ensure(label.as_deref().is_none_or(super::audio_index::valid_label), "字词标注限 1–48 个字符")?;
                         if let Some(expected) = sha256 {
                             ensure(
@@ -500,6 +508,7 @@ impl AudioPlan {
                                 c.semitones = p;
                             }
                             if let Some(value) = tuning { c.tuning = value.clone(); }
+                            if let Some(markers) = warp { c.warp.clone_from(markers); }
                             if step.is_some_and(|v|v.reverse) { c.tuning.reverse = !c.tuning.reverse; }
                             c.tuning.validate(c.semitones, c.source_frames)?;
                             if let Some(db) = gain_db {

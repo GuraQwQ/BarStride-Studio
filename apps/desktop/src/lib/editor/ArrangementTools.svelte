@@ -16,6 +16,30 @@
   let transferPanel:HTMLDetailsElement;
   let transferText:HTMLTextAreaElement;
   let tracks=$state<number[]>([]);
+  const linkedTracks=$derived.by(()=>{
+    if (!listing || !tracks.length) return tracks;
+    const owners=new Map(project.tracks.flatMap(t=>t.clips.map(c=>[c.id,t.id] as const)));
+    const groups=new Map<string|number,Set<number>>();
+    function add(group:string|number, track?:number) {
+      if (track==null) return;
+      if (!groups.has(group)) groups.set(group,new Set());
+      groups.get(group)!.add(track);
+    }
+    for (const layer of project.layout.takes) add(layer.batch,owners.get(layer.clip));
+    for (const comp of project.layout.comps) {
+      add(comp.group,comp.track);
+      for (const part of comp.segments) add(comp.group,owners.get(part.clip));
+    }
+    const ids=new Set(tracks);
+    let count;
+    do {
+      count=ids.size;
+      for (const group of groups.values()) {
+        if ([...group].some(id=>ids.has(id))) for (const id of group) ids.add(id);
+      }
+    } while (count!==ids.size);
+    return [...ids];
+  });
   let clips=$state<number[]>([]);
   let regionDb=$state(0);
   let transfer=$state('');
@@ -95,10 +119,13 @@
       </select>
       <label>起点 tick <input min="0" type="number" bind:value={startTick}/></label>
       <label>终点 tick <input min={startTick+1} type="number" bind:value={endTick}/></label>
+      {#if linkedTracks.length>tracks.length}
+        <button type="button" onclick={()=>tracks=linkedTracks}>补选联动录音及合成轨（+{linkedTracks.length-tracks.length}）</button>
+      {/if}
       <button disabled={!tracks.length || !Number.isInteger(startTick)||!Number.isInteger(endTick)||startTick<0||endTick<=startTick}
         onclick={()=>apply({op:'range',mode:rangeMode,tracks,start:startTick,end:endTick})}>应用到勾选轨</button>
     </div>
-    <small>默认使用循环范围。仅处理勾选的轨道，终点不含在内。选遍请同时勾选所有录音来源及合成轨。</small>
+    <small>默认使用循环范围，终点不含在内。跨变速点移动时，原始录音按实际时长平移，MIDI 按节拍移动。</small>
     {#if listing}
     <div class="choices">
       {#each project.tracks as t (t.id)}

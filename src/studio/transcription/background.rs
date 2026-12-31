@@ -24,6 +24,9 @@ const PAGE_SIZE: usize = 64;
 struct Risk {
     index: usize,
     pitch: u32,
+    velocity: u32,
+    release_s: Option<f64>,
+    alternatives: Vec<u32>,
     drums: bool,
     start_s: f64,
     end_s: f64,
@@ -165,18 +168,13 @@ impl AnalysisJob {
                 progress.check()?;
                 let mut risks = Vec::new();
                 for (index, n) in result.notes.iter().enumerate() {
-                    let reason = if n.evidence["alternative_voice"].is_number() {
-                        "voice"
-                    } else if n.evidence["drum_overlap"] == true {
-                        "drum_overlap"
-                    } else if n.confidence < 0.6 {
-                        "confidence"
-                    } else {
-                        continue;
-                    };
+                    let Some(reason) = n.review_reason() else { continue; };
                     risks.push(Risk {
                         index,
                         pitch: n.pitch,
+                        velocity: n.velocity,
+                        release_s: n.release(),
+                        alternatives: n.alternatives.clone(),
                         drums: n.role == "drums",
                         start_s: n.start_s,
                         end_s: n.end_s,

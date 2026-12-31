@@ -127,7 +127,7 @@ struct Input<'a> {
     core: std::ops::Range<usize>,
     id: String,
 }
-const ALGORITHM: &str = "polyphonic-v10";
+const ALGORITHM: &str = "polyphonic-v12";
 pub(crate) fn tone_source(
     wb: &Workbench,
     clip: u32,
@@ -1275,6 +1275,9 @@ impl Proposal {
                     continue;
                 }
                 let n = keep.entry(id).or_insert_with(|| found[id].clone());
+                if c.pitch.is_some() || c.start_s.is_some() || c.end_s.is_some() {
+                    n.evidence["release_s"]=Value::Null;
+                }
                 n.pitch = c.pitch.unwrap_or(n.pitch);
                 n.start_s = c.start_s.unwrap_or(n.start_s);
                 n.end_s = c.end_s.unwrap_or(n.end_s);
@@ -1302,6 +1305,7 @@ impl Proposal {
             "当前声部没有符合条件的音符，请调整窗口或置信度",
         )?;
         let mut notes = Vec::new();
+        let use_release = self.performance.as_ref().is_some_and(|p|p.pedal && p.gate_percent.unwrap_or(100)==100);
         for n in keep.values() {
             ensure(
                 n.start_s >= 0. && (from..to).contains(&frame(n.start_s))
@@ -1312,7 +1316,8 @@ impl Proposal {
                 "音符时间、音高或力度超出窗口",
             )?;
             let onset = timing.tick_at_seconds(start + n.start_s.max(begin));
-            let end = timing.tick_at_seconds(start + n.end_s.min(finish)).min(span.end);
+            let key_end = if use_release { n.release().unwrap_or(n.end_s) } else { n.end_s };
+            let end = timing.tick_at_seconds(start + key_end.min(finish)).min(span.end);
             ensure(end > onset, "请保留至少一个 tick 的时长")?;
             notes.push(Note {
                 id: 0,
