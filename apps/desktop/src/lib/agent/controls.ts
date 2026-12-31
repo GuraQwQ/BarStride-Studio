@@ -116,7 +116,18 @@ export type AgentSettingsState = {
 
 export const assistLabels = { auto: '自动', off: '关闭', light: '轻度', standard: '标准', enhanced: '增强' };
 export type PerceptionAssist = keyof typeof assistLabels;
+type TuningPass = Record<'solo' | 'mix', { true_peak_dbtp: number; clipped_samples: number } | null>;
+
 export type PerceptionTask = {
+  tuning_review?: {
+    request: { clip: number; at_s: number; reason: string };
+    window: { first_bar: number; last_bar: number };
+    first: TuningPass;
+    revision: TuningPass;
+    selected: 'first' | 'revision';
+    reason: string;
+    vote?: { reason: string } | null;
+  };
   requested: PerceptionAssist;
   effective?: Exclude<PerceptionAssist, 'auto'> | null;
   model?: string | null;

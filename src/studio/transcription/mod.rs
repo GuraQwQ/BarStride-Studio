@@ -958,9 +958,13 @@ pub(crate) fn check_source(wb: &Workbench, group: &CandidateGroup) -> Result<()>
         };
         if matches!(e.algorithm.as_str(), LONG | PIANO_LONG) {
             let current = wb.project.audio_clip(clip.id).ok_or("转录来源已移除")?.1;
+            // 已保存候选沿用自己的音符与踏板。复核源音频时只比较素材身份。
+            let source = if e.algorithm == PIANO_LONG {
+                e.source_id.strip_suffix(PIANO_ANALYSIS).unwrap_or(&e.source_id)
+            } else { &e.source_id };
             return ensure(
                 window.run_blocks(&wb.path, current, None, None,
-                    (e.algorithm == PIANO_LONG).then_some(&wb.engine.factory_folder))?.id == e.source_id,
+                    (e.algorithm == PIANO_LONG).then_some(&wb.engine.factory_folder))?.id == source,
                 "长曲源音频已变化，请重新分析",
             );
         }
@@ -1400,6 +1404,7 @@ impl Proposal {
 // 长曲复用短窗检测。签名只看算法、原始帧和 PCM，翻页、筛选、人工修正均不污染检测缓存。
 const LONG: &str = "long-v1";
 const PIANO_LONG: &str = "piano-crnn-v6";
+const PIANO_ANALYSIS: &str = ":chord-damping-v1";
 
 fn is_long(backend: Option<&str>) -> bool {
     matches!(backend, Some("dsp_long" | "piano_long"))
@@ -1480,6 +1485,9 @@ impl Window {
                     let key = super::project_assets::hex(&identity.finalize());
                     hash.update(key.as_bytes());
                     if let Some(limit) = budget {
+                        let key = if piano {
+                            super::project_assets::hex(&Sha256::digest(format!("{key}{PIANO_ANALYSIS}")))
+                        } else { key };
                         let path = cache.join(format!("{key}.notes"));
                         let checksum = |body: &[u8]| {
                             Sha256::new()
@@ -1566,7 +1574,11 @@ impl Window {
         }
         ensure(start >= clip.frames, "转录未读到完整素材")?;
         run.id = super::project_assets::hex(&hash.finalize());
-        if piano { run.id.insert_str(0, "piano-"); }
+        if piano {
+            run.id.insert_str(0, "piano-");
+            // 检测序号依赖分析版本。旧回执不能用于当前的按序号纠错。
+            if budget.is_some() { run.id.push_str(PIANO_ANALYSIS); }
+        }
         run.notes
             .sort_by(|a, b| a.start_s.total_cmp(&b.start_s).then(a.pitch.cmp(&b.pitch)));
         if piano { piano::release(&mut run.notes); }

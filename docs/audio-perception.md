@@ -24,6 +24,12 @@ With assistance active, an ordinary pitch or stretch proposal can trigger a shor
 
 With permission and audio input support, the Agent defaults to listening to the tuned track. If other tracks feed the mix during those bars, it checks the same passage with the backing as well. Turning off model listening keeps local waveform and level analysis active. Switching assistance to Off disables the automatic check. Compare the same bars in the full mix and listen for changes in consonants, breath and vowel transitions. A mono attachment cannot establish stereo width. Only delivered excerpts of the committed master are eligible for listening memory. Anonymous comparisons stay separate.
 
+### Compare a tuning revision
+
+For short phrases, the check includes the beginning and end of the clip when both fit. Audition copies aim for −23 LUFS, capped at 6 dB of boost and −1 dBTP. The measurement retains the original level. A missing loudness reading or a difference greater than 0.5 LU prevents an automatic recommendation based on preference.
+
+The built-in Agent can make one local change to a draft when the task permits it. With local analysis alone, it can reduce gain for measured clipping or soften a large step at a clip edge. A change to a consonant or formant requires a delivered solo. Raising a masked vocal requires a delivered solo and mix. The Agent checks the same bars again. The first draft stays selected if the follow-up is missing, peak risk increases, or there is no evidence of improvement. Both drafts remain available for review. Choosing a draft does not commit it.
+
 ## Compare models
 
 In Agent settings, save a connection with audio input enabled and at least two compatible models. The comparison runs the first four eligible models at most. The CLI also accepts an explicit `models` list of two to four distinct IDs in the `test_audio` request. Both rounds use a shared synthetic melody within the round, with the model order reversed for round two. A model can make up to four billable requests. Each trial checks a silent control request without an attachment before asking for the pitch order with the audio attached.

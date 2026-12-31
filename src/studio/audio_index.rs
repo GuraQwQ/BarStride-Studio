@@ -102,6 +102,79 @@ pub(super) fn valid_label(label: &str) -> bool {
     !label.trim().is_empty() && label.chars().count() <= 48 && !label.chars().any(char::is_control)
 }
 
+fn has_vowel(points:&[(u64,f64)], hop:u64) -> bool {
+    points.windows(3).any(|w|w.windows(2).all(|p|
+        p[1].0-p[0].0<=hop*3/2 && (p[1].1-p[0].1).abs()<=1.5))
+}
+
+// 只从连续发声中找元音，孤立的倍频误判用两侧相近的基频修正。
+fn stable_vowel(points: &mut Vec<(u64,f64)>, hop:u64) {
+    for i in 1..points.len().saturating_sub(1) {
+        let ((left,a),(right,b))=(points[i-1],points[i+1]);
+        let p=&mut points[i].1;
+        if right-left<=hop*5/2 && (a-b).abs()<0.8 && (*p-a).abs()>1.5 && (*p-b).abs()>1.5 {
+            *p=(a+b)/2.;
+        }
+    }
+    let mut stable=vec![false;points.len()];
+    for (i,w) in points.windows(3).enumerate() {
+        if has_vowel(w,hop) {
+            stable[i..i+3].fill(true);
+        }
+    }
+    let mut keep=stable.into_iter();
+    points.retain(|_|keep.next().unwrap());
+}
+
+// 转音预检和曲线生成按同一方向取整，避免锚点之间的临界帧被分给不同音符。
+fn phrase_tick(slice:&super::song::AudioClip, frame:u64) -> u32 {
+    let j=slice.warp.partition_point(|&(f,_)|f<=frame);
+    let (first,at)=if j==0 {(slice.offset,0)} else {slice.warp[j-1]};
+    let (end,next)=slice.warp.get(j).copied().unwrap_or((slice.offset+slice.frames,slice.stretch_ticks.unwrap()));
+    at+((frame-first)*u64::from(next-at)/(end-first)) as u32
+}
+
+// 尽量按原速保留辅音和收尾。短字或跨变速点时逐步退回等比例，始终经过引擎逐段校验。
+fn preserve_edges(slice:&mut super::song::AudioClip, timing:&super::song::TimeMap,
+    vowel:u64, tail:u64, hop:u64, points:&[(u64,f64)], turns:&[(u32,f64)]) {
+    let lo=slice.offset;
+    let hi=lo+slice.frames;
+    let length=slice.stretch_ticks.unwrap();
+    let start=timing.seconds(slice.start);
+    let end=timing.seconds(slice.start+length);
+    let rate=f64::from(slice.sample_rate);
+    let head_s=(vowel-lo) as f64/rate;
+    let tail_s=(hi-tail) as f64/rate;
+    if ((end-start)*rate-slice.frames as f64).abs()<hop as f64/2.
+        && !timing.points.iter().any(|p|p.tick>slice.start && p.tick<slice.start+length) {return;}
+    for amount in [1.,0.75,0.5,0.25] {
+        for (frame,seconds,frames) in [(vowel,start+head_s,vowel-lo),(tail,end-tail_s,hi-tail)] {
+            if frames<2*hop {continue;}
+            let linear=(frame-lo) as f64/slice.frames as f64*f64::from(length);
+            let natural=f64::from(timing.tick_at_seconds(seconds))-f64::from(slice.start);
+            let at=(linear+amount*(natural-linear)).round() as u32;
+            slice.warp.push((frame,at));
+        }
+        if slice.warp.is_empty() {return;}
+        if super::engine::Engine::validate_stretch(slice,timing).is_ok() {
+            // 不允许自动锚点挤掉拖腔的任一目标音。
+            let mut rest=points;
+            if turns.iter().all(|&(at,_)|{
+                let count=rest.partition_point(|&(f,_)|phrase_tick(slice,f)<at);
+                let (part,tail)=rest.split_at(count);
+                rest=tail;
+                has_vowel(part,hop)
+            }) && has_vowel(rest,hop) {return;}
+        }
+        slice.warp.clear();
+    }
+}
+
+fn ease(t:f64) -> f64 {
+    let t=t.clamp(0.,1.);
+    t*t*(3.-2.*t)
+}
+
 fn phrase_plan(notes: &[PhraseNote], mono: &[f32], guide: &Value, clip: u32, sha: &str,
     timing: &super::song::TimeMap, fit:bool) -> Result<Value> {
     let from = guide["from"].as_u64().unwrap();
@@ -123,9 +196,11 @@ fn phrase_plan(notes: &[PhraseNote], mono: &[f32], guide: &Value, clip: u32, sha
     // 先压低静音的时间权重，再在相邻音节的候选边界上找累计代价最小的路径。
     let mut mass = vec![0.0_f64];
     let mut voiced = vec![0_u32; energy.len()+1];
+    let mut pitches=vec![None;energy.len()];
     for p in contour {
         if p[1].is_number() && p[2].as_f64().unwrap_or(0.) >= 0.78 {
             let bin = ((p[0].as_u64().unwrap()-from)/hop) as usize;
+            pitches[bin]=p[1].as_f64();
             voiced[bin+1]+=1;
         }
     }
@@ -147,22 +222,35 @@ fn phrase_plan(notes: &[PhraseNote], mono: &[f32], guide: &Value, clip: u32, sha
         let units = (mass[bin(end)]-base)/(right-left) as f64;
         let mut next = Vec::new();
         let prior=layers.last().unwrap();
-        let first = if i==right {end} else {prior[0].0+minimum};
-        let last = end-minimum*(right-i) as u64;
+        let mut first = if i==right {end} else {prior[0].0+minimum};
+        let mut last = end-minimum*(right-i) as u64;
+        // 左字须包含自己的元音，右字可从元音开始，包括恰好夹在网格之间的人工位置。
+        if let Some(f)=notes[i-1].vowel_frame {first=first.max(f.saturating_add(1));}
+        if let Some(f)=notes.get(i).and_then(|n|n.vowel_frame) {last=last.min(f);}
+        ensure(first<=last,"字界须容纳手动元音起点，请核对字界和元音")?;
+        let off_grid=(last>first && (last-from)%hop!=0).then_some(last);
         // 保留最早可行点，避免剪枝丢掉刚好满足最小间隔的路径。
-        for edge in std::iter::once(first).chain((bin(first)+1..=bin(last)).map(|j|from+j as u64*hop)) {
+        for edge in std::iter::once(first).chain((bin(first)+1..=bin(last)).map(|j|from+j as u64*hop)).chain(off_grid) {
             let j=bin(edge);
             let dist = (mass[j]-base)/units - (i-left) as f64;
             if edge!=first && dist.abs()>1.6 { continue; }
             let boundary=if i==right {0.} else {
                 let level = energy[j-1].min(energy[j])/peak;
-                0.28*dist*dist + 1.7*f64::from(level) + if voiced[j+1]>voiced[j-1] {0.4} else {0.}
+                // 优先保留深静音谷，强连读时寻找基频转折。长清辅音尽量留给下一字。
+                let cut=match (pitches[j-1],pitches[j]) {
+                    (Some(a),Some(b))=>0.88-0.55*(a-b).abs().min(1.5),
+                    (None,None) if voiced[j]==voiced[j.saturating_sub(10)]=>0.35,
+                    (None,None) if voiced[j]==voiced[j.saturating_sub(4)]=>0.25,
+                    (None,None)=>0.,
+                    _=>0.88,
+                };
+                0.12*dist*dist + 1.2*f64::from(level) + 1.6*f64::from((20.*level).min(1.)) + cut
             };
             let best=prior.iter().enumerate().take_while(|(_,p)|p.0+minimum<=edge).map(|(idx,&(prev,cost,_))|{
                 let k=bin(prev);
                 let weight = (mass[j]-mass[k])/units;
                 let deficit=if notes[i-1].pitch.is_some(){3u32.saturating_sub(voiced[j]-voiced[k])}else{0};
-                (cost+boundary+0.6*(weight-1.).powi(2)+2.*f64::from(deficit),idx)
+                (cost+boundary+0.24*(weight-1.).powi(2)+2.*f64::from(deficit),idx)
             }).min_by(|a,b|a.0.total_cmp(&b.0));
             if let Some((cost,parent))=best {next.push((edge,cost,parent));}
         }
@@ -182,7 +270,8 @@ fn phrase_plan(notes: &[PhraseNote], mono: &[f32], guide: &Value, clip: u32, sha
         }
         pick=parent;
     }
-    let mut operations = Vec::new();
+    let mut operations:Vec<Value> = Vec::new();
+    let mut previous=None;
     let mut syllables = Vec::new();
     for (i,n) in notes.iter().enumerate() {
         let (mut lo,mut hi)=(edges[i],edges[i+1]);
@@ -196,7 +285,8 @@ fn phrase_plan(notes: &[PhraseNote], mono: &[f32], guide: &Value, clip: u32, sha
         let slide_ms=n.slide_ms.unwrap_or(100.);
         let depth=n.vibrato_cents.unwrap_or_default();
         let hz=n.vibrato_hz.unwrap_or(5.);
-        let protect=n.protect_breath.unwrap_or(false);
+        let automatic=n.from_frame.is_none() && n.vowel_frame.is_none() && n.consonant_ms.is_none();
+        let protect=n.protect_breath.unwrap_or(automatic);
         ensure((-1200..=1200).contains(&slide) && (1.0..=2000.).contains(&slide_ms)
             && (0.0..=200.).contains(&depth) && (1.0..=12.).contains(&hz),
             "滑入限 ±1200 音分、1–2000 ms，颤音限 0–200 音分、1–12 Hz")?;
@@ -219,17 +309,37 @@ fn phrase_plan(notes: &[PhraseNote], mono: &[f32], guide: &Value, clip: u32, sha
         ensure((lo..hi).contains(&vowel),"元音起点须在当前字的源帧区间内")?;
         let mut protected=0;
         let quiet=energy[bin(lo)..=bin(hi-1)].iter().copied().fold(0_f32,f32::max)*0.05;
-        let points: Vec<_> = contour.iter().filter_map(|p| {
+        let mut points: Vec<_> = contour.iter().filter_map(|p| {
             let f=p[0].as_u64()?;
             if f<vowel || f>=hi { return None; }
             let clarity=p[2].as_f64()?;
-            if protect && (clarity<0.84 || energy[bin(f)]<quiet) {
+            if protect && (clarity<0.78 || (n.protect_breath==Some(true) && clarity<0.84) || energy[bin(f)]<quiet) {
                 protected+=hop.min(hi-f);
                 return None;
             }
             (clarity>=0.78).then_some((f,p[1].as_f64()?))
         }).collect();
+        let before=points.len();
+        if automatic {stable_vowel(&mut points,hop);}
+        if automatic && protect && let Some(&(first,_))=points.first() {
+            // 鼻音也有基频。若随后出现持续且明显更亮的发声段，把前面的弱起保留在原调。
+            let brightness=|f:u64| {
+                let i=(f-from) as usize;
+                let block=&mono[i..(i+hop as usize).min((hi-from) as usize)];
+                let power=block.iter().map(|v|v*v).sum::<f32>();
+                let slope=block.windows(2).map(|w|(w[1]-w[0]).powi(2)).sum::<f32>();
+                (slope/power.max(1e-12)).sqrt()*rate as f32/std::f32::consts::TAU
+            };
+            let onset=brightness(first);
+            if onset<900. && let Some(j)=points.windows(3).take_while(|w|w[0].0-first<=hop*14)
+                .position(|w|w[2].0-w[0].0<=hop*5/2 && w.iter().all(|&(f,_)|
+                    brightness(f)>onset*1.6 && energy[bin(f)]>=energy[bin(first)])) {
+                points.drain(..j);
+            }
+        }
+        if protect {protected+=(before-points.len()) as u64*hop;}
         let vowel=n.vowel_frame.or_else(||points.first().map(|p|p.0)).unwrap_or(lo);
+        let voiced_end=points.last().map(|p|(p.0+hop).min(hi));
         let mut slice = super::song::AudioClip { start:n.start, sample_rate:rate, offset:lo, frames:hi-lo,
             source_frames:from+total, stretch_ticks:Some(n.length), ..Default::default() };
         let mut length=n.length;
@@ -260,27 +370,30 @@ fn phrase_plan(notes: &[PhraseNote], mono: &[f32], guide: &Value, clip: u32, sha
                 ticks=(lower+upper)/2;
             }
         }
+        slice.stretch_ticks=Some(length);
         let start_time=timing.seconds(n.start);
         if let Some(ms)=n.consonant_ms {
             ensure(ms>0. && ms<1000.*(timing.seconds(n.start+length)-start_time), "辅音时长须大于零且短于该字")?;
             let at=timing.tick_at_seconds(start_time+ms/1000.).saturating_sub(n.start);
             ensure(vowel>lo && (1..length).contains(&at), "请在字内指定元音起点，并为辅音和元音各保留至少一个 tick")?;
-            slice.stretch_ticks=Some(length);
             slice.warp.push((vowel,at));
             playable=super::engine::Engine::validate_stretch(&slice,timing).is_ok();
+        } else if automatic && playable && protect && n.pitch.is_some() && let Some(tail)=voiced_end {
+            preserve_edges(&mut slice,timing,vowel,tail,hop,&points,turns);
         }
         // 曲线按源帧存储，滑音、颤音和拖腔分段按当前速度图下的目标时间计算。
-        let tick=|f:u64| {
-            let (first,at)=slice.warp.first().copied().unwrap_or((lo,0));
-            at+((f-first)*u64::from(length-at)/(hi-first)) as u32
+        let tick=|f:u64| phrase_tick(&slice,f);
+        let segment=|f:u64| {
+            let t=tick(f);
+            turns.partition_point(|&(at,_)| at<=t)
         };
-        let segment=|f:u64| turns.partition_point(|&(at,_)| at<=tick(f));
         let vowel_time=timing.seconds(n.start+tick(vowel));
         let mut pitches=vec![Vec::new();turns.len()+1];
-        for &(f,p) in &points { pitches[segment(f)].push(p); }
+        for &(f,p) in &points { pitches[segment(f)].push((f,p)); }
         let roots:Vec<_>=pitches.iter_mut().map(|values|{
-            values.sort_unstable_by(f64::total_cmp);
-            (values.len()>=3).then(||values[values.len()/2])
+            if !has_vowel(values,hop) {return None;}
+            values.sort_unstable_by(|a,b|a.1.total_cmp(&b.1));
+            Some(values[values.len()/2].1)
         }).collect();
         let root=roots[0];
         let shift=n.pitch.zip(root).map(|(goal,mid)| ((goal-mid)*100.).round() as i32);
@@ -289,16 +402,40 @@ fn phrase_plan(notes: &[PhraseNote], mono: &[f32], guide: &Value, clip: u32, sha
             else if n.pitch.is_some() && root.is_none() { Some("发声不足，请核对元音或取消该字的目标音高") }
             else if shift.is_some_and(|s|s.abs()>2400) { Some("目标超出移调范围") } else { None };
         let mut curve: Vec<(u64,i32)> = Vec::new();
+        let legato=previous.take().filter(|&(frame,end,_)|automatic && frame==lo && end==n.start &&
+            points.first().is_some_and(|&(f,_)|f-lo<hop));
         if let (Some(base),Some(goal)) = (shift,n.pitch) {
+            let release=timing.seconds(n.start+tick(voiced_end.unwrap()));
+            let tolerance=if automatic {6.} else {3.};
+            // 极短音直接落到谱面音高。较长的连唱最多用首段连续发声的前三分之一过渡。
+            let first_end=points.windows(2).find(|w|w[1].0-w[0].0>hop*3/2)
+                .map_or(voiced_end.unwrap(),|w|w[0].0+hop);
+            let first_tick=tick(first_end).min(turns.first().map_or(length,|t|t.0));
+            let join=((timing.seconds(n.start+first_tick)-vowel_time)/3.).min(0.035);
             // 拖腔只改变同一个字的调音曲线，避免重复字头。未发声的间隔回到原调。
             for &(f,p) in &points {
                 let k=segment(f);
-                if let Some(mid)=roots[k] && (p-mid).abs()<=3. {
+                if let Some(mid)=roots[k] && (p-mid).abs()<=tolerance {
                     let target=if k==0 {goal} else {turns[k-1].1};
-                    let offset=if slide!=0 || depth!=0. {
-                        let t=timing.seconds(n.start+tick(f))-vowel_time;
-                        f64::from(slide)*(1.-1000.*t/slide_ms).max(0.)+depth*(std::f64::consts::TAU*hz*t).sin()
-                    } else {0.};
+                    let now=timing.seconds(n.start+tick(f));
+                    let t=now-vowel_time;
+                    let mut glide=(1.-1000.*t/slide_ms).max(0.);
+                    let mut vibrato=depth*(std::f64::consts::TAU*hz*t).sin();
+                    if automatic {
+                        glide=ease(glide);
+                        vibrato*=ease(t/0.08)*ease((release-now)/0.05);
+                    }
+                    let mut offset=f64::from(slide)*glide+vibrato;
+                    // 连唱时平滑衔接所需的移调量，原声本身已换音的部分不再补一次滑音。
+                    if k==0 && slide==0 && join>=0.015 && let Some((_,_,last))=legato {
+                        offset+=(last-(goal-points[0].1)*100.)*ease(1.-t/join);
+                    }
+                    if automatic && let Some(&(at,next))=turns.get(k) && let Some(other)=roots[k+1] {
+                        let end=timing.seconds(n.start+at);
+                        let start=if k==0 {vowel_time} else {timing.seconds(n.start+turns[k-1].0)};
+                        let span=((end-start)/3.).min(0.045);
+                        offset+=((next-other)-(target-mid))*100.*ease(1.-(end-now)/span);
+                    }
                     let cents = ((target-p)*100.+offset).round() as i32;
                     if ((target-mid)*100.).round().abs()>2400. || (offset!=0. && cents.abs()>2400) {reason=Some("目标超出移调范围");}
                     if let Some(&(prev,_))=curve.last() {
@@ -308,18 +445,21 @@ fn phrase_plan(notes: &[PhraseNote], mono: &[f32], guide: &Value, clip: u32, sha
                         } else if protect && f>prev+hop*3/2 {
                             curve.push(((prev+f)/2,-base));
                         }
-                    } else if f>lo {
+                    } else if f>lo && legato.is_none() {
                         curve.push((n.vowel_frame.unwrap_or(lo).max(f.saturating_sub(hop)).min(f-1),-base));
                     }
                     curve.push((f,cents.clamp(-2400,2400)-base));
                 }
             }
-            if let Some(&(f,_))=curve.last() && hi>f+hop { curve.push((f+hop,-base)); }
+            if let Some(&(f,c))=curve.last() {
+                if hi>f+hop { curve.push((f+hop,-base)); }
+                else if automatic {previous=Some((hi,n.start+length,f64::from(base+c)));}
+            }
         }
         syllables.push(json!({"label":n.label,"phoneme":n.phoneme,"start":n.start,"pitch":n.pitch,"melisma":turns,
             "from_frame":lo,"to_frame":hi,
             "vowel_frame":vowel,"consonant_ms":(vowel_time-start_time)*1000.,"protected_ms":protected*1000/u64::from(rate),
-            "voiced_start":points.first().map(|p|p.0),"voiced_end":points.last().map(|p|(p.0+hop).min(hi)),
+            "voiced_start":points.first().map(|p|p.0),"voiced_end":voiced_end,
             "root":root,"length":length,"shortened":length<n.length,"review_boundary":weak[i]||weak[i+1],"issue":reason}));
         if reason.is_none() {
             let cents = shift.unwrap_or_default();
@@ -328,11 +468,201 @@ fn phrase_plan(notes: &[PhraseNote], mono: &[f32], guide: &Value, clip: u32, sha
                 "semitones":cents/100,"tuning":{"cents":cents%100,"preserve_formants":shift.is_some(),"curve":curve},
                 "fade_in_ms":2,"fade_out_ms":3});
             if !slice.warp.is_empty() {op["warp"]=json!(slice.warp);}
+            if legato.is_some() && shift.is_some() && let Some(last)=operations.last_mut() {
+                last["fade_out_ms"]=json!(1);
+                op["fade_in_ms"]=json!(1);
+            }
             operations.push(op);
         }
     }
     Ok(json!({"method":"voiced_alignment","syllables":syllables,
         "operations":(operations.len()==notes.len()).then_some(operations)}))
+}
+
+#[test]
+fn phrase_stretches_vowel_between_unvoiced_edges() -> Result<()> {
+    let mut noise=1234_u32;
+    let mono:Vec<_>=(0..4000).map(|i| {
+        noise=noise.wrapping_mul(1664525).wrapping_add(1013904223);
+        if (800..3200).contains(&i) {
+            0.25*(std::f32::consts::TAU*220.*i as f32/8000.).sin()
+        } else { 0.06*(noise as i32 as f32/i32::MAX as f32) }
+    }).collect();
+    let guide=pitch_track(&mono,8000,123,0.25)?;
+    let words=[PhraseNote{label:"沙".into(),length:1920,pitch:Some(60.),..Default::default()}];
+    let result=phrase_plan(&words,&mono,&guide,1,"",&Default::default(),false)?;
+    let row=&result["syllables"][0];
+    let op=&result["operations"][0];
+    let warp=op["warp"].as_array().ok_or("未保护字头和尾气")?;
+    assert_eq!(warp.len(),2);
+    assert_eq!(warp[0][0],row["vowel_frame"]);
+    assert_eq!(warp[1][0],row["voiced_end"]);
+    assert!((80.0..130.).contains(&row["consonant_ms"].as_f64().unwrap()));
+    assert!((1660..1780).contains(&warp[1][1].as_u64().unwrap()));
+    let curve=op["tuning"]["curve"].as_array().unwrap();
+    let original=-(op["semitones"].as_i64().unwrap()*100+op["tuning"]["cents"].as_i64().unwrap());
+    assert_eq!(curve.first().unwrap()[1],original);
+    assert_eq!(curve.last().unwrap()[1],original);
+    Ok(())
+}
+
+#[test]
+fn phrase_distinguishes_nasal_onset_from_crescendo() -> Result<()> {
+    let points:Vec<_>=(0..50).map(|i|json!([80*i,57,0.97])).collect();
+    let guide=json!({"from":0,"sample_rate":8000,"points":points});
+    for nasal in [true,false] {
+        let mono:Vec<_>=(0..4000).map(|i|{
+            let phase=std::f32::consts::TAU*220.*i as f32/8000.;
+            if i<800 {0.08*phase.sin()} else {
+                0.2*phase.sin()+if nasal {0.16*(phase*4.).sin()} else {0.}
+            }
+        }).collect();
+        let mut word=PhraseNote{label:"嘛".into(),length:960,pitch:Some(59.),..Default::default()};
+        let plan=|w:&PhraseNote|phrase_plan(std::slice::from_ref(w),&mono,&guide,1,"",&Default::default(),false);
+        assert_eq!(plan(&word)?["syllables"][0]["vowel_frame"],if nasal {800} else {0});
+        word.vowel_frame=Some(400);
+        assert_eq!(plan(&word)?["syllables"][0]["vowel_frame"],400);
+    }
+    Ok(())
+}
+
+#[test]
+fn phrase_requires_continuous_voicing_and_repairs_octave_spikes() -> Result<()> {
+    let words=[PhraseNote{label:"啊".into(),length:960,pitch:Some(62.),..Default::default()}];
+    let plan=|points:Vec<Value>| {
+        let guide=json!({"from":0,"sample_rate":8000,"points":points});
+        phrase_plan(&words,&[0.2;4000],&guide,1,"",&Default::default(),false)
+    };
+    let scattered=plan((1..=3).map(|i|json!([i*800,60,0.98])).collect())?;
+    assert!(scattered["operations"].is_null());
+    let stable=plan((0..50).map(|i|json!([i*80,if i==20 {48} else {60},0.98])).collect())?;
+    let curve=stable["operations"][0]["tuning"]["curve"].as_array().unwrap();
+    assert!(curve.contains(&json!([1600,0])));
+    Ok(())
+}
+
+#[test]
+fn phrase_checks_each_melisma_with_the_final_frame_rounding() -> Result<()> {
+    let mut word=PhraseNote{label:"啊".into(),length:960,pitch:Some(60.),
+        melisma:Some(vec![(480,65.)]),..Default::default()};
+    let plan=|n:&PhraseNote,frames:usize,points:Vec<Value>| {
+        let guide=json!({"from":0,"sample_rate":8000,"points":points});
+        phrase_plan(std::slice::from_ref(n),&vec![0.2;frames],&guide,1,"",&Default::default(),false)
+    };
+    let points=(912..2512).step_by(80).map(|f|json!([f,60,0.98])).collect();
+    let result=plan(&word,4320,points)?;
+    assert!(result["operations"].is_array());
+    assert_ne!(result["operations"][0]["warp"],json!([[912,219],[2512,526]]));
+    word.vowel_frame=Some(0);
+    word.protect_breath=Some(true);
+    let points=(0..4000).step_by(80).map(|f|
+        json!([f,60,if f<2000 || matches!(f,2400|2880|3360) {0.98} else {0.}])).collect();
+    let result=plan(&word,4000,points)?;
+    assert!(result["operations"].is_null());
+    assert_eq!(result["syllables"][0]["vowel_frame"],0);
+    assert!(result["syllables"][0]["root"].is_number());
+    Ok(())
+}
+
+#[test]
+fn phrase_preserves_edges_across_tempo_change_at_equal_total_duration() -> Result<()> {
+    use super::song::{TimeMap,TimingPoint};
+    let timing=TimeMap{points:[TimingPoint{tick:480,micros_per_quarter:1_000_000,
+        time_sig_num:4,time_sig_den:4}].into(),..Default::default()};
+    let points:Vec<_>=(1200..4800).step_by(80).map(|f|json!([f,60,0.98])).collect();
+    let guide=json!({"from":0,"sample_rate":8000,"points":points});
+    let words=[PhraseNote{label:"唱".into(),length:960,pitch:Some(62.),..Default::default()}];
+    let plan=phrase_plan(&words,&[0.2;6000],&guide,1,"",&timing,false)?;
+    assert_eq!(plan["operations"][0]["warp"],json!([[1200,288],[4800,816]]));
+    Ok(())
+}
+
+#[test]
+fn phrase_reserves_short_note_pitch_after_legato() -> Result<()> {
+    let words:Vec<PhraseNote>=serde_json::from_value(json!([
+        {"label":"连","length":154,"pitch":60},{"label":"音","start":154,"length":40,"pitch":67}
+    ]))?;
+    let points:Vec<_>=(192..=1072).step_by(80).map(|f|json!([f,60,0.98])).collect();
+    let guide=json!({"from":0,"sample_rate":8000,"points":points});
+    let plan=phrase_plan(&words,&[0.2;1280],&guide,1,"",&Default::default(),false)?;
+    let op=&plan["operations"][1];
+    assert_eq!(op["semitones"],7);
+    assert!(op["tuning"]["curve"].as_array().unwrap().iter().any(|p|p[1]==0));
+    Ok(())
+}
+
+#[test]
+fn phrase_reserves_both_manual_vowels_during_boundary_search() -> Result<()> {
+    let points:Vec<_>=(0..100).map(|i|json!([80*i,if i<60 {60} else {62},0.98])).collect();
+    let guide=json!({"from":0,"sample_rate":8000,"points":points});
+    let mut words:Vec<PhraseNote>=serde_json::from_value(json!([
+        {"label":"你","length":960,"pitch":60},{"label":"好","start":960,"length":960,"pitch":62,"vowel_frame":4000}
+    ]))?;
+    let plan=|words:&[PhraseNote]|phrase_plan(words,&[0.2;8000],&guide,1,"",&Default::default(),false);
+    let result=plan(&words)?;
+    assert!(result["operations"].is_array());
+    assert!(result["syllables"][1]["from_frame"].as_u64().unwrap()<=4000);
+    words[0].pitch=None;
+    words[0].vowel_frame=Some(4000);
+    words[1].vowel_frame=Some(4001);
+    assert_eq!(plan(&words)?["syllables"][1]["from_frame"],4001);
+    words[1].from_frame=Some(4000);
+    assert!(plan(&words).is_err());
+    Ok(())
+}
+
+#[test]
+fn phrase_manual_markers_keep_timing_and_expression() -> Result<()> {
+    let points:Vec<_>=(10..40).map(|i|json!([80*i,60,0.98])).collect();
+    let guide=json!({"from":0,"sample_rate":8000,"points":points});
+    for (from_frame,vowel_frame) in [(Some(0),None),(None,Some(800))] {
+        let words=[PhraseNote{label:"说".into(),length:1920,pitch:Some(62.),from_frame,vowel_frame,
+            protect_breath:Some(true),slide_cents:Some(-100),melisma:Some(vec![(960,65.)]),..Default::default()}];
+        let plan=phrase_plan(&words,&[0.2;4000],&guide,1,"",&Default::default(),false)?;
+        let op=&plan["operations"][0];
+        assert!(op.get("warp").is_none());
+        let curve=op["tuning"]["curve"].as_array().unwrap();
+        assert!(curve.contains(&json!([880,-80])));
+        assert!(curve.contains(&json!([1920,0])) && curve.contains(&json!([2000,300])));
+    }
+    Ok(())
+}
+
+#[test]
+fn phrase_keeps_long_unvoiced_attack_after_comparable_valleys() -> Result<()> {
+    let points:Vec<_>=(0..40).chain(60..100).map(|i|json!([80*i,60,0.98])).collect();
+    let guide=json!({"from":0,"sample_rate":8000,"points":points});
+    let mut mono=[0.2;8000];
+    mono[47*80..48*80].fill(0.0075);
+    mono[55*80..56*80].fill(0.0074);
+    let words:Vec<_>=(0..2).map(|i|PhraseNote{label:"音".into(),start:i*960,length:960,
+        pitch:Some(60.),..Default::default()}).collect();
+    let plan=phrase_plan(&words,&mono,&guide,1,"",&Default::default(),false)?;
+    let cut=plan["syllables"][1]["from_frame"].as_u64().unwrap();
+    assert!((47*80..=48*80).contains(&cut));
+    Ok(())
+}
+
+#[test]
+fn phrase_joins_voiced_words_and_eases_melisma() -> Result<()> {
+    let words:Vec<PhraseNote>=serde_json::from_value(json!([
+        {"label":"连","pitch":62,"length":960},
+        {"label":"啊","pitch":65,"length":960,"start":960,"melisma":[[480,67]]}
+    ]))?;
+    let points:Vec<_>=(0..100).map(|i|json!([80*i,60,0.98])).collect();
+    let guide=json!({"from":0,"sample_rate":8000,"points":points});
+    let plan=phrase_plan(&words,&[0.2;8000],&guide,1,"",&Default::default(),false)?;
+    let ops=&plan["operations"];
+    assert_eq!(ops[0]["fade_out_ms"],1);
+    assert_eq!(ops[1]["fade_in_ms"],1);
+    let curve=ops[1]["tuning"]["curve"].as_array().unwrap();
+    let delta=|frame:i32|curve.iter().find(|p|p[0]==frame).unwrap()[1].as_i64().unwrap();
+    assert_eq!(delta(4000),-300);
+    assert!((-300..0).contains(&delta(4160)));
+    assert_eq!(delta(4400),0);
+    assert!((1..200).contains(&delta(5840)));
+    assert_eq!(delta(6000),200);
+    Ok(())
 }
 
 #[test]

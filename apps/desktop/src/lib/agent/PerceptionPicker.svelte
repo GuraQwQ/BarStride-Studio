@@ -84,6 +84,23 @@
             ? (excerpt.stem || excerpt.role ? `分离试听 · ${excerpt.stem ?? excerpt.role}` : '原素材')
             : `${excerpt.source === 'original' ? '原版' : '候选'} · ${target}`}</span>{/each}
         {:else if task.can_listen} · 尚未发送音频{/if}</p>
+      {#if task.tuning_review}
+        {@const review = task.tuning_review}
+        <details class="tuning-comparison">
+          <summary>{t('调音复核')} · {t('推荐版本')} {t(review.selected === 'first' ? '首稿' : '修订稿')}</summary>
+          <p>#{review.request.clip} · {t('小节')} {review.window.first_bar}–{review.window.last_bar} · +{review.request.at_s.toFixed(3)} s</p>
+          <p>{review.request.reason}</p>
+          {#each (['solo', 'mix'] as const) as key}
+            {@const before = review.first[key]}
+            {@const after = review.revision[key]}
+            {#if before && after}
+              <p>{t(key === 'solo' ? '独轨真峰值' : '总混真峰值')} {before.true_peak_dbtp.toFixed(2)} → {after.true_peak_dbtp.toFixed(2)} dBTP</p>
+            {/if}
+          {/each}
+          {#if review.vote}<p>{t('模型复听')} · {review.vote.reason}</p>{/if}
+          <p>{t(review.reason)}</p>
+        </details>
+      {/if}
       {#if task.precision && tasks[task.precision.kind]}
         <p>任务 · {tasks[task.precision.kind]}{task.precision.measure && task.precision.kind !== 'measurement' ? ' · 混音测量' : ''}{task.precision.uncertain ? ' · 证据较弱' : ''}</p>
       {/if}
@@ -127,6 +144,7 @@
   .evidence strong { color: var(--ink); font-weight: 600; }
   .evidence > span { text-align: right; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .evidence details { grid-column: 1 / -1; max-height: 112px; overflow: auto; }
+  .tuning-comparison { overflow-wrap: anywhere; }
   .evidence summary { cursor: pointer; }
   .evidence p { grid-column: 1 / -1; margin: 0; }
   .evidence p span { margin-left: 4px; color: var(--brand-text); }

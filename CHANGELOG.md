@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Keep consonants and breath closer to their original timing in automatically aligned vocal phrases.
+- Recover quiet piano chord notes and check key releases against the recording and repeated passages.
+- Compare a single, evidence-based tuning revision with its first draft. Review the reason and peak readings before choosing a take.
+
 - Restore overlapping piano pedals on separate tracks so a sustained voice can ring while another stops.
 - During tuning, audition the candidate vocal and backing by default with authorized audio input. Turning off model listening retains local measurements.
 

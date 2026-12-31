@@ -24,6 +24,18 @@ type Spectrum = [Vec<Complex32>; 2];
 struct Sample {
     pcm: Vec<f32>,
     spectrum: Spectrum,
+    head_energy: f32,
+}
+
+impl Sample {
+    fn phase_score(&self, signal: &Spectrum) -> f32 {
+        self.spectrum
+            .iter()
+            .flatten()
+            .zip(signal.iter().flatten())
+            .map(|(a, b)| a.re * b.re + a.im * b.im)
+            .sum()
+    }
 }
 
 // 两个声道各自做带噪声底的近似 PHAT 白化，再联合归一化，保留左右相位。
@@ -203,9 +215,11 @@ fn samples(
                 }
             }
             let spectrum = whiten(wave.get(..2 * HEAD).ok_or("钢琴校准采样过短")?, 108, fft);
+            let head_energy = dot(&wave[..2 * HEAD], &wave[..2 * HEAD]);
             keys[pitch].push(Sample {
                 pcm: wave,
                 spectrum,
+                head_energy,
             });
         }
     }
@@ -289,6 +303,21 @@ fn sustained_damping(gains: &[f32], level: f32) -> Option<usize> {
         return damping(&gains[resume..], level).map(|j| j + resume);
     }
     Some(first)
+}
+
+// 重击后的增益受新触键干扰。只取重击前完整的三帧，要求连续衰减至半幅以下。
+fn restrike_damping(gains: &[f32], level: f32, start: usize, next: usize) -> Option<usize> {
+    let frames = (next / STEP).checked_sub(start.div_ceil(STEP))?;
+    if frames < 6 {
+        return None;
+    }
+    let tail = gains.get(frames - 3..frames)?;
+    (tail[0] > tail[1]
+        && tail[1] > tail[2]
+        && tail[0] < 0.9 * level
+        && tail[1] < 0.65 * level
+        && tail[2] < 0.5 * level)
+        .then_some(frames - 2)
 }
 
 pub(super) fn refine(
@@ -400,60 +429,79 @@ pub(super) fn refine(
     if strong * 2 <= notes.len() || strong < 3 {
         return Ok(());
     }
-    // 只有两个声道都匹配出厂录音时，才检查被泛音过滤器一并抑制的八度。
-    // 只查已经定位的同一触键帧，不在相邻时间内搜索峰值。
-    let mut octaves = Vec::new();
+    // 和弦中的内声部和同键重击也会被泛音过滤器抑制。只在定位过的触键帧
+    // 核对本窗涉及的键，波形和白化相位都匹配后再联合拟合，避免把串音补成音符。
+    let mut recovered = Vec::new();
     let mut extra = Vec::new();
-    let mut tested = std::collections::BTreeSet::new();
+    let mut last = [None; 109];
+    let mut supported = vec![None; notes.len()];
+    for hit in &hits {
+        supported[hit.note] = Some(true);
+    }
+    hits.sort_by_key(|hit| hit.start);
+    let mut tested = None;
     for hit in &hits {
         check()?;
+        if tested == Some(hit.start) {
+            continue;
+        }
+        tested = Some(hit.start);
         let anchor = &notes[hit.note];
         let at = hit.start as f64 / RATE as f64;
         let target = &audio[hit.start * 2..(hit.start + HEAD) * 2];
+        let energy = dot(target, target);
         let mut spectrum = None;
-        for pitch in [anchor.pitch - 12, anchor.pitch + 12] {
-            if !(21..=108).contains(&pitch) || !tested.insert((hit.start, pitch)) {
-                continue;
-            }
-            let from = notes.partition_point(|n| n.start_s < at - 0.05);
-            if notes[from..]
-                .iter()
-                .take_while(|n| n.start_s <= at + 0.05)
-                .any(|n| n.pitch == pitch)
-            {
-                continue;
-            }
-            let signal = spectrum.get_or_insert_with(|| whiten(target, 108, forward.as_ref()));
-            for sample in &keys[pitch as usize] {
-                let score: f32 = sample
-                    .spectrum
-                    .iter()
-                    .flatten()
-                    .zip(signal.iter().flatten())
-                    .map(|(a, b)| a.re * b.re + a.im * b.im)
-                    .sum();
-                if score < 0.20 {
+        let from = notes.partition_point(|n| n.start_s < at - 0.05);
+        let to = notes.partition_point(|n| n.start_s <= at + 0.05);
+        // 仅在本窗以已校准音源为主时排除同击串声。独立起音和强起音保留。
+        if hits.len() >= 12 && hits.len() * 5 >= notes.len() * 4 {
+            for i in from..to {
+                if supported[i] == Some(true) || notes[i].confidence >= 0.9 {
                     continue;
                 }
+                let signal = spectrum.get_or_insert_with(|| whiten(target, 108, forward.as_ref()));
+                supported[i] = Some(
+                    keys[notes[i].pitch as usize]
+                        .iter()
+                        .any(|sample| sample.phase_score(signal) >= 0.085),
+                );
+            }
+        }
+        for (pitch, layers) in keys.iter().enumerate() {
+            if layers.is_empty() || last[pitch].is_some_and(|t| at - t < 0.05) {
+                continue;
+            }
+            if notes[from..to].iter().any(|n| n.pitch as usize == pitch) {
+                continue;
+            }
+            let mut best = None;
+            for sample in layers {
                 let wave = &sample.pcm[..2 * HEAD];
-                if dot(wave, target) < 0.15 * (dot(wave, wave) * dot(target, target)).sqrt() {
+                if dot(wave, target) < 0.12 * (sample.head_energy * energy).sqrt() {
                     continue;
                 }
+                let signal = spectrum.get_or_insert_with(|| whiten(target, 108, forward.as_ref()));
+                let score = sample.phase_score(signal);
+                if score >= 0.20 && best.is_none_or(|(s, _)| score > s) {
+                    best = Some((score, sample));
+                }
+            }
+            if let Some((score, sample)) = best {
+                last[pitch] = Some(at);
                 extra.push(Match {
-                    note: notes.len() + octaves.len(),
+                    note: notes.len() + recovered.len(),
                     start: hit.start,
                     wave: &sample.pcm,
                     gains: Vec::new(),
                     finished: false,
                 });
                 let mut note = anchor.clone();
-                note.pitch = pitch;
+                note.pitch = pitch as u32;
                 note.role = if pitch < 48 { "bass" } else { "accompaniment" }.into();
                 note.confidence = score.clamp(0., 1.);
                 note.evidence =
-                    serde_json::json!({"backend":super::PIANO_LONG,"octave_match":score});
-                octaves.push(note);
-                break;
+                    serde_json::json!({"backend":super::PIANO_LONG,"chord_match":score});
+                recovered.push(note);
             }
         }
     }
@@ -509,7 +557,8 @@ pub(super) fn refine(
         }
     }
     check()?;
-    for hit in hits {
+    let mut next_attack = [None; 109];
+    for hit in hits.into_iter().rev() {
         let gains = &hit.gains;
         if gains.len() < 6 {
             continue;
@@ -518,21 +567,26 @@ pub(super) fn refine(
         if !level.is_finite() || level <= 0.002 {
             continue;
         }
-        let release = sustained_damping(gains, level);
         let n = if hit.note < original {
             &mut notes[hit.note]
         } else {
-            // 独立增益须持续，且必须测到阻尼，不借用同击音符的时值。
-            if release.is_none()
-                || level < 0.01
-                || gains[1..4]
-                    .iter()
-                    .any(|&g| g < level * 0.4 || g > level * 1.6)
+            // 弱奏和响奏共用相对稳定性门槛，不用固定响度排除内声部。
+            if gains[1..4]
+                .iter()
+                .any(|&g| g < level * 0.6 || g > level * 1.4)
             {
                 continue;
             }
-            &mut octaves[hit.note - original]
+            &mut recovered[hit.note - original]
         };
+        let next = &mut next_attack[n.pitch as usize];
+        let release = sustained_damping(gains, level)
+            .into_iter()
+            .chain(next.and_then(|at| restrike_damping(gains, level, hit.start, at)))
+            .min();
+        if hit.note >= original && release.is_none() {
+            continue;
+        }
         let onset = hit.start as f64 / RATE as f64;
         let mut end = n.end_s;
         if let Some(j) = release {
@@ -540,17 +594,27 @@ pub(super) fn refine(
             end = ((hit.start.div_ceil(STEP) + j) * STEP + STEP / 2) as f64 / RATE as f64 - 0.05;
         }
         if end > onset + 0.035 {
+            *next = Some(hit.start);
             n.start_s = onset;
             n.end_s = end;
             n.evidence["calibrated"] = serde_json::json!(true);
         }
     }
+    // 模型把整块开头的抬踏时刻附在首个事件上，筛掉串音时要保留这条跨窗证据。
+    let pedal_tail = notes
+        .first_mut()
+        .and_then(|n| n.evidence.as_object_mut()?.remove("pedal_tail_s"));
+    let mut keep = supported.into_iter();
+    notes.retain(|_| keep.next() != Some(Some(false)));
     notes.extend(
-        octaves
+        recovered
             .into_iter()
             .filter(|n| n.evidence["calibrated"] == true),
     );
     notes.sort_by(|a, b| a.start_s.total_cmp(&b.start_s).then(a.pitch.cmp(&b.pitch)));
+    if let (Some(up), Some(first)) = (pedal_tail, notes.first_mut()) {
+        first.evidence["pedal_tail_s"] = up;
+    }
     // 有独立采样证据的下一次同键触发，是上一次按键的最迟松键点。
     let mut next = [f64::INFINITY; 109];
     for n in notes
@@ -620,6 +684,90 @@ mod tests {
         assert_eq!(damping(&gains, 1.), Some(31));
         assert_eq!(sustained_damping(&gains, 1.), Some(56));
         assert_eq!(sustained_damping(&gains[..53], 1.), None);
+    }
+
+    #[test]
+    fn restrike_only_uses_complete_frames_before_the_new_attack() {
+        let gains = [1., 1., 1., 1., 1., 0.71, 0.52, 0.34, 1.7, 1.6];
+        let start = STEP / 2;
+        let next = 9 * STEP + STEP / 2;
+        assert_eq!(restrike_damping(&gains, 1., start, next), Some(6));
+        assert_eq!(restrike_damping(&gains, 1., start, next - STEP), None);
+        assert_eq!(restrike_damping(&gains, 1., start, next + STEP), None);
+        assert_eq!(restrike_damping(&gains[..7], 1., start, next), None);
+        assert_eq!(restrike_damping(&gains, 1., start, start), None);
+    }
+
+    #[test]
+    fn chord_fit_recovers_a_quiet_inner_key_and_rejects_an_unmatched_attack() -> Result<()> {
+        // 用不同的可重复宽带波形模拟各键，测试无需安装音色包。
+        let mut mix = vec![0.; RATE * 4];
+        let mut notes = Vec::new();
+        let mut regions = Vec::new();
+        for key in [48, 52, 55, 59, 66] {
+            let mut state = key as u32;
+            let wave: Vec<f32> = (0..RATE)
+                .map(|_| {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    state as i32 as f32 / i32::MAX as f32
+                })
+                .collect();
+            for beat in 0..4 {
+                if key != 66 {
+                    for (x, y) in mix[beat * RATE..].iter_mut().zip(&wave[..RATE / 2]) {
+                        *x += 0.008 * y;
+                    }
+                }
+                if (key == 52 && beat == 3) || (key == 66 && beat != 0) {
+                    continue;
+                }
+                let start_s = beat as f64 * 0.5;
+                notes.push(DetectedNote {
+                    pitch: key as u32,
+                    start_s,
+                    end_s: start_s + 0.4,
+                    velocity: 65,
+                    confidence: 0.7,
+                    role: "accompaniment".into(),
+                    instrument: "piano".into(),
+                    alternatives: vec![],
+                    evidence: serde_json::json!({}),
+                });
+            }
+            regions.push(Region {
+                lo: key,
+                hi: key,
+                center: key,
+                path: PathBuf::new(),
+                hash: String::new(),
+                audio: OnceCell::from(Ok((wave, RATE as u32))),
+            });
+        }
+        let bank = Bank {
+            id: String::new(),
+            regions,
+        };
+        notes.sort_by(|a, b| a.start_s.total_cmp(&b.start_s).then(b.pitch.cmp(&a.pitch)));
+        assert_eq!(notes[0].pitch, 66);
+        notes[0].evidence["pedal_tail_s"] = serde_json::json!(0.4);
+        refine(
+            &bank,
+            &mix,
+            2,
+            RATE as u32,
+            &mut notes,
+            &AtomicBool::new(false),
+        )?;
+        assert_eq!(notes.len(), 16);
+        assert!(notes.iter().all(|n| n.pitch != 66));
+        assert_eq!(notes[0].evidence["pedal_tail_s"], 0.4);
+        let recovered = notes
+            .iter()
+            .find(|n| n.evidence["chord_match"].is_number())
+            .unwrap();
+        assert_eq!((recovered.pitch, recovered.start_s), (52, 1.5));
+        assert!((1.65..1.78).contains(&recovered.end_s));
+        Ok(())
     }
 
     #[test]

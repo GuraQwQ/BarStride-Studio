@@ -331,20 +331,36 @@ fn measure_mix_window(
     Ok(report)
 }
 
-pub(super) fn write_listening_window(pcm: &Measurement, levels: &Levels, path: &Path) -> Result<f64> {
+// 仅调音返工的试听副本匹配响度。测量、工程增益和普通试听均保留原值。
+fn tuning_gain(lufs: f64, true_peak: f64) -> f64 {
+    10_f64.powf((-23. - lufs).min(6.).min(-1. - true_peak) / 20.)
+}
+
+#[test]
+fn tuning_audition_limits_boost_and_peak() {
+    for (lufs, peak, expected) in [(-14., -1., -9.), (-40., -20., 6.), (-25., 1., -2.), (-27.7, -14., 4.7)] {
+        assert!((20. * tuning_gain(lufs, peak).log10() - expected).abs() < 1e-6);
+    }
+}
+
+pub(super) fn write_listening_window(pcm: &Measurement, levels: &Levels, path: &Path, tuning: bool) -> Result<f64> {
     // 预卷只预热音源和效果，不传给模型。
     let window=&pcm.pcm()[levels.start_frame*8..(levels.start_frame+levels.frames)*8];
     let peak=measurement::samples(window).map(f64::abs).fold(0.,f64::max);
-    let gain=measurement::audition_gain(peak);
+    let gain = if tuning && let (Some(lufs), Some(tp)) = (levels.integrated_lufs, levels.true_peak_dbtp) {
+        tuning_gain(lufs, tp.max(dbfs(peak).unwrap_or(tp)))
+    } else {
+        measurement::audition_gain(peak)
+    };
     let wav=measurement::audition(measurement::samples(window),levels.frames,gain);
     write_file(path,|f|Ok(f.write_all(&wav)?))?;
     Ok(20. * gain.log10())
 }
 
-pub(super) fn listen_mix(wb:&Workbench, song:&Song, request:MixAnalysisRequest, path:&Path)->Result<serde_json::Value> {
+pub(super) fn listen_mix(wb:&Workbench, song:&Song, request:MixAnalysisRequest, path:&Path, tuning:bool)->Result<serde_json::Value> {
     let (report,pcm)=measure_mix_range(wb,song,request,request.range(song)?,None)?;
     let levels=report.audio;
-    let gain_db = write_listening_window(&pcm, &levels, path)?;
+    let gain_db = write_listening_window(&pcm, &levels, path, tuning)?;
     Ok(serde_json::json!({"mix":true,"source":report.source,"track":report.track,
         "revision":report.revision,"first_bar":request.first_bar,"last_bar":request.last_bar,
         "audio_start":report.start,"start":report.start,"end":report.end,

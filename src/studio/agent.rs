@@ -19,7 +19,7 @@ use super::{
         PlanSpec, PlanStatus, ToolCatalog, valid_text,
     },
     candidate::Candidate,
-    candidate_review::{self, ModelReview, ReviewTarget},
+    candidate_review::{self, ModelReview, ReviewTarget, TuningReview},
     song::Song,
     workbench::{ClipContext, Workbench, bar_span_at},
 };
@@ -805,6 +805,7 @@ impl Conversation {
             excerpts: Vec::new(),
             delivered: Vec::new(),
             listening: Vec::new(),
+            tuning: None,
             review_calls: 0,
             review_evidence: (0..options.review_windows.len().max(1)).map(|_|candidate_review::ReviewEvidence::new(&options.review_groups)).collect(),
             sandbox,
@@ -1116,6 +1117,9 @@ impl Conversation {
                 mix_ms = Some(job.render_stats.1);
                 let result = result.and_then(|data| run.sandbox.as_mut().expect("已有测量工作副本")
                     .finish_mix(workbench, &job, data));
+                if job.plan.tracks.is_empty() && let (Some(review), Some(sandbox), Ok(data)) = (&mut run.tuning, &run.sandbox, &result) {
+                    review.observe(sandbox.pending().0.len(), data, job.measured_stamp.as_deref(), None);
+                }
                 if run.goal_candidate.is_some() && let Ok(data) = &result
                     && data.get("track").is_some_and(Value::is_null)
                     && let (Some(start), Some(end), Some(peak)) = (data["start"].as_u64(), data["end"].as_u64(), data["audio"]["true_peak_dbtp"].as_f64())
@@ -1383,6 +1387,13 @@ impl Conversation {
                                 .remember_listening(workbench,segment,args),
                             None=>Err("只能引用本轮已交付给模型的正式混音听辨证据".into()),
                         }
+                    } else if matches!(name.as_str(), "propose_tuning_revision" | "report_tuning_review") {
+                        let delivered = if run.audio_listening { run.delivered.as_slice() } else { &[] };
+                        match (&mut run.tuning, &mut run.sandbox) {
+                            (Some(review), Some(sandbox)) => workbench.check_review(run.options.replace_review.as_deref())
+                                .and_then(|()| review.call(workbench, sandbox, delivered, &name, args)),
+                            _ => Err("请先在本轮制作中暂存调音并复核候选".into()),
+                        }
                     } else if name == "listen_excerpt" {
                         run.listen_excerpt(workbench, &call_id, args)
                     } else {
@@ -1394,6 +1405,12 @@ impl Conversation {
                                 memory_view(value, run.memory_enabled)
                             } else { value })
                     };
+                    if run.options.mode == Mode::Edit && run.goal_candidate.is_none() && run.options.goal_action.is_none()
+                        && matches!(name.as_str(), "propose_audio_plan" | "propose_audio_stretch")
+                        && !run.tuning.as_ref().is_some_and(TuningReview::revised)
+                        && let (Some(sandbox), Ok(data)) = (&run.sandbox, &result) {
+                        run.tuning = TuningReview::new(sandbox, &data["tuning_check"]);
+                    }
                     let elapsed_ms = milliseconds(started.elapsed());
                     workbench.render_ceiling.set(None);
                     let (render_count, render_total) = workbench.excerpt_render_stats();
@@ -1543,7 +1560,9 @@ impl Conversation {
                     }
                     let mut sandbox=run.sandbox.take().expect("已载入工作副本");
                     let scripts=std::mem::take(&mut sandbox.script_records);
-                    let variants=sandbox.finish();
+                    let mut variants=sandbox.finish();
+                    let delivered = if run.audio_listening { run.delivered.as_slice() } else { &[] };
+                    let tuning = run.tuning.take().and_then(|review| review.finish(workbench, &mut variants, delivered));
                     if !variants.is_empty() {
                         let groups = &variants[0].1.groups;
                         let summary = if let [group] = groups.as_slice()
@@ -1558,6 +1577,17 @@ impl Conversation {
                             .and_then(|()| workbench.install_variants(variants, run.replace));
                         match installed {
                             Ok(()) => {
+                                if let Some(decision) = tuning {
+                                    if decision.keep_first {
+                                        // 只安装选中稿，再恢复首稿只读槽位，避免短暂激活退化稿。
+                                        workbench.variants.swap(0, 1);
+                                        workbench.variant = 1;
+                                    }
+                                    if let Some(trace) = self.trace_mut(run.task) {
+                                        trace.perception["tuning_review"] = decision.evidence;
+                                    }
+                                    self.record(Role::Result, decision.summary, Some(run.task));
+                                }
                                 for script in scripts {self.record_script(script);}
                                 workbench.candidate_thread = Some(self.id.clone());
                                 self.pending_plan = None;
@@ -1837,6 +1867,8 @@ fn tool_label(name: &str) -> &'static str {
         "compare_reference" => "比较参考音频与混音",
         "propose_audio_plan" => "暂存音频编排",
         "propose_audio_stretch" => "暂存音频跟速",
+        "propose_tuning_revision" => "根据同窗证据返工调音",
+        "report_tuning_review" => "记录两版调音复听结论",
         "check_audio_hypotheses" => "核对局部听辨与音高冲突",
         "analyze_transcription" => "分析声部、音高与节奏",
         "match_timbre" => "试奏乐句并与参考音色对照",
@@ -1917,6 +1949,7 @@ struct Run {
     excerpts: Vec<(String, Value, tempfile::TempDir)>,
     delivered: Vec<String>,
     listening: Vec<ListeningLevel>,
+    tuning: Option<TuningReview>,
     review_calls: u32,
     review_evidence: Vec<candidate_review::ReviewEvidence>,
     sandbox: Option<Sandbox>,
@@ -1969,6 +2002,9 @@ impl Run {
         let sandbox = self.sandbox.as_ref().ok_or("缺少工作副本")?;
         let mut excerpt = sandbox.listen_excerpt(wb, args, &path)?;
         excerpt.as_object_mut().unwrap().remove("path");
+        if let Some(review) = &mut self.tuning && excerpt["mix"] == true {
+            review.observe(sandbox.pending().0.len(), &excerpt, excerpt["media_stamp"].as_str(), Some(id));
+        }
         self.excerpts.push((id.into(), excerpt.clone(), directory));
         Ok(sandbox.with_calls_left(json!({"path":path, "excerpt":excerpt})))
     }

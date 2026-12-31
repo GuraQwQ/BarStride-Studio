@@ -113,7 +113,8 @@ function toolsFor(task, mode, listening, project, goalAction) {
     track: integer, clip: integer, start: integer, end: integer, pattern: integer, section: integer,
     instrument: { type: "boolean" }, effect_id: optionalId, parameter: integer,
   }, ["kind"]);
-  const read_set = list(object({ scope, id: text }, ["scope","id"]),32);
+  const read_set = { ...list(object({ scope, id: text }, ["scope","id"]),32),
+    description:"可选。只可原样传入 inspect_resources 等工具实际返回的读取凭据，未获取时省略。不可自行拼接 ID 或 scope。" };
   const fetchEvidence = (id,name,args) => listening.collect(name,args, extra =>
     extra ? ask(task, id + "_recheck", "analyze_transcription", extra) : ask(task, id, name, args));
   async function hear(id, args, toolCallId = id) {
@@ -135,7 +136,10 @@ function toolsFor(task, mode, listening, project, goalAction) {
   }
 
   async function executeTool(id, name, args) {
-    const tuning = (name === "propose_audio_plan" || name === "propose_audio_stretch") &&
+    const revision = name === "propose_tuning_revision";
+    // 模型响应期间用户可能已撤权，先通知工作台降级为本地证据。
+    if (revision || name === "report_tuning_review") await listening.checkPermission();
+    const tuning = (revision || name === "propose_audio_plan" || name === "propose_audio_stretch") &&
       mode === "edit" && !goalAction && !listening.off;
     const data = await fetchEvidence(tuning ? id + "_stage" : id, name, args);
     const check = tuning && data?.tuning_check;
@@ -149,7 +153,7 @@ function toolsFor(task, mode, listening, project, goalAction) {
       async function verify(out, callId, window) {
         if (listen && listening.audioByCall.size < 4 && (callId === id || (check.audition && listening.supportsPairs))) {
           try {
-            out.audition = await hear(callId, {mix:true,...window}, id);
+            out.audition = await hear(callId, {mix:true,tuning_review:true,...window}, id);
             data.tool_calls_left = out.audition.tool_calls_left;
             return;
           } catch (error) {
@@ -172,14 +176,16 @@ function toolsFor(task, mode, listening, project, goalAction) {
         check.mix = {};
         await verify(check.mix, id+"_mix", range);
       }
-      check.review = "已暂存，勿重复写入。" +
+      check.review = (revision
+        ? "修订已暂存，禁止再次返工。对照首稿和修订的同一窗口，只有实际收到两版附件才可用 report_tuning_review 报告偏好。"
+        : "首稿已暂存，勿重复写入。有证据且用户允许优化时，先定位到目标片段内的秒数，再用 propose_tuning_revision 局部修订一次。留出后续复听的附件额度，不要重复调用 listen_excerpt。没有明确问题就保留首稿。") +
         (check.audition ? "附件顺序为候选独听" + (check.mix?.audition ? "、同窗候选总混" : "") + "。仅凭实际收到的音频，按时间听写人声，标出听不清的字、断字、发颤或金属音。有总混附件时对比伴奏遮蔽。给出问题位置和修改建议。" : "") +
-        "缺少附件时只依据已有的 excerpt.audio 或 measurement 做本地静态分析，说明待听范围。波形和音准不能证明可懂度。";
+        "缺少附件时只依据已有的 excerpt.audio 或 measurement 做本地静态分析，说明待听范围。波形和音准不能证明可懂度。试听副本按响度补偿，削波与真峰根据原电平判断。";
     }
     return result(JSON.stringify(data));
   }
   const tool = (name, label, description, parameters, execute) => ({
-    name, label, description, parameters: (name.startsWith("propose_") && !["propose_personal_preset","propose_listening_memory"].includes(name)) || ["generate_accompaniment","refine_mix_gain"].includes(name)
+    name, label, description, parameters: (name.startsWith("propose_") && !["propose_personal_preset","propose_listening_memory","propose_tuning_revision"].includes(name)) || ["generate_accompaniment","refine_mix_gain"].includes(name)
       ? { ...parameters, properties: { ...parameters.properties, read_set } } : parameters,
     execute: execute ?? ((id, args) => executeTool(id, name, args)),
   });
@@ -350,10 +356,20 @@ function toolsFor(task, mode, listening, project, goalAction) {
   ];
   tools.push(onDemand("plan_listening","规划分段听辨","按段落、速度和时长规划原版或候选混音窗口，可指定 MIDI 或音频来源轨独听，不渲染。bars 为期望每段小节数，默认 4。next_bar 有值时下一轮从该小节继续。",object({first_bar:integer,last_bar:integer,bars:integer,source,track:optionalId},[])));
   if (listening.available && mode === "edit") tools.push(onDemand("propose_listening_memory","建议记入分段听辨","引用本轮实际收到的正式 mix 音频 evidence_id。text 用单行记录能听到的特征与疑点，每段一条，先于音乐编辑调用。只暂存，用户可修改或删除。",object({evidence_id:text,text},["evidence_id","text"])));
-  if (listening.available) tools.push(tool("listen_excerpt", "听指定片段", "每轮最多四段，每段最多 30 秒。原版或候选混音传 mix=true、source 和 plan_listening 的 first_bar、last_bar。可指定 track 独听来源轨与其实际送出，省略听主混音。原素材 audio_clip 不接受候选。audition_gain_db 为防削波或极弱信号的试听增益，原始响度须另查测量。选中 MIDI 时用 first_bar、last_bar、source。原音频传 audio_clip 与片段内 start_s/end_s，可选 stem 听 HTDemucs 分轨或 role 听 DSP 估计声部，二者择一，听原声时 stem、role 和 follow_at_s 都留空。弱声部可设 boost_weak 或 gain_db 手动补偿。", object({ mix:boolean, track:optionalId, boost_weak:boolean, gain_db:optional({type:"number",minimum:-30,maximum:30}), first_bar: optionalId, last_bar: optionalId, source, audio_clip:optionalId, ...sourceWindow }), async (id, args) => {
+  if (listening.available) tools.push(tool("listen_excerpt", "听指定片段", "每轮最多四段，每段最多 30 秒。原版或候选混音传 mix=true、source 和 plan_listening 的 first_bar、last_bar。独听也必须传 mix=true 和 track，省略 track 听主混音。调音自动复核已附带同窗音频时不要再次请求。原素材 audio_clip 不接受候选。audition_gain_db 为防削波或极弱信号的试听增益，原始响度须另查测量。选中 MIDI 时用 first_bar、last_bar、source。原音频传 audio_clip 与片段内 start_s/end_s，可选 stem 听 HTDemucs 分轨或 role 听 DSP 估计声部，二者择一，听原声时 stem、role 和 follow_at_s 都留空。弱声部可设 boost_weak 或 gain_db 手动补偿。", object({ mix:boolean, track:optionalId, boost_weak:boolean, gain_db:optional({type:"number",minimum:-30,maximum:30}), first_bar: optionalId, last_bar: optionalId, source, audio_clip:optionalId, ...sourceWindow }), async (id, args) => {
     const checked = await hear(id, args);
     return result("音频随本条回执发送。只评价 start 到 end；未收到附件时须说明。" + JSON.stringify(checked));
   }));
+  if (mode === "edit" && !goalAction && !listening.off) {
+    tools.push(audioTool("propose_tuning_revision", "局部修订调音",
+      "仅按最近一次 tuning_check 已核实的问题返工一次，复测后保留首稿。clip 用该回执 ID，at_s 从窗口起点算。削波 clipping 用 waveform.peak_s 和负 gain_delta_db，目标低于 -1 dBTP。click 只处理片段边缘的明显跃变，给 max_step_s。实际听到字头被淡入吞掉用 consonant，元音变调用 timbre 启用共振峰保护或给 formant_delta_cents。独轨清楚且同窗总混被遮蔽可用 masking 小幅加增益。仅填对应参数。不得改变用户指定的处理，也不要重放编辑。",
+      object({clip:integer, issue:choice("clipping","click","consonant","timbre","masking"), at_s:seconds,
+        reason:{...text,minLength:1,maxLength:400}, gain_delta_db:{type:"number",minimum:-12,maximum:3},
+        formant_delta_cents:{...integer,minimum:-100,maximum:100}},["clip","issue","at_s","reason"])));
+    if (listening.available) tools.push(audioTool("report_tuning_review", "记录调音复听结果",
+      "只有听到首稿和修订稿的同窗附件才能报告一次偏好。指出具体改善或退化位置，无法判断选 uncertain。仅影响候选推荐，采纳由用户决定。",
+      object({preferred:choice("first","revision","uncertain"),reason:{...text,minLength:1,maxLength:400}},["preferred","reason"])));
+  }
   tools.push(tool("ask_user", "询问制作意图", "需要用户明确目标、段落、风格或创作取舍时调用。可附 1–4 个简短备选项，用户也可自由回复。" +
     (task.asyncQuestions ? "返回 pending 表示暂未回答，可继续无关的只读分析。不可假设同意或重复询问。需回答时结束当前分析并等待，答复将作为用户消息送达。" : "等待回复后继续。"), object({
     question: { ...text, maxLength: 1000 }, options: list({ ...text, maxLength: 300 }, 4),
@@ -526,7 +542,7 @@ async function run(task, request) {
         const messages = local ? context.messages.map(message => message.role !== "system" ? message : {
           ...message,
           content: message.content === systemPrompt ? basePrompt + listening.guidance() : message.content,
-          toolsAdded: message.toolsAdded?.filter(tool => tool.name !== "listen_excerpt"),
+          toolsAdded: message.toolsAdded?.filter(tool => !["listen_excerpt","report_tuning_review"].includes(tool.name)),
         }) : context.messages;
         const measurement = observeUsage(selected, { messages }, purpose, onUsage, diagnose(renderedPrompt));
         task.requestId = measurement.requestId;
@@ -541,7 +557,7 @@ async function run(task, request) {
             const configured = await configurePayload?.(payload) ?? payload;
             if (listening.protocol === "responses" && Array.isArray(configured.tools)) {
               for (const tool of configured.tools) {
-                if (tool.type === "function" && ["propose_range_edit","propose_step_grid","propose_midi_transform","propose_track_instrument","listen_excerpt","analyze_transcription","propose_reconstruction","submit_plan","propose_audio_plan","analyze_mix","search_audio","propose_mix_adjust","propose_audio_stretch"].includes(tool.name)) tool.strict = false;
+                if (tool.type === "function" && ["propose_range_edit","propose_step_grid","propose_midi_transform","propose_track_instrument","listen_excerpt","analyze_transcription","propose_reconstruction","submit_plan","propose_audio_plan","propose_tuning_revision","analyze_mix","search_audio","propose_mix_adjust","propose_audio_stretch"].includes(tool.name)) tool.strict = false;
               }
             }
             attached = listening.attach(configured, messages);
@@ -724,6 +740,7 @@ async function run(task, request) {
     prompt += "\n按轨道、段落和影响范围核对 overview，优先检查依赖与冲突。用 review_groups 补查未展开组。说明未核查的范围，勿将局部试听结论推广到整曲。";
   }
   await agent.prompt(userMessage(prompt, Date.now()));
+  if (mode === "edit" && !task.abort.signal.aborted) await listening.checkPermission();
   if (lastError || agent.state.errorMessage) throw new Error(lastError || agent.state.errorMessage);
   if (!task.abort.signal.aborted && !isolated) {
     state.turns.push({ id: randomUUID(), prompt: request.prompt, model_prompt: renderedPrompt,

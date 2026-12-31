@@ -265,6 +265,99 @@ impl OverviewQuery {
     }
 }
 
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TuningRevision {
+    pub(super) clip: u32,
+    pub(super) issue: String,
+    pub(super) at_s: f64,
+    pub(super) reason: String,
+    gain_delta_db: Option<f64>,
+    formant_delta_cents: Option<i32>,
+}
+
+impl TuningRevision {
+    fn adjust(&self, clip: &super::song::AudioClip, check: &Value) -> Result<Value> {
+        let start = check["clip_start_s"].as_f64().ok_or("缺少候选调音窗口")?;
+        let end = check["clip_end_s"].as_f64().ok_or("缺少调音片段终点")?;
+        let duration = check["duration_s"].as_f64().ok_or("缺少复核时长")?;
+        // 从片尾跳到静音的采样落在片段右端，渲染时允许一帧舍入误差。
+        let edge = self.issue == "click" && (self.at_s - end).abs() <= 1./48000.;
+        ensure((0.0..duration).contains(&self.at_s) && (edge || (start..end).contains(&self.at_s)),
+            "问题位置须在当前试听窗口内的目标片段上")?;
+        ensure(!self.reason.trim().is_empty() && self.reason.chars().count() <= 400, "请简述问题和修订理由")?;
+        let mut op = json!({"kind":"edit","clip":self.clip});
+        let inside = start >= -1e-6 && end <= duration + 1e-6;
+        match self.issue.as_str() {
+            "clipping" | "masking" if self.formant_delta_cents.is_none() => {
+                ensure(inside, "片段超出复听范围，不能整段改增益")?;
+                let delta = self.gain_delta_db.ok_or("请给出增益变化量")?;
+                let limit = if self.issue == "clipping" { -12.0..=-0.1 } else { 0.1..=3.0 };
+                ensure(limit.contains(&delta), "削波限衰减 0.1–12 dB，遮蔽限提升 0.1–3 dB")?;
+                op["gain_db"] = json!(f64::from(clip.gain_centidb)/100. + delta);
+            }
+            "timbre" if self.gain_delta_db.is_none() => {
+                ensure(inside, "片段超出复听范围，不能整段改共振峰")?;
+                let delta = self.formant_delta_cents.unwrap_or_default();
+                let mut tuning = clip.tuning.clone();
+                ensure((-100..=100).contains(&delta) && (!tuning.preserve_formants || delta != 0),
+                    "请启用共振峰保护或微调共振峰，变化量限 ±100 音分")?;
+                tuning.preserve_formants = true;
+                tuning.formant_cents += delta;
+                op["tuning"] = json!(tuning);
+            }
+            "consonant" | "click" if self.gain_delta_db.is_none() && self.formant_delta_cents.is_none() => {
+                let left = self.at_s - start;
+                let right = end - self.at_s;
+                let attack = left <= right || self.issue == "consonant";
+                let prior = f64::from(if attack {clip.fade_in_ms} else {clip.fade_out_ms});
+                let fade = if self.issue == "consonant" {
+                    ensure(start >= -1e-6 && left <= 0.12 && prior > 2., "仅可缩短字头处已有的淡入")?;
+                    2.
+                } else {
+                    ensure(left.min(right) <= 0.02 && prior < 15. &&
+                        (if attack {start >= -1e-6} else {end <= duration+1e-6}),
+                        "仅可修订试听范围内片段边缘的跃变")?;
+                    (prior+5.).min(15.)
+                };
+                let span = prior.max(fade) / 1000.;
+                ensure(if attack { start + span <= duration+1e-6 } else { end - span >= -1e-6 },
+                    "原有或调整后的淡化超出复听范围")?;
+                op[if attack {"fade_in_ms"} else {"fade_out_ms"}] = json!(fade);
+            }
+            _ => return Err("调音问题与修订参数不匹配".into()),
+        }
+        Ok(op)
+    }
+}
+
+#[test]
+fn tuning_revision_keeps_pitch_curve_and_rejects_unheard_edits() -> Result<()> {
+    let mut clip = super::song::AudioClip {id: 7, ..Default::default()};
+    clip.tuning.curve = std::sync::Arc::new(vec![(10,30),(500,-20)]);
+    let mut check = json!({"duration_s":2.,"clip_start_s":0.2,"clip_end_s":1.5});
+    let mut r: TuningRevision = read(json!({"clip":7,"at_s":0.3,"issue":"timbre","reason":"元音偏薄"}))?;
+    let op = r.adjust(&clip, &check)?;
+    assert_eq!(op["tuning"]["curve"],json!([[10,30],[500,-20]]));
+    assert_eq!(op["tuning"]["preserve_formants"],true);
+    r.issue = "click".into();
+    assert!(r.adjust(&clip, &check).is_err());
+    r.at_s = 1.499;
+    assert_eq!(r.adjust(&clip, &check)?["fade_out_ms"],5.);
+    r.at_s = 1.5;
+    assert_eq!(r.adjust(&clip, &check)?["fade_out_ms"],5.);
+    r.at_s = 0.25;
+    r.issue = "consonant".into();
+    clip.fade_in_ms = super::song::FadeDuration::try_from(10000.).unwrap();
+    assert!(r.adjust(&clip, &json!({"duration_s":8.,"clip_start_s":0.2,"clip_end_s":12.})).is_err());
+    r.issue = "clipping".into();
+    r.gain_delta_db = Some(-2.);
+    assert_eq!(r.adjust(&clip, &check)?["gain_db"],-2.);
+    check["clip_end_s"] = json!(2.5);
+    assert!(r.adjust(&clip, &check).is_err());
+    Ok(())
+}
+
 pub(super) struct Sandbox {
     preview:Option<script::Preview>,
     pub(super) script_records:Vec<Value>,
@@ -563,7 +656,12 @@ impl Sandbox {
             strongest = deviation;
             // 峰值帧属于覆盖它的 tick，不能上取整到下一小节。
             let tick = clip.tick_for_playback_frame(frame + 1, &timing).saturating_sub(1).max(clip.start);
-            let first = timing.bar_at(tick);
+            // 短句尽量包含字头和字尾，不能只听到峰值所在的最后一个小节。
+            let begin = timing.bar_at(clip.start);
+            let finish = timing.bar_at(clip.start.saturating_add(clip.length(&timing) as u32).saturating_sub(1));
+            let first = if finish < begin + 4
+                && timing.seconds(timing.before_bar(finish+1).min(end)) - timing.seconds(timing.before_bar(begin)) <= 8.
+            { begin } else { timing.bar_at(tick) };
             let mut last = first;
             let start = timing.before_bar(first);
             while last < first+3 && timing.before_bar(last+1) < end &&
@@ -572,17 +670,47 @@ impl Sandbox {
                 last+=1;
             }
             let duration = timing.seconds(timing.before_bar(last+1).min(end)) - timing.seconds(start);
-            best = Some((track.id, clip.id, ratio, peak, first, last, duration));
+            best = Some((track.id, clip, ratio, peak, first, last, duration));
         }
         if let Some((track, clip, ratio, peak, first, last, duration)) = best {
             let window = timing.bars(first,last);
             let master_allowed = self.write_scope.as_ref().is_none_or(|s|
                 s.track.is_none() && s.clip.is_none() && s.notes.is_empty());
             let has_accompaniment = master_allowed && self.song.has_accompaniment(track, window.start..window.end.min(end));
-            reply["tuning_check"] = json!({"track":track,"clip":clip,"stretch_ratio":ratio,
+            let unit = timing.frame_units() as f64 * clip.sample_rate as f64;
+            let start = timing.seconds(window.start);
+            reply["tuning_check"] = json!({"track":track,"clip":clip.id,"stretch_ratio":ratio,
+                "clip_start_s":clip.clock_start(&timing) as f64 / unit - start,
+                "clip_end_s":clip.clock_end(&timing) as f64 / unit - start,
+                "fade_in_ms":clip.fade_in_ms,"fade_out_ms":clip.fade_out_ms,
+                "preserve_formants":clip.tuning.preserve_formants,"formant_cents":clip.tuning.formant_cents,
                 "peak_shift_cents":peak,"first_bar":first,"last_bar":last,"duration_s":duration,
                 "has_accompaniment":has_accompaniment});
         }
+    }
+
+    // 仅由本轮已核验听评的制作会话调用，不对通用工具入口开放。
+    pub(super) fn revise_tuning(&mut self, wb: &Workbench, revision: &TuningRevision,
+        stamp: String, window: Range<u32>) -> Result<Value> {
+        ensure(self.first_comparison.is_none() && self.alternatives.is_empty() && !self.groups.is_empty(),
+            "已有对照或缺少调音首稿")?;
+        let mut draft = json!({});
+        self.tuning_check(&[revision.clip], &mut draft);
+        let check = &draft["tuning_check"];
+        let clip = self.song.audio_clip(revision.clip).ok_or("调音目标已变化")?.1;
+        let operation = revision.adjust(clip, check)?;
+        let prior = self.groups.last().unwrap().id;
+        let mut reply = self.dispatch(wb, "propose_audio_plan", json!({"lanes":[{
+            "title":format!("复核调音片段 #{} · {:.3} 秒", revision.clip, revision.at_s),
+            "track":check["track"], "operations":[operation]
+        }]}))?;
+        // 单一片段的一项 edit 只生成一个组，停用原调音时同步停用返工。
+        let group = self.groups.last_mut().unwrap();
+        if !group.depends_on.contains(&prior) { group.depends_on.push(prior); }
+        group.rationale = revision.reason.clone();
+        group.bind_listening(stamp, window);
+        self.tuning_check(&[revision.clip], &mut reply);
+        Ok(reply)
     }
 
     pub(super) fn start_mix(&mut self, wb: &Workbench, name: &str, mut args: Value) -> Result<super::workbench::MixJob> {

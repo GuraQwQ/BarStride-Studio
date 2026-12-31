@@ -688,8 +688,10 @@ impl CandidateGroup {
     }
 
     pub(super) fn check_calibration(&self, wb:&Workbench)->Result<()> {
-        if self.is_memory_suggestion() && let Some(stamp)=&self.calibration_stamp {
-            ensure(&super::workbench::MixJob::team_stamp(wb,&wb.project)?==stamp,
+        if let Some(stamp) = &self.calibration_stamp
+            && let Some(GroupDependency::Project(before)) = &self.dependency {
+            let basis = if self.is_memory_suggestion() { &wb.project } else { before.as_ref() };
+            ensure(&super::workbench::MixJob::team_stamp(wb,basis)?==stamp,
                 "听辨素材已变化，请重新试听")?;
         }
         if let Some(GroupDependency::Calibrated(song) | GroupDependency::Mix{measured:Some(song),..})=&self.dependency {
@@ -1490,7 +1492,8 @@ impl Workbench {
                         && !t.audio_clips.iter().any(|c| song.clip_agent_locked(c.id))),
                     _ => false,
                 }),
-            Some(GroupDependency::Project(before)) => (group.calibration_stamp.is_none() || mix_source_matches(before, song)) && group
+            Some(GroupDependency::Project(before)) => (group.calibration_stamp.is_none()
+                || mix_matches_until(before, song, if group.is_memory_suggestion() { u32::MAX } else { group.range().end })) && group
                 .changes
                 .iter()
                 .all(|change| project_dependency(before, song, change,group.vocal_target.as_ref().map(|(id,_)|*id))),
@@ -1763,6 +1766,11 @@ fn automation_summary(track: u32, target: super::song::ParamTarget, count: usize
 }
 
 fn mix_source_matches(before: &Song, current: &Song) -> bool {
+    mix_matches_until(before, current, u32::MAX)
+}
+
+// 保留预卷、路由和效果尾音的依赖，允许用户在听窗之后继续编辑。
+fn mix_matches_until(before: &Song, current: &Song, end: u32) -> bool {
     before.timing() == current.timing()
         && before.master_db == current.master_db
         && before.master_effects == current.master_effects
@@ -1781,14 +1789,55 @@ fn mix_source_matches(before: &Song, current: &Song) -> bool {
                     audible.color = track.color;
                     audible.role = track.role;
                     if audible != *track {
-                        return false;
+                        if end == u32::MAX { return false; }
+                        let trim = |t: &mut Track| {
+                            t.clips.retain(|c| c.start < end);
+                            // 写时分离会更换乐句 ID，下面按各自的片段比较实际内容。
+                            for c in &mut t.clips { c.pattern = 0; }
+                            t.audio_clips.retain(|c| c.start < end || c.start == end && c.start_remainder < 0);
+                        };
+                        let mut now = track.clone();
+                        trim(&mut audible);
+                        trim(&mut now);
+                        if audible != now { return false; }
                     }
                 }
-                track
-                    .clips
-                    .iter()
-                    .all(|clip| before.pattern(clip) == current.pattern(clip))
+                prior.clips.iter().filter(|clip| clip.start < end)
+                    .zip(track.clips.iter().filter(|clip| clip.start < end)).all(|(old,clip)| {
+                    let a = before.pattern(old);
+                    let b = current.pattern(clip);
+                    if a == b { return true; }
+                    // 变换链可能把后面的音移入窗口，不能只按原始起音筛选。
+                    if end == u32::MAX || !a.midi_chain.is_empty() || !b.midi_chain.is_empty() { return false; }
+                    let trim = |pattern: &super::song::Pattern| {
+                        let mut p = pattern.clone();
+                        p.id = 0;
+                        p.notes.retain(|n| {
+                            if n.start < end - clip.start { return true; }
+                            p.expression.remove(&n.id);
+                            false
+                        });
+                        p
+                    };
+                    trim(a) == trim(b)
+                })
             })
+}
+
+#[test]
+fn tuning_window_preserves_later_midi_edits() -> Result<()> {
+    let mut song = Song::empty();
+    let track = song.add_track(BuiltinInstrument::Synth)?;
+    let clip = song.apply(Change::AddClip { track, start: 0, length: 7680 })?.unwrap();
+    song.apply(Change::DuplicateClip { clip, track: None, start: None, shared_pattern: true })?;
+    let old = song.clone();
+    song.editable_pattern(clip)?.notes.push(Note {id:42, pitch:60, start:4800, length:480, velocity:90});
+    assert_ne!(song.clip(clip).unwrap().1.pattern, old.clip(clip).unwrap().1.pattern);
+    assert!(mix_matches_until(&old, &song, 3840));
+    assert!(!mix_source_matches(&old, &song));
+    song.editable_pattern(clip)?.notes[0].start = 480;
+    assert!(!mix_matches_until(&old, &song, 3840));
+    Ok(())
 }
 
 fn audio_sources(change:&Change)->[Option<u32>;2] {

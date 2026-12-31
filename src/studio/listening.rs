@@ -138,11 +138,12 @@ impl Sandbox {
             args["audio_clip"].is_null() && args["clip"].is_null(),
             "请单独指定混音窗口",
         )?;
+        let tuning = args["tuning_review"] == true && args["source"] == "candidate";
         let req: MixAnalysisRequest = read(args)?;
         let (song, version) = self.mix_projection(wb, req)?;
         let song = song.as_ref();
         let stamp = MixJob::team_stamp(wb, song)?;
-        let mut excerpt = analysis::listen_mix(wb, song, req, path)?;
+        let mut excerpt = analysis::listen_mix(wb, song, req, path, tuning)?;
         ensure(
             stamp == MixJob::team_stamp(wb, song)?,
             "渲染期间素材已变化，请重试",
@@ -186,7 +187,7 @@ impl Sandbox {
         }
         let pcm = wb.render_measurement(&excerpt, &song)?;
         let levels = analysis::measure(&pcm, &excerpt)?;
-        let gain_db = analysis::write_listening_window(&pcm, &levels, path)?;
+        let gain_db = analysis::write_listening_window(&pcm, &levels, path, false)?;
         excerpt.audio_start = excerpt.start;
         let mut result = json!(excerpt);
         result["audio"] = json!(levels);

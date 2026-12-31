@@ -353,6 +353,10 @@ fn agent_piano_query_resumes_and_rejects_stale_results() -> Result<()> {
     let next = query(&wb)?;
     assert!(next["complete"] == true && next["computed"] == 1 && next["reused"] == 2);
     assert!(next["source"]["source_id"].as_str().unwrap().starts_with("piano-"));
+    let input = wb.project.audio_clip(clip).unwrap().1;
+    let media = Window { clip, start_s: None, end_s: None }
+        .run_blocks(&wb.path, input, None, None, Some(&wb.engine.factory_folder))?;
+    assert_eq!(next["source"]["source_id"], format!("{}{}",media.id,super::PIANO_ANALYSIS));
     let mut sandbox = Sandbox::new(&wb.project, None, None, vec![], None);
     let job = sandbox.start_transcription(&wb, args.clone())?;
     wb.project.revision += 1;

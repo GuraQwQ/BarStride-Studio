@@ -69,6 +69,7 @@ pub(super) fn waveform(data: &[u8]) -> serde_json::Value {
     let mut counts = [0usize; 8];
     let mut previous = [0.0; 2];
     let mut largest = (0.0, 0usize);
+    let mut peak = (0.0, 0usize);
     let mut power = Vec::with_capacity(frames.div_ceil(BLOCK));
     for (block, pcm) in data.chunks(BLOCK * 8).enumerate() {
         let mut energy = 0.0;
@@ -77,6 +78,7 @@ pub(super) fn waveform(data: &[u8]) -> serde_json::Value {
             let channel = i % 2;
             let jump = (sample - previous[channel]).abs();
             if frame > 0 && jump > largest.0 { largest = (jump, frame); }
+            if sample.abs() > peak.0 { peak = (sample.abs(), frame); }
             previous[channel] = sample;
             let bin = frame * 8 / frames;
             counts[bin] += 1;
@@ -101,6 +103,7 @@ pub(super) fn waveform(data: &[u8]) -> serde_json::Value {
         last = Some(index+1);
     }
     serde_json::json!({"max_step":largest.0, "max_step_s":largest.1 as f64 / RATE as f64,
+        "peak_s":(peak.0 > 0.).then_some(peak.1 as f64 / RATE as f64),
         "internal_gaps_s":gaps,"rms_8_dbfs":rms})
 }
 
@@ -113,6 +116,8 @@ fn waveform_tracks_channels_gaps_and_silence() {
     let v=waveform(&pcm);
     assert_eq!(v["internal_gaps_s"],serde_json::json!([[0.05,0.15]]));
     assert_eq!(v["max_step_s"],0.02);
+    assert_eq!(v["peak_s"],0.02);
+    assert!(waveform(&pcm[..800])["peak_s"].is_null());
     assert_eq!(v["max_step"],0.5);
     assert!(v["rms_8_dbfs"][4].is_null());
     assert_eq!(waveform(&pcm[..800])["max_step"],0.0);

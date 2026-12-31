@@ -2,7 +2,7 @@
 export const audioTransports = ["wav", "typed-wav", "pcm16", "nested"];
 
 // Google 回执可能没有调用 ID，筛选时须保留同类工具没有附件的占位。
-export const isAudioTool = name => name === "listen_excerpt" || name === "propose_audio_plan" || name === "propose_audio_stretch";
+export const isAudioTool = name => name === "listen_excerpt" || name === "propose_audio_plan" || name === "propose_audio_stretch" || name === "propose_tuning_revision";
 
 export function audioPart(data, encoding = "wav") {
   if (encoding === "nested") return { type: "input_audio", input_audio: { format: "wav", data } };

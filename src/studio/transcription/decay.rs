@@ -1,4 +1,4 @@
-//! 用原录音复核踏板遮蔽下的估计延音。只检查踏板，不改音高、起音或松键时刻。
+//! 用原录音复核陌生音源的阻尼与推断的踏板延音。
 use super::DetectedNote;
 const PROFILE: &str = "_decay_v1";
 
@@ -68,7 +68,7 @@ impl Decay {
         true
     }
 
-    fn profile(&self, n: &DetectedNote, pcm: &[f32], channels: usize) -> (usize, u32, f64) {
+    fn profile(&self, n: &mut DetectedNote, pcm: &[f32], channels: usize) -> (usize, u32, f64) {
         let f = 440. * 2f64.powf((n.pitch as f64 - 69.) / 12.);
         let count = ((self.rate * 0.48 / f) as usize).min(4);
         if count == 0 {
@@ -94,6 +94,8 @@ impl Decay {
         }
         let mut mask = 0;
         let mut len = 0;
+        let mut levels = [0.; PROBES + 2];
+        levels[..2].copy_from_slice(&[x, y]);
         for i in 0..PROBES {
             let t = FIRST + STEP * i as f64;
             if t + WINDOW > n.end_s - n.start_s {
@@ -105,7 +107,37 @@ impl Decay {
             if energy < 0.005 * reference {
                 mask |= 1 << i;
             }
+            levels[i + 2] = energy;
             len += 1;
+        }
+        // 快速下降并持续三个弱窗才视作止音。先校正干奏尾点，避免重复乐句
+        // 把另一声部的余响再借作键长。已有独立松键证据时仍只复核踏板。
+        if n.release().is_none()
+            && let Some((i, _)) =
+                levels[..len + 2]
+                    .windows(5)
+                    .enumerate()
+                    .skip(2)
+                    .find(|&(i, w)| {
+                        // 双弦拍频或短暂遮挡会形成深谷。若随后连续回升，继续寻找真正的阻尼。
+                        let rebound = &levels[i + 5..(i + 11).min(len + 2)];
+                        w[1] >= reference * 0.04
+                            && w[2] * 4. < w[1]
+                            && w[3] * 4. < w[0]
+                            && w[2..].iter().all(|e| *e < reference * 0.08)
+                            && w[4] < reference * 0.05
+                            && !rebound
+                                .windows(2)
+                                .any(|pair| pair[0].min(pair[1]) > w[1] * 0.2)
+                    })
+        {
+            n.end_s = n.start_s + 0.020 + WINDOW / 2. + (i + 1) as f64 * STEP;
+            if let Some(fields) = n.evidence.as_object_mut() {
+                fields.remove("pedal_start_s");
+                fields.remove("pedal_end_s");
+                fields.insert("damped_after_release".into(), true.into());
+            }
+            return (len, mask, 0.);
         }
         // 只在估计声尾后连续保持在起音能量的 1/16 以上时，才考虑接到同键重击。
         let ringing = (0..6)
@@ -179,6 +211,66 @@ impl Decay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn damping_shortens_a_dry_key_but_a_dip_or_natural_decay_does_not() {
+        for (gap, damped) in [(0., false), (0.04, false), (0.08, false), (0.5, true)] {
+            let mut note = DetectedNote {
+                pitch: 69,
+                start_s: 0.1,
+                end_s: 0.8,
+                velocity: 75,
+                confidence: 0.8,
+                role: "lead".into(),
+                instrument: "piano".into(),
+                alternatives: vec![],
+                evidence: serde_json::json!({"pedal_start_s":0.2,"pedal_end_s":0.8}),
+            };
+            let pcm: Vec<_> = (0..16000)
+                .map(|i| {
+                    let t = i as f32 / 16000.;
+                    if (0.36..0.36 + gap).contains(&t) {
+                        0.
+                    } else {
+                        (-4. * t).exp() * (std::f32::consts::TAU * 440. * t).sin()
+                    }
+                })
+                .collect();
+            let decay = Decay::new(16000);
+            assert!(decay.observe(&mut note, &pcm, 1));
+            assert!(!decay.observe(&mut note, &pcm, 1));
+            assert_eq!(note.start_s, 0.1);
+            assert_eq!(note.evidence["pedal_end_s"].is_null(), damped);
+            let expected = if damped { 0.36 } else { 0.8 };
+            assert!((note.end_s - expected).abs() < STEP);
+        }
+    }
+
+    #[test]
+    fn beating_strings_keep_the_whole_note() {
+        let mut note = DetectedNote {
+            pitch: 69,
+            start_s: 0.,
+            end_s: 1.2,
+            velocity: 80,
+            confidence: 0.9,
+            role: "lead".into(),
+            instrument: "piano".into(),
+            alternatives: vec![],
+            evidence: serde_json::json!({"pedal_start_s":0.2,"pedal_end_s":1.2}),
+        };
+        let pcm: Vec<_> = (0..19200)
+            .map(|i| {
+                let t = i as f32 / 16000.;
+                let phase = std::f32::consts::TAU * t;
+                0.5 * (-t).exp() * ((440. * phase).sin() + (441.5 * phase).sin())
+            })
+            .collect();
+        assert!(Decay::new(16000).observe(&mut note, &pcm, 1));
+        assert_eq!(note.end_s, 1.2);
+        assert_eq!(note.evidence["pedal_end_s"], 1.2);
+    }
+
     #[test]
     fn restrike_needs_continuous_energy_and_a_pedalled_successor() {
         for (until, wet, end, expected) in [

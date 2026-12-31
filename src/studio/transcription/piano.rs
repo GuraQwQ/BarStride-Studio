@@ -76,8 +76,8 @@ pub(super) fn stitch(
             }
         }
         // 两窗可能各把起音落到对方负责的一侧，右窗对尚未匹配到的边界起音兜底。
-        // 补八度必须见到阻尼。若左窗先结束，允许右窗在重叠段补齐首次有证据的音。
-        let recovered = n.evidence["octave_match"].is_number()
+        // 补和弦必须见到阻尼。若左窗先结束，允许右窗在重叠段补齐首次有证据的音。
+        let recovered = n.evidence["chord_match"].is_number()
             && n.end_s >= seam + 2.9
             && !notes
                 .iter()
@@ -119,8 +119,12 @@ fn dry_length(notes: &[DetectedNote], i: usize, same: &[usize]) -> Option<f64> {
             .filter(|x| (x.start_s - n.start_s).abs() > 0.04)
             .take(48)
         {
-            total += 1;
             let start = x.start_s + delta;
+            // 参考乐句可能从录音首帧起奏。落在录音前的音没有可比证据。
+            if start < -0.022 {
+                continue;
+            }
+            total += 1;
             let k = prior.partition_point(|e| e.start_s < start - 0.022);
             if let Some(y) = prior[k..]
                 .iter()
@@ -380,7 +384,7 @@ mod tests {
     #[test]
     fn release_beyond_left_window_recovers_an_octave_once() {
         let mut right = key(72, 2.80, 6.20);
-        right.evidence = json!({"octave_match":0.4,"calibrated":true});
+        right.evidence = json!({"chord_match":0.4,"calibrated":true});
         let mut notes = vec![key(60, 25.8, 26.4)];
         stitch(&mut notes, vec![right.clone(), right], 23., 26.);
         assert_eq!(notes.len(), 2);
@@ -514,5 +518,26 @@ mod tests {
         assert_eq!(notes[4].release(), Some(4.15));
         assert_eq!(notes[4].sounding_end(), 5.);
         assert!(notes[..4].iter().all(|n| n.release().is_none()));
+    }
+
+    #[test]
+    fn lead_in_before_a_repeat_does_not_disqualify_the_opening_phrase() {
+        let mut notes = vec![
+            key(60, 0., 0.15),
+            key(62, 0.25, 0.4),
+            key(64, 0.5, 0.7),
+            key(65, 0.75, 0.9),
+            key(53, 3.25, 3.4),
+            key(57, 3.5, 3.7),
+            key(59, 3.75, 3.9),
+            key(60, 4., 5.),
+            key(62, 4.25, 5.),
+            key(64, 4.5, 5.),
+            key(65, 4.75, 5.),
+        ];
+        release(&mut notes);
+        assert_eq!(notes[7].release(), Some(4.15));
+        assert_eq!(notes[7].sounding_end(), 5.);
+        assert!(notes[..7].iter().all(|n| n.release().is_none()));
     }
 }

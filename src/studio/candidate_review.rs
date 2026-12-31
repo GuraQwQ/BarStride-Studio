@@ -3,7 +3,10 @@ use serde_json::{Value, json};
 
 use crate::project::{Result, ensure};
 
-use super::workbench::Workbench;
+use super::{
+    agent_tools::{Sandbox, TuningRevision}, agent_workflow::valid_text, candidate::Candidate,
+    workbench::{MixJob, Workbench},
+};
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub(super) struct ReviewTarget {
@@ -20,6 +23,244 @@ pub(super) struct ModelReview {
     pub text: String,
     #[serde(default)]
     pub evidence: Value,
+}
+
+// 仅从工作台的测量或试听回执取证，不接收模型自报的电平、音频交付或版本。
+#[derive(Serialize)]
+struct Reading {
+    evidence_id: String,
+    call_id: Option<String>,
+    audition_lufs: Option<f64>,
+    true_peak_dbtp: f64,
+    clipped_samples: u64,
+    peak_s: f64,
+    max_step: f64,
+    max_step_s: f64,
+    #[serde(skip)]
+    media: String,
+    #[serde(skip)]
+    pcm: String,
+}
+
+impl Reading {
+    fn read(data: &Value, media: &str, call: Option<&str>) -> Option<Self> {
+        let audio = &data["audio"];
+        let wave = &audio["waveform"];
+        Some(Self {
+            evidence_id: data["evidence_id"].as_str().or_else(|| data["evidence"]["evidence_id"].as_str())?.into(),
+            call_id: call.map(str::to_owned),
+            audition_lufs: audio["integrated_lufs"].as_f64().zip(data["audition_gain_db"].as_f64()).map(|(a,b)| a+b),
+            true_peak_dbtp: audio["true_peak_dbtp"].as_f64()?,
+            clipped_samples: audio["clipped_samples"].as_u64()?,
+            peak_s: wave["peak_s"].as_f64()?,
+            max_step: wave["max_step"].as_f64()?,
+            max_step_s: wave["max_step_s"].as_f64()?,
+            media: media.into(),
+            pcm: audio["window_pcm_id"].as_str()?.into(),
+        })
+    }
+
+    fn heard(&self, delivered: &[String]) -> bool {
+        self.call_id.as_ref().is_some_and(|id| delivered.contains(id))
+    }
+
+    fn matched(&self, other: &Self) -> bool {
+        self.audition_lufs.zip(other.audition_lufs).is_some_and(|(a,b)| (a-b).abs() <= 0.5)
+    }
+
+    fn worse_than(&self, old: &Self) -> bool {
+        self.clipped_samples > old.clipped_samples || self.true_peak_dbtp > old.true_peak_dbtp.max(-1.)
+    }
+}
+
+#[derive(Default, Serialize)]
+struct Pass {
+    solo: Option<Reading>,
+    mix: Option<Reading>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Vote {
+    preferred: String,
+    reason: String,
+}
+
+pub(super) struct TuningReview {
+    revision: u32,
+    groups: usize,
+    window: Value,
+    ticks: std::ops::Range<u32>,
+    first: Pass,
+    revision_pass: Pass,
+    request: Option<TuningRevision>,
+    vote: Option<Vote>,
+}
+
+pub(super) struct TuningDecision {
+    pub keep_first: bool,
+    pub summary: String,
+    pub evidence: Value,
+}
+
+impl TuningReview {
+    pub fn new(sandbox: &Sandbox, window: &Value) -> Option<Self> {
+        let (groups, song) = sandbox.pending();
+        let mut ticks = song.timing().bars(window["first_bar"].as_u64()? as u32, window["last_bar"].as_u64()? as u32);
+        ticks.end = ticks.end.min(song.end());
+        Some(Self {
+            revision: sandbox.revision(), groups: groups.len(), window: window.clone(), ticks,
+            first: Pass::default(), revision_pass: Pass::default(), request: None, vote: None,
+        })
+    }
+
+    pub fn revised(&self) -> bool { self.request.is_some() }
+
+    pub fn observe(&mut self, groups: usize, data: &Value, media: Option<&str>, call: Option<&str>) {
+        if self.vote.is_some() || groups != self.groups + usize::from(self.revised())
+            || data["source"] != "candidate" || data["revision"] != self.revision
+            || data["start"] != self.ticks.start || data["end"] != self.ticks.end {
+            return;
+        }
+        let pass = if self.request.is_some() { &mut self.revision_pass } else { &mut self.first };
+        let slot = if data["track"] == self.window["track"] {
+            &mut pass.solo
+        } else if data.get("track").is_some_and(Value::is_null) && self.window["has_accompaniment"] == true {
+            &mut pass.mix
+        } else { return };
+        let sample = media.and_then(|stamp| Reading::read(data, stamp, call));
+        // 同一波形的本地复测不能把已送达的附件降成仅有静态数据。
+        if call.is_none() && slot.as_ref().zip(sample.as_ref()).is_some_and(|(a,b)| a.media == b.media && a.pcm == b.pcm) {
+            return;
+        }
+        *slot = sample;
+    }
+
+    fn authorize(&self, issue: &TuningRevision, delivered: &[String]) -> Result<&Reading> {
+        ensure(!self.revised(), "每轮只能返工一次，已保留两版，请复听")?;
+        ensure(self.window["clip"] == issue.clip, "请核对本轮最近一次调音的目标片段")?;
+        let solo = self.first.solo.as_ref().ok_or("请先在调音候选的同窗测量独轨")?;
+        let near = |s:f64| (s - issue.at_s).abs() <= 0.01;
+        match issue.issue.as_str() {
+            "clipping" => ensure((solo.clipped_samples > 0 || solo.true_peak_dbtp >= 0.) && near(solo.peak_s),
+                "独轨没有削波证据或问题时间与峰值位置不符"),
+            "click" => ensure(solo.heard(delivered) || solo.max_step >= 0.5 && near(solo.max_step_s),
+                "未听到独轨时，仅可处理同位置的明显波形跃变"),
+            "consonant" | "timbre" => ensure(solo.heard(delivered), "字头和音色返工需要已送达的同窗独轨"),
+            "masking" => ensure(solo.heard(delivered) && self.first.mix.as_ref().is_some_and(|m|
+                m.media == solo.media && m.heard(delivered)), "遮蔽返工需要已送达的同窗独轨与总混"),
+            _ => return Err("未知的调音问题".into()),
+        }?;
+        Ok(solo)
+    }
+
+    pub fn call(&mut self, wb: &Workbench, sandbox: &mut Sandbox, delivered: &[String], name: &str, args: Value) -> Result<Value> {
+        let (groups, song) = sandbox.pending();
+        ensure(sandbox.assist != "off" && !sandbox.has_variants() && wb.project.revision == self.revision
+            && groups.len() == self.groups + usize::from(self.revised()), "调音候选或辅助状态已变化，请重新核对")?;
+        if name == "propose_tuning_revision" {
+            let request: TuningRevision = serde_json::from_value(args)?;
+            let evidence = self.authorize(&request, delivered)?;
+            ensure(evidence.media == MixJob::team_stamp(wb, song)?, "素材已变化，请重新测量独轨")?;
+            let reply = sandbox.revise_tuning(wb, &request, self.first.solo.as_ref().unwrap().media.clone(), self.ticks.clone())?;
+            self.request = Some(request);
+            Ok(reply)
+        } else {
+            let request = self.request.as_ref().ok_or("请先完成一次调音返工")?;
+            ensure(self.vote.is_none(), "已记录本轮调音复听结论")?;
+            let vote: Vote = serde_json::from_value(args)?;
+            ensure(matches!(vote.preferred.as_str(), "first"|"revision"|"uncertain") && valid_text(&vote.reason, 400),
+                "请说明更偏好的版本及复听原因")?;
+            let stamp = MixJob::team_stamp(wb, song)?;
+            for pass in [&self.first, &self.revision_pass] {
+                let heard = |s:&Reading| s.media == stamp && s.heard(delivered);
+                ensure(pass.solo.as_ref().is_some_and(heard)
+                    && (request.issue != "masking" || pass.mix.as_ref().is_some_and(heard)),
+                    "请先确保模型收到了两版同窗音频，遮蔽还需两版总混")?;
+            }
+            self.vote = Some(vote);
+            let (prefer, reason) = self.prefer_revision(&request.issue, &stamp, delivered);
+            Ok(sandbox.with_calls_left(json!({"recorded":true,"preview_only":true,
+                "selected":if prefer {"revision"} else {"first"}, "reason":reason})))
+        }
+    }
+
+    fn prefer_revision(&self, issue: &str, media: &str, delivered: &[String]) -> (bool, &'static str) {
+        let mut heard_pair = true;
+        let mut matched = true;
+        let mut resolved = false;
+        for mix in [false, true] {
+            let (before, after) = if mix {
+                if self.window["has_accompaniment"] != true { break; }
+                (&self.first.mix, &self.revision_pass.mix)
+            } else {
+                (&self.first.solo, &self.revision_pass.solo)
+            };
+            let (Some(a), Some(b)) = (before, after) else {
+                return (false, if mix { "缺少同窗总混对照或总混无声" } else { "缺少同窗独轨对照或独轨无声" });
+            };
+            if a.media != media || b.media != media { return (false, "复测素材已变化"); }
+            if b.worse_than(a) { return (false, if mix { "总混峰值风险增加" } else { "独轨峰值风险增加" }); }
+            if !mix {
+                if a.pcm == b.pcm { return (false, "独轨波形没有变化"); }
+                if issue == "clipping" {
+                    if b.clipped_samples > 0 || b.true_peak_dbtp > -1. { return (false, "修订后仍未留足 1 dB 峰值余量"); }
+                    resolved = true;
+                }
+                if issue == "click" {
+                    if b.max_step > a.max_step { return (false, "独轨最大跃变增大"); }
+                    resolved = a.max_step >= 0.5 && b.max_step < 0.5;
+                }
+            }
+            if !mix || issue == "masking" {
+                heard_pair &= a.heard(delivered) && b.heard(delivered);
+                matched &= a.matched(b);
+            }
+        }
+        match self.vote.as_ref().map(|v| v.preferred.as_str()) {
+            Some("revision") if !heard_pair => (false, "复听授权或交付状态已变化"),
+            Some("revision") if !matched => (false, "两版试听响度无法匹配"),
+            Some("revision") => (true, "同窗等响复听偏好修订稿"),
+            Some(_) => (false, "复听未确认修订有改善"),
+            None if resolved => (true, "同窗测量风险已降低，听感待确认"),
+            None => (false, "缺少等响复听改善结论"),
+        }
+    }
+
+    pub fn finish(self, wb: &Workbench, variants: &mut Vec<(String,Candidate)>, delivered: &[String]) -> Option<TuningDecision> {
+        let request = self.request.as_ref()?;
+        let (title, revised) = variants.first_mut()?;
+        let mut first = revised.clone();
+        let (prefer, reason) = if first.groups.len() > self.groups + 1 {
+            // 返工后仍可追加手改。保留组 ID 和后续操作，只有依赖失效时才退回原始首稿。
+            first.groups[self.groups].enabled = false;
+            let (statuses, preview) = wb.project_candidate(&first);
+            if preview.is_err() {
+                for (group, status) in first.groups.iter_mut().zip(statuses).skip(self.groups + 1) {
+                    if status.is_err() { group.enabled = false; }
+                }
+                if wb.candidate_preview(&first).is_err() { first.groups.truncate(self.groups); }
+                (false, "有后续编辑无法脱离返工，完整改动保留在修订稿")
+            } else { (false, "复测后候选已变化，首稿保留后续编辑") }
+        } else {
+            first.groups.truncate(self.groups);
+            match wb.candidate_preview(revised).and_then(|song| MixJob::team_stamp(wb,&song)) {
+                Ok(stamp) if wb.project.revision == self.revision => self.prefer_revision(&request.issue, &stamp, delivered),
+                _ => (false, "工程或复测素材已变化"),
+            }
+        };
+        *title = "修订稿".into();
+        if let Some((title,_)) = variants.get_mut(1) { *title = "扒谱首稿".into(); }
+        variants.insert(1, ("首稿".into(), first));
+        if !prefer { variants.swap(0,1); }
+        let selected = if prefer { "修订稿" } else { "首稿" };
+        Some(TuningDecision {
+            keep_first: !prefer,
+            summary: format!("调音复核 · 片段 #{} · 窗口内 {:.3} 秒 · {}，当前为{}，两版待试听确认", request.clip, request.at_s, reason, selected),
+            evidence: json!({"window":self.window,"request":request,"first":self.first,"revision":self.revision_pass,
+                "vote":self.vote,"selected":if prefer {"revision"} else {"first"},"reason":reason}),
+        })
+    }
 }
 
 impl ReviewTarget {
@@ -629,5 +870,138 @@ impl ReviewEvidence {
             json!({"paths":paths,"window":scope,"playback":self.measurements["playback"],
             "level_mode":self.measurements["level_mode"],"match_status":self.measurements["loudness_match"]["status"]}),
         )
+    }
+}
+
+#[cfg(test)]
+mod tuning_tests {
+    use super::*;
+
+    fn review() -> TuningReview {
+        TuningReview {
+            revision: 7, groups: 1, ticks: 1920..3840,
+            window: json!({"track":2,"clip":3,"has_accompaniment":true}),
+            first: Pass::default(), revision_pass: Pass::default(), request: None, vote: None,
+        }
+    }
+
+    fn report(track: Option<u32>, id: &str) -> Value {
+        json!({"revision":7,"source":"candidate","track":track,"start":1920,"end":3840,
+            "audition_gain_db": -1., "evidence_id":id,
+            "audio":{"true_peak_dbtp":-3.,"clipped_samples":0,"integrated_lufs":-19.,
+                "window_pcm_id":id,"waveform":{"peak_s":0.25,"max_step":0.55,"max_step_s":0.18}}})
+    }
+
+    #[test]
+    fn tuning_requires_current_solo_and_actual_delivery() -> Result<()> {
+        let mut r = review();
+        let mut issue: TuningRevision = serde_json::from_value(json!({
+            "clip":3,"issue":"click","at_s":0.18,"reason":"字头处跃变"}))?;
+        let mut solo = report(Some(2), "s");
+        r.observe(2, &solo, Some("m"), None);
+        r.observe(1, &report(Some(8),"x"), Some("m"), None);
+        for (key, value) in [("revision",json!(6)),("start",json!(0)),("end",json!(3500)),("source",json!("original"))] {
+            let mut bad = solo.clone();
+            bad[key] = value;
+            r.observe(1, &bad, Some("m"), None);
+        }
+        assert!(r.authorize(&issue, &[]).is_err());
+        r.observe(1, &solo, Some("m"), Some("s"));
+        r.authorize(&issue, &[])?;
+        issue.at_s = 0.25;
+        assert!(r.authorize(&issue, &[]).is_err());
+        issue.issue = "clipping".into();
+        assert!(r.authorize(&issue, &[]).is_err());
+        solo["audio"]["true_peak_dbtp"] = json!(0.2);
+        r.observe(1, &solo, Some("m"), Some("s"));
+        r.authorize(&issue, &[])?;
+        issue.at_s = 0.4;
+        assert!(r.authorize(&issue, &[]).is_err());
+        let sent = ["s".into(), "mix".into()];
+        for kind in ["consonant","timbre","masking"] {
+            issue.issue = kind.into();
+            assert!(r.authorize(&issue, &[]).is_err());
+        }
+        r.observe(1, &report(None, "mix"), Some("m"), Some("mix"));
+        assert!(r.authorize(&issue, &sent[..1]).is_err());
+        r.authorize(&issue, &sent)?;
+        issue.clip += 1;
+        assert!(r.authorize(&issue, &sent).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn tuning_preference_cannot_override_missing_or_worse_evidence() -> Result<()> {
+        let mut r = review();
+        r.observe(1, &report(Some(2),"a"), Some("m"), Some("a"));
+        r.observe(1, &report(None,"b"), Some("m"), Some("b"));
+        r.request = Some(serde_json::from_value(json!({
+            "clip":3,"issue":"masking","at_s":0.25,"reason":"总混遮蔽"}))?);
+        let sent = ["a".into(),"b".into(),"c".into(),"d".into()];
+        r.observe(2, &report(Some(2),"c"), Some("m"), Some("c"));
+        assert!(!r.prefer_revision("masking", "m", &sent).0);
+        r.observe(2, &report(None,"d"), Some("m"), Some("d"));
+        assert!(!r.prefer_revision("masking", "m", &sent).0);
+        r.vote = Some(Vote { preferred:"revision".into(), reason:"字头突出".into() });
+        assert!(r.prefer_revision("masking", "m", &sent).0);
+        assert!(!r.prefer_revision("masking", "m", &sent[..3]).0);
+        assert!(!r.prefer_revision("masking", "changed", &sent).0);
+        r.revision_pass.mix.as_mut().unwrap().audition_lufs = Some(-19.);
+        assert!(!r.prefer_revision("masking", "m", &sent).0);
+        let mix = r.revision_pass.mix.as_mut().unwrap();
+        mix.audition_lufs = Some(-20.);
+        mix.true_peak_dbtp = -0.2;
+        assert!(!r.prefer_revision("masking", "m", &sent).0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "需要同版本引擎"]
+    fn tuning_static_recheck_keeps_both_versions_and_later_edits() -> Result<()> {
+        use crate::studio::{analysis, workbench::HOSTED_ENGINE_TEST};
+        let _engine = HOSTED_ENGINE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir_in(std::path::absolute(".barstride")?)?;
+        let mut wb = Workbench::open(dir.path().join("调音.bar"), true)?;
+        let path = dir.path().join("单音.wav");
+        let pcm = (0..48000).flat_map(|i| [0.7*(std::f64::consts::TAU * 330. * i as f64 / 48000.).sin(); 2]);
+        std::fs::write(&path, analysis::wave(pcm, 48000, None))?;
+        let clip = wb.import_audio(None, 0, &path)?;
+        let project = wb.project.clone();
+        let (track, _) = project.audio_clip(clip).unwrap();
+        let mut sandbox = Sandbox::new(&project, None, None, vec![], None);
+        let stage = sandbox.dispatch(&wb, "propose_audio_plan", json!({"lanes":[{
+            "title":"首稿","track":track.id,"operations":[{"kind":"edit","clip":clip,
+                "semitones":1,"gain_db":9-track.mix.db}]}]}))?;
+        let mut r = TuningReview::new(&sandbox, &stage["tuning_check"]).unwrap();
+        let window = json!({"source":"candidate","track":track.id,"first_bar":1,"last_bar":1});
+        let before = sandbox.dispatch(&wb, "analyze_mix", window.clone())?;
+        let stamp = MixJob::team_stamp(&wb, sandbox.pending().1)?;
+        r.observe(1, &before, Some(&stamp), None);
+        let args = json!({"clip":clip,"issue":"clipping","at_s":before["audio"]["waveform"]["peak_s"],
+            "reason":"独轨削波","gain_delta_db":-12.});
+        let reply = r.call(&wb, &mut sandbox, &[], "propose_tuning_revision", args.clone())?;
+        assert_eq!(reply["tuning_check"]["clip"], clip);
+        assert!(r.call(&wb, &mut sandbox, &[], "propose_tuning_revision", args).is_err());
+        assert_eq!(sandbox.pending().0.len(), 2);
+        let after = sandbox.dispatch(&wb, "analyze_mix", window)?;
+        r.observe(2, &after, Some(&stamp), None);
+        assert!(r.prefer_revision("clipping", &stamp, &[]).0);
+        let revised = Candidate { groups: sandbox.pending().0.to_vec() };
+        wb.candidate_preview(&revised)?;
+        wb.project.master_db -= 1;
+        assert!(wb.candidate_preview(&revised).is_err());
+        wb.project.master_db += 1;
+        sandbox.dispatch(&wb, "propose_mix_adjust", json!({"track":0,"db":-1}))?;
+        let mut variants = sandbox.finish();
+        assert!(r.finish(&wb, &mut variants, &[]).unwrap().keep_first);
+        assert_eq!(variants.len(), 2);
+        for (name, draft) in variants {
+            let preview = wb.candidate_preview(&draft)?;
+            assert_eq!(preview.master_db, -1);
+            let db = 9 - track.mix.db - if name == "首稿" { 0 } else { 12 };
+            assert_eq!(preview.audio_clip(clip).unwrap().1.gain_centidb, db * 100);
+        }
+        assert!(wb.project == project && wb.candidate.is_none());
+        Ok(())
     }
 }
