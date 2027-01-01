@@ -338,7 +338,8 @@
         <div class="risks">
           {#each analysis.risks??[] as r}
             <button disabled={busy} title={'#'+r.index} aria-pressed={chosen?.index===r.index} onclick={()=>listen(r)}>
-              ▶ {r.start_s.toFixed(2)} s · MIDI {r.pitch} · {reasons[r.reason]} · {Math.round(100*r.confidence)}%
+              ▶ {r.start_s.toFixed(2)} s · MIDI {r.pitch} · {reasons[r.reason]}
+              {#if r.confidence_kind !== 'decoded_event'} · {Math.round(100*r.confidence)}%{/if}
             </button>
           {/each}
         </div>

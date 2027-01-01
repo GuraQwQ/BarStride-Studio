@@ -956,15 +956,15 @@ pub(crate) fn check_source(wb: &Workbench, group: &CandidateGroup) -> Result<()>
             start_s: Some(seconds(e.start_frame)),
             end_s: Some(seconds(e.end_frame)),
         };
-        if matches!(e.algorithm.as_str(), LONG | PIANO_LONG) {
+        if e.algorithm == LONG || is_piano(&e.algorithm) {
             let current = wb.project.audio_clip(clip.id).ok_or("转录来源已移除")?.1;
             // 已保存候选沿用自己的音符与踏板。复核源音频时只比较素材身份。
-            let source = if e.algorithm == PIANO_LONG {
-                e.source_id.strip_suffix(PIANO_ANALYSIS).unwrap_or(&e.source_id)
+            let source = if is_piano(&e.algorithm) {
+                e.source_id.split_once(':').map_or(e.source_id.as_str(), |(media, _)| media)
             } else { &e.source_id };
             return ensure(
                 window.run_blocks(&wb.path, current, None, None,
-                    (e.algorithm == PIANO_LONG).then_some(&wb.engine.factory_folder))?.id == source,
+                    is_piano(&e.algorithm).then_some((&wb.engine.factory_folder, e.algorithm.as_str())))?.id == source,
                 "长曲源音频已变化，请重新分析",
             );
         }
@@ -1098,9 +1098,10 @@ impl Proposal {
     }
 
     pub(crate) fn build(self, wb: &Workbench, song: &Song) -> Result<CandidateGroup> {
-        self.build_cached(wb,song,None)
+        self.build_cached(wb,song,None)?
+            .ok_or_else(|| "当前声部没有符合条件的音符，请调整窗口或置信度".into())
     }
-    fn build_cached(mut self, wb: &Workbench, song: &Song, cached:Option<LongRun>) -> Result<CandidateGroup> {
+    fn build_cached(mut self, wb: &Workbench, song: &Song, cached:Option<LongRun>) -> Result<Option<CandidateGroup>> {
         if self.role.is_none() {
             self.role = match self.stem.as_deref() {
                 Some("drums") => Some("drums".into()),
@@ -1186,13 +1187,13 @@ impl Proposal {
                 let run = match cached {
                     Some(run) => run,
                     None => self.window.run_blocks(&wb.path, clip, Some(0), None,
-                        piano.then_some(&wb.engine.factory_folder))?,
+                        piano.then(|| (wb.engine.factory_folder.as_path(), piano_algorithm())))?,
                 };
                 ensure(
                     !run.id.is_empty(),
                     "长曲缓存不完整，请先用 analyze_transcription 续算",
                 )?;
-                (clip, 0, clip.frames, run.id, if piano { PIANO_LONG } else { LONG }.to_owned(), run.notes)
+                (clip, 0, clip.frames, run.id, if piano { piano_algorithm() } else { LONG }.to_owned(), run.notes)
             } else {
                 let mut x = self.window.load(wb, song, mode == "polyphonic")?;
                 let stem = self.stem.as_deref();
@@ -1295,7 +1296,7 @@ impl Proposal {
             .collect();
         let mut seen = std::collections::HashSet::new();
         let use_release = self.performance.as_ref().is_some_and(|p|p.pedal &&
-            (algorithm == PIANO_LONG || p.gate_percent.unwrap_or(100)==100));
+            (is_piano(&algorithm) || p.gate_percent.unwrap_or(100)==100));
         for (position, c) in corrections.into_iter().enumerate() {
             ensure(c.start_s.is_none_or(|s| s >= 0. && (from..to).contains(&frame(s)))
                 && c.end_s.is_none_or(|s| (from+1..=to).contains(&frame(s))),
@@ -1340,12 +1341,8 @@ impl Proposal {
                 );
             }
         }
-        ensure(
-            !keep.is_empty(),
-            "当前声部没有符合条件的音符，请调整窗口或置信度",
-        )?;
         let mut notes = Vec::new();
-        for n in keep.values() {
+        for (&index, n) in &keep {
             ensure(
                 n.start_s >= 0. && (from..to).contains(&frame(n.start_s))
                     && n.end_s > n.start_s
@@ -1357,6 +1354,10 @@ impl Proposal {
             let onset = timing.tick_at_seconds(start + n.start_s.max(begin));
             let key_end = if use_release { n.release().unwrap_or(n.end_s) } else { n.end_s };
             let end = timing.tick_at_seconds(start + key_end.min(finish)).min(span.end);
+            // 模型在片尾被截断的自动音可能不足一格，人工补音和纠错仍严格校验。
+            if end <= onset && algorithm == TRANSKUN && index < found.len() && !seen.contains(&index) {
+                continue;
+            }
             ensure(end > onset, "请保留至少一个 tick 的时长")?;
             notes.push(Note {
                 id: 0,
@@ -1366,6 +1367,7 @@ impl Proposal {
                 length: end - onset,
             });
         }
+        if notes.is_empty() { return Ok(None); }
         notes.sort_by_key(|n| (n.start, n.pitch));
         let mut g =
             CandidateGroup::humming(song, self.track, span.start, span.end - span.start, notes);
@@ -1397,14 +1399,26 @@ impl Proposal {
             performance: self.performance.clone(),
         }));
         if let Some(style) = self.performance { style.apply(&mut g)?; }
-        Ok(g)
+        Ok(Some(g))
     }
 }
 
 // 长曲复用短窗检测。签名只看算法、原始帧和 PCM，翻页、筛选、人工修正均不污染检测缓存。
 const LONG: &str = "long-v1";
 const PIANO_LONG: &str = "piano-crnn-v6";
-const PIANO_ANALYSIS: &str = ":chord-damping-v1";
+const PIANO_ANALYSIS: &str = ":key-release-v3";
+const TRANSKUN_ANALYSIS: &str = ":transkun-2.0.1-v2";
+const TRANSKUN: &str = "transkun-2.0.1";
+const TRANSKUN_PYTHON: &str = "BARSTRIDE_TRANSKUN_PYTHON";
+
+fn piano_algorithm() -> &'static str {
+    if std::env::var_os(TRANSKUN_PYTHON).is_some() { TRANSKUN } else { PIANO_LONG }
+}
+
+fn is_piano(algorithm: &str) -> bool {
+    matches!(algorithm, PIANO_LONG | TRANSKUN)
+}
+
 
 fn is_long(backend: Option<&str>) -> bool {
     matches!(backend, Some("dsp_long" | "piano_long"))
@@ -1419,10 +1433,12 @@ struct LongRun {
 }
 
 impl Window {
-    fn run_blocks(&self, project:&Path,clip:&AudioClip,budget:Option<usize>,job:Option<&background::Progress>,factory:Option<&Path>)->Result<LongRun>{
-        let piano = factory.is_some();
-        let algorithm = if piano { PIANO_LONG } else { ALGORITHM };
-        let bank = factory.and_then(|root| {
+    fn run_blocks(&self, project:&Path,clip:&AudioClip,budget:Option<usize>,job:Option<&background::Progress>,model:Option<(&Path, &str)>)->Result<LongRun>{
+        let piano = model.is_some();
+        let algorithm = model.map_or(ALGORITHM, |(_, name)| name);
+        let direct = algorithm == TRANSKUN;
+        let analysis = if direct { TRANSKUN_ANALYSIS } else { PIANO_ANALYSIS };
+        let bank = model.filter(|_| !direct).and_then(|(root, _)| {
             let sfz = super::instrument::factory_path(root, "piano/BarstrideUprightPianoKW.sfz");
             calibration::Bank::open(sfz.parent()?.parent()?)
         });
@@ -1449,9 +1465,10 @@ impl Window {
         let file = project.with_extension("barstride-audio").join(&clip.file);
         let mut start = 0u64;
         let mut left = 0u64;
-        let decay = (piano && budget.is_some()).then(|| decay::Decay::new(clip.sample_rate));
+        let decay = (piano && !direct && budget.is_some()).then(|| decay::Decay::new(clip.sample_rate));
         let mut pending = Vec::new();
         let mut paused = false;
+        let mut pedals = Vec::new();
         // 每次续做顺序读一遍，保留相邻块重叠区，避免逐块从文件头解码。
         reference_audio::read_audio_frames(
             &file,
@@ -1486,7 +1503,7 @@ impl Window {
                     hash.update(key.as_bytes());
                     if let Some(limit) = budget {
                         let key = if piano {
-                            super::project_assets::hex(&Sha256::digest(format!("{key}{PIANO_ANALYSIS}")))
+                            super::project_assets::hex(&Sha256::digest(format!("{key}{analysis}")))
                         } else { key };
                         let path = cache.join(format!("{key}.notes"));
                         let checksum = |body: &[u8]| {
@@ -1496,15 +1513,19 @@ impl Window {
                                 .finalize()
                         };
                         let refresh=job.is_some_and(|j|j.redo.as_ref().is_some_and(|r|r.start<right && left<r.end));
+                        let decode = |body: &[u8]| -> serde_json::Result<(Vec<DetectedNote>, Vec<[f64; 2]>)> {
+                            if direct { serde_json::from_slice(body) }
+                            else { serde_json::from_slice(body).map(|notes| (notes, Vec::new())) }
+                        };
                         let cached = if refresh {None} else {std::fs::read(&path).ok()}.and_then(|data| {
                             let (sum, body) = data.split_at_checked(32)?;
                             if checksum(body)[..] != *sum {
                                 return None;
                             }
-                            serde_json::from_slice::<Vec<DetectedNote>>(body).ok()
+                            decode(body).ok()
                         });
                         let mut save = cached.is_none();
-                        let mut block = if let Some(hit) = cached {
+                        let (mut block, mut holds) = if let Some(hit) = cached {
                             run.reused += 1;
                             hit
                         } else {
@@ -1512,6 +1533,7 @@ impl Window {
                                 paused = true;
                                 break;
                             }
+                            let mut intervals = Vec::new();
                             let notes = if pcm.iter().all(|&s| s == 0.) {
                                 vec![]
                             } else if piano {
@@ -1521,7 +1543,7 @@ impl Window {
                                     side:Vec::new(), id:key.clone() };
                                 let local = std::sync::atomic::AtomicBool::new(false);
                                 let cancel = job.map_or(&local, |p| p.cancel);
-                                neural::piano(&x, cancel, bank.as_ref(), pcm, channels)?
+                                neural::piano(&x, cancel, bank.as_ref(), pcm, channels, &mut intervals)?
                             } else if channels == 1 {
                                 pitch::analyze(pcm, &[], sr)
                             } else {
@@ -1532,7 +1554,7 @@ impl Window {
                                 pitch::analyze(&mid, &side, sr)
                             };
                             run.computed += 1;
-                            notes
+                            (notes, intervals)
                         };
                         if let Some(decay)=&decay {
                             for note in &mut block {
@@ -1543,16 +1565,19 @@ impl Window {
                         if save {
                             if let Some(job)=job {job.check()?;}
                             std::fs::create_dir_all(&cache)?;
-                            let bytes = serde_json::to_vec(&block)?;
+                            let bytes = if direct { serde_json::to_vec(&(&block, &holds))? }
+                                else { serde_json::to_vec(&block)? };
                             write_file(&path, |out| {
                                 out.write_all(&checksum(&bytes))?;
                                 out.write_all(&bytes)?;
                                 Ok(())
                             })?;
-                            block=serde_json::from_slice(&bytes)?;
+                            (block, holds) = decode(&bytes)?;
                         }
                         if piano {
-                            piano::stitch(&mut run.notes, block, left as f64/rate as f64, start as f64/rate as f64);
+                            let (offset, seam) = (left as f64/rate as f64, start as f64/rate as f64);
+                            piano::stitch_pedals(&mut pedals, holds, offset, seam);
+                            piano::stitch(&mut run.notes, block, offset, seam);
                         } else {
                             windows::stitch(&mut run.notes, block, left as f64 / rate as f64, start as f64 / rate as f64);
                         }
@@ -1577,11 +1602,11 @@ impl Window {
         if piano {
             run.id.insert_str(0, "piano-");
             // 检测序号依赖分析版本。旧回执不能用于当前的按序号纠错。
-            if budget.is_some() { run.id.push_str(PIANO_ANALYSIS); }
+            if budget.is_some() { run.id.push_str(analysis); }
         }
         run.notes
             .sort_by(|a, b| a.start_s.total_cmp(&b.start_s).then(a.pitch.cmp(&b.pitch)));
-        if piano { piano::release(&mut run.notes); }
+        if direct { piano::key_off(&mut run.notes, &pedals); } else if piano { piano::release(&mut run.notes); }
         if let Some(decay)=decay { decay.verify(&mut run.notes); }
         pitch::connect_voices(&mut run.notes);
         Ok(run)
@@ -1614,7 +1639,7 @@ impl Query {
         let (_, clip) = song.audio_clip(self.window.clip).ok_or("未找到音频片段")?;
         let piano = self.backend.as_deref() == Some("piano_long");
         let run = self.window.run_blocks(&wb.path, clip, Some(if piano { 2 } else { 6 }), None,
-            piano.then_some(&wb.engine.factory_folder))?;
+            piano.then(|| (wb.engine.factory_folder.as_path(), piano_algorithm())))?;
         self.long_result(wb, song, clip, run)
     }
 
@@ -1623,7 +1648,7 @@ impl Query {
         let offset = self.offset.unwrap_or(0);
         let cutoff = self.below_confidence.unwrap_or(1.);
         let complete = !run.id.is_empty();
-        let algorithm = if self.backend.as_deref() == Some("piano_long") { PIANO_LONG } else { LONG };
+        let algorithm = if self.backend.as_deref() == Some("piano_long") { piano_algorithm() } else { LONG };
         let mut result = json!({"algorithm":algorithm,"complete":complete,"blocks":run.total,
             "reused":run.reused,"computed":run.computed,"source":{"clip":clip.id,"start_frame":clip.offset,
             "end_frame":clip.offset+clip.frames,"sample_rate":clip.sample_rate,"clip_offset_s":0.0,

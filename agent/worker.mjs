@@ -139,6 +139,11 @@ function toolsFor(task, mode, listening, project, goalAction) {
     const revision = name === "propose_tuning_revision";
     // 模型响应期间用户可能已撤权，先通知工作台降级为本地证据。
     if (revision || name === "report_tuning_review") await listening.checkPermission();
+    if (name === "report_tuning_review" && args.lyrics) {
+      for (const key of ["reference", "first", "revision"]) {
+        if (typeof args.lyrics[key] === "string") args.lyrics[key] = args.lyrics[key].normalize("NFC");
+      }
+    }
     const tuning = (revision || name === "propose_audio_plan" || name === "propose_audio_stretch") &&
       mode === "edit" && !goalAction && !listening.off;
     const data = await fetchEvidence(tuning ? id + "_stage" : id, name, args);
@@ -273,7 +278,7 @@ function toolsFor(task, mode, listening, project, goalAction) {
       claims: { ...list(object({ at_s: seconds, pitch: optionalIndex, confidence: scoreRange, onset_s: seconds, octave_base: optionalIndex, repeat_of: optionalIndex }, ["at_s", "confidence"]), 64), minItems: 1 },
       chords: { ...list(object({ start_s: seconds, end_s: seconds, chord: text }, ["start_s", "end_s", "chord"]), 64), minItems: 1 },
     }, ["clip"])),
-    audioTool("analyze_transcription", "分析原音频声部", "对音频 clip 的原始采样做局部或整曲分析。原声钢琴整曲盲听写优先用 backend=piano_long、focus=notes，不传起止或 stem。Piano CRNN 每次新算至多两块，complete=false 时用相同参数续算，接近工具调用上限就报告进度并保留缓存，下一轮继续。完成后用完整 source.source_id 暂存。模型未安装可用 dsp_long。可先选 stem 分离，backend=basic_pitch 用于有音高声部，鼓选 stem=drums 和 dsp。guide 的 crosscheck[].against_mix 列出交叉来源未与原声一一匹配的起音和同时八度，容差 50 ms，index 属于该交叉来源，先复听，勿批量改低音。检查 models 可用性，乐器标签待试听。start_s/end_s 为从片段起点算起的秒数，默认 30 秒，显式分析上限 180 秒。整段最长 1800 秒用 backend=dsp_long、focus=structure 看段落、调性、速度与角色推测，offset 按段分页，crosscheck 传 [\"auto\"] 时只复查该段，limit=1。整曲逐音用 focus=notes，不传起止、stem 或跟随点，每次新算最多六块，重复到 complete=true。结果时间相对窗口起点。guide 仅传 clip、起止秒、分页和可选 crosscheck，其余参数留空。用于最多16秒的未筛选逐音证据，按 columns 读原序号、工程 tick、疑点及音高备选，实测拍点以 rhythm.beats 为准。可选 crosscheck 最多三个不同来源，mix 用 Basic Pitch，分轨名先分离再扒谱，drums 检查瞬态。各自按 source_id 和 index 回查，交叉印证不是真值。notes 读复音、角色和和弦，rhythm 查节奏，spectrum 查频谱，full 合并。step_s 是和弦窗口。主副旋律交叉时可用 follow_at_s 标记窗口内清晰的主线时刻，转录时传相同值。voices 按同时起音、音高走向、音色与声像联合分配。按 voice_id、role 或 below_confidence 筛选后翻页。相同窗口可用 index 修正。", object({
+    audioTool("analyze_transcription", "分析原音频声部", "对音频 clip 的原始采样做局部或整曲分析。原声钢琴整曲盲听写优先用 backend=piano_long、focus=notes，不传起止或 stem。每次新算至多两块。按回执 algorithm 区分 Piano CRNN 与本机可选 Transkun，后者的 decoded_event 表示模型选中，不能解释为 100% 置信度。complete=false 时用相同参数续算，接近工具调用上限就报告进度并保留缓存，下一轮继续。完成后用完整 source.source_id 暂存。模型未安装可用 dsp_long。可先选 stem 分离，backend=basic_pitch 用于有音高声部，鼓选 stem=drums 和 dsp。guide 的 crosscheck[].against_mix 列出交叉来源未与原声一一匹配的起音和同时八度，容差 50 ms，index 属于该交叉来源，先复听，勿批量改低音。检查 models 可用性，乐器标签待试听。start_s/end_s 为从片段起点算起的秒数，默认 30 秒，显式分析上限 180 秒。整段最长 1800 秒用 backend=dsp_long、focus=structure 看段落、调性、速度与角色推测，offset 按段分页，crosscheck 传 [\"auto\"] 时只复查该段，limit=1。整曲逐音用 focus=notes，不传起止、stem 或跟随点，每次新算最多六块，重复到 complete=true。结果时间相对窗口起点。guide 仅传 clip、起止秒、分页和可选 crosscheck，其余参数留空。用于最多16秒的未筛选逐音证据，按 columns 读原序号、工程 tick、疑点及音高备选，实测拍点以 rhythm.beats 为准。可选 crosscheck 最多三个不同来源，mix 用 Basic Pitch，分轨名先分离再扒谱，drums 检查瞬态。各自按 source_id 和 index 回查，交叉印证不是真值。notes 读复音、角色和和弦，rhythm 查节奏，spectrum 查频谱，full 合并。step_s 是和弦窗口。主副旋律交叉时可用 follow_at_s 标记窗口内清晰的主线时刻，转录时传相同值。voices 按同时起音、音高走向、音色与声像联合分配。按 voice_id、role 或 below_confidence 筛选后翻页。相同窗口可用 index 修正。", object({
       clip:integer,backend:optional(choice("dsp","basic_pitch","dsp_long","piano_long")),...sourceWindow, voice_id:optionalId, focus:optional(choice("structure","guide","notes","rhythm","spectrum","full")),crosscheck:optional(list(choice("auto","mix",...stem.enum),3)), step_s:optional(seconds), below_confidence:optional(scoreRange), offset:optionalIndex,limit:optionalId
     }, ["clip"])),
     onDemand("propose_reconstruction","暂存多轨复刻","先按 piano_long 的 notes 或 dsp_long 的 structure 查至 complete=true，传 source_id 为 expected_source。region_frames 可选整曲内连续区间，parts 每角色一次。按检测选择乐器，或指定已安装内置音色。按需设置 performance 力度与时值百分比、钢琴和弦踏板、独奏偏音弯音和表情。演奏法仅为推测。piano_long 启用 performance.pedal=true 时，角色内按独立踏板区间自动分轨。按回执 review_groups 核对实际各轨，保留原音频作参照。",reconstruction),
@@ -366,9 +371,13 @@ function toolsFor(task, mode, listening, project, goalAction) {
       object({clip:integer, issue:choice("clipping","click","consonant","timbre","masking"), at_s:seconds,
         reason:{...text,minLength:1,maxLength:400}, gain_delta_db:{type:"number",minimum:-12,maximum:3},
         formant_delta_cents:{...integer,minimum:-100,maximum:100}},["clip","issue","at_s","reason"])));
-    if (listening.available) tools.push(audioTool("report_tuning_review", "记录调音复听结果",
-      "只有听到首稿和修订稿的同窗附件才能报告一次偏好。指出具体改善或退化位置，无法判断选 uncertain。仅影响候选推荐，采纳由用户决定。",
-      object({preferred:choice("first","revision","uncertain"),reason:{...text,minLength:1,maxLength:400}},["preferred","reason"])));
+    if (listening.available) {
+      const transcript = { ...text, maxLength:256 };
+      tools.push(audioTool("report_tuning_review", "记录调音复听结果",
+        "只有听到首稿和修订稿的同窗附件才能报告一次偏好。指出改善或退化位置，无法判断选 uncertain。评估歌词可懂度时先逐字听写 first、revision，再核对该窗既定歌词 reference，合填 lyrics。有伴奏用两版总混，否则用独轨。保留重复和错字，不补猜，缺证据省略 lyrics。仅影响候选推荐，采纳由用户决定。",
+        object({preferred:choice("first","revision","uncertain"),reason:{...text,minLength:1,maxLength:400},
+          lyrics:object({reference:transcript,first:transcript,revision:transcript},["reference","first","revision"])},["preferred","reason"])));
+    }
   }
   tools.push(tool("ask_user", "询问制作意图", "需要用户明确目标、段落、风格或创作取舍时调用。可附 1–4 个简短备选项，用户也可自由回复。" +
     (task.asyncQuestions ? "返回 pending 表示暂未回答，可继续无关的只读分析。不可假设同意或重复询问。需回答时结束当前分析并等待，答复将作为用户消息送达。" : "等待回复后继续。"), object({
@@ -557,7 +566,7 @@ async function run(task, request) {
             const configured = await configurePayload?.(payload) ?? payload;
             if (listening.protocol === "responses" && Array.isArray(configured.tools)) {
               for (const tool of configured.tools) {
-                if (tool.type === "function" && ["propose_range_edit","propose_step_grid","propose_midi_transform","propose_track_instrument","listen_excerpt","analyze_transcription","propose_reconstruction","submit_plan","propose_audio_plan","propose_tuning_revision","analyze_mix","search_audio","propose_mix_adjust","propose_audio_stretch"].includes(tool.name)) tool.strict = false;
+                if (tool.type === "function" && ["propose_range_edit","propose_step_grid","propose_midi_transform","propose_track_instrument","listen_excerpt","analyze_transcription","propose_reconstruction","submit_plan","propose_audio_plan","propose_tuning_revision","report_tuning_review","analyze_mix","search_audio","propose_mix_adjust","propose_audio_stretch"].includes(tool.name)) tool.strict = false;
               }
             }
             attached = listening.attach(configured, messages);

@@ -65,7 +65,7 @@ pub(crate) fn available() -> serde_json::Value {
     let (_, root) = dirs();
     let ok = |name: &str| root.join("models").join(name).is_file();
     let runtime = ok("onnxruntime_binding.node") && ok("onnxruntime.dll");
-    json!({"piano_crnn":runtime && ok("piano_crnn.onnx") && ok("PianoCRNN.txt") && ok("PianoCRNN-MIT.txt"),"basic_pitch":runtime && ok("nmp.onnx"),"demucs":runtime && ok("htdemucs_6s.onnx"),"stems":STEMS,
+    json!({"piano_algorithm":super::piano_algorithm(),"piano_crnn":runtime && ok("piano_crnn.onnx") && ok("PianoCRNN.txt") && ok("PianoCRNN-MIT.txt"),"basic_pitch":runtime && ok("nmp.onnx"),"demucs":runtime && ok("htdemucs_6s.onnx"),"stems":STEMS,
       "install":"设置 → 资源下载，选择 Piano CRNN、Basic Pitch 或 HTDemucs 6s。仅本地推理，未选用时不加载。"})
 }
 
@@ -94,8 +94,23 @@ fn infer(x: &Input, model: &str, cancel: &AtomicBool) -> Result<tempfile::TempDi
         save("side", &x.side)?;
     }
     let errors = dir.path().join("stderr");
-    let mut child = Command::new(node)
-        .arg(agent.join("neural.mjs"))
+    let mut command = if model == "transkun" {
+        let python = PathBuf::from(std::env::var_os(super::TRANSKUN_PYTHON).unwrap_or_default());
+        ensure(python.is_absolute() && python.is_file(), "请将 BARSTRIDE_TRANSKUN_PYTHON 指向已安装 Transkun 的 Python 解释器绝对路径")?;
+        let mut cmd = Command::new(python);
+        // 仅本机进程配置可以指定解释器。隔离工程目录、用户模块和模型连接凭据。
+        cmd.env_clear();
+        for name in ["SystemRoot", "PATH", "SystemDrive", "WINDIR"] {
+            if let Some(value) = std::env::var_os(name) { cmd.env(name, value); }
+        }
+        cmd.args(["-I", "-B", "-c", include_str!("../../../agent/transkun.py")]);
+        cmd
+    } else {
+        let mut cmd = Command::new(node);
+        cmd.arg(agent.join("neural.mjs"));
+        cmd
+    };
+    let mut child = command
         .arg(model)
         .arg(root.join("models"))
         .arg(dir.path())
@@ -108,7 +123,13 @@ fn infer(x: &Input, model: &str, cancel: &AtomicBool) -> Result<tempfile::TempDi
         .stdout(std::process::Stdio::null())
         .stderr(fs::File::create(&errors)?)
         .spawn()?;
+    let started = std::time::Instant::now();
     let status = loop {
+        if model == "transkun" && started.elapsed().as_secs() >= 300 {
+            let _ = child.kill();
+            child.wait()?;
+            return Err("Transkun 单窗推理超时，已保留完成的分块".into());
+        }
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
             child.wait()?;
@@ -121,6 +142,10 @@ fn infer(x: &Input, model: &str, cancel: &AtomicBool) -> Result<tempfile::TempDi
     };
     if !status.success() {
         let hint = fs::read_to_string(errors).unwrap_or_default();
+        if model == "transkun" {
+            return Err(format!("Transkun 推理失败，请检查本机 Python 环境和模型。{}",
+                hint.lines().last().unwrap_or_default().chars().take(300).collect::<String>()).into());
+        }
         return Err(format!(
             "本地模型 {model} 推理失败，请检查资源下载。{}",
             hint.chars().take(400).collect::<String>()
@@ -189,6 +214,8 @@ struct Activation {
     pedal_end_s: Option<f64>,
     #[serde(default)]
     carry_in: bool,
+    #[serde(default)]
+    reserve: bool,
     pedal_tail_s: Option<f64>,
 }
 fn mark_lead(notes: &mut [DetectedNote]) {
@@ -215,20 +242,49 @@ pub(super) fn piano(
     bank: Option<&super::calibration::Bank>,
     pcm: &[f32],
     channels: usize,
+    pedals: &mut Vec<[f64; 2]>,
 ) -> Result<Vec<DetectedNote>> {
-    ensure(available()["piano_crnn"] == true, "请先在资源下载中安装 Piano CRNN，或关闭钢琴模型使用通用分析（dsp_long）")?;
-    let tmp = infer(x, "piano-crnn", cancel)?;
-    let out: Vec<Activation> = serde_json::from_slice(&fs::read(tmp.path().join("notes.json"))?)?;
+    let algorithm = super::piano_algorithm();
+    let model = if algorithm == super::TRANSKUN {
+        "transkun"
+    } else {
+        ensure(available()["piano_crnn"] == true, "请先在资源下载中安装 Piano CRNN，或关闭钢琴模型使用通用分析（dsp_long）")?;
+        "piano-crnn"
+    };
+    let tmp = infer(x, model, cancel)?;
+    let bytes = fs::read(tmp.path().join("notes.json"))?;
     let duration = x.samples.len() as f64 / x.clip.sample_rate as f64;
+    let out = if algorithm == super::TRANSKUN {
+        #[derive(Deserialize)]
+        struct Performance {
+            notes: Vec<Activation>,
+            pedals: Vec<[f64; 2]>,
+        }
+        let parsed: Performance = serde_json::from_slice(&bytes)?;
+        let mut last = 0.;
+        for &[down, up] in &parsed.pedals {
+            ensure(down >= last && down < up && up <= duration, "钢琴模型返回无效或重叠的踏板区间")?;
+            last = up;
+        }
+        *pedals = parsed.pedals;
+        parsed.notes
+    } else {
+        serde_json::from_slice(&bytes)?
+    };
     let mut notes = Vec::with_capacity(out.len());
     let mut carried = Vec::new();
+    let mut reserve = Vec::new();
     for a in out {
         ensure((21..=108).contains(&a.pitch) && (1..=127).contains(&a.velocity)
             && (0.0..=1.).contains(&a.confidence) && (0.0..=1.).contains(&a.onset)
             && a.start_s >= 0. && a.start_s < a.end_s && a.end_s <= duration + 0.001
-            && (!a.carry_in || a.start_s == 0. && a.onset == 0.),
+            && (!a.carry_in || a.start_s == 0. && a.onset == 0.)
+            && (!a.reserve || a.onset >= 0.7),
             "钢琴模型返回无效音符")?;
-        let mut evidence = json!({"backend":super::PIANO_LONG, "onset":a.onset});
+        let mut evidence = json!({"backend":algorithm, "onset":a.onset});
+        if algorithm == super::TRANSKUN {
+            evidence["confidence_kind"] = json!("decoded_event");
+        }
         if let Some(up) = a.pedal_tail_s {
             ensure(up > 0. && up <= duration + 0.001, "钢琴模型返回无效抬踏时间")?;
             evidence["pedal_tail_s"] = json!(up.min(duration));
@@ -244,6 +300,8 @@ pub(super) fn piano(
         let target = if a.carry_in {
             evidence["carry_in"] = json!(true);
             &mut carried
+        } else if a.reserve {
+            &mut reserve
         } else { &mut notes };
         target.push(DetectedNote { pitch:a.pitch, velocity:a.velocity, start_s:a.start_s,
             end_s:a.end_s.min(duration), confidence:a.confidence,
@@ -252,6 +310,10 @@ pub(super) fn piano(
     }
     if let Some(bank) = bank {
         super::calibration::refine(bank, pcm, channels, x.clip.sample_rate, &mut notes, cancel)?;
+    }
+    if !reserve.is_empty() && !notes.iter().any(|n| n.evidence["calibrated"] == true) {
+        notes.extend(reserve);
+        notes.sort_by(|a, b| a.start_s.total_cmp(&b.start_s).then(a.pitch.cmp(&b.pitch)));
     }
     mark_lead(&mut notes);
     notes.extend(carried);

@@ -151,6 +151,12 @@ export function completeTurn(agentMessages) {
       if (item.type === "text") return [item];
       if (item.type === "toolCall" && toolIds.has(item.id)) {
         const { id, name, arguments: args } = item;
+        // 只归档偏好和计分回执，不把两版逐字听写重放给后续会话。
+        if (name === "report_tuning_review") {
+          const ok = batch.some(result => result.toolCallId === id && !result.isError);
+          const vote = ok ? { preferred: args?.preferred, reason: args?.reason } : {};
+          return [{ type: "toolCall", id, name, arguments: vote }];
+        }
         return [{ type: "toolCall", id, name, arguments: args }];
       }
       return [];
@@ -162,7 +168,10 @@ export function completeTurn(agentMessages) {
       stopReason: calls.size ? "toolUse" : message.stopReason });
     for (const item of batch.filter(item => calls.has(item.toolCallId))) {
       // 音频附件只存在当前请求，持久层仅保留原有工具文本和结果关联。
-      const content = item.content.filter(part => part.type === "text");
+      // 参数校验失败的错误正文可能回显整份听写。
+      const content = item.toolName === "report_tuning_review" && item.isError
+        ? text("调音复听结论未记录。")
+        : item.content.filter(part => part.type === "text");
       messages.push({
         role: "toolResult", toolCallId: item.toolCallId, toolName: item.toolName, isError: item.isError,
         timestamp: item.timestamp, content: content.length ? content : text("工具结果没有可保存的文字。"),

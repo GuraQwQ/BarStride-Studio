@@ -180,7 +180,7 @@ impl Verify {
                         note_id: None,
                         pitch: n.pitch,
                         start_s: (n.start_s - begin).max(0.),
-                        end_s: if e.performance.as_ref().is_some_and(|p| p.pedal && (e.algorithm == super::PIANO_LONG
+                        end_s: if e.performance.as_ref().is_some_and(|p| p.pedal && (super::is_piano(&e.algorithm)
                             || p.gate_percent.unwrap_or(100) == 100)) {
                             n.release().unwrap_or(n.end_s)
                         } else { n.end_s }.min(end) - begin,

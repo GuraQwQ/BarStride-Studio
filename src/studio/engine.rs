@@ -998,7 +998,10 @@ impl Engine {
         let source_path = self.asset_folder.join(&clip.file);
         let source_metadata = std::fs::metadata(&source_path)?;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        ("signalsmith-1.4.0-v5", &clip.file, source_metadata.len(), source_metadata.modified()?, clip.offset,
+        let version = if clip.tuning.curve.len() > 1 && (clip.tuning.preserve_formants || cycle != 0) {
+            "signalsmith-1.4.0-v6"
+        } else { "signalsmith-1.4.0-v5" };
+        (version, &clip.file, source_metadata.len(), source_metadata.modified()?, clip.offset,
             frames, cycle, clip.loop_phase_frames, clip.semitones, &clip.tuning, &points).hash(&mut hasher);
         let cache = self.scratch.clone().unwrap_or_else(||self.asset_folder.with_extension("barstride-stretch-cache"));
         let path = cache.join(format!("{:016x}.wav", hasher.finish()));

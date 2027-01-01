@@ -26,7 +26,7 @@ listen_excerpt 的 mix:true 使用全曲小节，source 选 original 或 candida
 内置制作 Agent 暂存移调或伸缩后默认通过 tuning_check 复听候选短窗。has_accompaniment 为真时追加同窗总混 mix。
 听音需启用 audioListening、支持音频输入且本轮额度足够，未开启或不可用时回退本地静态分析。关闭辅助则不自动复核。
 候选窗口 clip_start_s、clip_end_s、waveform.peak_s 以窗口起点为 0 秒。短句优先涵盖字头和字尾。
-普通制作会话据同窗证据可局部返工一次，保留首稿和修订稿。trace[].perception.tuning_review 记录两版测量、复听偏好和推荐原因。
+普通制作会话据同窗证据可局部返工一次，保留首稿和修订稿。trace[].perception.tuning_review 记录两版测量、复听偏好和推荐原因。可选 vote.lyrics 记录同窗听写的字符数、错误数和错误率。
 模型听音关闭时只可依据独轨削波或边界跃变实测返工。用户确认后才采纳。
 只有内置制作 Agent 能用 propose_listening_memory {evidence_id,text} 将本轮已送达的正式混音听辨建议放进候选。关闭记忆后不会提出新记忆。
 listen_excerpt 指定 mix:true、clip 或 audio_clip 之一，须已开启听音并显式传 audio_input:true。仅生成本地临时文件，不自动上传。
@@ -168,7 +168,7 @@ listen_excerpt 指定 mix:true、clip 或 audio_clip 之一，须已开启听音
       compare_transcription（clip 原音频、first_bar、last_bar、可选 track/source/measure_tracks/expected_candidate/render_budget。预算 1–10 次，参考同窗命中可只渲染 1 次，查看 reference_reused。逐段比较任意 MIDI，默认优先重扒疑点小节，recheck=false 可关闭。看 bars[].accent_gaps、impact_gaps 与 voices[].octave_layers，按 local_recheck 修订后传 retest 复测）
       match_timbre（clip、start_s/end_s、可选 stem、family、profiles、surge_search、optimize。family=piano 只试原声钢琴，或选 list_instruments 的 category。family 与 profiles/surge_search 互斥。核对 coverage，省略 clip 标定音色。实际 MIDI 试奏用 track、first_bar、last_bar 和 family、profiles 或 sample_key 替代秒数。optimize 支持内置宏、采样包络和 Surge XT，optimization.groups 需完整暂存并原样传入每组 tone_evidence，可选 source、expected_candidate。实际乐句有效交集 0.4–12 秒。render_budget 为 1–54，coverage.comparison 与 near_tie 提示对照不足及近似并列）
       扒谱先独听原音，先写旋律走向、节奏、乐器假设，再按起音、泛音、左右声道和重复句核验。默认 dsp 无需模型。先用单音色重放实际乐句，检查 voices[].unison_layers 后再叠层。
-      backend=dsp_long 或 piano_long 时选 focus=notes，完整原片段最多 1800 秒。通用分析每次新算至多 6 块，钢琴分析使用本地 Piano CRNN，每次至多 2 块。重复到 complete=true，再用 source.source_id 作 expected_source 提案。钢琴 source_id 包含分析版本，重新分析后按新序号纠错，不复用旧索引。
+      backend=dsp_long 或 piano_long 时选 focus=notes，完整原片段最多 1800 秒。通用分析每次新算至多 6 块，钢琴分析默认使用本地 Piano CRNN。BARSTRIDE_TRANSKUN_PYTHON 指向已安装 Transkun 2.0.1 的 Python 绝对路径时用独立松键模型，algorithm=transkun-2.0.1，decoded_event 表示选中事件。每次至多 2 块。重复到 complete=true，再用 source.source_id 作 expected_source 提案。钢琴 source_id 包含分析版本，重新分析后按新序号纠错，不复用旧索引。
       render_source、analyze_transcription 和 propose_audio_transcription 可选 stem=drums/bass/other/vocals/guitar/piano（需 HTDemucs 6s）。
       后两项另可选 backend=basic_pitch（需 Basic Pitch，鼓组用默认 dsp）。乐器标签仅为假设。核对声部、音头、延音和逐轨响度后再扩展整曲。
       verify_transcription（group、可选 expected_candidate、reference_clip。无 MIDI 参考时仅计检测一致性）

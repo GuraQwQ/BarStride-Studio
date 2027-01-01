@@ -3065,6 +3065,8 @@ struct Session
         if (hosted)
         {
             auto& device = engine.getDeviceManager().getHostedAudioDeviceInterface();
+            // 虚拟设备无需追赶声卡时钟，繁忙时也要把每个输入块送入录音。
+            engine.getDeviceManager().setCpuLimitBeforeMuting(1.0);
             te::HostedAudioDeviceInterface::Parameters params;
             params.inputChannels = 4;
             params.outputChannels = testOutputs;

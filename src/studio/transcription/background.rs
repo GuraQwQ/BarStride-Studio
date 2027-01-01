@@ -32,6 +32,7 @@ struct Risk {
     end_s: f64,
     voice: Option<u64>,
     confidence: f32,
+    confidence_kind: Option<&'static str>,
     reason: &'static str,
 }
 
@@ -67,7 +68,7 @@ impl QueryJob {
         let worker = AudioWorker::start("钢琴转录", move |cancel| {
             let progress = Progress { done: &AtomicUsize::new(0), redo: None, cancel };
             let run = || -> Result<LongRun> {
-                let run = window.run_blocks(&path, &clip, Some(2), Some(&progress), Some(&factory))?;
+                let run = window.run_blocks(&path, &clip, Some(2), Some(&progress), Some((&factory, piano_algorithm())))?;
                 progress.check()?;
                 if !run.id.is_empty() {
                     let mut input = std::fs::File::open(&file)?;
@@ -220,7 +221,7 @@ impl AnalysisJob {
                     start_s: None,
                     end_s: None,
                 };
-                let result = window.run_blocks(&path, &c, Some(70), Some(&progress), factory.as_deref())?;
+                let result = window.run_blocks(&path, &c, Some(70), Some(&progress), factory.as_deref().map(|path| (path, piano_algorithm())))?;
                 progress.check()?;
                 ensure(
                     !result.id.is_empty()
@@ -243,6 +244,7 @@ impl AnalysisJob {
                         end_s: n.end_s,
                         voice: n.evidence["voice"].as_u64(),
                         confidence: n.confidence,
+                        confidence_kind: (n.evidence["confidence_kind"] == "decoded_event").then_some("decoded_event"),
                         reason,
                     });
                 }
@@ -355,8 +357,9 @@ fn agent_piano_query_resumes_and_rejects_stale_results() -> Result<()> {
     assert!(next["source"]["source_id"].as_str().unwrap().starts_with("piano-"));
     let input = wb.project.audio_clip(clip).unwrap().1;
     let media = Window { clip, start_s: None, end_s: None }
-        .run_blocks(&wb.path, input, None, None, Some(&wb.engine.factory_folder))?;
-    assert_eq!(next["source"]["source_id"], format!("{}{}",media.id,super::PIANO_ANALYSIS));
+        .run_blocks(&wb.path, input, None, None, Some((&wb.engine.factory_folder, piano_algorithm())))?;
+    let analysis = if super::piano_algorithm() == super::TRANSKUN { super::TRANSKUN_ANALYSIS } else { super::PIANO_ANALYSIS };
+    assert_eq!(next["source"]["source_id"], format!("{}{}", media.id, analysis));
     let mut sandbox = Sandbox::new(&wb.project, None, None, vec![], None);
     let job = sandbox.start_transcription(&wb, args.clone())?;
     wb.project.revision += 1;

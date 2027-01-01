@@ -47,7 +47,7 @@ description: 音 MAD 与鬼畜切字、原声调音、音分与共振峰、滑�
 
 非循环片段只需校正局部拍位时，读取现有 warp、源帧范围和时间图，再用 `propose_audio_plan` 的 `edit.warp` 提交全部内部锚点。每点按 [绝对源帧, 片段内相对 tick] 排列，两列严格递增。保留无需改动的锚点。带锚点的片段可按时间轴拆分，按源帧截取部分素材的 place 仍需先回轨。未经授权不得清空锚点。
 
-钢琴独奏优先用 `analyze_transcription` 的 `backend=piano_long`、`focus=notes`。不传起止或分离声部。模型在本机推理，每次最多新算两个 26 秒块。若 `complete=false`，用相同参数续算。按 `tool_calls_left` 预留提案和复核次数。30 分钟冷缓存需 35 次分析，超出单轮预算时报告进度，待用户明确继续后复用已完成分块。翻页只用于查看证据，候选针对整个来源。以最后的 `source.source_id` 作为 `expected_source`，用 `propose_audio_transcription` 的相同 backend、`align_to_beats=false` 和 `performance.pedal=true` 在新轨保留复音和 CC64。省略 track，不必先建空轨。默认按独立踏板区间自动分轨，全部音高不传 role。使用 `propose_reconstruction` 按角色重建时，同一角色内也按独立踏板区间分轨。读取回执 `review_groups` 核对实际生成的各轨。核对同键重击与踏板区间，严格区分实测衰减与估计松键。模型缺失时使用通用长曲分析并说明局限。
+钢琴独奏优先用 `analyze_transcription` 的 `backend=piano_long`、`focus=notes`。不传起止或分离声部。模型在本机推理，每次最多新算两个 26 秒块。若 `complete=false`，用相同参数续算。按 `tool_calls_left` 预留提案和复核次数。30 分钟冷缓存需 35 次分析，超出单轮预算时报告进度，待用户明确继续后复用已完成分块。翻页只用于查看证据，候选针对整个来源。以最后的 `source.source_id` 作为 `expected_source`，用 `propose_audio_transcription` 的相同 backend、`align_to_beats=false` 和 `performance.pedal=true` 在新轨保留复音和 CC64。省略 track，不必先建空轨。默认按独立踏板区间自动分轨，全部音高不传 role。使用 `propose_reconstruction` 按角色重建时，同一角色内也按独立踏板区间分轨。读取回执 `review_groups` 核对实际生成的各轨。核对同键重击与踏板区间，严格区分实测衰减与估计松键。若 algorithm 为 transkun-2.0.1，模型分别预测键长和踏板。decoded_event 的数值 1 只代表选中，不能按概率解释。模型缺失时使用通用长曲分析并说明局限。
 
 完整片段长曲取证可用 `analyze_transcription` 的 backend=dsp_long、focus=notes，最长 30 分钟。每次新算至多 6 块，complete 为 false 时按相同参数续做。完成后用返回的 source.source_id 传 expected_source，按原时间核对跨窗延音和同音重奏。修改长曲局部时传入 region_frames，按相对片段的整数采样帧指定左闭右开选区，只取其中起音。corrections 的秒数仍相对整个片段，index 始终取原检测编号。先核实疑点与漏音，再补删改并提交候选。保留人工 MIDI。
 
@@ -58,7 +58,7 @@ description: 音 MAD 与鬼畜切字、原声调音、音分与共振峰、滑�
 
 优先同一口气的自然短语，先听原速词组能否连贯，再选近音域的元音承担旋律。尽量保留字头、韵尾和呼吸，辅音不要均分拉长。若大幅移调才勉强到音，先换同词录音、移调伴奏或让乐器补出高音。素材多寡用同词同谱同响度对照，不能用目标音准证明歌词可懂。
 
-暂存后默认自行听评 `tuning_check` 的候选短窗。先听 `audition` 独听，存在伴奏时再听 `mix.audition` 同窗总混。按实际收到的附件写明小节和时间点，先听写人声再核对目标词，标出听不清的字、断字、发颤和金属音。独听清楚而总混模糊时查遮蔽，独听也模糊时先检查字头、韵尾和拼接处，建议还原连续词组或减小移调与伸缩。重用已收到的附件，按实际听感和用户目标判断是否返工。
+暂存后默认自行听评 `tuning_check` 的候选短窗。先听 `audition` 独听，存在伴奏时再听 `mix.audition` 同窗总混。按实际收到的附件写明小节和时间点，先听写人声再核对目标词，标出听不清的字、断字、发颤和金属音。有固定歌词且两版同窗都已送达时，在 `report_tuning_review` 的 `lyrics` 中提交两版实际听写 `first`、`revision` 和本窗原词 `reference`，各限 256 个字符。带伴奏用总混，否则用独轨。听不出的字留空，保留同音错字和重复。错字增多保留首稿。听写统计仅描述这个窗口，不外推为整曲盲测。独听清楚而总混模糊时查遮蔽，独听也模糊时先检查字头、韵尾和拼接处，建议还原连续词组或减小移调与伸缩。重用已收到的附件，按实际听感和用户目标判断是否返工。
 
 普通制作会话中，用户允许优化且问题确实位于本次候选片段时，用 `propose_tuning_revision` 返工一次。按 `tuning_check` 的窗口起点给出秒数和证据。只调整该片段的增益、边缘淡化或共振峰，不重复执行原提案。静态分析仅能支持削波、边界跃变修订。遮蔽需独轨和同窗总混均已送达。拿到两版同窗音频后，按处理目标和时间位置用 `report_tuning_review` 给出偏好，不能确定时选 `uncertain`。试听响度与原始测量分开看，不用峰值变化代替主观判断。两版均待用户审阅。
 

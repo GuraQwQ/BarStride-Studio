@@ -120,6 +120,7 @@ function piano(s,input){
   check(input.length<=32*rate,'钢琴分析单窗最多 32 秒');
   const x=convert(input,rate,16000), duration=input.length/rate;
   const notes=[], carried=[], pedals=[], active=Array(88).fill(null), audio=new Float32Array(160000);
+  const reserve=new Set(), short=[];
   const outputs={reg_onset:null,reg_offset:null,frame:null,velocity:null,
     pedal_onset:null,pedal_offset:null,pedal_frame:null};
   let down=null, release=null, pedalOn=0, wasHeld=false;
@@ -128,8 +129,16 @@ function piano(s,input){
     if(!a) return;
     // 止音峰若更靠近起音，改用持续帧消失或下一次同键起音的时刻。
     const stop=a.stop>(a.start_s+at)/2 ? Math.min(a.stop,at) : at;
-    if(stop-a.start_s>=0.03) (a.carry_in?carried:notes).push({pitch:p+21,start_s:a.start_s,end_s:stop,
-      velocity:a.velocity,confidence:a.onset,onset:a.onset,carry_in:a.carry_in});
+    const length=stop-a.start_s;
+    if(length>=.03 || length>=.015 && a.strong){
+      const note={pitch:p+21,start_s:a.start_s,end_s:stop,
+        velocity:a.velocity,confidence:a.onset,onset:a.onset,carry_in:a.carry_in};
+      if(length>=.03) (a.carry_in?carried:notes).push(note);
+      if(a.strong){
+        reserve.add(note);
+        if(length<.03) short[p]=note;
+      }
+    }
     active[p]=null;
   }
   // 每个 10 秒窗保留中间 5 秒，跨窗保留按键与踏板状态。
@@ -165,7 +174,12 @@ function piano(s,input){
         if(shift!=null){
           const start_s=Math.max(0,at+shift/100);
           end(p,Math.min(duration,start_s));
-          active[p]={start_s,onset:o.reg_onset.data[j],velocity:Math.max(1,Math.round(127*o.velocity.data[j]))};
+          // 接缝两侧可能命中同一个峰，不把被后峰截断的前帧当成独立短音。
+          if(short[p] && start_s-short[p].start_s<.03) reserve.delete(short[p]);
+          // 同时八度容易混入泛音。较弱的起音还需 40 ms 内有明确的持续帧。
+          const onset=o.reg_onset.data[j];
+          const strong=onset>=.85 || onset>=.7 && [0,1,2,3,4].some(k=>o.frame.data[j+88*k]>=.98);
+          active[p]={start_s,onset,strong,velocity:Math.max(1,Math.round(127*o.velocity.data[j]))};
         }else if(at===0 && o.frame.data[j]>.1){
           // 左边界只有持续帧，不参加重击和八度筛选，只能续接上一块的真实起音。
           active[p]={start_s:0,onset:0,velocity:Math.max(1,Math.round(127*o.velocity.data[j])),carry_in:true};
@@ -181,9 +195,20 @@ function piano(s,input){
   if(down!=null) pedals.push([down,duration,pedalOn]);
   notes.sort((a,b)=>a.start_s-b.start_s||a.pitch-b.pitch);
   const out=[], last=[];
+  const brief=[...reserve].filter(a=>a.end_s-a.start_s<.03);
+  const lowerOctave=(a,b)=>b.pitch===a.pitch-12 && Math.abs(b.start_s-a.start_s)<.018;
+  function lacksHarmonics(a){
+    const [f1,f2,f3,f4,,f6,,f8]=partials(x,a.start_s,a.pitch-12,8);
+    return f2+f4+f6+f8<=.05*(f1+f3);
+  }
   let first=0;
   for(const a of notes){
     const {pitch,start_s}=a;
+    // 强断奏也可能是长音误判的低八度，不能因它先松键而忽略它。
+    if(brief.some(b=>lowerOctave(a,b)) && lacksHarmonics(a)){
+      reserve.delete(a);
+      continue;
+    }
     const prev=last[pitch];
     if(prev && start_s-prev.end_s<.05 && a.onset<prev.onset-.04){
       // 上方八度触键会抬高偶次分音，低音重击还应有奇次分音的上升。
@@ -191,6 +216,7 @@ function piano(s,input){
       const level=amps=>amps.reduce((u,v)=>u+v);
       if(level(after)<1.05*level(before) || after[0]+after[2]<1.1*(before[0]+before[2])){
         prev.end_s=a.end_s;
+        reserve.delete(a);
         continue;
       }
     }
@@ -207,6 +233,7 @@ function piano(s,input){
     }
     last[pitch]=a;
     out.push(a);
+    reserve.delete(a);
   }
   // 权重的止音目标已含踏板延音，只附踏板证据，不重复延长音符。
   for(const [d,u,strength] of pedals){
@@ -214,7 +241,14 @@ function piano(s,input){
     // 单次松键也会触发踏板帧，弱踏板信号需跨不同起音才采信。
     if(strength<.5 && (!held.length || held.at(-1).start_s-held[0].start_s<.06)) continue;
     for(const a of carried) if(d<a.end_s && a.end_s-u<=.1 && a.pedal_start_s==null) held.push(a);
+    for(const a of reserve) if(d<a.end_s && u>a.start_s && a.end_s-u<=.1 && a.pedal_start_s==null) held.push(a);
     for(const a of held){a.pedal_start_s=d; a.pedal_end_s=u;}
+  }
+  // 实录的断奏和同击八度也会被分音筛选误删。模板校准后再决定是否采信。
+  for(const a of [...reserve].sort((a,b)=>a.pitch-b.pitch)){
+    // 包括跨窗短音在内的所有候补键都要排除无对应分音的高八度。
+    if(out.some(b=>lowerOctave(a,b)) && lacksHarmonics(a)) continue;
+    out.push({...a,reserve:true});
   }
   out.push(...carried);
   // 左边界可能看不到踩踏峰。独立保留抬踏时间，只供已有踏板证据续接。

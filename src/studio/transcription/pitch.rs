@@ -22,7 +22,10 @@ impl DetectedNote {
 
     pub(super) fn release(&self) -> Option<f64> {
         self.evidence["release_s"].as_f64()
-            .filter(|&t| t>=self.start_s+0.04 && t<=self.end_s && t<=self.sounding_end()-0.04)
+            .filter(|&t| {
+                let margin = if self.evidence["release_basis"] == "key_off" { 0. } else { 0.04 };
+                t > self.start_s && t >= self.start_s + margin && t <= self.end_s && t <= self.sounding_end() - margin
+            })
     }
 
     pub(super) fn review_reason(&self) -> Option<&'static str> {

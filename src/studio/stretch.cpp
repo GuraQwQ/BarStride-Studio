@@ -63,21 +63,12 @@ bool stretchWav(const wchar_t* source, std::uint64_t offset, std::uint64_t frame
         return false;
     stream.release();
 
-    signalsmith::stretch::SignalsmithStretch<float> stretch(0);
-    if (voice->count || voice->semitones != 0)
-    {
-        // 长稳音用更细的频率分辨率，短切片收窄窗口保留起音。
-        const auto duration = std::min(frames, points[count - 1].outputEnd) / reader->sampleRate;
-        const auto window = std::clamp(duration * 0.75, 0.12, 0.32);
-        stretch.configure(channels, static_cast<int>(reader->sampleRate * window),
-            static_cast<int>(reader->sampleRate * std::min(0.065, window * 0.25)));
-    }
-    else
-        stretch.presetDefault(channels, static_cast<float>(reader->sampleRate));
     const auto spanFrames = cycle ? cycle : frames;
     const auto pitchAt = [&](std::uint64_t position) {
         if (!voice->count) return voice->semitones;
-        const auto local = cycle ? (position + phase) % cycle : std::min(position, frames - 1);
+        // 冲刷合成延迟时保持最后一个已播放帧，不能越过剪裁点进入下一段循环。
+        position = std::min(position, frames - 1);
+        const auto local = cycle ? (position + phase) % cycle : position;
         const auto frame = offset + (voice->reverse ? spanFrames - 1 - local : local);
         const auto begin = voice->pitch, end = begin + voice->count;
         const auto next = std::lower_bound(begin, end, frame,
@@ -88,6 +79,33 @@ bool stretchWav(const wchar_t* source, std::uint64_t offset, std::uint64_t frame
         const auto ratio = double(frame - left.frame) / double(next->frame - left.frame);
         return voice->semitones + (left.cents + ratio * (next->cents - left.cents)) / 100.;
     };
+    const auto varyingPitch = [&] {
+        // 裁剪后源曲线仍保留区间外的点，只有实际播放的端点和拐点影响分析窗。
+        const auto first = pitchAt(0);
+        if (pitchAt(frames - 1) != first) return true;
+        if (cycle && frames > cycle - phase
+            && (pitchAt(cycle - phase - 1) != first || pitchAt(cycle - phase) != first))
+            return true;
+        return std::any_of(voice->pitch, voice->pitch + voice->count, [&](const PitchPoint& p) {
+            if (p.frame < offset || p.frame - offset >= spanFrames) return false;
+            const auto local = voice->reverse ? spanFrames - 1 - (p.frame - offset) : p.frame - offset;
+            const auto at = local >= phase ? local - phase : spanFrames - phase + local;
+            return at < frames && voice->semitones + p.cents / 100. != first;
+        });
+    };
+    signalsmith::stretch::SignalsmithStretch<float> stretch(0);
+    if (voice->count || voice->semitones != 0)
+    {
+        // 动态人声曲线用短窗和 10 ms 步进，避免相邻字的辅音和滑音互相涂抹。
+        const bool vocal = voice->preserve && voice->count > 1 && varyingPitch();
+        const auto duration = std::min(frames, points[count - 1].outputEnd) / reader->sampleRate;
+        const auto window = vocal ? 0.10 : std::clamp(duration * 0.75, 0.12, 0.32);
+        const auto hop = vocal ? 0.01 : std::min(0.065, window * 0.25);
+        stretch.configure(channels, static_cast<int>(reader->sampleRate * window),
+            static_cast<int>(reader->sampleRate * hop));
+    }
+    else
+        stretch.presetDefault(channels, static_cast<float>(reader->sampleRate));
     stretch.setTransposeSemitones(static_cast<float>(pitchAt(0)));
     stretch.setFormantSemitones(static_cast<float>(voice->formant), voice->preserve != 0);
     const auto inputLatency = stretch.inputLatency();

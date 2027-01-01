@@ -226,7 +226,7 @@ pub(super) fn split(song: &Song, mut group: CandidateGroup) -> Result<Vec<Candid
         .as_ref()
         .filter(|h| h.track.is_none())
         .and_then(|h| h.transcription.as_ref())
-        .filter(|e| e.algorithm == PIANO_LONG && e.performance.as_ref().is_some_and(|s| s.pedal))
+        .filter(|e| is_piano(&e.algorithm) && e.performance.as_ref().is_some_and(|s| s.pedal))
     else {
         return Ok(vec![group]);
     };

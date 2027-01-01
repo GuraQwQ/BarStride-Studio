@@ -79,11 +79,65 @@ struct Pass {
     mix: Option<Reading>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Transcripts {
+    reference: String,
+    first: String,
+    revision: String,
+}
+
+// 听写只用于否决退化，不能代替附件送达和等响复听。回执仅保留计数。
+#[derive(Deserialize, Serialize)]
+#[serde(try_from = "Transcripts")]
+struct LyricScore {
+    characters: usize,
+    first_errors: usize,
+    revision_errors: usize,
+    first_cer: f64,
+    revision_cer: f64,
+}
+
+impl TryFrom<Transcripts> for LyricScore {
+    type Error = &'static str;
+
+    fn try_from(text: Transcripts) -> std::result::Result<Self, Self::Error> {
+        if [&text.reference, &text.first, &text.revision].iter().any(|s| s.chars().count() > 256) {
+            return Err("同窗歌词和听写各限 256 字符");
+        }
+        let letters = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<Vec<_>>();
+        let reference = letters(&text.reference);
+        let characters = reference.len();
+        if characters == 0 {
+            return Err("参考歌词至少应含一个文字或数字");
+        }
+        let errors = |heard: &str| {
+            let mut row: Vec<_> = (0..=characters).collect();
+            for c in letters(heard) {
+                let mut diagonal = row[0];
+                row[0] += 1;
+                for (i, &expected) in reference.iter().enumerate() {
+                    let cost = (diagonal + usize::from(c != expected)).min(1 + row[i].min(row[i + 1]));
+                    diagonal = std::mem::replace(&mut row[i + 1], cost);
+                }
+            }
+            row[characters]
+        };
+        let first_errors = errors(&text.first);
+        let revision_errors = errors(&text.revision);
+        Ok(Self { characters, first_errors, revision_errors,
+            first_cer: first_errors as f64 / characters as f64,
+            revision_cer: revision_errors as f64 / characters as f64 })
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Vote {
     preferred: String,
     reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lyrics: Option<LyricScore>,
 }
 
 pub(super) struct TuningReview {
@@ -172,20 +226,24 @@ impl TuningReview {
             ensure(matches!(vote.preferred.as_str(), "first"|"revision"|"uncertain") && valid_text(&vote.reason, 400),
                 "请说明更偏好的版本及复听原因")?;
             let stamp = MixJob::team_stamp(wb, song)?;
+            let need_mix = request.issue == "masking"
+                || vote.lyrics.is_some() && self.window["has_accompaniment"] == true;
             for pass in [&self.first, &self.revision_pass] {
                 let heard = |s:&Reading| s.media == stamp && s.heard(delivered);
                 ensure(pass.solo.as_ref().is_some_and(heard)
-                    && (request.issue != "masking" || pass.mix.as_ref().is_some_and(heard)),
-                    "请先确保模型收到了两版同窗音频，遮蔽还需两版总混")?;
+                    && (!need_mix || pass.mix.as_ref().is_some_and(heard)),
+                    "请先确保模型收到了两版同窗独轨，遮蔽或带伴奏的听写还需两版总混")?;
             }
+            let lyrics = json!(vote.lyrics);
             self.vote = Some(vote);
             let (prefer, reason) = self.prefer_revision(&request.issue, &stamp, delivered);
-            Ok(sandbox.with_calls_left(json!({"recorded":true,"preview_only":true,
+            Ok(sandbox.with_calls_left(json!({"recorded":true,"preview_only":true,"lyrics":lyrics,
                 "selected":if prefer {"revision"} else {"first"}, "reason":reason})))
         }
     }
 
     fn prefer_revision(&self, issue: &str, media: &str, delivered: &[String]) -> (bool, &'static str) {
+        let lyrics = self.vote.as_ref().and_then(|v| v.lyrics.as_ref());
         let mut heard_pair = true;
         let mut matched = true;
         let mut resolved = false;
@@ -212,7 +270,7 @@ impl TuningReview {
                     resolved = a.max_step >= 0.5 && b.max_step < 0.5;
                 }
             }
-            if !mix || issue == "masking" {
+            if !mix || issue == "masking" || lyrics.is_some() {
                 heard_pair &= a.heard(delivered) && b.heard(delivered);
                 matched &= a.matched(b);
             }
@@ -220,6 +278,8 @@ impl TuningReview {
         match self.vote.as_ref().map(|v| v.preferred.as_str()) {
             Some("revision") if !heard_pair => (false, "复听授权或交付状态已变化"),
             Some("revision") if !matched => (false, "两版试听响度无法匹配"),
+            Some("revision") if lyrics.is_some_and(|s| s.revision_errors > s.first_errors) =>
+                (false, "同窗听写的歌词错误增多"),
             Some("revision") => (true, "同窗等响复听偏好修订稿"),
             Some(_) => (false, "复听未确认修订有改善"),
             None if resolved => (true, "同窗测量风险已降低，听感待确认"),
@@ -931,6 +991,33 @@ mod tuning_tests {
     }
 
     #[test]
+    fn lyrics_keep_repetitions_and_cannot_override_a_missing_mix() -> Result<()> {
+        let score = |reference: &str, first: &str, revision: &str| {
+            serde_json::from_value::<LyricScore>(json!({ "reference":reference, "first":first, "revision":revision }))
+        };
+        assert!(score("！", "", "").is_err());
+        assert!(score("甲", "", &"甲".repeat(257)).is_err());
+        let s = score("来，来 啊", "来来啊", "來啊")?;
+        assert_eq!((s.characters, s.first_errors, s.revision_errors), (3, 0, 2));
+        let mut r = review();
+        r.observe(1, &report(Some(2),"a"), Some("m"), Some("a"));
+        r.observe(1, &report(None,"b"), Some("m"), Some("b"));
+        r.request = Some(serde_json::from_value(json!({
+            "clip":3,"issue":"timbre","at_s":0.25,"reason":"音色偏薄"}))?);
+        r.observe(2, &report(Some(2),"c"), Some("m"), Some("c"));
+        r.observe(2, &report(None,"d"), Some("m"), Some("d"));
+        let sent = ["a".into(),"b".into(),"c".into(),"d".into()];
+        r.vote = Some(Vote { preferred:"revision".into(), reason:"音色改善".into(), lyrics:Some(s) });
+        assert!(!r.prefer_revision("timbre", "m", &sent).0);
+        let s = score("来", "来来来", "")?;
+        assert_eq!((s.first_cer, s.revision_cer), (2., 1.));
+        r.vote.as_mut().unwrap().lyrics = Some(score("来", "", "来")?);
+        assert!(!r.prefer_revision("timbre", "m", &sent[..3]).0);
+        assert!(r.prefer_revision("timbre", "m", &sent).0);
+        Ok(())
+    }
+
+    #[test]
     fn tuning_preference_cannot_override_missing_or_worse_evidence() -> Result<()> {
         let mut r = review();
         r.observe(1, &report(Some(2),"a"), Some("m"), Some("a"));
@@ -942,7 +1029,7 @@ mod tuning_tests {
         assert!(!r.prefer_revision("masking", "m", &sent).0);
         r.observe(2, &report(None,"d"), Some("m"), Some("d"));
         assert!(!r.prefer_revision("masking", "m", &sent).0);
-        r.vote = Some(Vote { preferred:"revision".into(), reason:"字头突出".into() });
+        r.vote = Some(Vote { preferred:"revision".into(), reason:"字头突出".into(), lyrics:None });
         assert!(r.prefer_revision("masking", "m", &sent).0);
         assert!(!r.prefer_revision("masking", "m", &sent[..3]).0);
         assert!(!r.prefer_revision("masking", "changed", &sent).0);

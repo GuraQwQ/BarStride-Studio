@@ -58,7 +58,8 @@ impl Decay {
     // 缓存有效窗数、弱信号掩码和连续响窗相对起音的终点，续算和翻页时沿用。
     pub(super) fn observe(&self, n: &mut DetectedNote, pcm: &[f32], channels: usize) -> bool {
         if n.evidence["calibrated"] == true
-            || n.end_s - n.start_s < 0.22
+            || n.end_s - n.start_s < 0.095
+            || n.end_s - n.start_s < 0.22 && n.evidence["pedal_end_s"].is_number()
             || n.evidence["carry_in"] == true
             || n.evidence[PROFILE][2].is_f64()
         {
@@ -85,6 +86,17 @@ impl Decay {
                 &coeff[..count],
             )
         };
+        // 断奏在常规阻尼探针开始前就可能衰减。连续两个弱窗才作辅助依据。
+        if n.evidence["pedal_end_s"].is_null()
+            && let (Some(attack), Some(mid), Some(tail)) = (at(0.), at(0.07), at(0.105))
+            && attack > 1e-8
+            && mid.max(tail) < attack * 0.4
+        {
+            n.evidence["early_decay"] = true.into();
+        }
+        if n.end_s - n.start_s < 0.22 {
+            return (0, 0, 0.);
+        }
         let (Some(x), Some(y), Some(z)) = (at(0.020), at(0.055), at(FIRST)) else {
             return (0, 0, 0.);
         };
@@ -133,7 +145,13 @@ impl Decay {
         {
             n.end_s = n.start_s + 0.020 + WINDOW / 2. + (i + 1) as f64 * STEP;
             if let Some(fields) = n.evidence.as_object_mut() {
-                fields.remove("pedal_start_s");
+                if fields
+                    .remove("pedal_start_s")
+                    .and_then(|d| d.as_f64())
+                    .is_some_and(|down| down <= n.start_s + 0.08)
+                {
+                    fields.insert("damped_in_pedal".into(), true.into());
+                }
                 fields.remove("pedal_end_s");
                 fields.insert("damped_after_release".into(), true.into());
             }

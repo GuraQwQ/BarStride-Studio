@@ -178,6 +178,111 @@ fn chord_attacks(notes: &[DetectedNote]) -> Vec<f64> {
     attacks
 }
 
+// 踏板下的模型止音峰对应声尾。用未踩踏的触键估计断奏时值，避免长尾抬高统计量。
+fn detached_length(notes: &[DetectedNote]) -> Option<f64> {
+    let mut dry: Vec<_> = notes
+        .iter()
+        .filter(|n| {
+            n.evidence["pedal_end_s"].is_null()
+                && n.evidence["early_decay"] != true
+                && n.evidence["damped_in_pedal"] != true
+                && n.confidence >= 0.7
+        })
+        .map(|n| n.end_s - n.start_s)
+        .collect();
+    if dry.len() < 12 {
+        return None;
+    }
+    let index = dry.len() / 2;
+    let length = *dry.select_nth_unstable_by(index, f64::total_cmp).1;
+    // 持续帧按 10 ms 采样，给起音后立即踩踏的按键多留一至两帧。
+    (length < 0.09).then_some((length + 0.015).clamp(0.06, 0.08))
+}
+
+fn pedalled_release(notes: &[DetectedNote], i: usize, detached: Option<f64>) -> Option<f64> {
+    let n = &notes[i];
+    // 弦也会在踏板内自然衰减。已否决的踏板不恢复，仍可单独估计触键时值。
+    if n.evidence["damped_in_pedal"] == true {
+        return detached.map(|length| n.start_s + length);
+    }
+    let down = n.evidence["pedal_start_s"].as_f64()?;
+    let up = n.evidence["pedal_end_s"].as_f64()?;
+    if down >= n.end_s || up <= n.start_s + 0.04 || n.end_s > up + 0.12 {
+        return None;
+    }
+    if let Some(length) = detached
+        && down <= n.start_s + 0.08
+    {
+        return Some((n.start_s + length).min(n.end_s - 0.04).max(down));
+    }
+    // 延迟踩踏需要手指先保持发音。短奏段借下一拍，连奏段区分旋律和伴奏换指。
+    let at = (n.start_s + 0.06).max(down);
+    let k = notes.partition_point(|e| e.start_s < at);
+    let next = notes.get(k)?;
+    if next.start_s > n.end_s + 0.05 {
+        return None;
+    }
+    if detached.is_some() {
+        return Some(next.start_s);
+    }
+    if n.role == "lead" {
+        return notes[k..]
+            .iter()
+            .take_while(|e| e.start_s < n.end_s)
+            .find(|e| e.pitch.abs_diff(n.pitch) <= 7)
+            .map(|e| e.start_s);
+    }
+    Some(if down > n.start_s {
+        down + ((next.start_s - down) * 0.25).min(0.1)
+    } else {
+        (n.start_s + next.start_s) / 2.
+    })
+}
+
+// 踏板独立于起音拼接。两侧只保留各自主窗，接缝仍踩住时续接同一段。
+pub(super) fn stitch_pedals(
+    pedals: &mut Vec<[f64; 2]>,
+    block: Vec<[f64; 2]>,
+    offset: f64,
+    seam: f64,
+) {
+    for [down, up] in block {
+        let start = (down + offset).max(seam);
+        let end = (up + offset).min(seam + STEP as f64);
+        if start >= end {
+            continue;
+        }
+        if down + offset < seam
+            && let Some(prev) = pedals.last_mut()
+            && prev[1] == seam
+        {
+            prev[1] = end;
+        } else {
+            pedals.push([start, end]);
+        }
+    }
+}
+
+// 独立松键模型先拼接实际键长，最后才展开踏板声尾，同键重击截断余响。
+pub(super) fn key_off(notes: &mut Vec<DetectedNote>, pedals: &[[f64; 2]]) {
+    let mut next = [f64::INFINITY; 128];
+    for n in notes.iter_mut().rev() {
+        let stop = std::mem::replace(&mut next[n.pitch as usize], n.start_s);
+        n.end_s = n.end_s.min(stop);
+        let i = pedals.partition_point(|&[_, up]| up <= n.end_s);
+        if let Some(&[down, up]) = pedals.get(i)
+            && down <= n.end_s && n.end_s < up.min(stop)
+        {
+            n.evidence["pedal_start_s"] = json!(down);
+            n.evidence["pedal_end_s"] = json!(up);
+            n.evidence["release_s"] = json!(n.end_s);
+            n.evidence["release_basis"] = json!("key_off");
+            n.end_s = up.min(stop);
+        }
+    }
+    notes.retain(|n| n.end_s > n.start_s);
+}
+
 pub(super) fn release(notes: &mut Vec<DetectedNote>) {
     // 相邻窗口或同一采样的两次匹配可能落到同一个采样点，只保留一次触键。
     let mut seen = [f64::NEG_INFINITY; 128];
@@ -245,6 +350,7 @@ pub(super) fn release(notes: &mut Vec<DetectedNote>) {
         }
     }
     let chords = chord_attacks(notes);
+    let acoustic = !notes.iter().any(|n| n.evidence["calibrated"] == true);
     let repeats: Vec<_> = notes
         .iter()
         .enumerate()
@@ -255,8 +361,21 @@ pub(super) fn release(notes: &mut Vec<DetectedNote>) {
             dry_length(notes, i, &by_key[&n.pitch]).map(|length| n.start_s + length)
         })
         .collect();
+    let mut detached = None;
     for (i, repeated) in repeats.into_iter().enumerate() {
+        // 分段估计，避免一段断奏缩短整曲的慢板。重叠取样，保留换段两侧的干奏证据。
+        if acoustic && i % 64 == 0 {
+            detached = detached_length(&notes[i.saturating_sub(256)..(i + 320).min(notes.len())]);
+        }
         let n = &notes[i];
+        if let Some(length) = detached
+            && n.evidence["early_decay"] == true
+            && n.evidence["pedal_end_s"].is_null()
+            && repeated.is_none()
+        {
+            notes[i].end_s = n.end_s.min(n.start_s + length);
+            continue;
+        }
         let mut peer = None;
         let at = chords.partition_point(|&s| s < n.start_s - 1.5);
         if repeated.is_none()
@@ -300,6 +419,8 @@ pub(super) fn release(notes: &mut Vec<DetectedNote>) {
             (t, "chord")
         } else if let Some(t) = repeated {
             (t, "repeat")
+        } else if acoustic && let Some(t) = pedalled_release(notes, i, detached) {
+            (t, "articulation")
         } else {
             let Some(up) = n.evidence["pedal_end_s"].as_f64() else {
                 continue;
@@ -356,6 +477,33 @@ mod tests {
             evidence: json!({}),
         }
     }
+    #[test]
+    fn key_off_uses_the_pedal_at_release_even_without_an_attack_in_the_next_block() {
+        let mut pedals = vec![];
+        stitch_pedals(&mut pedals, vec![[24., 29.]], 0., 0.);
+        stitch_pedals(&mut pedals, vec![[1., 9.], [9.1, 12.]], 23., 26.);
+        assert_eq!(pedals, [[24., 32.], [32.1, 35.]]);
+        let mut notes = vec![key(48, 24.2, 24.5), key(60, 24.3, 29.), key(66, 25., 29.)];
+        stitch(&mut notes, vec![key(60, 1.3, 9.05), key(66, 2., 10.)], 23., 26.);
+        key_off(&mut notes, &pedals);
+        assert_eq!(notes[0].end_s, 32.);
+        assert_eq!(notes[1].release(), None);
+        assert_eq!(notes[2].release(), Some(33.));
+        assert_eq!(notes[2].end_s, 35.);
+    }
+
+    #[test]
+    fn independent_key_off_preserves_short_keys_and_clips_only_the_tail() {
+        let mut notes = vec![key(57, 1., 1.025), key(59, 1.01, 1.12), key(57, 1.4, 1.5), key(57, 1.4, 2.)];
+        key_off(&mut notes, &[[0.9, 1.6]]);
+        assert_eq!(notes.len(), 3);
+        assert_eq!(notes[0].release(), Some(1.025));
+        assert_eq!(notes[0].end_s, 1.4);
+        assert_eq!(notes[1].end_s, 1.6);
+        assert_eq!(notes[1].release(), Some(1.12));
+        assert_eq!(notes[2].end_s, 2.);
+    }
+
     #[test]
     fn held_frames_extend_clipped_keys_without_creating_attacks() {
         let mut tail = key(42, 0., 7.);
@@ -461,6 +609,51 @@ mod tests {
             assert_eq!(notes[0].end_s, notes[1].start_s);
         }
     }
+    #[test]
+    fn detached_keys_keep_tails_and_respect_delayed_pedal() {
+        let mut notes: Vec<_> = (0..16)
+            .map(|i| {
+                let at = i as f64 * 0.15;
+                key(48 + i, at, at + 0.05)
+            })
+            .collect();
+        let mut chord = key(72, 2.5, 3.);
+        chord.evidence = json!({"pedal_start_s":2.5, "pedal_end_s":3.});
+        let mut delayed = key(67, 3.5, 4.);
+        delayed.evidence = json!({"pedal_start_s":3.65, "pedal_end_s":4.});
+        let mut dry = key(71, 4.5, 4.68);
+        dry.evidence = json!({"early_decay":true});
+        notes.extend([chord, delayed, key(48, 3.8, 3.86), dry]);
+        let mut calibrated = notes.clone();
+        for n in &mut calibrated {
+            n.evidence["calibrated"] = json!(true);
+        }
+        release(&mut calibrated);
+        assert!(calibrated[16].release().is_none());
+        assert_eq!(calibrated[19].end_s, 4.68);
+        release(&mut notes);
+        assert!((notes[16].release().unwrap() - 2.565).abs() < 1e-6);
+        assert_eq!(notes[16].sounding_end(), 3.);
+        assert_eq!(notes[17].release(), Some(3.8));
+        assert_eq!(notes[17].sounding_end(), 4.);
+        assert!((notes[19].end_s - 4.565).abs() < 1e-6);
+        assert!(notes[19].release().is_none());
+    }
+
+    #[test]
+    fn sustained_melody_ignores_a_distant_bass_change() {
+        let mut top = key(76, 0., 1.);
+        top.evidence = json!({"pedal_start_s":0., "pedal_end_s":1.});
+        let mut bass = key(48, 0., 1.);
+        bass.role = "bass".into();
+        bass.evidence = top.evidence.clone();
+        let mut notes = vec![bass, top, key(50, 0.4, 0.65), key(74, 0.8, 1.)];
+        release(&mut notes);
+        assert_eq!(notes[0].release(), Some(0.2));
+        assert_eq!(notes[1].release(), Some(0.8));
+        assert_eq!(notes[1].sounding_end(), 1.);
+    }
+
     #[test]
     fn shared_short_chord_release_is_not_a_pedal_change() {
         let mut notes = vec![key(48, 0., 0.4), key(55, 0., 0.4), key(57, 0.2, 0.4)];

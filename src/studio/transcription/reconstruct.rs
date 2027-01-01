@@ -123,10 +123,10 @@ impl Evidence {
         let timing = song.timing();
         let mut bends = BTreeMap::new();
         let mut tails = BTreeMap::new();
-        let mut measured = if self.algorithm == PIANO_LONG && style.pedal {
+        let mut measured = if is_piano(&self.algorithm) && style.pedal {
             pedals::windows(&notes, &self.holds(song, group, &notes))
         } else { Vec::new() };
-        if (style.bend || (style.pedal && self.algorithm != PIANO_LONG))
+        if (style.bend || (style.pedal && !is_piano(&self.algorithm)))
             && let Some(clip) = group.humming.as_ref().and_then(|h| h.audio_source.as_ref())
         {
             let origin = (clip.clock_start(&timing) as f64 / timing.frame_units() as f64
@@ -184,7 +184,7 @@ impl Evidence {
                 });
             }
             // 滚奏和弦允许错开 50 ms，下一次独立起音前释放踏板。
-            if style.pedal && self.algorithm != PIANO_LONG && n.start >= pedal_until {
+            if style.pedal && !is_piano(&self.algorithm) && n.start >= pedal_until {
                 let limit = timing.tick_at_seconds(timing.seconds(group.clip_start+n.start)+0.05);
                 let count = notes[i..].partition_point(|p| group.clip_start + p.start <= limit);
                 let keys = &notes[i..i+count];
@@ -231,7 +231,7 @@ impl Evidence {
                 value: 127,
             });
         }
-        if self.algorithm == PIANO_LONG { result.sort_by_key(|e| e.tick); }
+        if is_piano(&self.algorithm) { result.sort_by_key(|e| e.tick); }
         result
     }
 }
@@ -323,7 +323,7 @@ impl Reconstruction {
             ..Default::default()
         };
         let piano = self.expected_source.starts_with("piano-");
-        let run = window.run_blocks(&wb.path, clip, Some(0), None, piano.then_some(&wb.engine.factory_folder))?;
+        let run = window.run_blocks(&wb.path, clip, Some(0), None, piano.then(|| (wb.engine.factory_folder.as_path(), piano_algorithm())))?;
         ensure(
             !run.id.is_empty() && self.expected_source == run.id,
             "整曲证据已变化或未完成，请重新分析",
@@ -382,7 +382,7 @@ impl Reconstruction {
                 reused: run.reused,
                 computed: 0,
             };
-            let group = Proposal {
+            let Some(group) = (Proposal {
                 window,
                 backend: Some(if piano { "piano_long" } else { "dsp_long" }.into()),
                 instrument,
@@ -392,8 +392,7 @@ impl Reconstruction {
                 min_confidence: self.min_confidence,
                 performance: lane.performance.clone(),
                 ..Default::default()
-            }
-            .build_cached(wb, song, Some(data))?;
+            }).build_cached(wb, song, Some(data))? else { continue };
             for mut part in pedals::split(song, group)? {
                 part.id = groups.len() as u32 + 1;
                 groups.push(part);
